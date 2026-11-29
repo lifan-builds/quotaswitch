@@ -200,10 +200,7 @@ func (a *App) parseFlags(fs *flag.FlagSet, args []string) (bool, int) {
 	if errors.Is(err, flag.ErrHelp) {
 		return false, a.printCommandHelp(fs.Name())
 	}
-	if spec := specForName(fs.Name()); spec != nil {
-		return false, a.usage(spec, "%v", err)
-	}
-	return false, a.usageTop("%v", err)
+	return false, a.usage(specForName(fs.Name()), "%v", err)
 }
 
 // reorderArgs moves flags before positional arguments. Go's flag package stops

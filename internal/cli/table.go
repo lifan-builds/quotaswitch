@@ -126,11 +126,7 @@ func (a *App) renderTableRows(out io.Writer, width int, columns []tableColumn, w
 			continue
 		}
 		if row.Group != "" {
-			groupPrefix := ""
-			if hasCursor {
-				groupPrefix = "  "
-			}
-			fmt.Fprint(out, groupPrefix+row.Group+newline)
+			fmt.Fprint(out, headerPrefix+row.Group+newline)
 			continue
 		}
 		rowPrefix := ""
@@ -300,9 +296,6 @@ func truncatePlain(value string, width int) string {
 		return value
 	}
 	runes := []rune(value)
-	if len(runes) <= width {
-		return value
-	}
 	if width == 1 {
 		return "…"
 	}

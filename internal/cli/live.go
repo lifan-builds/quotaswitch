@@ -142,17 +142,7 @@ func (s *liveState) selectedRow() *accountRow {
 }
 
 func (s *liveState) move(delta int) {
-	if len(s.rows) == 0 {
-		return
-	}
-	index := s.selectedIndex() + delta
-	if index < 0 {
-		index = 0
-	}
-	if index >= len(s.rows) {
-		index = len(s.rows) - 1
-	}
-	s.selectedID = s.rows[index].ID
+	s.moveTo(s.selectedIndex() + delta)
 }
 
 func (s *liveState) moveTo(index int) {

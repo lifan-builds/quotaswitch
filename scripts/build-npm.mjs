@@ -49,6 +49,7 @@ const ldflags = [
   `-X github.com/lifan-builds/quotaswitch/internal/cli.Version=${packageJSON.version}`,
 ].join(" ");
 
+const checksums = [];
 for (const target of selected) {
   const extension = target.goos === "windows" ? ".exe" : "";
   const output = path.join(
@@ -73,14 +74,7 @@ for (const target of selected) {
   if (process.platform !== "win32") {
     chmodSync(output, 0o755);
   }
+  const digest = createHash("sha256").update(readFileSync(output)).digest("hex");
+  checksums.push(`${digest}  ${path.basename(output)}`);
 }
-
-const checksums = selected.map((target) => {
-  const extension = target.goos === "windows" ? ".exe" : "";
-  const filename = `quotaswitch-${target.npmOS}-${target.npmArch}${extension}`;
-  const digest = createHash("sha256")
-    .update(readFileSync(path.join(vendor, filename)))
-    .digest("hex");
-  return `${digest}  ${filename}`;
-});
 writeFileSync(path.join(vendor, "checksums.txt"), checksums.join("\n") + "\n");

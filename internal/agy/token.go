@@ -91,7 +91,6 @@ func (t *TokenFile) ExpiryTime() (time.Time, bool) {
 	}
 	layouts := []string{
 		time.RFC3339Nano,
-		time.RFC3339,
 		"2006-01-02 15:04:05.999999999 -0700 MST",
 		"2006-01-02T15:04:05.999999999Z0700",
 	}

@@ -119,6 +119,15 @@ func readKeyEvents(file *os.File, keys chan<- keyEvent) {
 	}
 }
 
+var cursorKeyKinds = map[byte]keyKind{
+	'A': keyUp,
+	'B': keyDown,
+	'C': keyRight,
+	'D': keyLeft,
+	'H': keyHome,
+	'F': keyEnd,
+}
+
 func decodeKey(buf []byte) (keyEvent, int, bool) {
 	if len(buf) == 0 {
 		return keyEvent{}, 0, true
@@ -136,22 +145,7 @@ func decodeKey(buf []byte) (keyEvent, int, bool) {
 		return keyEvent{}, 0, true
 	}
 	if buf[1] == 'O' {
-		event := keyEvent{kind: keyUnknown}
-		switch buf[2] {
-		case 'A':
-			event.kind = keyUp
-		case 'B':
-			event.kind = keyDown
-		case 'C':
-			event.kind = keyRight
-		case 'D':
-			event.kind = keyLeft
-		case 'H':
-			event.kind = keyHome
-		case 'F':
-			event.kind = keyEnd
-		}
-		return event, 3, false
+		return keyEvent{kind: cursorKeyKinds[buf[2]]}, 3, false
 	}
 
 	final := -1
@@ -168,20 +162,8 @@ func decodeKey(buf []byte) (keyEvent, int, bool) {
 		return keyEvent{}, 0, true
 	}
 	params := string(buf[2:final])
-	event := keyEvent{kind: keyUnknown}
+	event := keyEvent{kind: cursorKeyKinds[buf[final]]}
 	switch buf[final] {
-	case 'A':
-		event.kind = keyUp
-	case 'B':
-		event.kind = keyDown
-	case 'C':
-		event.kind = keyRight
-	case 'D':
-		event.kind = keyLeft
-	case 'H':
-		event.kind = keyHome
-	case 'F':
-		event.kind = keyEnd
 	case '~':
 		event = decodeTildeKey(params)
 	case 'u':

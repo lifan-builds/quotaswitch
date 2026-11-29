@@ -58,7 +58,9 @@ export async function waitForDebuggerReady(debugPort, timeoutMs = 8000) {
     try {
       const r = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
       if (r.ok) return;
-    } catch {}
+    } catch (err) {
+      if (err?.cause?.code !== 'ECONNREFUSED') throw err;
+    }
     await sleep(120);
   }
   throw new Error(`Chrome DevTools port ${debugPort} did not become ready`);
