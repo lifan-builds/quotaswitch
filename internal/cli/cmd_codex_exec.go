@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
 
 const (
@@ -124,6 +126,7 @@ func (a *App) cmdCodexExec(args []string) int {
 		prompt = buildCodexExecPrompt(goal, allowed)
 	}
 	codexHome := a.gatewayCodexHome()
+	pooled := codex.CodexPoolEnabled(codexHome)
 
 	tmpDir, err := os.MkdirTemp("", "quotaswitch-codex-exec-*")
 	if err != nil {
@@ -159,7 +162,7 @@ func (a *App) cmdCodexExec(args []string) int {
 		if remaining <= 0 {
 			return "", "", 124, true
 		}
-		useAPIKey := liveCodexUsesAPIKey(codexHome)
+		useAPIKey := !pooled && liveCodexUsesAPIKey(codexHome)
 		cmdArgs := buildCodexExecArgs(workDir, inGit, resolveCodexExecModel(reqModel, len(allowed) > 0, useAPIKey), useAPIKey, outMsgPath, schemaPath, config, prompt)
 		ctx, cancel := context.WithTimeout(context.Background(), remaining)
 		defer cancel()
@@ -202,7 +205,7 @@ func (a *App) cmdCodexExec(args []string) int {
 	for attempt := 0; ; attempt++ {
 		seatBefore := a.activeCodexAccountID()
 		finalMsg, errText, exitCode, timedOut = runOnce(time.Until(deadline))
-		if timedOut || exitCode == 0 || !isCodexQuotaError(finalMsg+"\n"+errText) || a.CodexStore == nil {
+		if timedOut || exitCode == 0 || pooled || !isCodexQuotaError(finalMsg+"\n"+errText) || a.CodexStore == nil {
 			break
 		}
 		if attempt >= maxCodexExecQuotaRetries || time.Until(deadline) <= 5*time.Second {
@@ -381,7 +384,6 @@ func buildCodexExecArgs(workDir string, inGit bool, model string, useAPIKey bool
 		"-c", `service_tier="fast"`,
 		"-c", "features.memories=false",
 		"-c", "notify=[]",
-		"-c", "mcp_servers.node_repl.enabled=false",
 		"-c", `plugins."computer-use@openai-bundled".enabled=false`,
 		"-c", `plugins."browser@openai-bundled".enabled=false`,
 		"-c", `plugins."chrome@openai-bundled".enabled=false`,
@@ -586,6 +588,29 @@ func snapshotGitStatus(gitRoot string) (map[string]gitEntrySnapshot, error) {
 	return entries, nil
 }
 
+func isEphemeralToolCachePath(rel string) bool {
+	parts := strings.Split(strings.TrimPrefix(filepath.ToSlash(rel), "./"), "/")
+	for i, seg := range parts {
+		switch {
+		case seg == "__pycache__" || seg == ".pytest_cache" || seg == ".ruff_cache" || seg == ".mypy_cache":
+			return true
+		case strings.HasSuffix(seg, ".egg-info") && i+1 < len(parts):
+			return true
+		case seg == ".wrangler" && i+1 < len(parts) && parts[i+1] == "cache":
+			return true
+		}
+	}
+	return false
+}
+
+func pruneEmptyParentDirs(gitRoot, fullPath string) {
+	for dir := filepath.Dir(fullPath); dir != gitRoot && strings.HasPrefix(dir, gitRoot+string(filepath.Separator)); dir = filepath.Dir(dir) {
+		if os.Remove(dir) != nil {
+			return
+		}
+	}
+}
+
 func enforceAllowedScope(gitRoot string, before map[string]gitEntrySnapshot, allowed []string) ([]string, []string) {
 	after, err := snapshotGitStatus(gitRoot)
 	if err != nil {
@@ -617,11 +642,15 @@ func enforceAllowedScope(gitRoot string, before map[string]gitEntrySnapshot, all
 		}
 
 		full := filepath.Join(gitRoot, filepath.FromSlash(rel))
+		ephemeral := !hadPrev && hasCurr && curr.XY == "??" && isEphemeralToolCachePath(rel)
 		if !hadPrev {
 			_ = gitCommand(gitRoot, "reset", "-q", "HEAD", "--", rel).Run()
 			tracked := gitCommand(gitRoot, "ls-files", "--error-unmatch", "--", rel).Run() == nil
 			if !tracked || (hasCurr && curr.XY == "??") {
 				_ = os.Remove(full)
+				if ephemeral {
+					pruneEmptyParentDirs(gitRoot, full)
+				}
 			} else {
 				_ = gitCommand(gitRoot, "checkout", "--", rel).Run()
 			}
@@ -645,7 +674,9 @@ func enforceAllowedScope(gitRoot string, before map[string]gitEntrySnapshot, all
 				}
 			}
 		}
-		reverted = append(reverted, rel)
+		if !ephemeral {
+			reverted = append(reverted, rel)
+		}
 	}
 	return kept, reverted
 }

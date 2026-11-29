@@ -671,7 +671,7 @@ func TestConsumeResetCreditAndNextExpiringSelection(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"code":          "reset",
 			"credit":        map[string]any{"id": "soon"},
-			"windows_reset": []string{"primary", "secondary"},
+			"windows_reset": 2,
 		})
 	}))
 	defer consumeSrv.Close()
@@ -684,7 +684,7 @@ func TestConsumeResetCreditAndNextExpiringSelection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConsumeResetCredit failed: %v", err)
 	}
-	if !res.Redeemed() || res.Outcome != "reset" || res.CreditID != "soon" || len(res.WindowsReset) != 2 {
+	if !res.Redeemed() || res.Outcome != "reset" || res.CreditID != "soon" || res.WindowsReset != 2 {
 		t.Fatalf("unexpected ConsumeResetResult: %+v", res)
 	}
 	if gotBody["credit_id"] != "soon" {

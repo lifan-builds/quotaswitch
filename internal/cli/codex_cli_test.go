@@ -7,15 +7,20 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/agy"
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/gateway"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
@@ -135,7 +140,18 @@ func TestCodexRotateAndMultiProviderRotate(t *testing.T) {
 		},
 	}
 
-	if code := app.Run([]string{"rotate", "--provider=all", "--relaunch", "--no-auto-continue=false"}); code != 0 {
+	args := []string{"rotate", "--provider=all", "--relaunch"}
+	if err := codex.EnableCodexPool(codexStore.CodexHome, gateway.DefaultGatewayURL); err != nil {
+		t.Fatal(err)
+	}
+	if code := app.Run(args); code != 0 || resumedCalled || !strings.Contains(out.String(), "Codex is using the QuotaSwitch account pool") {
+		t.Fatalf("pooled rotation: code=%d resumed=%v stderr=%s stdout=%s", code, resumedCalled, errOut, out)
+	}
+	if err := codex.DisableCodexPool(codexStore.CodexHome); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := app.Run(args); code != 0 {
 		t.Fatalf("rotate --provider=all failed: code=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
 	}
 	if !strings.Contains(out.String(), "Rotated Codex to CodexTwo") {
@@ -461,6 +477,11 @@ func TestCodexListShowsManualResetCredits(t *testing.T) {
 }
 
 func TestCodexRotateRedeemsActiveResetCreditBeforeRotating(t *testing.T) {
+	t.Run("native", func(t *testing.T) { testCodexActiveWeeklyReset(t, false) })
+	t.Run("pending quota update", func(t *testing.T) { testCodexActiveWeeklyReset(t, true) })
+}
+
+func testCodexActiveWeeklyReset(t *testing.T, stale bool) {
 	env := newTestEnv(t, true)
 	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), filepath.Join(env.dir, "codex-home"))
 
@@ -489,14 +510,15 @@ func TestCodexRotateRedeemsActiveResetCreditBeforeRotating(t *testing.T) {
 	var redeemedCreditID string
 	whamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		used := 10.0
-		if r.Header.Get("ChatGPT-Account-Id") == ws1 && !redeemed {
-			used = 100.0
+		if r.Header.Get("ChatGPT-Account-Id") == ws1 && (!redeemed || stale) {
+			used = 99.0
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"plan_type": "team",
+			"credits":   map[string]any{"has_credits": true, "balance": "12.00"},
 			"rate_limit": map[string]any{
 				"primary_window": map[string]any{
-					"used_percent":         used,
+					"used_percent":         10.0,
 					"limit_window_seconds": 18000,
 					"reset_at":             testNow.Add(time.Hour).Unix(),
 				},
@@ -543,20 +565,35 @@ func TestCodexRotateRedeemsActiveResetCreditBeforeRotating(t *testing.T) {
 	app, out, errOut := env.app("")
 	app.CodexStore = codexStore
 	app.CodexUsage = codexUsage
+	resumed := false
 	app.CodexOps = &codex.ProcessOps{
-		Inspect:           func() codex.ProcessSummary { return codex.ProcessSummary{} },
-		CaptureRecovery:   func(string, []int, time.Time) []codex.RecoveryTarget { return nil },
-		ResumeRecovery:    func(string, []codex.RecoveryTarget) []string { return nil },
-		RestartAppServers: func([]int) int { return 0 },
+		Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{DesktopPIDs: []int{42}} },
+		CaptureRecovery: func(string, []int, time.Time) []codex.RecoveryTarget {
+			return []codex.RecoveryTarget{{SessionID: "test-stopped", QuotaStopped: true}}
+		},
+		ResumeRecovery: func(string, []codex.RecoveryTarget) []string {
+			resumed = true
+			return []string{"test-stopped"}
+		},
 	}
-	if code := app.Run([]string{"codex", "rotate"}); code != 0 {
+	wantMessage := "Redeemed reset credit on active Codex account ActiveSeat"
+	args := []string{"codex", "rotate", "--relaunch"}
+	if code := app.Run(args); code != 0 {
 		t.Fatalf("codex rotate failed: code=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
 	}
 	if !redeemed || redeemedCreditID != "credit-nov30" {
 		t.Fatalf("expected soonest-expiring credit-nov30 to be redeemed, got redeemed=%v id=%q", redeemed, redeemedCreditID)
 	}
-	if !strings.Contains(out.String(), "Redeemed reset credit on active Codex account ActiveSeat") {
+	if !strings.Contains(out.String(), wantMessage) {
 		t.Fatalf("unexpected output: %q", out.String())
+	}
+	if stale {
+		if code := app.Run(args); code != 0 {
+			t.Fatalf("pending weekly quota update: code=%d stderr=%s", code, errOut)
+		}
+	}
+	if wantResume := !stale; resumed != wantResume {
+		t.Fatalf("resumed=%v, want %v", resumed, wantResume)
 	}
 	loaded, err := codexStore.Load()
 	if err != nil {
@@ -564,6 +601,114 @@ func TestCodexRotateRedeemsActiveResetCreditBeforeRotating(t *testing.T) {
 	}
 	if loaded.ActiveAccountID == nil || *loaded.ActiveAccountID != acct1.ID {
 		t.Fatalf("expected active account to stay on %s after in-place reset, got %v", acct1.ID, loaded.ActiveAccountID)
+	}
+}
+
+func TestPooledWatcherMaintainsEverySubscription(t *testing.T) {
+	env := newTestEnv(t, false)
+	store := codex.NewStore(filepath.Join(env.dir, "store"), filepath.Join(env.dir, "codex-home"))
+	ids := make(map[string]string)
+	for _, ws := range []string{"signed-in", "expired", "shared-login", "second", "five-hour-only"} {
+		expires, refresh := testNow.Add(time.Hour), "private-refresh-"+ws
+		if ws == "signed-in" || ws == "shared-login" {
+			expires, refresh = testNow.Add(-time.Hour), "private-live-refresh"
+		}
+		acct, _, err := store.UpsertTokens(codex.TokenData{
+			IDToken:     makeCodexIDTokenAt(t, "user@example.com", ws, ws, "team", expires),
+			AccessToken: "private-access-" + ws, RefreshToken: refresh, AccountID: &ws,
+		}, ws, ws == "signed-in", testNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[ws] = acct.ID
+	}
+	data, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "private-api-key"
+	data.Accounts = append(data.Accounts, codex.StoredAccount{ID: "api", AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Key: &key}})
+	if err := store.Save(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := codex.EnableCodexPool(store.CodexHome, gateway.DefaultGatewayURL); err != nil {
+		t.Fatal(err)
+	}
+	liveBefore, err := os.ReadFile(store.LiveAuthPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	seen, redemptions := map[string]bool{}, map[string]int{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		ws := r.Header.Get("ChatGPT-Account-Id")
+		switch r.URL.Path {
+		case "/usage":
+			seen[ws] = true
+			if ws == "expired" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			five, week := 10, 20
+			if (ws == "signed-in" || ws == "second") && redemptions[ws] == 0 {
+				week = 99
+			}
+			if ws == "five-hour-only" {
+				five = 100
+			}
+			_, _ = fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":18000},"secondary_window":{"used_percent":%d,"limit_window_seconds":604800}}}`, five, week)
+		case "/oauth/token":
+			if r.FormValue("refresh_token") != "private-refresh-expired" {
+				t.Error("attempted to refresh a protected token")
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"private-token-details"}`)
+		case "/resets":
+			if ws != "signed-in" && ws != "second" {
+				t.Errorf("looked up banked resets for %s", ws)
+			}
+			_, _ = io.WriteString(w, `{"available_count":1,"credits":[{"id":"banked","status":"available","is_supported_by_plan":true}]}`)
+		case "/resets/consume":
+			redemptions[ws]++
+			_, _ = io.WriteString(w, `{"code":"reset","windows_reset":2}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	app, out, stderr := env.app("")
+	app.CodexStore = store
+	app.CodexUsage = codex.NewUsageClient()
+	app.CodexUsage.OAuth = codex.OAuthConfig{Issuer: server.URL, ClientID: "test"}
+	app.CodexUsage.UsageURL, app.CodexUsage.ResetCreditsURL = server.URL+"/usage", server.URL+"/resets"
+	app.CodexUsage.Now = func() time.Time { return testNow }
+	app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{DesktopPIDs: []int{42}} }}
+	if code := app.Run([]string{"codex", "rotate", "--relaunch", "--json"}); code != 0 {
+		t.Fatalf("partial check exited %d: %s", code, stderr)
+	}
+	var report struct {
+		Checked     int
+		Rotated     bool
+		Redemptions []map[string]string
+		Errors      []map[string]string
+	}
+	if err := json.Unmarshal(decodeTestEnvelope(t, out).Data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Rotated || report.Checked != len(ids) || len(seen) != len(ids) || len(redemptions) != 2 ||
+		redemptions["signed-in"] != 1 || redemptions["second"] != 1 || len(report.Redemptions) != 2 ||
+		report.Redemptions[0]["account_id"] != ids["signed-in"] || report.Redemptions[1]["account_id"] != ids["second"] ||
+		len(report.Errors) != 1 || report.Errors[0]["account_id"] != ids["expired"] {
+		t.Fatalf("unexpected pooled report: %+v checks=%v redemptions=%v", report, seen, redemptions)
+	}
+	liveAfter, err := os.ReadFile(store.LiveAuthPath())
+	if err != nil || string(liveAfter) != string(liveBefore) {
+		t.Fatalf("live login changed: %v", err)
+	}
+	if strings.Contains(out.String()+stderr.String(), "private-") {
+		t.Fatal("credential details appeared in status output")
 	}
 }
 
@@ -654,6 +799,72 @@ func TestCodexRotatePrioritizesSoonestExpiringResetSeats(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Rotated Codex to Nov30Low") {
 		t.Fatalf("expected Nov30Low (soonest-expiring reset, closest to 0%%) to be chosen, got: %q", out.String())
+	}
+}
+
+func TestCodexRotateRedeemsBankedResetBeforeUsingBackupBalance(t *testing.T) {
+	t.Run("refreshed", func(t *testing.T) { testCodexBackupReset(t, false) })
+	t.Run("pending quota update", func(t *testing.T) { testCodexBackupReset(t, true) })
+}
+
+func testCodexBackupReset(t *testing.T, stale bool) {
+	env := newTestEnv(t, false)
+	store := codex.NewStore(filepath.Join(env.dir, "store"), filepath.Join(env.dir, "codex-home"))
+	for _, ws := range []string{"empty", "backup"} {
+		_, _, err := store.UpsertTokens(codex.TokenData{
+			IDToken: makeCodexIDToken(t, ws+"@example.com", ws, ws, "team"), AccessToken: "access-" + ws, RefreshToken: "refresh-" + ws, AccountID: &ws,
+		}, ws, ws == "empty", testNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	redeemed := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backup := r.Header.Get("ChatGPT-Account-Id") == "backup"
+		switch r.URL.Path {
+		case "/usage":
+			used, balance := 100, 0
+			if backup {
+				used, balance = 99, 12
+				if redeemed && !stale {
+					used = 0
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"credits":    map[string]any{"has_credits": balance > 0, "balance": balance},
+				"rate_limit": map[string]any{"secondary_window": map[string]any{"used_percent": used, "limit_window_seconds": 604800}},
+			})
+		case "/resets":
+			if backup && !redeemed {
+				_, _ = io.WriteString(w, `{"available_count":1,"credits":[{"id":"banked","status":"available","is_supported_by_plan":true}]}`)
+			} else {
+				_, _ = io.WriteString(w, `{"available_count":0}`)
+			}
+		case "/resets/consume":
+			if !backup {
+				t.Error("consumed a reset on the empty seat")
+			}
+			redeemed = true
+			_, _ = io.WriteString(w, `{"code":"reset","windows_reset":2}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	app, out, stderr := env.app("")
+	app.CodexStore = store
+	app.CodexUsage = codex.NewUsageClient()
+	app.CodexUsage.UsageURL = server.URL + "/usage"
+	app.CodexUsage.ResetCreditsURL = server.URL + "/resets"
+	app.CodexUsage.Now = func() time.Time { return testNow }
+	app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+	code := app.Run([]string{"codex", "rotate", "--no-auto-continue"})
+	if stale {
+		if code == 0 || !redeemed || !strings.Contains(stderr.String(), "no other Codex account") {
+			t.Fatalf("pending backup reset: exit=%d redeemed=%v stderr=%s stdout=%s", code, redeemed, stderr, out)
+		}
+	} else if code != 0 || !redeemed || !strings.Contains(out.String(), "rotated Codex to backup") {
+		t.Fatalf("backup reset: exit=%d redeemed=%v stderr=%s stdout=%s", code, redeemed, stderr, out)
 	}
 }
 

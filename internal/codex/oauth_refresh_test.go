@@ -370,3 +370,61 @@ func TestRefreshTokensSendsOnceAfterAmbiguousFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageRefreshDeduplicatesStaleAccountSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "live"))
+	now := time.Date(2026, 11, 29, 19, 0, 0, 0, time.UTC)
+	expiredID := makeTestIDToken(t, "user@example.com", "sub", "ws", "team", now.Add(-time.Hour))
+	freshID := makeTestIDToken(t, "user@example.com", "sub", "ws", "team", now.Add(time.Hour))
+	freshAccess := makeTestIDToken(t, "user@example.com", "sub", "ws", "team", now.Add(24*time.Hour))
+	ws := "ws"
+
+	staleSnapshot, _, err := store.UpsertTokens(TokenData{
+		IDToken:      expiredID,
+		AccessToken:  "old-access",
+		RefreshToken: "single-use-1",
+		AccountID:    &ws,
+	}, "Seat", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var redemptions atomic.Int32
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if redemptions.Add(1) != 1 || r.FormValue("refresh_token") != "single-use-1" {
+			http.Error(w, "replayed refresh token", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"id_token":      freshID,
+			"access_token":  freshAccess,
+			"refresh_token": "single-use-2",
+		})
+	}))
+	defer oauthSrv.Close()
+
+	usageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+freshAccess {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"plan_type":"team","rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_at":1900000000}}}`)
+	}))
+	defer usageSrv.Close()
+
+	client := NewUsageClient()
+	client.UsageURL = usageSrv.URL
+	client.OAuth.Issuer = oauthSrv.URL
+	client.Now = func() time.Time { return now }
+
+	if _, err := client.FetchUsage(t.Context(), store, *staleSnapshot, false); err != nil {
+		t.Fatalf("first FetchUsage failed: %v", err)
+	}
+	if _, err := client.FetchUsage(t.Context(), store, *staleSnapshot, false); err != nil {
+		t.Fatalf("second FetchUsage with stale in-memory snapshot failed: %v", err)
+	}
+	if got := redemptions.Load(); got != 1 {
+		t.Fatalf("OAuth redemptions = %d, want 1", got)
+	}
+}

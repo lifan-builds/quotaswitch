@@ -315,7 +315,7 @@ func sortWorkspaceMembers(members []WorkspaceMember) {
 
 func (c *UsageClient) fetchAccountsCheckWithRefresh(ctx context.Context, store *Store, account StoredAccount, activeRunning bool, now time.Time) (StoredAccount, accountsCheckPayload, error) {
 	if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-		refreshed, err := c.refreshAndPersist(ctx, store, account.ID)
+		refreshed, err := c.refreshAndPersist(ctx, store, account, false)
 		if err != nil {
 			return account, accountsCheckPayload{}, err
 		}
@@ -323,7 +323,7 @@ func (c *UsageClient) fetchAccountsCheckWithRefresh(ctx context.Context, store *
 	}
 	payload, status, err := c.requestAccountsCheck(ctx, account)
 	if status == http.StatusUnauthorized && !activeRunning && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-		if refreshed, rErr := c.refreshAndPersist(ctx, store, account.ID); rErr == nil {
+		if refreshed, rErr := c.refreshAndPersist(ctx, store, account, true); rErr == nil {
 			account = *refreshed
 			payload, _, err = c.requestAccountsCheck(ctx, account)
 		}

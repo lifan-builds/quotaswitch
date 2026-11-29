@@ -5,6 +5,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -442,19 +443,21 @@ func (a *App) performCodexSwitch(store *codex.Store, data *codex.AccountsStore, 
 			cfg = a.CodexUsage.OAuth
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		refreshed, rErr := codex.RefreshTokens(ctx, cfg, target.AuthData.RefreshToken)
+		refreshed, rErr := store.RefreshAccount(ctx, codex.RefreshAccountOptions{
+			AccountID:       target.ID,
+			OAuth:           cfg,
+			Now:             now,
+			PreviousAccess:  target.AuthData.AccessToken,
+			PreviousRefresh: target.AuthData.RefreshToken,
+		})
 		cancel()
 		if rErr != nil {
 			return nil, a.failCode("token_refresh_failed", "Run `quotaswitch codex login` to re-authenticate this account.", "could not refresh Codex token for %s: %v", target.DisplayName(), rErr)
 		}
-		target.AuthData.AccessToken = refreshed.AccessToken
-		target.AuthData.RefreshToken = refreshed.RefreshToken
-		if refreshed.IDToken != "" {
-			target.AuthData.IDToken = refreshed.IDToken
+		if freshData, loadErr := store.Load(); loadErr == nil && freshData != nil {
+			*data = *freshData
 		}
-		if refreshed.AccountID != nil {
-			target.AuthData.AccountID = refreshed.AccountID
-		}
+		target = refreshed
 		targetRefreshed = true
 	}
 
@@ -636,6 +639,10 @@ type codexRotateOutcome struct {
 	Rotated       bool
 }
 
+func codexResetQuotaAvailable(snap codex.QuotaSnapshot) bool {
+	return snap.Weekly != nil && !snap.IncludedLimitReached && snap.MinRemainingPercent() >= 2
+}
+
 func codexResetExpiryDay(rc *codex.ResetCredits, now time.Time) (time.Time, bool) {
 	if rc == nil || !rc.HasAvailable(now) {
 		return time.Time{}, false
@@ -664,8 +671,6 @@ func codexOAuthCandidateBetter(a, b codex.QuotaSnapshot, now time.Time) bool {
 		if aHasExp && !aDay.Equal(bDay) {
 			return aDay.Before(bDay)
 		}
-		// Within the same expiring-reset day, drain the seat closest to 0% weekly
-		// first so its expiring reset credit is redeemed once the week is used up.
 		aRem := a.MinRemainingPercent()
 		if a.Weekly != nil {
 			aRem = a.Weekly.RemainingPercent
@@ -701,19 +706,78 @@ func codexResettableCandidateBetter(a, b codex.QuotaSnapshot, now time.Time) boo
 	return aCnt > bCnt
 }
 
-func (a *App) tryRedeemAccountReset(ctx context.Context, store *codex.Store, acct codex.StoredAccount, rc *codex.ResetCredits, now time.Time, activeRunning bool) (*codex.ConsumeResetResult, error) {
-	if acct.AuthMode == codex.AuthModeAPIKey || !rc.HasAvailable(now) {
-		return nil, nil
-	}
-	creditID := ""
-	if next := rc.NextExpiringCredit(now); next != nil {
-		creditID = next.ID
-	}
-	return a.CodexUsage.ConsumeResetCredit(ctx, store, acct, creditID, activeRunning)
-}
-
 func (a *App) rotateCodexOnce(relaunch, closeDesktop, force, noAutoContinue bool) int {
 	return a.rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContinue, false).ExitCode
+}
+
+func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore) codexRotateOutcome {
+	live, err := store.ReadLiveAuth()
+	if err != nil && !errors.Is(err, codex.ErrNoLiveAuth) {
+		return codexRotateOutcome{ExitCode: a.failCode("codex_store_error", "", "could not read the signed-in Codex account: %v", err)}
+	}
+	running := a.codexOps().Inspect().Running()
+	var liveRefresh string
+	if live != nil && live.Tokens != nil {
+		liveRefresh = live.Tokens.RefreshToken
+	}
+	type check struct {
+		reset *codex.ConsumeResetResult
+		err   error
+	}
+	results := make([]check, len(data.Accounts))
+	workers := make(chan struct{}, codexUsageWorkers)
+	var wg sync.WaitGroup
+	checked := 0
+	for i, acct := range data.Accounts {
+		if acct.AuthMode != codex.AuthModeChatGPT {
+			continue
+		}
+		checked++
+		active := data.ActiveAccountID != nil && acct.ID == *data.ActiveAccountID
+		sharesLiveToken := liveRefresh != "" && acct.AuthData.RefreshToken == liveRefresh
+		workers <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), codexUsageTimeout)
+			defer cancel()
+			_, results[i].reset, results[i].err = a.CodexUsage.FetchUsageWithAutoReset(ctx, store, acct, running && (active || sharesLiveToken))
+			<-workers
+		}()
+	}
+	wg.Wait()
+
+	redemptions := make([]map[string]string, 0)
+	failures := make([]map[string]string, 0)
+	for i, result := range results {
+		acct := data.Accounts[i]
+		if result.reset.Redeemed() {
+			redemptions = append(redemptions, map[string]string{"account_id": acct.ID, "credit_id": result.reset.CreditID})
+			if !a.JSON {
+				fmt.Fprintf(a.Out, "Redeemed a banked weekly reset on Codex workspace %s.\n", acct.DisplayName())
+			}
+		}
+		if result.err != nil {
+			status := usage.ShortError(result.err)
+			failures = append(failures, map[string]string{"account_id": acct.ID, "error": status})
+			if !a.JSON {
+				a.warn("weekly reset check for %s: %s", acct.DisplayName(), status)
+			}
+		}
+	}
+	outcome := codexRotateOutcome{ResetRedeemed: len(redemptions) > 0}
+	if checked > 0 && len(failures) == checked {
+		outcome.ExitCode = 1
+	}
+	if a.JSON {
+		outcome.ExitCode = a.emitJSONExit(outcome.ExitCode, map[string]any{
+			"provider": "codex", "rotated": false, "reason": "gateway_managed", "checked": checked,
+			"reset_redeemed": outcome.ResetRedeemed, "redemptions": redemptions, "errors": failures,
+		})
+	} else {
+		fmt.Fprintf(a.Out, "Codex is using the QuotaSwitch account pool. Checked %d subscriptions, redeemed %d weekly resets, %d checks failed.\n", checked, len(redemptions), len(failures))
+	}
+	return outcome
 }
 
 func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContinue, preferResetActive bool) codexRotateOutcome {
@@ -729,7 +793,13 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		return codexRotateOutcome{ExitCode: a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)}
 	}
 	now := a.now()
-	_, _ = store.SyncActiveFromLiveAuth(data, now)
+	_, syncErr := store.SyncActiveFromLiveAuth(data, now)
+	if !force && codex.CodexPoolEnabled(store.CodexHome) {
+		if syncErr != nil {
+			return codexRotateOutcome{ExitCode: a.failCode("codex_store_error", "", "could not reconcile the signed-in Codex account: %v", syncErr)}
+		}
+		return a.maintainPooledCodex(store, data)
+	}
 	if len(data.Accounts) == 0 {
 		if _, _, addErr := store.AddFromLiveAuth("", now); addErr == nil {
 			data, _ = store.Load()
@@ -757,7 +827,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 
 	if activeIdx >= 0 && (!force || preferResetActive) {
 		activeAcct := data.Accounts[activeIdx]
-		snap, uErr := a.CodexUsage.FetchUsageWithResets(ctx, store, activeAcct, codexRunning)
+		snap, resetRes, uErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, activeAcct, codexRunning)
 		activeHealthy := false
 		if !force {
 			if activeAcct.AuthMode == codex.AuthModeAPIKey {
@@ -768,7 +838,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 						if i == activeIdx || cand.AuthMode == codex.AuthModeAPIKey {
 							continue
 						}
-						if oSnap, oErr := a.CodexUsage.FetchUsageWithResets(ctx, store, cand, false); oErr == nil && (oSnap.CandidateAvailable() || (oSnap.WeeklyExhausted() && oSnap.ResetCredits.HasAvailable(now))) {
+						if oSnap, oErr := a.CodexUsage.FetchUsageWithResets(ctx, store, cand, false); oErr == nil && (oSnap.CandidateAvailable() || (oSnap.WeeklyResetDue() && oSnap.ResetCredits.HasAvailable(now))) {
 							oauthReady = true
 							break
 						}
@@ -779,9 +849,9 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 				activeHealthy = uErr == nil && !snap.Exhausted()
 			}
 		}
-		if activeHealthy {
+		if activeHealthy && !resetRes.Redeemed() {
 			var pending []codex.RecoveryTarget
-			if !noAutoContinue {
+			if !noAutoContinue && !snap.WeeklyResetDue() {
 				targets := a.codexOps().CaptureRecovery(store.CodexHome, proc.SessionPIDs(), now)
 				for _, t := range codex.FilterUnrecoveredTargets(store.CodexHome, targets) {
 					if t.QuotaStopped {
@@ -860,54 +930,48 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			return codexRotateOutcome{ExitCode: 0}
 		}
 
-		// Active OAuth account used up its full weekly quota: redeem its
-		// soonest-expiring reset credit in place before rotating away.
-		// Never redeem when only the rolling 5-hour window is exhausted.
-		if activeAcct.AuthMode != codex.AuthModeAPIKey && uErr == nil && snap.WeeklyExhausted() && snap.ResetCredits.HasAvailable(now) {
-			if resetRes, rErr := a.tryRedeemAccountReset(ctx, store, activeAcct, snap.ResetCredits, now, codexRunning); rErr == nil && resetRes.Redeemed() {
-				refreshedSnap := snap
-				if postSnap, pErr := a.CodexUsage.FetchUsageWithResets(ctx, store, activeAcct, codexRunning); pErr == nil {
-					refreshedSnap = postSnap
-				}
-				var autoContinued []string
-				if !noAutoContinue && proc.Running() {
-					targets := a.codexOps().CaptureRecovery(store.CodexHome, proc.SessionPIDs(), now)
-					var pending []codex.RecoveryTarget
-					for _, t := range codex.FilterUnrecoveredTargets(store.CodexHome, targets) {
-						if t.QuotaStopped {
-							pending = append(pending, t)
-						}
-					}
-					if len(pending) > 0 {
-						autoContinued = a.codexOps().ResumeRecovery(store.CodexHome, pending)
-					}
-				}
-				if a.JSON {
-					payload := map[string]any{
-						"provider":          "codex",
-						"rotated":           false,
-						"reset_redeemed":    true,
-						"reason":            "reset_credit_redeemed",
-						"outcome":           resetRes.Outcome,
-						"credit_id":         resetRes.CreditID,
-						"account":           activeAcct,
-						"remaining_percent": refreshedSnap.MinRemainingPercent(),
-						"usage":             refreshedSnap,
-					}
-					if len(resetRes.WindowsReset) > 0 {
-						payload["windows_reset"] = resetRes.WindowsReset
-					}
-					if len(autoContinued) > 0 {
-						payload["auto_continued"] = autoContinued
-					}
-					return codexRotateOutcome{ExitCode: a.okJSON(payload), ResetRedeemed: true}
-				}
-				fmt.Fprintf(a.Out, "Redeemed reset credit on active Codex account %s (%s; %d%% min remaining).\n", activeAcct.DisplayName(), resetRes.Outcome, refreshedSnap.MinRemainingPercent())
-				if len(autoContinued) > 0 {
-					fmt.Fprintf(a.Out, "Auto-continued %d interrupted Codex session(s).\n", len(autoContinued))
-				}
-				return codexRotateOutcome{ExitCode: 0, ResetRedeemed: true}
+		if resetRes.Redeemed() {
+			if uErr != nil {
+				return codexRotateOutcome{ExitCode: a.failCode("quota_error", "", "redeemed a banked Codex reset but could not verify the updated quota: %v", uErr), ResetRedeemed: true}
 			}
+			var autoContinued []string
+			if !noAutoContinue && proc.Running() && codexResetQuotaAvailable(snap) {
+				targets := a.codexOps().CaptureRecovery(store.CodexHome, proc.SessionPIDs(), now)
+				var pending []codex.RecoveryTarget
+				for _, t := range codex.FilterUnrecoveredTargets(store.CodexHome, targets) {
+					if t.QuotaStopped {
+						pending = append(pending, t)
+					}
+				}
+				if len(pending) > 0 {
+					autoContinued = a.codexOps().ResumeRecovery(store.CodexHome, pending)
+				}
+			}
+			if a.JSON {
+				payload := map[string]any{
+					"provider":          "codex",
+					"rotated":           false,
+					"reset_redeemed":    true,
+					"reason":            "reset_credit_redeemed",
+					"outcome":           resetRes.Outcome,
+					"credit_id":         resetRes.CreditID,
+					"account":           activeAcct,
+					"remaining_percent": snap.MinRemainingPercent(),
+					"usage":             snap,
+				}
+				if resetRes.WindowsReset > 0 {
+					payload["windows_reset"] = resetRes.WindowsReset
+				}
+				if len(autoContinued) > 0 {
+					payload["auto_continued"] = autoContinued
+				}
+				return codexRotateOutcome{ExitCode: a.okJSON(payload), ResetRedeemed: true}
+			}
+			fmt.Fprintf(a.Out, "Redeemed reset credit on active Codex account %s (%s; %d%% min remaining).\n", activeAcct.DisplayName(), resetRes.Outcome, snap.MinRemainingPercent())
+			if len(autoContinued) > 0 {
+				fmt.Fprintf(a.Out, "Auto-continued %d interrupted Codex session(s).\n", len(autoContinued))
+			}
+			return codexRotateOutcome{ExitCode: 0, ResetRedeemed: true}
 		}
 	}
 
@@ -938,10 +1002,10 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		if uErr != nil {
 			continue
 		}
-		if snap.CandidateAvailable() {
-			ranked = append(ranked, scoredCandidate{idx: idx, snap: snap})
-		} else if snap.WeeklyExhausted() && snap.ResetCredits.HasAvailable(now) {
+		if snap.WeeklyResetDue() && snap.ResetCredits.HasAvailable(now) {
 			resettable = append(resettable, scoredCandidate{idx: idx, snap: snap})
+		} else if snap.CandidateAvailable() {
+			ranked = append(ranked, scoredCandidate{idx: idx, snap: snap})
 		}
 	}
 	for i := 1; i < len(ranked); i++ {
@@ -974,13 +1038,13 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 				continue
 			}
 			cand := data.Accounts[item.idx]
-			resetRes, rErr := a.tryRedeemAccountReset(ctx, store, cand, item.snap.ResetCredits, now, false)
-			if rErr != nil || !resetRes.Redeemed() {
+			postSnap, resetRes, rErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, cand, false)
+			if rErr != nil || !codexResetQuotaAvailable(postSnap) {
 				continue
 			}
-			postSnap := item.snap
-			if refreshed, pErr := a.CodexUsage.FetchUsageWithResets(ctx, store, cand, false); pErr == nil {
-				postSnap = refreshed
+			if !resetRes.Redeemed() {
+				ranked = append(ranked, scoredCandidate{idx: item.idx, snap: postSnap})
+				break
 			}
 			if freshData, rErr := store.Load(); rErr == nil && freshData != nil {
 				data = freshData

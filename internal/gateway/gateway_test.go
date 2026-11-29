@@ -641,7 +641,6 @@ func TestGatewayCancellationDoesNotFailOver(t *testing.T) {
 
 func TestGatewayDownstreamDisconnectStopsResponse(t *testing.T) {
 	const agyReply = "data: " + `{"response":{"candidates":[{"content":{"parts":[{"text":"first"},{"text":"second"}]}}]}}` + "\n\n"
-	const quotaError = "data: " + `{"type":"error","code":"rate_limit_exceeded","message":"quota unavailable"}` + "\n\n"
 	for _, tc := range []struct {
 		name, path, model, upstream string
 		stream, failFlush           bool
@@ -649,7 +648,7 @@ func TestGatewayDownstreamDisconnectStopsResponse(t *testing.T) {
 		{"codex chat write", "/v1/chat/completions", "gpt-6.1-sol", completedCodexTestStream, true, false},
 		{"codex chat flush", "/v1/chat/completions", "gpt-6.1-sol", completedCodexTestStream, true, true},
 		{"codex collected write", "/v1/chat/completions", "gpt-6.1-sol", completedCodexTestStream, false, false},
-		{"codex responses flush", "/v1/responses", "gpt-6.1-sol", quotaError, true, true},
+		{"codex responses flush", "/v1/responses", "gpt-6.1-sol", completedCodexTestStream, true, true},
 		{"antigravity chat write", "/v1/chat/completions", "gemini-3-flash", agyReply, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

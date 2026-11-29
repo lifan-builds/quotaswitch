@@ -4,7 +4,8 @@
 package gateway
 
 import (
-	"context"
+	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -89,6 +90,152 @@ data: {"type":"response.failed","response":{"error":{"code":"usage_limit_reached
 			}
 			if rec.Header().Get("X-Quotaswitch-Account") != "account 2" || strings.Contains(rec.Body.String(), "failed_response") {
 				t.Fatalf("failed account leaked into success: headers=%v body=%s", rec.Header(), rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestResponsesQuotaFailoverStopsAtFirstOutput(t *testing.T) {
+	const prelude = "event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n"
+	const quota = "event: error\ndata: {\"code\":\"usage_limit_reached\",\"message\":\"out of quota\"}\n\n"
+	for _, tc := range []struct {
+		name, output string
+	}{
+		{"before output", ""},
+		{"after text", `{"type":"response.output_text.delta","delta":"hello"}`},
+		{"after a tool call", `{"type":"response.output_item.added","item":{"type":"function_call","name":"shell","call_id":"call-1"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := prelude
+			if tc.output != "" {
+				stream += "data: " + tc.output + "\n\n"
+			}
+			stream += quota
+			srv, calls := codexErrorTestServer(t, stream, completedCodexTestStream)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-test","stream":true}`))
+			req.Header.Set("Authorization", "Bearer test")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			wantCalls, wantBody, wantAccount := int32(1), stream, "account 1"
+			if tc.output == "" {
+				wantCalls, wantBody, wantAccount = 2, completedCodexTestStream, "account 2"
+			}
+			if calls.Load() != wantCalls || rec.Code != http.StatusOK || rec.Body.String() != wantBody || rec.Header().Get("X-Quotaswitch-Account") != wantAccount {
+				t.Fatalf("upstream calls=%d status=%d account=%q stream=%q", calls.Load(), rec.Code, rec.Header().Get("X-Quotaswitch-Account"), rec.Body.String())
+			}
+			if !srv.Pool.isCoolingDown(BackendCodex, "acc-1", srv.Pool.now()) {
+				t.Fatal("did not cool down the exhausted subscription")
+			}
+		})
+	}
+}
+
+func TestNativeResponsesPreservesCodexWireRequest(t *testing.T) {
+	compressed, err := hex.DecodeString("28b52ffd04581101007b226d6f64656c223a226770742d74657374222c2273747265616d223a747275657d04dd8210")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range [][]byte{compressed, []byte(`{ "model":"gpt-test", "stream": true }`)} {
+		srv, _ := codexErrorTestServer(t, "", "")
+		req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer current-login")
+		req.Header.Set("ChatGPT-Account-Id", "current-workspace")
+		req.Header.Set("X-Api-Key", "gateway-key")
+		req.Header.Set("Cookie", "prohibited=1")
+		req.Header.Set("X-Quotaswitch-Auth", "oauth")
+		for _, name := range []string{"session-id", "thread-id", "version", "User-Agent", "Originator", "x-client-request-id",
+			"x-codex-beta-features", "x-codex-window-id", "x-codex-routing-hint", "x-codex-turn-metadata",
+			"x-codex-turn-state", "x-openai-internal-codex-responses-lite"} {
+			req.Header.Set(name, "client-"+name)
+		}
+		if bytes.Equal(compressed, body) {
+			req.Header.Set("Content-Encoding", "zstd")
+		}
+		calls := 0
+		srv.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer test-token-1": availableWeeklyQuota, "Bearer test-token-2": availableWeeklyQuota})
+		srv.HTTPClient.Transport = codexEndpointTransport(func(up *http.Request) (*http.Response, error) {
+			calls++
+			got, err := io.ReadAll(up.Body)
+			if err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("request body changed on candidate %d", calls)
+			}
+			if up.Header.Get("Authorization") != fmt.Sprintf("Bearer test-token-%d", calls) {
+				t.Fatalf("wrong credential on candidate %d", calls)
+			}
+			for name := range req.Header {
+				want := req.Header.Get(name)
+				switch name {
+				case "Authorization":
+					continue
+				case "Chatgpt-Account-Id", "X-Api-Key", "Cookie", "X-Quotaswitch-Auth":
+					want = ""
+				}
+				if up.Header.Get(name) != want {
+					t.Fatalf("unexpected upstream header %s on candidate %d", name, calls)
+				}
+			}
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"usage_limit_reached"}}`))}, nil
+		})
+		rec := httptest.NewRecorder()
+		srv.handleCodexResponsesPassthrough(rec, req)
+		if rec.Code != http.StatusTooManyRequests || calls != 2 {
+			t.Fatalf("status=%d calls=%d", rec.Code, calls)
+		}
+	}
+}
+
+const availableWeeklyQuota = `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":604800}}}`
+
+func nativeTestUsageClient(t *testing.T, usageByToken map[string]string) *codex.UsageClient {
+	t.Helper()
+	client := codex.NewUsageClient()
+	client.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+		body, ok := usageByToken[r.Header.Get("Authorization")]
+		if !ok {
+			t.Error("checked quota using an unexpected credential")
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.String() == codex.DefaultResetCreditsURL:
+			body = `{"available_count":0,"credits":[]}`
+		case r.Method != http.MethodGet || r.URL.String() != codex.DefaultUsageURL:
+			t.Errorf("unexpected subscription quota service request: %s %s", r.Method, r.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	return client
+}
+
+func TestNativeResponsesRequiresLiveIncludedQuota(t *testing.T) {
+	const exhaustedWithCredit = `{"rate_limit":{"primary_window":{"used_percent":100},"secondary_window":{"used_percent":20}},"credits":{"has_credits":true,"balance":1000,"unlimited":true}}`
+	const onePercentWeekly = `{"rate_limit":{"secondary_window":{"used_percent":99}}}`
+	const onePercentFiveHour = `{"rate_limit":{"primary_window":{"used_percent":99},"secondary_window":{"used_percent":10}}}`
+	const noWindows = `{"credits":{"has_credits":true,"balance":1000}}`
+	for _, tc := range []struct {
+		name, first, second string
+		wantCalls, status   int
+	}{
+		{"exhausted with credits", exhaustedWithCredit, availableWeeklyQuota, 1, http.StatusOK},
+		{"signed-in five-hour reserve", onePercentFiveHour, availableWeeklyQuota, 1, http.StatusOK},
+		{"signed-in weekly reserve only", onePercentWeekly, onePercentWeekly, 1, http.StatusOK},
+		{"reserve with no eligible alternate", onePercentWeekly, exhaustedWithCredit, 0, http.StatusTooManyRequests},
+		{"no included windows", noWindows, availableWeeklyQuota, 1, http.StatusOK},
+		{"unreported usage", `{"rate_limit":{"primary_window":{},"secondary_window":{"used_percent":0}}}`, availableWeeklyQuota, 1, http.StatusOK},
+		{"usage service failure", `invalid response`, availableWeeklyQuota, 1, http.StatusOK},
+		{"denied despite positive balance", `{"rate_limit":{"allowed":false,"primary_window":{"used_percent":70}}}`, availableWeeklyQuota, 1, http.StatusOK},
+		{"reported limit", `{"rate_limit":{"limit_reached":true,"primary_window":{"used_percent":70}}}`, availableWeeklyQuota, 1, http.StatusOK},
+		{"both seats ineligible", exhaustedWithCredit, noWindows, 0, http.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, calls := codexErrorTestServer(t, completedCodexTestStream, completedCodexTestStream)
+			srv.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer test-token-1": tc.first, "Bearer test-token-2": tc.second})
+			req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-test"}`))
+			rec := httptest.NewRecorder()
+			srv.handleCodexResponsesPassthrough(rec, req)
+			if rec.Code != tc.status || int(calls.Load()) != tc.wantCalls {
+				t.Fatalf("got status %d after %d inference requests, want %d after %d", rec.Code, calls.Load(), tc.status, tc.wantCalls)
+			}
+			if tc.wantCalls == 1 && rec.Header().Get("X-Quotaswitch-Account") != "account 2" {
+				t.Fatalf("used seat %q", rec.Header().Get("X-Quotaswitch-Account"))
 			}
 		})
 	}
@@ -202,7 +349,8 @@ func TestCodexDefaultEndpointDependsOnAccountAuth(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
 			})}
-			resp, _, err := srv.doCodexResponsesRequest(context.Background(), CodexCandidate{AuthMode: tc.authMode, AccessToken: "oauth-test", APIKey: "api-test"}, []byte(`{}`), nil)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			resp, _, err := srv.doCodexResponsesRequest(req, CodexCandidate{AuthMode: tc.authMode, AccessToken: "oauth-test", APIKey: "api-test"}, []byte(`{}`))
 			if err != nil {
 				t.Fatal(err)
 			}

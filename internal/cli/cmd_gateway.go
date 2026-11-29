@@ -268,7 +268,8 @@ func (a *App) restartAntigravityLanguageServer(noRelaunch, noAutoContinue bool, 
 
 func (a *App) cmdGatewayEnable(args []string) int {
 	fs := a.newFlagSet("gateway")
-	listen := fs.String("listen", gateway.DefaultListenAddr, "")
+	client := fs.String("client", "antigravity", "")
+	listen := fs.String("listen", "", "")
 	apiKey := fs.String("api-key", gateway.DefaultAPIKey, "")
 	defaultModel := fs.String("default-model", "", "")
 	settingsPath := fs.String("settings", "", "")
@@ -277,8 +278,18 @@ func (a *App) cmdGatewayEnable(args []string) int {
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
-	sPath := a.gatewaySettingsPath(*settingsPath)
+	switch *client {
+	case "codex":
+		return a.enableCodexGateway(*listen, *apiKey, *noService)
+	case "antigravity":
+	default:
+		return a.usageFor("gateway", "unknown client %q (expected antigravity or codex)", *client)
+	}
+	if *listen == "" {
+		*listen = gateway.DefaultListenAddr
+	}
 	gatewayURL := "http://" + *listen
+	sPath := a.gatewaySettingsPath(*settingsPath)
 	a.useLiveAgyModels()
 	cfg, err := gateway.EnableAntigravitySettings(sPath, gatewayURL, *apiKey, *defaultModel, a.gatewayCodexHome())
 	if err != nil {
@@ -317,13 +328,134 @@ func (a *App) cmdGatewayEnable(args []string) int {
 	return 0
 }
 
+func (a *App) enableCodexGateway(listen, apiKey string, noService bool) int {
+	plist := gatewayLaunchAgentPath()
+	var installedListen string
+	if fileExists(plist) && (!noService || listen == "") {
+		var err error
+		installedListen, err = gatewayLaunchAgentListen(plist)
+		if err != nil {
+			return a.failCode("gateway_service_failed", "", "could not read the installed gateway listener: %v", err)
+		}
+	}
+	if listen == "" {
+		listen = installedListen
+		if listen == "" {
+			listen = gateway.DefaultListenAddr
+		}
+	}
+	home := a.gatewayCodexHome()
+	gatewayURL := "http://" + listen
+	if !noService {
+		if err := codex.CheckCodexPoolSettings(home, gatewayURL); err != nil {
+			return a.failCode("gateway_settings_failed", "", "could not enable Codex pooling: %v", err)
+		}
+		if !nativeCodexGatewayReady(gatewayURL, 0) {
+			switch installedListen {
+			case "":
+				if _, err := exec.LookPath("launchctl"); err != nil {
+					return a.failCode("gateway_service_failed", "Start quotaswitch gateway serve on this host.", "the gateway at %s is unavailable", listen)
+				}
+				if !a.ensureGatewayLaunchAgent(listen, apiKey) {
+					_ = os.Remove(plist)
+					return a.failCode("gateway_service_failed", "", "could not start the gateway at %s", listen)
+				}
+			case listen:
+				label := launchctlDomain() + "/" + gatewayLaunchAgentLabel
+				start := exec.Command("launchctl", "bootstrap", launchctlDomain(), plist)
+				if exec.Command("launchctl", "print", label).Run() == nil {
+					start = exec.Command("launchctl", "kickstart", "-k", label)
+				}
+				if err := start.Run(); err != nil {
+					return a.failCode("gateway_service_failed", "", "could not start the installed gateway: %v", err)
+				}
+			default:
+				return a.failCode("gateway_service_failed", "", "the installed gateway listens on %s and no Codex gateway is running on %s", installedListen, listen)
+			}
+			if !nativeCodexGatewayReady(gatewayURL, 5*time.Second) {
+				if installedListen == "" {
+					_ = exec.Command("launchctl", "bootout", launchctlDomain()+"/"+gatewayLaunchAgentLabel).Run()
+					_ = os.Remove(plist)
+				}
+				return a.failCode("gateway_service_failed", "Install the current QuotaSwitch binary used by the gateway.", "the service at %s is not ready for Codex", listen)
+			}
+		}
+	}
+	if err := codex.EnableCodexPool(home, gatewayURL); err != nil {
+		return a.failCode("gateway_settings_failed", "", "could not enable Codex pooling: %v", err)
+	}
+	path := filepath.Join(home, "config.toml")
+	if a.JSON {
+		return a.okJSON(map[string]any{"client": "codex", "settings_path": path, "gateway_url": gatewayURL, "enabled": true})
+	}
+	fmt.Fprintf(a.Out, "Codex pooling enabled in %s\n", path)
+	return 0
+}
+
+func gatewayLaunchAgentListen(plist string) (string, error) {
+	raw, err := exec.Command("/usr/bin/plutil", "-extract", "ProgramArguments", "json", "-o", "-", plist).Output()
+	if err != nil {
+		return "", err
+	}
+	var args []string
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", err
+	}
+	for i, arg := range args {
+		key, value, inline := strings.Cut(arg, "=")
+		if key == "--listen" || key == "-listen" {
+			if !inline && i+1 < len(args) {
+				value = args[i+1]
+			}
+			if value == "" {
+				return "", errors.New("missing value for gateway --listen")
+			}
+			return value, nil
+		}
+	}
+	return gateway.DefaultListenAddr, nil
+}
+
+func nativeCodexGatewayReady(gatewayURL string, wait time.Duration) bool {
+	client := http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	deadline := time.Now().Add(wait)
+	for {
+		resp, err := client.Head(gatewayURL + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && resp.Header.Get("X-Quotaswitch-Native-Codex") == "1" {
+				return true
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func (a *App) cmdGatewayDisable(args []string) int {
 	fs := a.newFlagSet("gateway")
+	client := fs.String("client", "antigravity", "")
 	settingsPath := fs.String("settings", "", "")
 	keepService := fs.Bool("keep-service", false, "")
 	noRelaunch := fs.Bool("no-relaunch", false, "")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
+	}
+	switch *client {
+	case "codex":
+		if err := codex.DisableCodexPool(a.gatewayCodexHome()); err != nil {
+			return a.failCode("gateway_settings_failed", "", "could not disable Codex pooling: %v", err)
+		}
+		if a.JSON {
+			return a.okJSON(map[string]any{"client": *client, "disabled": true})
+		}
+		fmt.Fprintln(a.Out, "Codex pooling disabled. The shared gateway is still available to other clients.")
+		return 0
+	case "antigravity":
+	default:
+		return a.usageFor("gateway", "unknown client %q (expected antigravity or codex)", *client)
 	}
 	sPath := a.gatewaySettingsPath(*settingsPath)
 	if err := gateway.DisableAntigravitySettings(sPath); err != nil {
@@ -332,7 +464,7 @@ func (a *App) cmdGatewayDisable(args []string) int {
 	if a.Store != nil {
 		setGatewayAutoFallback(a.Store.Dir, false)
 	}
-	if !*keepService {
+	if !*keepService && !codex.CodexPoolEnabled(a.gatewayCodexHome()) {
 		_ = exec.Command("launchctl", "bootout", launchctlDomain()+"/"+gatewayLaunchAgentLabel).Run()
 		_ = os.Remove(gatewayLaunchAgentPath())
 	}
@@ -356,10 +488,12 @@ func (a *App) cmdGatewayStatus(args []string) int {
 		return code
 	}
 	status := gatewayStatusFor(*listen, *settingsPath)
+	status.CodexPooling = codex.CodexPoolEnabled(a.gatewayCodexHome())
 	if a.JSON {
 		return a.okJSON(status)
 	}
 	fmt.Fprintf(a.Out, "settings:  %s (gateway enabled: %v)\n", status.SettingsPath, status.SettingsActive)
+	fmt.Fprintf(a.Out, "Codex pooling: %v\n", status.CodexPooling)
 	fmt.Fprintf(a.Out, "service:   %v\n", status.ServiceFile)
 	fmt.Fprintf(a.Out, "running:   %v on http://%s\n", status.Running, *listen)
 	if h := status.Health; h != nil {
@@ -369,6 +503,7 @@ func (a *App) cmdGatewayStatus(args []string) int {
 }
 
 type gatewayStatus struct {
+	CodexPooling   bool           `json:"codex_pooling"`
 	Listen         string         `json:"listen"`
 	SettingsPath   string         `json:"settings_path"`
 	SettingsActive bool           `json:"settings_active"`

@@ -59,6 +59,15 @@ func NewServer(pool *Pool, codexHome, apiKey string) *Server {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	if r.Method == http.MethodHead && path == "/healthz" {
+		w.Header().Set("X-Quotaswitch-Native-Codex", "1")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if strings.HasPrefix(path, nativeCodexPath+"/") {
+		s.handleNativeCodex(w, r)
+		return
+	}
 	if r.Method == http.MethodGet && (path == "/healthz" || path == "/health" || path == "/") {
 		s.handleHealth(w, r)
 		return
@@ -141,6 +150,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	resp := map[string]any{
 		"ok":             true,
 		"service":        "quotaswitch-gateway",
+		"native_codex":   true,
 		"codex_accounts": codexCount,
 		"agy_accounts":   agyCount,
 		"models_count":   len(models),
@@ -240,7 +250,8 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 	var reqModel string
 	var rawMap map[string]any
 	oauthBodyBytes := bodyBytes
-	if err := json.Unmarshal(bodyBytes, &rawMap); err == nil {
+	native := strings.HasPrefix(r.URL.Path, nativeCodexPath+"/")
+	if !native && json.Unmarshal(bodyBytes, &rawMap) == nil {
 		if rawMap == nil {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "expected a JSON object")
 			return
@@ -291,18 +302,59 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
 			continue
 		}
+		if native {
+			quota, reset, err := s.CodexUsage.FetchUsageWithAutoReset(ctx, s.Pool.CodexStore, cand.Account, true)
+			if reset.Redeemed() {
+				s.logf("reset_credit_redeemed account=%q credit_id=%q outcome=%q", cand.DisplayName, reset.CreditID, reset.Outcome)
+			}
+			if requestCanceled(ctx, err) {
+				return
+			}
+			if err != nil {
+				lastStatus, lastErr = http.StatusServiceUnavailable, fmt.Errorf("could not verify included subscription quota: %w", err)
+				continue
+			}
+			remaining := quota.MinRemainingPercent()
+			if quota.WeeklyResetPending || quota.IncludedLimitReached || remaining == 0 {
+				lastStatus, lastErr = http.StatusTooManyRequests, errors.New("no included subscription quota available")
+				continue
+			}
+			if cand.Active && remaining == 1 {
+				lastStatus, lastErr = http.StatusTooManyRequests, errors.New("preserving the signed-in workspace’s last 1% of included quota")
+				continue
+			}
+		}
 		reqBody := oauthBodyBytes
 		if cand.AuthMode == codex.AuthModeAPIKey {
 			reqBody = bodyBytes
 		}
 		resetAttempted := false
 	retryPassthroughAfterReset:
-		resp, status, doErr := s.doCodexResponsesRequest(ctx, cand, reqBody, r.Header)
-		if doErr != nil {
-			if requestCanceled(ctx, doErr) {
+		resp, status, doErr := s.doCodexResponsesRequest(r, cand, reqBody)
+		if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
+			refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
+			if requestCanceled(ctx, refreshErr) {
 				return
 			}
-			if !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, doErr.Error()) {
+			if refreshErr == nil {
+				resp, status, doErr = s.doCodexResponsesRequest(r, cand, reqBody)
+			}
+		}
+		var usage *ChatCompletionUsage
+		var complete, streaming bool
+		if doErr == nil && strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+			streaming = true
+			usage, complete, doErr = s.forwardResponsesStream(ctx, w, resp, cand, i+1 < len(candidates))
+			_ = resp.Body.Close()
+			if doErr != nil {
+				status, _ = codexStreamFailureStatus(doErr)
+			}
+		}
+		if doErr != nil {
+			if requestCanceled(ctx, doErr) || errors.Is(doErr, errDownstreamWrite) {
+				return
+			}
+			if !native && !streaming && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, doErr.Error()) {
 				resetAttempted = true
 				if s.tryRedeemCodexReset(ctx, &cand) {
 					goto retryPassthroughAfterReset
@@ -323,23 +375,12 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", doErr.Error())
 			return
 		}
-		defer resp.Body.Close()
-		if ctx.Err() != nil {
-			return
-		}
-		for k, vals := range resp.Header {
-			for _, v := range vals {
-				w.Header().Add(k, v)
+		if !streaming {
+			defer resp.Body.Close()
+			if ctx.Err() != nil {
+				return
 			}
-		}
-		setQuotaswitchHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name)
-		w.WriteHeader(resp.StatusCode)
-
-		var usage *ChatCompletionUsage
-		var complete bool
-		if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-			usage, complete = s.forwardResponsesStream(ctx, w, resp.Body, cand)
-		} else {
+			writeCodexResponsesHeaders(w, resp, cand)
 			capture, err := io.ReadAll(io.LimitReader(io.TeeReader(resp.Body, w), maxResponseCaptureBytes+1))
 			if err == nil && len(capture) > maxResponseCaptureBytes {
 				_, _ = io.Copy(w, resp.Body)
@@ -378,17 +419,29 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 	writeOpenAIError(w, nonZeroStatus(lastStatus, http.StatusTooManyRequests), "quota_exhausted", fmt.Sprintf("Codex pool exhausted: %v", lastErr))
 }
 
-func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWriter, body io.Reader, cand CodexCandidate) (*ChatCompletionUsage, bool) {
-	reader := bufio.NewReader(body)
+func writeCodexResponsesHeaders(w http.ResponseWriter, resp *http.Response, cand CodexCandidate) {
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	setQuotaswitchHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name)
+	w.WriteHeader(resp.StatusCode)
+}
+
+func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWriter, resp *http.Response, cand CodexCandidate, hasNext bool) (*ChatCompletionUsage, bool, error) {
+	reader := bufio.NewReader(resp.Body)
 	var usage *ChatCompletionUsage
-	var completed, failed bool
+	var completed, failed, committed bool
 	var name string
+	var prelude bytes.Buffer
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if requestCanceled(ctx, readErr) {
-			return usage, false
+			return usage, false, context.Canceled
 		}
-		var failure string
+		var failure error
+		var eventType string
 		content := bytes.TrimSpace(line)
 		field, value, _ := bytes.Cut(content, []byte(":"))
 		switch string(field) {
@@ -408,40 +461,59 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 				failed = true
 				break
 			}
-			eventType, _ := event["type"].(string)
+			eventType, _ = event["type"].(string)
 			if eventType == "" {
 				eventType = name
 			}
 			switch {
 			case eventType == "error", eventType == "response.failed", eventType == "response.incomplete", event["error"] != nil:
 				failed = true
-				failure = codexEventFailure(event, eventType).Error()
+				failure = codexEventFailure(event, eventType)
+				status, retryable := codexStreamFailureStatus(failure)
+				if hasNext && !committed && retryable && (isCodexQuotaLimitError(status, failure.Error()) || isQuotaHardExhausted(failure.Error())) {
+					return nil, false, failure
+				}
 			case eventType == "response.completed":
 				completed = true
 				response, _ := event["response"].(map[string]any)
 				usage = parseResponsesUsage(response["usage"])
 			}
 		}
+		if !committed {
+			if hasNext && readErr == nil && prelude.Len()+len(line) < maxResponseCaptureBytes &&
+				(eventType == "" || eventType == "response.created" || eventType == "response.in_progress" ||
+					eventType == "response.metadata" || eventType == "codex.rate_limits") {
+				prelude.Write(line)
+				continue
+			}
+			writeCodexResponsesHeaders(w, resp, cand)
+			committed = true
+			if prelude.Len() > 0 {
+				prelude.Write(line)
+				line = prelude.Bytes()
+			}
+		}
 		if len(line) > 0 {
 			if _, err := w.Write(line); err != nil {
-				return usage, false
+				return usage, false, errDownstreamWrite
 			}
 			if err := flushResponse(w); err != nil {
-				return usage, false
+				return usage, false, errDownstreamWrite
 			}
 		}
 		if ctx.Err() != nil {
-			return usage, false
+			return usage, false, ctx.Err()
 		}
-		if failure != "" {
-			if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(failure) {
+		if failure != nil {
+			status, _ := codexStreamFailureStatus(failure)
+			if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(failure.Error()) {
 				s.Pool.MarkAPIKeyExhausted(cand.Account)
-			} else if strings.Contains(strings.ToLower(failure), "rate_limit_exceeded") {
+			} else if isCodexQuotaLimitError(status, failure.Error()) {
 				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForStatus(http.StatusTooManyRequests))
 			}
 		}
 		if readErr != nil {
-			return usage, readErr == io.EOF && completed && !failed
+			return usage, readErr == io.EOF && completed && !failed, nil
 		}
 	}
 }

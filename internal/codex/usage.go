@@ -99,9 +99,9 @@ func (r *ResetCredits) NextExpiringCredit(now time.Time) *ResetCredit {
 }
 
 type ConsumeResetResult struct {
-	Outcome      string   `json:"outcome"`
-	CreditID     string   `json:"credit_id,omitempty"`
-	WindowsReset []string `json:"windows_reset,omitempty"`
+	Outcome      string `json:"outcome"`
+	CreditID     string `json:"credit_id,omitempty"`
+	WindowsReset int64  `json:"windows_reset,omitempty"`
 }
 
 func (r *ConsumeResetResult) Redeemed() bool {
@@ -112,14 +112,16 @@ func (r *ConsumeResetResult) Redeemed() bool {
 }
 
 type QuotaSnapshot struct {
-	Plan             string        `json:"plan,omitempty"`
-	FiveHour         *Window       `json:"five_hour,omitempty"`
-	Weekly           *Window       `json:"weekly,omitempty"`
-	HasCredits       bool          `json:"has_credits,omitempty"`
-	UnlimitedCredits bool          `json:"unlimited_credits,omitempty"`
-	CreditBalance    string        `json:"credit_balance,omitempty"`
-	ResetCredits     *ResetCredits `json:"reset_credits,omitempty"`
-	UpdatedAt        time.Time     `json:"updated_at"`
+	Plan                 string        `json:"plan,omitempty"`
+	FiveHour             *Window       `json:"five_hour,omitempty"`
+	Weekly               *Window       `json:"weekly,omitempty"`
+	IncludedLimitReached bool          `json:"-"`
+	WeeklyResetPending   bool          `json:"-"`
+	HasCredits           bool          `json:"has_credits,omitempty"`
+	UnlimitedCredits     bool          `json:"unlimited_credits,omitempty"`
+	CreditBalance        string        `json:"credit_balance,omitempty"`
+	ResetCredits         *ResetCredits `json:"reset_credits,omitempty"`
+	UpdatedAt            time.Time     `json:"updated_at"`
 }
 
 type Window struct {
@@ -142,11 +144,8 @@ func (q QuotaSnapshot) Exhausted() bool {
 	return false
 }
 
-func (q QuotaSnapshot) WeeklyExhausted() bool {
-	if q.UnlimitedCredits || q.hasPositiveCreditBalance() {
-		return false
-	}
-	return q.Weekly != nil && q.Weekly.RemainingPercent <= 0
+func (q QuotaSnapshot) WeeklyResetDue() bool {
+	return q.Weekly != nil && q.Weekly.UsedPercent >= 99
 }
 
 func (q QuotaSnapshot) CandidateAvailable() bool {
@@ -293,28 +292,28 @@ func (c *UsageClient) now() time.Time {
 }
 
 func (c *UsageClient) FetchUsage(ctx context.Context, store *Store, account StoredAccount, activeRunning bool) (QuotaSnapshot, error) {
-	return c.fetchUsage(ctx, store, account, activeRunning, false)
+	return c.fetchUsage(ctx, store, &account, activeRunning, false)
 }
 
 func (c *UsageClient) FetchUsageWithResets(ctx context.Context, store *Store, account StoredAccount, activeRunning bool) (QuotaSnapshot, error) {
-	return c.fetchUsage(ctx, store, account, activeRunning, true)
+	return c.fetchUsage(ctx, store, &account, activeRunning, true)
 }
 
-func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account StoredAccount, activeRunning, includeResets bool) (QuotaSnapshot, error) {
+func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account *StoredAccount, activeRunning, includeResets bool) (QuotaSnapshot, error) {
 	now := c.now()
 	if account.AuthMode == AuthModeAPIKey {
-		return c.fetchAPIKeyCreditSnapshot(ctx, store, account, now), nil
+		return c.fetchAPIKeyCreditSnapshot(ctx, store, *account, now), nil
 	}
 	if strings.TrimSpace(account.AuthData.AccessToken) == "" {
 		return QuotaSnapshot{}, usage.ErrMissingAuth
 	}
 
 	if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-		refreshed, err := c.refreshAndPersist(ctx, store, account.ID)
+		refreshed, err := c.refreshAndPersist(ctx, store, *account, false)
 		if err != nil {
 			return QuotaSnapshot{}, err
 		}
-		account = *refreshed
+		*account = *refreshed
 	}
 
 	var (
@@ -328,25 +327,25 @@ func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account Stor
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			snap, status, err = c.requestUsage(ctx, account, now)
+			snap, status, err = c.requestUsage(ctx, *account, now)
 		}()
 		go func() {
 			defer wg.Done()
-			if rc, _, rErr := c.requestResetCredits(ctx, account); rErr == nil {
+			if rc, _, rErr := c.requestResetCredits(ctx, *account); rErr == nil {
 				resets = rc
 			}
 		}()
 		wg.Wait()
 	} else {
-		snap, status, err = c.requestUsage(ctx, account, now)
+		snap, status, err = c.requestUsage(ctx, *account, now)
 	}
 
 	if status == http.StatusUnauthorized && !activeRunning && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-		if refreshed, rErr := c.refreshAndPersist(ctx, store, account.ID); rErr == nil {
-			account = *refreshed
-			snap, _, err = c.requestUsage(ctx, account, now)
+		if refreshed, rErr := c.refreshAndPersist(ctx, store, *account, true); rErr == nil {
+			*account = *refreshed
+			snap, _, err = c.requestUsage(ctx, *account, now)
 			if err == nil && includeResets && c.resetCreditsEndpoint() != "" {
-				if rc, _, rcErr := c.requestResetCredits(ctx, account); rcErr == nil {
+				if rc, _, rcErr := c.requestResetCredits(ctx, *account); rcErr == nil {
 					resets = rc
 				}
 			}
@@ -412,6 +411,10 @@ func newRedeemRequestID() string {
 }
 
 func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, account StoredAccount, creditID string, activeRunning bool) (*ConsumeResetResult, error) {
+	return c.consumeResetCredit(ctx, store, &account, creditID, newRedeemRequestID(), activeRunning)
+}
+
+func (c *UsageClient) consumeResetCredit(ctx context.Context, store *Store, account *StoredAccount, creditID, reqID string, activeRunning bool) (*ConsumeResetResult, error) {
 	if account.AuthMode == AuthModeAPIKey {
 		return nil, errors.New("API-key accounts do not support rate-limit reset credits")
 	}
@@ -421,22 +424,21 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 	}
 	now := c.now()
 	if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-		refreshed, err := c.refreshAndPersist(ctx, store, account.ID)
+		refreshed, err := c.refreshAndPersist(ctx, store, *account, false)
 		if err != nil {
 			return nil, err
 		}
-		account = *refreshed
+		*account = *refreshed
 	}
 	if strings.TrimSpace(account.AuthData.AccessToken) == "" {
 		return nil, usage.ErrMissingAuth
 	}
 
-	reqID := newRedeemRequestID()
-	res, status, err := c.requestConsumeResetCredit(ctx, endpoint, account, strings.TrimSpace(creditID), reqID)
+	res, status, err := c.requestConsumeResetCredit(ctx, endpoint, *account, strings.TrimSpace(creditID), reqID)
 	if status == http.StatusUnauthorized && !activeRunning && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-		if refreshed, rErr := c.refreshAndPersist(ctx, store, account.ID); rErr == nil {
-			account = *refreshed
-			res, _, err = c.requestConsumeResetCredit(ctx, endpoint, account, strings.TrimSpace(creditID), reqID)
+		if refreshed, rErr := c.refreshAndPersist(ctx, store, *account, true); rErr == nil {
+			*account = *refreshed
+			res, _, err = c.requestConsumeResetCredit(ctx, endpoint, *account, strings.TrimSpace(creditID), reqID)
 		}
 	}
 	return res, err
@@ -514,11 +516,11 @@ func normalizeConsumeOutcome(raw string) string {
 
 func parseConsumeResetCredit(raw []byte, requestedCreditID string) (*ConsumeResetResult, error) {
 	var p struct {
-		Code         string   `json:"code"`
-		Status       string   `json:"status"`
-		Outcome      string   `json:"outcome"`
-		CreditID     string   `json:"credit_id"`
-		WindowsReset []string `json:"windows_reset"`
+		Code         string `json:"code"`
+		Status       string `json:"status"`
+		Outcome      string `json:"outcome"`
+		CreditID     string `json:"credit_id"`
+		WindowsReset int64  `json:"windows_reset"`
 		Credit       *struct {
 			ID string `json:"id"`
 		} `json:"credit"`
@@ -718,7 +720,7 @@ func (c *UsageClient) SyncOrgCosts(ctx context.Context, store *Store, account St
 	}, now)
 }
 
-func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, accountID string) (*StoredAccount, error) {
+func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, account StoredAccount, force bool) (*StoredAccount, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -726,10 +728,12 @@ func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, accou
 		return nil, errors.New("missing Codex store")
 	}
 	refreshed, err := store.RefreshAccount(ctx, RefreshAccountOptions{
-		AccountID: accountID,
-		OAuth:     c.OAuth,
-		Force:     true,
-		Now:       c.now(),
+		AccountID:       account.ID,
+		OAuth:           c.OAuth,
+		Force:           force,
+		Now:             c.now(),
+		PreviousAccess:  account.AuthData.AccessToken,
+		PreviousRefresh: account.AuthData.RefreshToken,
 	})
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -801,14 +805,16 @@ func applyChatGPTHeaders(req *http.Request, account StoredAccount) {
 }
 
 type whamRateWindow struct {
-	UsedPercent        float64 `json:"used_percent"`
-	LimitWindowSeconds int64   `json:"limit_window_seconds"`
-	ResetAt            int64   `json:"reset_at"`
+	UsedPercent        *float64 `json:"used_percent"`
+	LimitWindowSeconds int64    `json:"limit_window_seconds"`
+	ResetAt            int64    `json:"reset_at"`
 }
 
 type whamPayload struct {
 	PlanType  string `json:"plan_type"`
 	RateLimit *struct {
+		Allowed         *bool           `json:"allowed"`
+		LimitReached    bool            `json:"limit_reached"`
 		PrimaryWindow   *whamRateWindow `json:"primary_window"`
 		SecondaryWindow *whamRateWindow `json:"secondary_window"`
 	} `json:"rate_limit"`
@@ -833,11 +839,17 @@ func parseWhamUsage(raw []byte, fallbackPlan string, now time.Time) (QuotaSnapsh
 		UpdatedAt: now.UTC(),
 	}
 	if p.RateLimit != nil {
+		snap.IncludedLimitReached = p.RateLimit.LimitReached || (p.RateLimit.Allowed != nil && !*p.RateLimit.Allowed)
+		for _, w := range []*whamRateWindow{p.RateLimit.PrimaryWindow, p.RateLimit.SecondaryWindow} {
+			if w != nil && w.UsedPercent == nil {
+				return QuotaSnapshot{}, fmt.Errorf("%w: missing rate-limit used_percent", usage.ErrInvalidResponse)
+			}
+		}
 		assignWindow := func(w *whamRateWindow, defaultWeekly bool) {
 			if w == nil {
 				return
 			}
-			rem := 100 - int(math.Round(w.UsedPercent))
+			rem := 100 - int(math.Round(*w.UsedPercent))
 			if rem < 0 {
 				rem = 0
 			}
@@ -851,7 +863,7 @@ func parseWhamUsage(raw []byte, fallbackPlan string, now time.Time) (QuotaSnapsh
 			}
 			win := &Window{
 				RemainingPercent: rem,
-				UsedPercent:      w.UsedPercent,
+				UsedPercent:      *w.UsedPercent,
 				ResetsAt:         resetPtr,
 				WindowSeconds:    w.LimitWindowSeconds,
 			}
@@ -914,7 +926,7 @@ func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account S
 		}
 	} else {
 		if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-			if refreshed, err := c.refreshAndPersist(ctx, store, account.ID); err == nil {
+			if refreshed, err := c.refreshAndPersist(ctx, store, account, false); err == nil {
 				account = *refreshed
 			}
 		}
@@ -937,7 +949,7 @@ func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account S
 
 	status, err := c.doWarmupRequest(ctx, endpoint, account, encoded)
 	if status == http.StatusUnauthorized && account.AuthMode != AuthModeAPIKey && !activeRunning && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-		if refreshed, rErr := c.refreshAndPersist(ctx, store, account.ID); rErr == nil {
+		if refreshed, rErr := c.refreshAndPersist(ctx, store, account, true); rErr == nil {
 			account = *refreshed
 			_, err = c.doWarmupRequest(ctx, endpoint, account, encoded)
 		}

@@ -5,10 +5,15 @@ package cli
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
 
 func TestGatewayRotationPreservesSession(t *testing.T) {
@@ -58,5 +63,83 @@ func TestGatewayRotationAllowsExplicitForce(t *testing.T) {
 	}
 	if code := app.Run([]string{"rotate", "--force"}); code == 0 || !strings.Contains(errOut.String(), "no stored accounts") {
 		t.Fatalf("explicit rotation was skipped: exit=%d stderr=%s", code, errOut)
+	}
+}
+
+func TestCodexGatewayActivationReusesInstalledService(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("uses macOS plutil")
+	}
+	env := newTestEnv(t, false)
+	t.Setenv("HOME", env.dir)
+	readyFile := filepath.Join(env.dir, "ready")
+	t.Setenv("GATEWAY_TEST_READY_FILE", readyFile)
+	if err := os.WriteFile(filepath.Join(env.dir, "launchctl"), []byte("#!/bin/sh\ncase \"$1\" in print) exit 0;; kickstart) touch \"$GATEWAY_TEST_READY_FILE\";; *) exit 1;; esac\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", env.dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead || r.URL.Path != "/healthz" || !fileExists(readyFile) {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-Quotaswitch-Native-Codex", "1")
+	}))
+	defer service.Close()
+	plist := gatewayLaunchAgentPath()
+	if err := os.MkdirAll(filepath.Dir(plist), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	installed := gatewayLaunchAgentPlist("custom-binary", strings.TrimPrefix(service.URL, "http://"), "custom-test-key")
+	if err := os.WriteFile(plist, []byte(installed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app, _, stderr := env.app("")
+	app.CodexStore = codex.NewStore(filepath.Join(env.dir, "store"), filepath.Join(env.dir, "codex-home"))
+	args := []string{"gateway", "enable", "--client=codex"}
+	unrelated := httptest.NewServer(http.NotFoundHandler())
+	defer unrelated.Close()
+	listenFlag := "--listen=" + strings.TrimPrefix(unrelated.URL, "http://")
+	if code := app.Run(append(args, listenFlag)); code == 0 || fileExists(readyFile) || codex.CodexPoolEnabled(app.gatewayCodexHome()) {
+		t.Fatalf("conflicting listener was activated: exit=%d stderr=%s", code, stderr)
+	}
+	if code := app.Run(args); code != 0 {
+		t.Fatalf("could not activate existing gateway: exit=%d stderr=%s", code, stderr)
+	}
+	raw, err := os.ReadFile(filepath.Join(app.gatewayCodexHome(), "config.toml"))
+	if err != nil || !strings.Contains(string(raw), service.URL+codex.NativePoolPath) {
+		t.Fatalf("gateway listener in config: %s (%v)", raw, err)
+	}
+	raw, err = os.ReadFile(plist)
+	if err != nil || string(raw) != installed {
+		t.Fatalf("existing gateway service definition changed: %v", err)
+	}
+}
+
+func TestCodexGatewayRollsBackFailedInstall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell launchctl fixture")
+	}
+	for _, bootstrap := range []string{"failure", "unready"} {
+		t.Run(bootstrap, func(t *testing.T) {
+			env := newTestEnv(t, false)
+			t.Setenv("HOME", env.dir)
+			t.Setenv("PATH", env.dir)
+			script := "#!/bin/sh\nexit 0\n"
+			if bootstrap == "failure" {
+				script = "#!/bin/sh\nexit 1\n"
+			}
+			if err := os.WriteFile(filepath.Join(env.dir, "launchctl"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			service := httptest.NewServer(http.NotFoundHandler())
+			defer service.Close()
+			app, _, stderr := env.app("")
+			app.CodexStore = codex.NewStore(filepath.Join(env.dir, "store"), filepath.Join(env.dir, "codex-home"))
+			code := app.Run([]string{"gateway", "enable", "--client=codex", "--listen=" + strings.TrimPrefix(service.URL, "http://")})
+			if code == 0 || fileExists(gatewayLaunchAgentPath()) || fileExists(filepath.Join(app.gatewayCodexHome(), "config.toml")) {
+				t.Fatalf("partial gateway installation: exit=%d stderr=%s", code, stderr)
+			}
+		})
 	}
 }

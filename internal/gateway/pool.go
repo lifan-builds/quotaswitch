@@ -23,6 +23,7 @@ import (
 const defaultCooldown = 2 * time.Minute
 
 type CodexCandidate struct {
+	Active      bool
 	ID          string
 	DisplayName string
 	AuthMode    string
@@ -129,8 +130,9 @@ func (p *Pool) isCoolingDown(provider, id string, now time.Time) bool {
 	return true
 }
 
-func buildCodexCandidate(acct codex.StoredAccount) CodexCandidate {
+func buildCodexCandidate(acct codex.StoredAccount, active bool) CodexCandidate {
 	cand := CodexCandidate{
+		Active:      active,
 		ID:          acct.ID,
 		DisplayName: acct.DisplayName(),
 		AuthMode:    acct.AuthMode,
@@ -255,7 +257,7 @@ func (p *Pool) CodexCandidatesWithMode(accountFilter, authPref string) ([]CodexC
 	readyAPI := make([]CodexCandidate, 0, len(apiAccts))
 	coolingAPI := make([]CodexCandidate, 0, len(apiAccts))
 	for _, acct := range apiAccts {
-		cand := buildCodexCandidate(acct)
+		cand := buildCodexCandidate(acct, data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID)
 		if p.isCoolingDown(BackendCodex, acct.ID, now) {
 			coolingAPI = append(coolingAPI, cand)
 		} else {
@@ -267,7 +269,7 @@ func (p *Pool) CodexCandidatesWithMode(accountFilter, authPref string) ([]CodexC
 	coolingOAuth := make([]CodexCandidate, 0, len(oauthAccts))
 	for offset := 0; offset < len(oauthAccts); offset++ {
 		acct := oauthAccts[(startIdx+offset)%len(oauthAccts)]
-		cand := buildCodexCandidate(acct)
+		cand := buildCodexCandidate(acct, data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID)
 		if p.isCoolingDown(BackendCodex, acct.ID, now) {
 			coolingOAuth = append(coolingOAuth, cand)
 		} else {
@@ -334,7 +336,7 @@ func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force
 		if err != nil {
 			return err
 		}
-		*cand = buildCodexCandidate(refreshed)
+		*cand = buildCodexCandidate(refreshed, cand.Active)
 		return nil
 	}
 	lock, _ := p.codexRefreshLocks.LoadOrStore(cand.ID, new(sync.Mutex))

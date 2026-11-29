@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/gateway"
 )
 
 func TestResolveCodexExecModel(t *testing.T) {
@@ -78,6 +79,9 @@ printf 'package main\nvar slop = true\n' > forbidden.go
 git add forbidden.go
 printf 'extra\n' > staged_new.go
 git add staged_new.go
+mkdir -p .wrangler/cache demo.egg-info
+printf '{}' > .wrangler/cache/wrangler-account.json
+printf 'Metadata-Version: 2.1\n' > demo.egg-info/PKG-INFO
 rm -f untracked.sh
 chmod 644 dirty.sh
 printf '{"status":"completed","summary":"ran %s","commands_run":["sh"],"data":"ok"}\n' "$model" > "$out"
@@ -140,6 +144,12 @@ printf '{"status":"completed","summary":"ran %s","commands_run":["sh"],"data":"o
 	}
 	if _, err := os.Stat(filepath.Join(repo, "staged_new.go")); !os.IsNotExist(err) {
 		t.Fatalf("staged new out-of-scope file survived: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".wrangler")); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral .wrangler cache dir survived: err=%v", err)
+	}
+	if strings.Contains(errBuf.String(), ".wrangler") || strings.Contains(errBuf.String(), "egg-info") {
+		t.Fatalf("ephemeral cache cleanup should not report scope_revert: %q", errBuf.String())
 	}
 	for path, want := range map[string]string{
 		preDirty:     "#!/bin/sh\necho local\n",
@@ -284,7 +294,24 @@ printf 'retried on next seat\n'
 	app.CodexUsage.UsageURL = usageServer.URL
 	app.CodexUsage.Now = func() time.Time { return testNow }
 	app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
-	if code := app.Run([]string{"codex", "exec", "-C", env.dir, "--codex-bin", fakeCodex, "Retry on a usable seat"}); code != 0 {
+	args := []string{"codex", "exec", "-C", env.dir, "--codex-bin", fakeCodex, "Retry on a usable seat"}
+	if err := codex.EnableCodexPool(store.CodexHome, gateway.DefaultGatewayURL); err != nil {
+		t.Fatal(err)
+	}
+	if code := app.Run(args); code != 1 || !strings.Contains(stderr.String(), "usage_limit_exceeded") {
+		t.Fatalf("pooled quota error: exit=%d stderr=%s", code, stderr)
+	}
+	if got, err := os.ReadFile(attemptsPath); err != nil || string(got) != "active\n" {
+		t.Fatalf("pooled attempts = %q, error = %v", got, err)
+	}
+	if err := codex.DisableCodexPool(store.CodexHome); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(attemptsPath); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if code := app.Run(args); code != 0 {
 		t.Fatalf("codex exec exit = %d, stdout = %q, stderr = %q", code, out.String(), stderr.String())
 	}
 	if got, err := os.ReadFile(attemptsPath); err != nil || string(got) != "active\nnext\n" {

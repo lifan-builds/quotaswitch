@@ -53,7 +53,7 @@ func TestEnsureCodexTokenSerializesConcurrentRefresh(t *testing.T) {
 	done := make(chan struct{}, workers)
 	for i := range workers {
 		go func() {
-			candidate := buildCodexCandidate(*account)
+			candidate := buildCodexCandidate(*account, false)
 			<-start
 			if err := pool.EnsureCodexToken(ctx, &candidate, i%2 == 0); err != nil {
 				t.Errorf("refresh failed: %v", err)

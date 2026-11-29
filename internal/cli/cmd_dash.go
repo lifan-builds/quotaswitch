@@ -121,6 +121,7 @@ func (a *App) collectDash() (dashReport, error) {
 	go func() {
 		defer wg.Done()
 		report.Gateway = gatewayStatusFor(gateway.DefaultListenAddr, a.gatewaySettingsPath(""))
+		report.Gateway.CodexPooling = codex.CodexPoolEnabled(a.gatewayCodexHome())
 	}()
 	wg.Wait()
 	if agyErr != nil {
@@ -464,6 +465,9 @@ func (a *App) dashGatewayLine(g gatewayStatus) string {
 		settings = "desktop settings on"
 	}
 	parts = append(parts, settings)
+	if g.CodexPooling {
+		parts = append(parts, "Codex pooling on")
+	}
 	if !g.ServiceFile {
 		parts = append(parts, "no LaunchAgent")
 	}

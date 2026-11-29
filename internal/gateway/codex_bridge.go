@@ -433,35 +433,7 @@ func (s *Server) tryRedeemCodexReset(ctx context.Context, cand *CodexCandidate) 
 	if ctx.Err() != nil {
 		return false
 	}
-	var store *codex.Store
-	activeRunning := false
-	if s.Pool != nil {
-		store = s.Pool.CodexStore
-		if s.Pool.CodexRunning != nil {
-			activeRunning = s.Pool.CodexRunning()
-		}
-	}
-	snap, err := s.CodexUsage.FetchUsageWithResets(ctx, store, cand.Account, activeRunning)
-	if err != nil {
-		return false
-	}
-	if !snap.WeeklyExhausted() {
-		weeklyPct := -1
-		if snap.Weekly != nil {
-			weeklyPct = snap.Weekly.RemainingPercent
-		}
-		s.logf("reset_credit_skipped account=%q reason=weekly_remaining weekly_pct=%d", cand.DisplayName, weeklyPct)
-		return false
-	}
-	now := time.Now()
-	if !snap.ResetCredits.HasAvailable(now) {
-		return false
-	}
-	creditID := ""
-	if next := snap.ResetCredits.NextExpiringCredit(now); next != nil {
-		creditID = next.ID
-	}
-	res, err := s.CodexUsage.ConsumeResetCredit(ctx, store, cand.Account, creditID, activeRunning)
+	_, res, err := s.CodexUsage.FetchUsageWithAutoReset(ctx, s.Pool.CodexStore, cand.Account, true)
 	if err != nil || !res.Redeemed() {
 		return false
 	}
@@ -517,7 +489,7 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 		}
 		resetAttempted := false
 	retryAfterReset:
-		resp, status, doErr := s.doCodexResponsesRequest(ctx, cand, rawBody, r.Header)
+		resp, status, doErr := s.doCodexResponsesRequest(r, cand, rawBody)
 		s.logf("attempt model=%q candidate=%d status=%d payload_bytes=%d", upstreamModel, i+1, status, len(rawBody))
 		if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
 			refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
@@ -525,7 +497,7 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 				return
 			}
 			if refreshErr == nil {
-				resp, status, doErr = s.doCodexResponsesRequest(ctx, cand, rawBody, r.Header)
+				resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
 			}
 		}
 		if doErr != nil {
@@ -628,7 +600,7 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 	writeOpenAIError(w, nonZeroStatus(lastStatus, http.StatusTooManyRequests), "quota_exhausted", fmt.Sprintf("Codex pool exhausted: %v", lastErr))
 }
 
-func (s *Server) doCodexResponsesRequest(ctx context.Context, cand CodexCandidate, rawBody []byte, incoming http.Header) (*http.Response, int, error) {
+func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandidate, rawBody []byte) (*http.Response, int, error) {
 	endpoint := strings.TrimSpace(s.CodexResponsesURL)
 	if endpoint == "" {
 		if cand.AuthMode == codex.AuthModeAPIKey {
@@ -637,7 +609,7 @@ func (s *Server) doCodexResponsesRequest(ctx context.Context, cand CodexCandidat
 			endpoint = DefaultCodexResponsesURL
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	req, err := http.NewRequestWithContext(incoming.Context(), http.MethodPost, endpoint, bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -647,18 +619,25 @@ func (s *Server) doCodexResponsesRequest(ctx context.Context, cand CodexCandidat
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", codexCLIUserAgent)
 	if cand.AuthMode == codex.AuthModeAPIKey {
 		req.Header.Set("Accept", "application/json, text/event-stream")
 	} else {
 		req.Header.Set("Accept", "text/event-stream")
 		req.Header.Set("originator", "codex_cli_rs")
-		for _, name := range []string{"session_id", "conversation_id"} {
-			if value := strings.TrimSpace(incoming.Get(name)); value != "" {
+		headers := []string{"session_id", "conversation_id"}
+		if strings.HasPrefix(incoming.URL.Path, nativeCodexPath+"/") {
+			headers = append(headers, "session-id", "thread-id", "version", "User-Agent", "Originator",
+				"x-client-request-id", "x-codex-beta-features", "x-codex-window-id",
+				"x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-turn-state",
+				"x-openai-internal-codex-responses-lite", "Content-Encoding")
+		}
+		for _, name := range headers {
+			if value := strings.TrimSpace(incoming.Header.Get(name)); value != "" {
 				req.Header.Set(name, value)
 			}
 		}
 	}
-	req.Header.Set("User-Agent", codexCLIUserAgent)
 	if cand.AccountID != "" && cand.AuthMode != codex.AuthModeAPIKey {
 		req.Header.Set("ChatGPT-Account-Id", cand.AccountID)
 	}

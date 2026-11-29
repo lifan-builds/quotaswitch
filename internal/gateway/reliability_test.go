@@ -349,7 +349,7 @@ func TestEnsureCodexTokenMultiplePoolsSerializeRefresh(t *testing.T) {
 		if i%2 == 1 {
 			pool = poolB
 		}
-		candCopy := buildCodexCandidate(*account)
+		candCopy := buildCodexCandidate(*account, false)
 		wg.Add(1)
 		go func(p *Pool, c CodexCandidate) {
 			defer wg.Done()

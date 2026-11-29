@@ -75,6 +75,23 @@ To retire Codex Switcher, quit it and pause any quota watchers, privately back u
 
 For bulk renewal, process inactive accounts first. A running Codex app can keep older active-account tokens in memory, and later live-auth reconciliation can overwrite tokens saved by `--no-activate` for that same identity. Switch away before renewing the active account, or stage its login in isolated storage and coordinate final activation with a normal `quotaswitch codex switch <account> --relaunch`. `--no-activate` does not reload the running app.
 
+## Pooling subscriptions in one Codex instance
+
+```shell
+quotaswitch gateway enable --client codex
+quotaswitch gateway status
+```
+
+On macOS the enable command starts or reuses the local gateway. If you manage the gateway process yourself, run `quotaswitch gateway serve` and use `gateway enable --client codex --no-service`.
+
+Codex keeps its built-in OpenAI provider, model picker, chat history, and active login. QuotaSwitch adds `openai_base_url` to the user-level Codex config. New chats pick it up immediately. A chat already loaded in Desktop picks it up when it unloads and you reopen it. Restarting a CLI session and resuming its chat also loads the new setting.
+
+QuotaSwitch checks included quota before sending a model request. At **1% or 0% weekly quota**, it checks the workspace’s banked resets and attempts to redeem one. After redemption, it reads quota again before routing the request. A five-hour limit alone does not trigger a reset. Automatic redemption uses an existing reset credit and never purchases one.
+
+Codex Desktop can disable Send when the signed-in workspace is exhausted. The watcher also checks every saved subscription between requests and redeems a banked reset at the same weekly threshold, even on idle workspaces. If the signed-in workspace’s five-hour or weekly quota is still at 1% or less, the gateway preserves the reserve and uses another eligible subscription. A request already in progress can take the balance below 1%. When no subscription is eligible, the pool stops. API keys remain excluded.
+
+Run `quotaswitch gateway disable --client codex` to restore direct OpenAI requests. The shared gateway continues serving its other clients.
+
 ## Using Codex GPT models in Antigravity
 
 `quotaswitch gateway enable` does three things:
@@ -85,7 +102,7 @@ For bulk renewal, process inactive accounts first. A running Codex app can keep 
 
 Restart Antigravity afterwards. GPT models go to the Codex pool; Gemini, Claude, and GPT-OSS go to the Antigravity pool. When an account returns 401/403/429/5xx or a quota error, the gateway cools it down and retries the next account.
 
-While the Desktop gateway is enabled, automatic Antigravity rotation preserves your model selection and leaves account failover to the gateway. This prevents the native Claude→Gemini waterfall from replacing GPT selections or restarting Desktop. Codex rotation under `--provider=all` continues normally. `rotate --force` still explicitly rotates the native account, without choosing a different model. Disabling the gateway restores normal Antigravity rotation on the next watcher cycle.
+While the Desktop gateway is enabled, automatic Antigravity rotation preserves your model selection and leaves account failover to the gateway. This prevents the native Claude→Gemini waterfall from replacing GPT selections or restarting Desktop. Codex rotation under `--provider=all` continues until Codex pooling is also enabled. `rotate --force` still explicitly rotates the native account, without choosing a different model. Disabling the gateway restores normal Antigravity rotation on the next watcher cycle.
 
 ```bash
 quotaswitch gateway status    # settings, LaunchAgent, health, pooled account counts
