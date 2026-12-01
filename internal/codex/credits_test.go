@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -270,4 +272,109 @@ func runConcurrentStoreWorkers(t *testing.T, testName, storeDir string, workers 
 			t.Error(err)
 		}
 	}
+}
+
+func TestFetchOpenAIOrgCostsTruncatedPaginationErrors(t *testing.T) {
+	t.Run("exceeds max page budget with has_more=true", func(t *testing.T) {
+		var pages int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			pages++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"results": []map[string]any{{"amount": map[string]any{"value": 1.25}}}},
+				},
+				"has_more":  true,
+				"next_page": "p" + strconv.Itoa(pages+1),
+			})
+		}))
+		defer srv.Close()
+
+		got, err := FetchOpenAIOrgCosts(context.Background(), srv.Client(), srv.URL, "sk-admin-test", 1700000000)
+		if !errors.Is(err, ErrOrgCostsTruncated) {
+			t.Fatalf("got (%.2f, %v), want ErrOrgCostsTruncated", got, err)
+		}
+		if pages != maxOrgCostPages {
+			t.Fatalf("fetched %d pages, want %d", pages, maxOrgCostPages)
+		}
+	})
+
+	t.Run("has_more=true with empty next_page", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"results": []map[string]any{{"amount": map[string]any{"value": 2.50}}}},
+				},
+				"has_more":  true,
+				"next_page": "",
+			})
+		}))
+		defer srv.Close()
+
+		got, err := FetchOpenAIOrgCosts(context.Background(), srv.Client(), srv.URL, "sk-admin-test", 1700000000)
+		if !errors.Is(err, ErrOrgCostsTruncated) {
+			t.Fatalf("got (%.2f, %v), want ErrOrgCostsTruncated", got, err)
+		}
+	})
+
+	t.Run("has_more=true with stuck next_page cursor", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"results": []map[string]any{{"amount": map[string]any{"value": 3.00}}}},
+				},
+				"has_more":  true,
+				"next_page": "stuck-cursor",
+			})
+		}))
+		defer srv.Close()
+
+		got, err := FetchOpenAIOrgCosts(context.Background(), srv.Client(), srv.URL, "sk-admin-test", 1700000000)
+		if !errors.Is(err, ErrOrgCostsTruncated) {
+			t.Fatalf("got (%.2f, %v), want ErrOrgCostsTruncated", got, err)
+		}
+	})
+
+	t.Run("SyncOrgCosts preserves ledger when pagination is truncated", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+		adminKey := "sk-admin-trunc"
+		apiKey := "sk-api-trunc"
+		acct := StoredAccount{
+			ID:       "acct-trunc",
+			Name:     "trunc-seat",
+			AuthMode: AuthModeAPIKey,
+			AuthData: AuthData{Type: AuthModeAPIKey, Key: &apiKey, AdminKey: &adminKey},
+		}
+		grant, used := 100.0, 25.0
+		if _, err := store.CalibrateCredit(acct, CreditCalibration{GrantUSD: &grant, UsedUSD: &used, ResetMetered: true}, now); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{
+					{"results": []map[string]any{{"amount": map[string]any{"value": 1.00}}}},
+				},
+				"has_more":  true,
+				"next_page": "",
+			})
+		}))
+		defer srv.Close()
+
+		client := NewUsageClient()
+		client.OpenAIBaseURL = srv.URL
+		client.HTTPClient = srv.Client()
+		if _, err := client.SyncOrgCosts(context.Background(), store, acct, now); !errors.Is(err, ErrOrgCostsTruncated) {
+			t.Fatalf("SyncOrgCosts err = %v, want ErrOrgCostsTruncated", err)
+		}
+		ledger, err := store.LoadCreditLedger()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, ok := ledger.Lookup(acct)
+		if !ok || math.Abs(entry.BaselineUsedUSD-25.0) > 1e-6 {
+			t.Fatalf("ledger modified on truncated sync: ok=%t entry=%+v", ok, entry)
+		}
+	})
 }

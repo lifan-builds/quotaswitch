@@ -423,7 +423,7 @@ func (p *Pool) AgyCandidates() ([]AgyCandidate, error) {
 		if res, err := p.AgyStorage.Read(); err == nil {
 			if tf, pErr := agy.ParseTokenFile(res.Raw); pErr == nil && tf != nil {
 				all = append(all, AgyCandidate{
-					ID:          "live",
+					ID:          agyLiveCandidateID(tf),
 					DisplayName: tf.Email(),
 					Token:       tf,
 				})
@@ -447,6 +447,40 @@ func (p *Pool) AgyCandidates() ([]AgyCandidate, error) {
 	return append(ready, cooling...), nil
 }
 
+func agyLiveCandidateID(tf *agy.TokenFile) string {
+	if tf == nil {
+		return "live"
+	}
+	if fp := strings.TrimSpace(tf.Fingerprint()); fp != "" {
+		return "live:" + fp
+	}
+	if sub := strings.TrimSpace(tf.Subject()); sub != "" {
+		return "live:sub:" + sub
+	}
+	if email := strings.ToLower(strings.TrimSpace(tf.Email())); email != "" {
+		return "live:email:" + email
+	}
+	return "live"
+}
+
+func agyProjectCacheKey(cand *AgyCandidate) string {
+	if cand == nil {
+		return ""
+	}
+	id := strings.TrimSpace(cand.ID)
+	fp := ""
+	if cand.Token != nil {
+		fp = strings.TrimSpace(cand.Token.Fingerprint())
+	}
+	if id == "" || id == "live" {
+		return agyLiveCandidateID(cand.Token)
+	}
+	if fp != "" && !strings.HasPrefix(id, "live:") {
+		return id + ":" + fp
+	}
+	return id
+}
+
 // ResolveAgySession returns a valid OAuth access token and CloudCode project ID for an Antigravity candidate.
 func (p *Pool) ResolveAgySession(ctx context.Context, cand *AgyCandidate, forceRefresh bool) (string, string, error) {
 	if cand == nil || cand.Token == nil {
@@ -459,8 +493,9 @@ func (p *Pool) ResolveAgySession(ctx context.Context, cand *AgyCandidate, forceR
 		p.AgyUsage.EvictAccessToken(cand.Token)
 	}
 
+	cacheKey := agyProjectCacheKey(cand)
 	p.mu.Lock()
-	cachedProj := p.projectCache[cand.ID]
+	cachedProj := p.projectCache[cacheKey]
 	p.mu.Unlock()
 
 	if cachedProj != "" && !forceRefresh {
@@ -479,7 +514,7 @@ func (p *Pool) ResolveAgySession(ctx context.Context, cand *AgyCandidate, forceR
 		if p.projectCache == nil {
 			p.projectCache = make(map[string]string)
 		}
-		p.projectCache[cand.ID] = proj
+		p.projectCache[cacheKey] = proj
 		p.mu.Unlock()
 	}
 	return tok, proj, nil

@@ -248,7 +248,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		return
 	}
 	var reqModel string
-	var rawMap map[string]any
+	var rawMap map[string]json.RawMessage
 	oauthBodyBytes := bodyBytes
 	native := strings.HasPrefix(r.URL.Path, nativeCodexPath+"/")
 	if !native && json.Unmarshal(bodyBytes, &rawMap) == nil {
@@ -256,23 +256,30 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "expected a JSON object")
 			return
 		}
-		if m, ok := rawMap["model"].(string); ok {
-			_, upstream, _ := ResolveModel(m, s.CodexHome)
-			rawMap["model"] = upstream
-			reqModel = upstream
+		if rawModel, ok := rawMap["model"]; ok {
+			var m *string
+			if json.Unmarshal(rawModel, &m) == nil && m != nil {
+				_, upstream, _ := ResolveModel(*m, s.CodexHome)
+				if encoded, err := json.Marshal(upstream); err == nil {
+					rawMap["model"] = encoded
+				}
+				reqModel = upstream
+			}
 		}
 		if _, hasStore := rawMap["store"]; !hasStore {
-			rawMap["store"] = false
+			rawMap["store"] = json.RawMessage("false")
 		}
 		if _, hasInst := rawMap["instructions"]; !hasInst {
-			rawMap["instructions"] = defaultDirectInstructions
+			if encoded, err := json.Marshal(defaultDirectInstructions); err == nil {
+				rawMap["instructions"] = encoded
+			}
 		}
 		if updated, mErr := json.Marshal(rawMap); mErr == nil {
 			bodyBytes = updated
 		}
 		oauthBodyBytes = bodyBytes
 		if _, hasTier := rawMap["service_tier"]; !hasTier {
-			rawMap["service_tier"] = "priority"
+			rawMap["service_tier"] = json.RawMessage(`"priority"`)
 			if updatedOAuth, mErr := json.Marshal(rawMap); mErr == nil {
 				oauthBodyBytes = updatedOAuth
 			}

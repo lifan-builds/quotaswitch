@@ -6,6 +6,7 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,24 +15,96 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // skipThoughtSignature is Google's documented placeholder for function calls whose
 // original thought signature is unknown (e.g. history from another model).
-const skipThoughtSignature = "skip_thought_signature_validator"
+const (
+	skipThoughtSignature = "skip_thought_signature_validator"
+	maxThoughtSignatures = 4096
+)
 
-var thoughtSignatures sync.Map // tool call ID -> Gemini thoughtSignature
+type thoughtSignatureEntry struct {
+	key string
+	val string
+}
+
+type thoughtSignatureCache struct {
+	mu      sync.Mutex
+	maxSize int
+	entries map[string]*list.Element
+	order   *list.List
+}
+
+func newThoughtSignatureCache(maxSize int) *thoughtSignatureCache {
+	if maxSize <= 0 {
+		maxSize = maxThoughtSignatures
+	}
+	return &thoughtSignatureCache{
+		maxSize: maxSize,
+		entries: make(map[string]*list.Element),
+		order:   list.New(),
+	}
+}
+
+func (c *thoughtSignatureCache) Set(key, val string) {
+	if key == "" || val == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		elem.Value.(*thoughtSignatureEntry).val = val
+		c.order.MoveToFront(elem)
+		return
+	}
+	elem := c.order.PushFront(&thoughtSignatureEntry{key: key, val: val})
+	c.entries[key] = elem
+	for c.order.Len() > c.maxSize {
+		oldest := c.order.Back()
+		if oldest == nil {
+			break
+		}
+		delete(c.entries, oldest.Value.(*thoughtSignatureEntry).key)
+		c.order.Remove(oldest)
+	}
+}
+
+func (c *thoughtSignatureCache) Get(key string) (string, bool) {
+	if key == "" {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		c.order.MoveToFront(elem)
+		return elem.Value.(*thoughtSignatureEntry).val, true
+	}
+	return "", false
+}
+
+func (c *thoughtSignatureCache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+var (
+	thoughtSignatures = newThoughtSignatureCache(maxThoughtSignatures)
+	agyCallIDSeq      atomic.Uint64
+)
 
 func rememberThoughtSignature(part map[string]any, callID string) {
 	if sig, ok := part["thoughtSignature"].(string); ok && sig != "" && callID != "" {
-		thoughtSignatures.Store(callID, sig)
+		thoughtSignatures.Set(callID, sig)
 	}
 }
 
 func thoughtSignatureFor(callID string) string {
-	if v, ok := thoughtSignatures.Load(callID); ok {
-		return v.(string)
+	if sig, ok := thoughtSignatures.Get(callID); ok {
+		return sig
 	}
 	return skipThoughtSignature
 }
@@ -69,6 +142,32 @@ func buildAgyGeneratePayload(req ChatCompletionRequest, projectID, upstreamModel
 	var systemParts []map[string]any
 	var contents []map[string]any
 	toolNameByCallID := make(map[string]string)
+
+	usedCallIDs := make(map[string]bool)
+	for _, msg := range req.Messages {
+		for _, tc := range msg.ToolCalls {
+			if id := strings.TrimSpace(tc.ID); id != "" {
+				usedCallIDs[id] = true
+			}
+		}
+		if id := strings.TrimSpace(msg.ToolCallID); id != "" {
+			usedCallIDs[id] = true
+		}
+	}
+	nextSyntheticCallID := func() string {
+		for {
+			id := fmt.Sprintf("call_qs_%d", agyCallIDSeq.Add(1))
+			if !usedCallIDs[id] {
+				usedCallIDs[id] = true
+				return id
+			}
+		}
+	}
+	type pendingToolCall struct {
+		id   string
+		name string
+	}
+	var pendingSynthCalls []pendingToolCall
 
 	appendContentParts := func(role string, parts []map[string]any) {
 		if len(parts) == 0 {
@@ -127,14 +226,23 @@ func buildAgyGeneratePayload(req ChatCompletionRequest, projectID, upstreamModel
 				if fnName == "" {
 					continue
 				}
-				callID := normalizeCallID(tc.ID)
+				callID := strings.TrimSpace(tc.ID)
+				synthetic := callID == ""
+				if synthetic {
+					callID = nextSyntheticCallID()
+					pendingSynthCalls = append(pendingSynthCalls, pendingToolCall{id: callID, name: fnName})
+				}
 				toolNameByCallID[callID] = fnName
-				var argsObj map[string]any
+				var argsObj map[string]json.RawMessage
 				if strings.TrimSpace(tc.Function.Arguments) != "" {
 					_ = json.Unmarshal([]byte(tc.Function.Arguments), &argsObj)
 				}
 				if argsObj == nil {
-					argsObj = map[string]any{}
+					argsObj = map[string]json.RawMessage{}
+				}
+				thoughtSig := skipThoughtSignature
+				if !synthetic {
+					thoughtSig = thoughtSignatureFor(callID)
 				}
 				parts = append(parts, map[string]any{
 					"functionCall": map[string]any{
@@ -142,13 +250,37 @@ func buildAgyGeneratePayload(req ChatCompletionRequest, projectID, upstreamModel
 						"name": fnName,
 						"args": argsObj,
 					},
-					"thoughtSignature": thoughtSignatureFor(callID),
+					"thoughtSignature": thoughtSig,
 				})
 			}
 			appendContentParts("model", parts)
 		case "tool", "function":
-			callID := normalizeCallID(msg.ToolCallID)
+			callID := strings.TrimSpace(msg.ToolCallID)
 			fnName := strings.TrimSpace(msg.Name)
+			if callID == "" {
+				matchedIdx := -1
+				if fnName != "" {
+					for i, p := range pendingSynthCalls {
+						if p.name == fnName {
+							matchedIdx = i
+							break
+						}
+					}
+				}
+				if matchedIdx == -1 && len(pendingSynthCalls) > 0 {
+					matchedIdx = 0
+				}
+				if matchedIdx >= 0 {
+					matched := pendingSynthCalls[matchedIdx]
+					pendingSynthCalls = append(pendingSynthCalls[:matchedIdx], pendingSynthCalls[matchedIdx+1:]...)
+					callID = matched.id
+					if fnName == "" {
+						fnName = matched.name
+					}
+				} else {
+					callID = nextSyntheticCallID()
+				}
+			}
 			if fnName == "" {
 				fnName = toolNameByCallID[callID]
 			}
@@ -363,7 +495,7 @@ func consumeAgySSE(
 	initialID string,
 	onToolCall func(respID, callID, name, args string) error,
 	onText func(respID, text string, thought bool) error,
-) (respID string, usage *ChatCompletionUsage, err error) {
+) (respID string, finishReason string, usage *ChatCompletionUsage, err error) {
 	respID = initialID
 	toolSeq := 0
 	scanner := bufio.NewScanner(body)
@@ -379,7 +511,9 @@ func consumeAgySSE(
 			continue
 		}
 		var outer map[string]any
-		if err := json.Unmarshal([]byte(dataStr), &outer); err != nil {
+		dec := json.NewDecoder(strings.NewReader(dataStr))
+		dec.UseNumber()
+		if err := dec.Decode(&outer); err != nil {
 			continue
 		}
 		if tid, ok := outer["traceId"].(string); ok && tid != "" {
@@ -400,6 +534,9 @@ func consumeAgySSE(
 		if !ok {
 			continue
 		}
+		if fr, ok := cand0["finishReason"].(string); ok && fr != "" {
+			finishReason = fr
+		}
 		contentObj, ok := cand0["content"].(map[string]any)
 		if !ok {
 			continue
@@ -417,6 +554,7 @@ func consumeAgySSE(
 				toolSeq++
 				name, _ := fc["name"].(string)
 				callID, _ := fc["id"].(string)
+				callID = strings.TrimSpace(callID)
 				if callID == "" {
 					callID = fmt.Sprintf("call_%s_%d", respID, toolSeq)
 				}
@@ -428,7 +566,7 @@ func consumeAgySSE(
 					}
 				}
 				if err := onToolCall(respID, callID, name, argsStr); err != nil {
-					return respID, usage, err
+					return respID, finishReason, usage, err
 				}
 				continue
 			}
@@ -438,11 +576,24 @@ func consumeAgySSE(
 			}
 			thought, _ := part["thought"].(bool)
 			if err := onText(respID, txt, thought); err != nil {
-				return respID, usage, err
+				return respID, finishReason, usage, err
 			}
 		}
 	}
-	return respID, usage, scanner.Err()
+	return respID, finishReason, usage, scanner.Err()
+}
+
+func mapAgyFinishReason(rawFinish string, hasToolCalls bool) string {
+	switch strings.ToUpper(strings.TrimSpace(rawFinish)) {
+	case "MAX_TOKENS":
+		return "length"
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII":
+		return "content_filter"
+	}
+	if hasToolCalls {
+		return "tool_calls"
+	}
+	return "stop"
 }
 
 func streamAgyToChatCompletions(w http.ResponseWriter, body io.Reader, model string) {
@@ -451,7 +602,7 @@ func streamAgyToChatCompletions(w http.ResponseWriter, body io.Reader, model str
 	w.Header().Set("Connection", "keep-alive")
 
 	created := time.Now().Unix()
-	chunkID := fmt.Sprintf("chatcmpl-qs-agy-%d", time.Now().UnixNano())
+	chunkID := fmt.Sprintf("chatcmpl-qs-agy-%d-%d", time.Now().UnixNano(), agyCallIDSeq.Add(1))
 	sentRole := false
 	hasToolCalls := false
 	nextToolIdx := 0
@@ -482,7 +633,7 @@ func streamAgyToChatCompletions(w http.ResponseWriter, body io.Reader, model str
 		return writeSSEData(w, raw)
 	}
 
-	finalID, lastUsage, err := consumeAgySSE(
+	finalID, rawFinish, lastUsage, err := consumeAgySSE(
 		body,
 		chunkID,
 		func(respID, callID, name, argsStr string) error {
@@ -514,10 +665,7 @@ func streamAgyToChatCompletions(w http.ResponseWriter, body io.Reader, model str
 		return
 	}
 
-	finish := "stop"
-	if hasToolCalls {
-		finish = "tool_calls"
-	}
+	finish := mapAgyFinishReason(rawFinish, hasToolCalls)
 	if err := emitDelta(finalID, ChatChunkDelta{}, &finish, lastUsage); err != nil {
 		return
 	}
@@ -526,12 +674,12 @@ func streamAgyToChatCompletions(w http.ResponseWriter, body io.Reader, model str
 
 func collectAgyToChatCompletion(ctx context.Context, w http.ResponseWriter, body io.Reader, model string) {
 	created := time.Now().Unix()
-	initialID := fmt.Sprintf("chatcmpl-qs-agy-%d", time.Now().UnixNano())
+	initialID := fmt.Sprintf("chatcmpl-qs-agy-%d-%d", time.Now().UnixNano(), agyCallIDSeq.Add(1))
 	var contentBuf strings.Builder
 	var reasoningBuf strings.Builder
 	var toolCalls []ChatToolCall
 
-	respID, lastUsage, err := consumeAgySSE(
+	respID, rawFinish, lastUsage, err := consumeAgySSE(
 		body,
 		initialID,
 		func(_, callID, name, argsStr string) error {
@@ -558,10 +706,7 @@ func collectAgyToChatCompletion(ctx context.Context, w http.ResponseWriter, body
 		return
 	}
 
-	finishReason := "stop"
-	if len(toolCalls) > 0 {
-		finishReason = "tool_calls"
-	}
+	finishReason := mapAgyFinishReason(rawFinish, len(toolCalls) > 0)
 	var contentPtr *string
 	if contentBuf.Len() > 0 || len(toolCalls) == 0 {
 		txt := contentBuf.String()

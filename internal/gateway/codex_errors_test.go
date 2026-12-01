@@ -6,6 +6,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -271,7 +272,7 @@ func TestCodexFailedStreamsNeverBecomeEmptySuccess(t *testing.T) {
 		"error":        "data: " + `{"type":"error","code":"server_error","message":"upstream crashed"}` + "\n\n",
 		"nested error": "data: " + `{"error":{"code":"server_error","message":"upstream crashed"}}` + "\n\n",
 		"failed":       "data: " + `{"type":"response.failed","response":{"error":{"code":"server_error","message":"upstream crashed"}}}` + "\n\n",
-		"incomplete":   "data: " + `{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}` + "\n\n",
+		"incomplete":   "data: " + `{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}` + "\n\n",
 		"truncated":    "data: " + `{"type":"response.output_text.delta","delta":"partial reply"}` + "\n\n",
 	} {
 		for _, stream := range []bool{false, true} {
@@ -355,6 +356,103 @@ func TestCodexDefaultEndpointDependsOnAccountAuth(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = resp.Body.Close()
+		})
+	}
+}
+
+func TestCodexForwardsMaxOutputTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reqBody   string
+		wantField bool
+		wantVal   int
+	}{
+		{
+			name:      "max_tokens forwarded",
+			reqBody:   `{"model":"gpt-6.1-sol","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}`,
+			wantField: true,
+			wantVal:   256,
+		},
+		{
+			name:      "max_completion_tokens takes precedence over max_tokens",
+			reqBody:   `{"model":"gpt-6.1-sol","max_tokens":128,"max_completion_tokens":512,"messages":[{"role":"user","content":"hi"}]}`,
+			wantField: true,
+			wantVal:   512,
+		},
+		{
+			name:      "omitted when unset",
+			reqBody:   `{"model":"gpt-6.1-sol","messages":[{"role":"user","content":"hi"}]}`,
+			wantField: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody map[string]any
+			srv, _ := codexErrorTestServer(t, completedCodexTestStream, completedCodexTestStream)
+			srv.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+				if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+					t.Errorf("decode upstream payload: %v", err)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(completedCodexTestStream)),
+				}, nil
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.reqBody))
+			req.Header.Set("Authorization", "Bearer test")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+			rawVal, exists := gotBody["max_output_tokens"]
+			if exists != tc.wantField {
+				t.Fatalf("max_output_tokens present=%t (%#v), want present=%t", exists, rawVal, tc.wantField)
+			}
+			if tc.wantField && intFromAny(rawVal) != tc.wantVal {
+				t.Fatalf("max_output_tokens = %#v, want %d", rawVal, tc.wantVal)
+			}
+		})
+	}
+}
+
+func TestCodexIncompleteMaxOutputTokensMapsToLength(t *testing.T) {
+	incompleteStream := strings.Join([]string{
+		`data: {"type":"response.created","response":{"id":"resp_len_1"}}`,
+		`data: {"type":"response.output_text.delta","delta":"truncated reply"}`,
+		`data: {"type":"response.incomplete","response":{"id":"resp_len_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":7,"output_tokens":16,"total_tokens":23}}}`,
+		"",
+	}, "\n")
+
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			srv, calls := codexErrorTestServer(t, incompleteStream, completedCodexTestStream)
+			rec := codexErrorTestRequest(srv, stream)
+			out := rec.Body.String()
+			if calls.Load() != 1 || rec.Code != http.StatusOK {
+				t.Fatalf("expected HTTP 200 without failover: calls=%d status=%d body=%s", calls.Load(), rec.Code, out)
+			}
+			if !strings.Contains(out, `"finish_reason":"length"`) {
+				t.Fatalf("expected finish_reason length, got:\n%s", out)
+			}
+			if !strings.Contains(out, "truncated reply") || !strings.Contains(out, `"total_tokens":23`) {
+				t.Fatalf("expected partial text and usage, got:\n%s", out)
+			}
+			if stream && !strings.Contains(out, "data: [DONE]") {
+				t.Fatalf("streaming response missing [DONE]:\n%s", out)
+			}
+			if !stream {
+				var resp ChatCompletionResponse
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("unmarshal response: %v", err)
+				}
+				if len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "length" {
+					t.Fatalf("unexpected choices: %+v", resp.Choices)
+				}
+				if resp.Usage == nil || resp.Usage.CompletionTokens != 16 {
+					t.Fatalf("unexpected usage: %+v", resp.Usage)
+				}
+			}
 		})
 	}
 }

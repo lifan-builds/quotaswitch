@@ -533,11 +533,49 @@ func TestGatewayRejectsOversizedBodies(t *testing.T) {
 }
 
 func TestResponsesRejectsNull(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader("null"))
+	for _, body := range []string{"null", "  null\n"} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		NewServer(nil, t.TempDir(), "").ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("body=%q status = %d, want 400", body, rec.Code)
+		}
+	}
+}
+
+func TestResponsesPreservesLargeInt64Precision(t *testing.T) {
+	srv := platformTestServer(t)
+	var seenRaw string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read upstream body: %v", err)
+		}
+		seenRaw = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_int64","status":"completed"}`)
+	}))
+	defer up.Close()
+	srv.CodexResponsesURL = up.URL
+
+	body := `{"model":"gpt-5.4","seed":9007199254740993,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}],"meta":{"max_i64":9223372036854775807,"min_i64":-9223372036854775808}}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer quotaswitch-local")
 	rec := httptest.NewRecorder()
-	NewServer(nil, t.TempDir(), "").ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", rec.Code)
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	for _, want := range []string{
+		`"seed":9007199254740993`,
+		`"max_i64":9223372036854775807`,
+		`"min_i64":-9223372036854775808`,
+		`"store":false`,
+		`"instructions":`,
+	} {
+		if !strings.Contains(seenRaw, want) {
+			t.Fatalf("upstream body missing %s:\n%s", want, seenRaw)
+		}
 	}
 }
 

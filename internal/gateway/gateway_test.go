@@ -680,11 +680,16 @@ func TestGatewayDownstreamDisconnectStopsResponse(t *testing.T) {
 func addGatewayTestAgyAccount(t *testing.T, srv *Server) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "agy-token.json")
-	if err := os.WriteFile(path, []byte(`{"token":{"access_token":"test-agy"}}`), 0o600); err != nil {
+	raw := []byte(`{"token":{"access_token":"test-agy"}}`)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tf, err := agy.ParseTokenFile(raw)
+	if err != nil {
 		t.Fatal(err)
 	}
 	srv.Pool.AgyStorage = &agy.Storage{NoKeyring: true, FilePath: path}
-	srv.Pool.projectCache["live"] = "test-project"
+	srv.Pool.projectCache[agyLiveCandidateID(tf)] = "test-project"
 }
 
 type canceledGatewayReader struct{ err error }

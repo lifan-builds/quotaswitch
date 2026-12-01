@@ -128,17 +128,18 @@ type ChatCompletionUsage struct {
 }
 
 type codexResponsesRequest struct {
-	Model          string              `json:"model"`
-	Instructions   string              `json:"instructions"`
-	Input          []any               `json:"input"`
-	Tools          []codexResponseTool `json:"tools,omitempty"`
-	ToolChoice     any                 `json:"tool_choice,omitempty"`
-	Text           map[string]any      `json:"text,omitempty"`
-	Reasoning      *codexReasoning     `json:"reasoning,omitempty"`
-	PromptCacheKey string              `json:"prompt_cache_key,omitempty"`
-	ServiceTier    string              `json:"service_tier,omitempty"`
-	Stream         bool                `json:"stream"`
-	Store          bool                `json:"store"`
+	Model           string              `json:"model"`
+	Instructions    string              `json:"instructions"`
+	Input           []any               `json:"input"`
+	Tools           []codexResponseTool `json:"tools,omitempty"`
+	ToolChoice      any                 `json:"tool_choice,omitempty"`
+	Text            map[string]any      `json:"text,omitempty"`
+	Reasoning       *codexReasoning     `json:"reasoning,omitempty"`
+	MaxOutputTokens int                 `json:"max_output_tokens,omitempty"`
+	PromptCacheKey  string              `json:"prompt_cache_key,omitempty"`
+	ServiceTier     string              `json:"service_tier,omitempty"`
+	Stream          bool                `json:"stream"`
+	Store           bool                `json:"store"`
 }
 
 type codexReasoning struct {
@@ -367,17 +368,26 @@ func buildCodexResponsesPayload(req ChatCompletionRequest, upstreamModel, defaul
 		}
 	}
 
+	maxOut := req.MaxCompletionTokens
+	if maxOut <= 0 {
+		maxOut = req.MaxTokens
+	}
+	if maxOut < 0 {
+		maxOut = 0
+	}
+
 	return codexResponsesRequest{
-		Model:          upstreamModel,
-		Instructions:   instStr,
-		Input:          completeInterruptedToolCalls(input),
-		Tools:          tools,
-		ToolChoice:     toolChoice,
-		Text:           textCfg,
-		Reasoning:      reasoning,
-		PromptCacheKey: req.PromptCacheKey,
-		Stream:         true,
-		Store:          false,
+		Model:           upstreamModel,
+		Instructions:    instStr,
+		Input:           completeInterruptedToolCalls(input),
+		Tools:           tools,
+		ToolChoice:      toolChoice,
+		Text:            textCfg,
+		Reasoning:       reasoning,
+		MaxOutputTokens: maxOut,
+		PromptCacheKey:  req.PromptCacheKey,
+		Stream:          true,
+		Store:           false,
 	}
 }
 
@@ -681,8 +691,22 @@ func codexStreamFailureStatus(err error) (int, bool) {
 	return http.StatusBadGateway, true
 }
 
-// nextCodexEvent requires an explicit response.completed event. A [DONE] marker
-// or EOF by itself must never turn a failed or truncated response into success.
+func incompleteReason(ev map[string]any) string {
+	details := ev
+	if response, ok := ev["response"].(map[string]any); ok {
+		details = response
+	}
+	if incomplete, ok := details["incomplete_details"].(map[string]any); ok {
+		if reason, ok := incomplete["reason"].(string); ok {
+			return strings.TrimSpace(reason)
+		}
+	}
+	return ""
+}
+
+// nextCodexEvent requires an explicit response.completed or max_output_tokens
+// response.incomplete terminal event. A [DONE] marker or EOF by itself must
+// never turn a failed or truncated response into success.
 func nextCodexEvent(scanner *bufio.Scanner) (map[string]any, error) {
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -701,7 +725,10 @@ func nextCodexEvent(scanner *bufio.Scanner) (map[string]any, error) {
 			return nil, fmt.Errorf("invalid Codex stream event JSON: %w", err)
 		}
 		evType, _ := ev["type"].(string)
-		if evType == "error" || evType == "response.failed" || evType == "response.incomplete" || ev["error"] != nil {
+		if evType == "error" || evType == "response.failed" || ev["error"] != nil {
+			return nil, codexEventFailure(ev, evType)
+		}
+		if evType == "response.incomplete" && incompleteReason(ev) != "max_output_tokens" {
 			return nil, codexEventFailure(ev, evType)
 		}
 		if evType == "" {
@@ -933,9 +960,11 @@ func streamCodexToChatCompletions(w http.ResponseWriter, body io.Reader, model s
 					}
 				}
 			}
-		case "response.completed":
+		case "response.completed", "response.incomplete":
 			finish := "stop"
-			if hasToolCalls {
+			if evType == "response.incomplete" {
+				finish = "length"
+			} else if hasToolCalls {
 				finish = "tool_calls"
 			}
 			var usage *ChatCompletionUsage
@@ -959,6 +988,7 @@ func collectCodexToChatCompletion(w http.ResponseWriter, body io.Reader, model s
 	var toolCalls []ChatToolCall
 	toolIdxByItemID := make(map[string]int)
 	var usage *ChatCompletionUsage
+	var finishReason string
 
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -1023,7 +1053,10 @@ events:
 					}
 				}
 			}
-		case "response.completed":
+		case "response.completed", "response.incomplete":
+			if evType == "response.incomplete" {
+				finishReason = "length"
+			}
 			if respObj, ok := ev["response"].(map[string]any); ok {
 				usage = parseResponsesUsage(respObj["usage"])
 			}
@@ -1031,9 +1064,11 @@ events:
 		}
 	}
 
-	finishReason := "stop"
-	if len(toolCalls) > 0 {
-		finishReason = "tool_calls"
+	if finishReason == "" {
+		finishReason = "stop"
+		if len(toolCalls) > 0 {
+			finishReason = "tool_calls"
+		}
 	}
 	var contentPtr *string
 	if contentBuf.Len() > 0 || len(toolCalls) == 0 {
@@ -1105,6 +1140,14 @@ func intFromAny(v any) int {
 		return n
 	case int64:
 		return int(n)
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i)
+		}
+		if f, err := n.Float64(); err == nil {
+			return int(f)
+		}
+		return 0
 	default:
 		return 0
 	}

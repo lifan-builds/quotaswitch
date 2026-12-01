@@ -420,6 +420,12 @@ func EstimateAudioSpeechCostUSD(model string, chars int) float64 {
 	return (float64(chars) * perM) / 1_000_000.0
 }
 
+const maxOrgCostPages = 12
+
+// ErrOrgCostsTruncated is returned when /v1/organization/costs pagination does
+// not reach has_more=false, preventing incomplete spend from being treated as complete.
+var ErrOrgCostsTruncated = errors.New("organization costs pagination truncated")
+
 // FetchOpenAIOrgCosts queries OpenAI's official GET /v1/organization/costs endpoint
 // using an optional sk-admin-... Admin API key (zero browser, ~150 ms).
 func FetchOpenAIOrgCosts(ctx context.Context, client *http.Client, baseURL, adminKey string, startUnix int64) (float64, error) {
@@ -437,7 +443,7 @@ func FetchOpenAIOrgCosts(ctx context.Context, client *http.Client, baseURL, admi
 
 	var total float64
 	page := ""
-	for iter := 0; iter < 12; iter++ {
+	for iter := 0; iter < maxOrgCostPages; iter++ {
 		q := url.Values{}
 		q.Set("start_time", strconv.FormatInt(startUnix, 10))
 		q.Set("limit", "180")
@@ -456,8 +462,11 @@ func FetchOpenAIOrgCosts(ctx context.Context, client *http.Client, baseURL, admi
 		if err != nil {
 			return 0, err
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		_ = resp.Body.Close()
+		if readErr != nil {
+			return 0, fmt.Errorf("read organization costs: %w", readErr)
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return 0, fmt.Errorf("organization costs HTTP %d", resp.StatusCode)
 		}
@@ -488,10 +497,17 @@ func FetchOpenAIOrgCosts(ctx context.Context, client *http.Client, baseURL, admi
 				}
 			}
 		}
-		if !doc.HasMore || strings.TrimSpace(doc.NextPage) == "" {
-			break
+		if !doc.HasMore {
+			return math.Max(0, total), nil
 		}
-		page = strings.TrimSpace(doc.NextPage)
+		nextPage := strings.TrimSpace(doc.NextPage)
+		if nextPage == "" {
+			return 0, fmt.Errorf("%w: has_more=true with empty next_page after %d page(s)", ErrOrgCostsTruncated, iter+1)
+		}
+		if nextPage == page {
+			return 0, fmt.Errorf("%w: next_page cursor %q did not advance after %d page(s)", ErrOrgCostsTruncated, nextPage, iter+1)
+		}
+		page = nextPage
 	}
-	return math.Max(0, total), nil
+	return 0, fmt.Errorf("%w: exceeded %d pages with has_more=true", ErrOrgCostsTruncated, maxOrgCostPages)
 }
