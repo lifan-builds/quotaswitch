@@ -303,7 +303,8 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			continue
 		}
 		if native {
-			quota, reset, err := s.CodexUsage.FetchUsageWithAutoReset(ctx, s.Pool.CodexStore, cand.Account, true)
+			activeRunning := cand.Active && s.Pool.CodexRunning != nil && s.Pool.CodexRunning()
+			quota, reset, err := s.CodexUsage.FetchUsageWithAutoReset(ctx, s.Pool.CodexStore, cand.Account, activeRunning)
 			if reset.Redeemed() {
 				s.logf("reset_credit_redeemed account=%q credit_id=%q outcome=%q", cand.DisplayName, reset.CreditID, reset.Outcome)
 			}

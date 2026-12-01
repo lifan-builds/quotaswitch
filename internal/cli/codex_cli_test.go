@@ -144,9 +144,10 @@ func TestCodexRotateAndMultiProviderRotate(t *testing.T) {
 	if err := codex.EnableCodexPool(codexStore.CodexHome, gateway.DefaultGatewayURL); err != nil {
 		t.Fatal(err)
 	}
-	if code := app.Run(args); code != 0 || resumedCalled || !strings.Contains(out.String(), "Codex is using the QuotaSwitch account pool") {
+	if code := app.Run(args); code != 0 || !resumedCalled || !strings.Contains(out.String(), "rotated login to CodexTwo") {
 		t.Fatalf("pooled rotation: code=%d resumed=%v stderr=%s stdout=%s", code, resumedCalled, errOut, out)
 	}
+	resumedCalled = false
 	if err := codex.DisableCodexPool(codexStore.CodexHome); err != nil {
 		t.Fatal(err)
 	}
@@ -154,11 +155,8 @@ func TestCodexRotateAndMultiProviderRotate(t *testing.T) {
 	if code := app.Run(args); code != 0 {
 		t.Fatalf("rotate --provider=all failed: code=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
 	}
-	if !strings.Contains(out.String(), "Rotated Codex to CodexTwo") {
-		t.Fatalf("expected Codex rotation output, got %q", out.String())
-	}
-	if !resumedCalled {
-		t.Fatal("expected Codex session auto-continue to be called")
+	if !strings.Contains(out.String(), "Active Codex account") || !strings.Contains(out.String(), "no switch needed") {
+		t.Fatalf("expected healthy active Codex output, got %q", out.String())
 	}
 
 	loaded, err := codexStore.Load()

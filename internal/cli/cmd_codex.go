@@ -643,6 +643,14 @@ func codexResetQuotaAvailable(snap codex.QuotaSnapshot) bool {
 	return snap.Weekly != nil && !snap.IncludedLimitReached && snap.MinRemainingPercent() >= 2
 }
 
+func codexSigninQuotaLow(snap codex.QuotaSnapshot) bool {
+	if snap.Exhausted() {
+		return true
+	}
+	return (snap.FiveHour != nil && snap.FiveHour.RemainingPercent <= 1) ||
+		(snap.Weekly != nil && snap.Weekly.RemainingPercent <= 1)
+}
+
 func codexResetExpiryDay(rc *codex.ResetCredits, now time.Time) (time.Time, bool) {
 	if rc == nil || !rc.HasAvailable(now) {
 		return time.Time{}, false
@@ -710,7 +718,7 @@ func (a *App) rotateCodexOnce(relaunch, closeDesktop, force, noAutoContinue bool
 	return a.rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContinue, false).ExitCode
 }
 
-func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore) codexRotateOutcome {
+func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore, relaunch, closeDesktop, noAutoContinue bool) codexRotateOutcome {
 	live, err := store.ReadLiveAuth()
 	if err != nil && !errors.Is(err, codex.ErrNoLiveAuth) {
 		return codexRotateOutcome{ExitCode: a.failCode("codex_store_error", "", "could not read the signed-in Codex account: %v", err)}
@@ -721,6 +729,7 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore)
 		liveRefresh = live.Tokens.RefreshToken
 	}
 	type check struct {
+		snap  codex.QuotaSnapshot
 		reset *codex.ConsumeResetResult
 		err   error
 	}
@@ -741,7 +750,7 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore)
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), codexUsageTimeout)
 			defer cancel()
-			_, results[i].reset, results[i].err = a.CodexUsage.FetchUsageWithAutoReset(ctx, store, acct, running && (active || sharesLiveToken))
+			results[i].snap, results[i].reset, results[i].err = a.CodexUsage.FetchUsageWithAutoReset(ctx, store, acct, running && (active || sharesLiveToken))
 			<-workers
 		}()
 	}
@@ -769,6 +778,55 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore)
 	if checked > 0 && len(failures) == checked {
 		outcome.ExitCode = 1
 	}
+
+	activeIdx := -1
+	if data.ActiveAccountID != nil && (relaunch || closeDesktop) {
+		for i := range data.Accounts {
+			if data.Accounts[i].ID == *data.ActiveAccountID {
+				activeIdx = i
+				break
+			}
+		}
+	}
+	if activeIdx >= 0 && results[activeIdx].err == nil && codexSigninQuotaLow(results[activeIdx].snap) {
+		bestIdx := -1
+		for i, acct := range data.Accounts {
+			if i == activeIdx || acct.AuthMode != codex.AuthModeChatGPT || results[i].err != nil || !results[i].snap.CandidateAvailable() {
+				continue
+			}
+			if bestIdx < 0 || codexOAuthCandidateBetter(results[i].snap, results[bestIdx].snap, a.now()) {
+				bestIdx = i
+			}
+		}
+		if bestIdx >= 0 {
+			if freshData, loadErr := store.Load(); loadErr == nil && freshData != nil {
+				data = freshData
+			}
+			res, exitCode := a.performCodexSwitch(store, data, data.Accounts[bestIdx], relaunch, closeDesktop || relaunch, noAutoContinue)
+			if exitCode != 0 {
+				return codexRotateOutcome{ExitCode: exitCode}
+			}
+			outcome.Rotated = true
+			if a.JSON {
+				outcome.ExitCode = a.emitJSONExit(outcome.ExitCode, map[string]any{
+					"provider": "codex", "rotated": true, "reason": "active_signin_exhausted", "checked": checked,
+					"account": res.Account, "remaining_percent": results[bestIdx].snap.MinRemainingPercent(), "usage": results[bestIdx].snap,
+					"desktop_relaunched": res.DesktopRelaunched, "reset_redeemed": outcome.ResetRedeemed,
+					"redemptions": redemptions, "errors": failures,
+				})
+			} else {
+				fmt.Fprintf(a.Out, "Active Codex sign-in is exhausted; rotated login to %s (%d%% min remaining) while keeping the account pool enabled.\n", res.Account.DisplayName(), results[bestIdx].snap.MinRemainingPercent())
+				if res.DesktopRelaunched {
+					fmt.Fprintln(a.Out, "Relaunched Codex Desktop.")
+				}
+				if len(res.AutoContinued) > 0 {
+					fmt.Fprintf(a.Out, "Auto-continued %d interrupted Codex session(s).\n", len(res.AutoContinued))
+				}
+			}
+			return outcome
+		}
+	}
+
 	if a.JSON {
 		outcome.ExitCode = a.emitJSONExit(outcome.ExitCode, map[string]any{
 			"provider": "codex", "rotated": false, "reason": "gateway_managed", "checked": checked,
@@ -798,7 +856,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		if syncErr != nil {
 			return codexRotateOutcome{ExitCode: a.failCode("codex_store_error", "", "could not reconcile the signed-in Codex account: %v", syncErr)}
 		}
-		return a.maintainPooledCodex(store, data)
+		return a.maintainPooledCodex(store, data, relaunch, closeDesktop, noAutoContinue)
 	}
 	if len(data.Accounts) == 0 {
 		if _, _, addErr := store.AddFromLiveAuth("", now); addErr == nil {
