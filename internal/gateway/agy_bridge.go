@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,28 +116,124 @@ const (
 	agyCLIUserAgent    = "antigravity/cli/1.4.5 (quotaswitch/0.3.0; os_type=darwin; arch=arm64; auth_method=consumer)"
 )
 
+const maxVertexSchemaDepth = 64
+
 func sanitizeVertexSchema(v any) any {
+	return sanitizeVertexSchemaNode(v, v, map[string]bool{}, 0)
+}
+
+func sanitizeVertexSchemaNode(v, root any, visiting map[string]bool, depth int) any {
 	switch val := v.(type) {
 	case map[string]any:
-		out := make(map[string]any, len(val))
-		for k, child := range val {
-			switch k {
-			case "$schema", "additionalProperties", "$id", "definitions", "$defs", "default", "examples", "strict":
-				continue
-			default:
-				out[k] = sanitizeVertexSchema(child)
-			}
+		if refStr, ok := val["$ref"].(string); ok && strings.TrimSpace(refStr) != "" {
+			return sanitizeVertexSchemaRef(val, strings.TrimSpace(refStr), root, visiting, depth)
 		}
-		return out
+		return sanitizeVertexSchemaMap(val, root, visiting, depth)
 	case []any:
 		out := make([]any, len(val))
 		for i, item := range val {
-			out[i] = sanitizeVertexSchema(item)
+			out[i] = sanitizeVertexSchemaNode(item, root, visiting, depth+1)
 		}
 		return out
 	default:
 		return v
 	}
+}
+
+func sanitizeVertexSchemaRef(val map[string]any, refStr string, root any, visiting map[string]bool, depth int) any {
+	siblings := sanitizeVertexSchemaMap(val, root, visiting, depth)
+	target, found := resolveJSONPointer(root, refStr)
+	if found && !visiting[refStr] && depth < maxVertexSchemaDepth {
+		visiting[refStr] = true
+		resolved := sanitizeVertexSchemaNode(target, root, visiting, depth+1)
+		delete(visiting, refStr)
+		if resolvedMap, ok := resolved.(map[string]any); ok {
+			merged := make(map[string]any, len(resolvedMap)+len(siblings))
+			for k, v := range resolvedMap {
+				merged[k] = v
+			}
+			for k, v := range siblings {
+				merged[k] = v
+			}
+			return merged
+		}
+		if len(siblings) == 0 {
+			return resolved
+		}
+	}
+	if _, hasType := siblings["type"]; !hasType {
+		if targetMap, ok := target.(map[string]any); ok {
+			if t, ok := targetMap["type"].(string); ok && t != "" {
+				siblings["type"] = t
+			}
+		}
+	}
+	if len(siblings) == 0 {
+		siblings["type"] = "object"
+	}
+	return siblings
+}
+
+func sanitizeVertexSchemaMap(val map[string]any, root any, visiting map[string]bool, depth int) map[string]any {
+	out := make(map[string]any, len(val))
+	for k, child := range val {
+		switch k {
+		case "$schema", "additionalProperties", "$id", "definitions", "$defs", "default", "examples", "strict", "$ref":
+			continue
+		case "properties":
+			if props, ok := child.(map[string]any); ok {
+				outProps := make(map[string]any, len(props))
+				for propName, propSchema := range props {
+					outProps[propName] = sanitizeVertexSchemaNode(propSchema, root, visiting, depth+1)
+				}
+				out["properties"] = outProps
+			} else {
+				out["properties"] = sanitizeVertexSchemaNode(child, root, visiting, depth+1)
+			}
+		case "enum", "const":
+			out[k] = child
+		default:
+			out[k] = sanitizeVertexSchemaNode(child, root, visiting, depth+1)
+		}
+	}
+	return out
+}
+
+func resolveJSONPointer(root any, ref string) (any, bool) {
+	if ref == "#" {
+		return root, root != nil
+	}
+	if !strings.HasPrefix(ref, "#/") {
+		return nil, false
+	}
+	cur := root
+	for _, rawSeg := range strings.Split(ref[2:], "/") {
+		seg := rawSeg
+		if strings.Contains(seg, "%") {
+			if unescaped, err := url.PathUnescape(seg); err == nil {
+				seg = unescaped
+			}
+		}
+		seg = strings.ReplaceAll(seg, "~1", "/")
+		seg = strings.ReplaceAll(seg, "~0", "~")
+		switch node := cur.(type) {
+		case map[string]any:
+			next, ok := node[seg]
+			if !ok {
+				return nil, false
+			}
+			cur = next
+		case []any:
+			idx, err := strconv.Atoi(seg)
+			if err != nil || idx < 0 || idx >= len(node) {
+				return nil, false
+			}
+			cur = node[idx]
+		default:
+			return nil, false
+		}
+	}
+	return cur, true
 }
 
 func buildAgyGeneratePayload(req ChatCompletionRequest, projectID, upstreamModel string) map[string]any {
@@ -435,13 +533,16 @@ func (s *Server) handleAgyChatCompletions(w http.ResponseWriter, r *http.Request
 		if ctx.Err() != nil {
 			return
 		}
-		s.Pool.MarkHealthy(BackendAgy, cand.ID)
 		setQuotaswitchHeaders(w, BackendAgy, cand.DisplayName, "")
 
+		var streamErr error
 		if req.Stream {
-			streamAgyToChatCompletions(w, resp.Body, req.Model)
+			streamErr = writeAgyChatCompletionsStream(ctx, w, resp.Body, req.Model)
 		} else {
-			collectAgyToChatCompletion(ctx, w, resp.Body, req.Model)
+			streamErr = writeAgyChatCompletion(ctx, w, resp.Body, req.Model)
+		}
+		if streamErr == nil {
+			s.Pool.MarkHealthy(BackendAgy, cand.ID)
 		}
 		return
 	}
@@ -507,14 +608,20 @@ func consumeAgySSE(
 			continue
 		}
 		dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if dataStr == "" || dataStr == "[DONE]" {
+		if dataStr == "" {
 			continue
+		}
+		if dataStr == "[DONE]" {
+			break
 		}
 		var outer map[string]any
 		dec := json.NewDecoder(strings.NewReader(dataStr))
 		dec.UseNumber()
 		if err := dec.Decode(&outer); err != nil {
-			continue
+			return respID, finishReason, usage, fmt.Errorf("invalid Antigravity stream event JSON: %w", err)
+		}
+		if errObj, ok := outer["error"]; ok && errObj != nil {
+			return respID, finishReason, usage, agyStreamError(errObj)
 		}
 		if tid, ok := outer["traceId"].(string); ok && tid != "" {
 			respID = "chatcmpl-" + tid
@@ -522,6 +629,9 @@ func consumeAgySSE(
 		respObj, ok := outer["response"].(map[string]any)
 		if !ok {
 			respObj = outer
+		}
+		if errObj, ok := respObj["error"]; ok && errObj != nil {
+			return respID, finishReason, usage, agyStreamError(errObj)
 		}
 		if u := parseAgyUsage(respObj["usageMetadata"]); u != nil {
 			usage = u
@@ -534,8 +644,11 @@ func consumeAgySSE(
 		if !ok {
 			continue
 		}
-		if fr, ok := cand0["finishReason"].(string); ok && fr != "" {
-			finishReason = fr
+		if fr, ok := cand0["finishReason"].(string); ok {
+			fr = strings.TrimSpace(fr)
+			if fr != "" && !strings.EqualFold(fr, "FINISH_REASON_UNSPECIFIED") {
+				finishReason = fr
+			}
 		}
 		contentObj, ok := cand0["content"].(map[string]any)
 		if !ok {
@@ -580,7 +693,34 @@ func consumeAgySSE(
 			}
 		}
 	}
-	return respID, finishReason, usage, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return respID, finishReason, usage, fmt.Errorf("reading Antigravity stream: %w", err)
+	}
+	if strings.TrimSpace(finishReason) == "" {
+		return respID, finishReason, usage, errors.New("Antigravity stream ended before finishReason")
+	}
+	return respID, finishReason, usage, nil
+}
+
+func agyStreamError(raw any) error {
+	if m, ok := raw.(map[string]any); ok {
+		msg, _ := m["message"].(string)
+		status, _ := m["status"].(string)
+		msg = strings.TrimSpace(msg)
+		status = strings.TrimSpace(status)
+		switch {
+		case status != "" && msg != "":
+			return fmt.Errorf("Antigravity stream error (%s): %s", status, msg)
+		case msg != "":
+			return fmt.Errorf("Antigravity stream error: %s", msg)
+		case status != "":
+			return fmt.Errorf("Antigravity stream error: %s", status)
+		}
+	}
+	if b, err := json.Marshal(raw); err == nil {
+		return fmt.Errorf("Antigravity stream error: %s", string(b))
+	}
+	return errors.New("Antigravity stream error")
 }
 
 func mapAgyFinishReason(rawFinish string, hasToolCalls bool) string {
@@ -597,14 +737,15 @@ func mapAgyFinishReason(rawFinish string, hasToolCalls bool) string {
 }
 
 func streamAgyToChatCompletions(w http.ResponseWriter, body io.Reader, model string) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
+	_ = writeAgyChatCompletionsStream(context.Background(), w, body, model)
+}
 
+func writeAgyChatCompletionsStream(ctx context.Context, w http.ResponseWriter, body io.Reader, model string) error {
 	created := time.Now().Unix()
 	chunkID := fmt.Sprintf("chatcmpl-qs-agy-%d-%d", time.Now().UnixNano(), agyCallIDSeq.Add(1))
 	sentRole := false
 	hasToolCalls := false
+	committed := false
 	nextToolIdx := 0
 
 	emitDelta := func(id string, delta ChatChunkDelta, finishReason *string, usage *ChatCompletionUsage) error {
@@ -629,6 +770,12 @@ func streamAgyToChatCompletions(w http.ResponseWriter, body io.Reader, model str
 		raw, err := json.Marshal(chunk)
 		if err != nil {
 			return err
+		}
+		if !committed {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			committed = true
 		}
 		return writeSSEData(w, raw)
 	}
@@ -662,17 +809,29 @@ func streamAgyToChatCompletions(w http.ResponseWriter, body io.Reader, model str
 		},
 	)
 	if err != nil {
-		return
+		if requestCanceled(ctx, err) || errors.Is(err, errDownstreamWrite) {
+			return err
+		}
+		if committed {
+			writeChatStreamError(w, err)
+		} else {
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", err.Error())
+		}
+		return err
 	}
 
 	finish := mapAgyFinishReason(rawFinish, hasToolCalls)
 	if err := emitDelta(finalID, ChatChunkDelta{}, &finish, lastUsage); err != nil {
-		return
+		return err
 	}
-	_ = writeSSEData(w, []byte("[DONE]"))
+	return writeSSEData(w, []byte("[DONE]"))
 }
 
 func collectAgyToChatCompletion(ctx context.Context, w http.ResponseWriter, body io.Reader, model string) {
+	_ = writeAgyChatCompletion(ctx, w, body, model)
+}
+
+func writeAgyChatCompletion(ctx context.Context, w http.ResponseWriter, body io.Reader, model string) error {
 	created := time.Now().Unix()
 	initialID := fmt.Sprintf("chatcmpl-qs-agy-%d-%d", time.Now().UnixNano(), agyCallIDSeq.Add(1))
 	var contentBuf strings.Builder
@@ -702,8 +861,12 @@ func collectAgyToChatCompletion(ctx context.Context, w http.ResponseWriter, body
 			return nil
 		},
 	)
-	if requestCanceled(ctx, err) {
-		return
+	if err != nil {
+		if requestCanceled(ctx, err) {
+			return err
+		}
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", err.Error())
+		return err
 	}
 
 	finishReason := mapAgyFinishReason(rawFinish, len(toolCalls) > 0)
@@ -732,7 +895,10 @@ func collectAgyToChatCompletion(ctx context.Context, w http.ResponseWriter, body
 		Usage: lastUsage,
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	if err := json.NewEncoder(w).Encode(out); err != nil {
+		return fmt.Errorf("%w: %w", errDownstreamWrite, err)
+	}
+	return nil
 }
 
 func parseAgyUsage(raw any) *ChatCompletionUsage {

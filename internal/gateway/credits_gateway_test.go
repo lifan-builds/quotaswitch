@@ -361,3 +361,151 @@ func TestResponsesPassthroughStreamOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayExhaustedAPIKeyPoolReturns429CreditBalanceExhausted(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
+	future := now.Add(14 * 24 * time.Hour)
+	store := codex.NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+
+	key1 := "test-api-key-1"
+	key2 := "test-api-key-2"
+	acct1 := codex.StoredAccount{
+		ID:                    "api-1",
+		Name:                  "api-1",
+		AuthMode:              codex.AuthModeAPIKey,
+		AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &key1},
+		SubscriptionExpiresAt: &future,
+		CreatedAt:             now,
+	}
+	acct2 := codex.StoredAccount{
+		ID:                    "api-2",
+		Name:                  "api-2",
+		AuthMode:              codex.AuthModeAPIKey,
+		AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &key2},
+		SubscriptionExpiresAt: &future,
+		CreatedAt:             now,
+	}
+	oauthAcct := codex.StoredAccount{
+		ID:        "oauth-1",
+		Name:      "oauth-1",
+		AuthMode:  codex.AuthModeChatGPT,
+		AuthData:  codex.AuthData{Type: codex.AuthModeChatGPT, AccessToken: "oauth-tok"},
+		CreatedAt: now,
+	}
+	if err := store.Save(&codex.AccountsStore{
+		Version:  1,
+		Accounts: []codex.StoredAccount{oauthAcct, acct1, acct2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkCreditExhausted(acct1, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkCreditExhausted(acct2, now); err != nil {
+		t.Fatal(err)
+	}
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"code":"credit_balance_exhausted","message":"upstream probe exhausted"}}`)
+	}))
+	defer upstream.Close()
+
+	pool := NewPool(store, nil, nil, nil)
+	pool.Now = func() time.Time { return now }
+	srv := NewServer(pool, filepath.Join(dir, "codex"), "")
+	srv.OpenAIBaseURL = upstream.URL
+	srv.CodexResponsesURL = upstream.URL + "/v1/responses"
+	srv.HTTPClient = upstream.Client()
+
+	for _, tc := range []struct {
+		name     string
+		path     string
+		body     string
+		authPref string
+	}{
+		{
+			name: "platform embeddings",
+			path: "/v1/embeddings",
+			body: `{"model":"text-embedding-3-small","input":"hello"}`,
+		},
+		{
+			name: "platform images",
+			path: "/v1/images/generations",
+			body: `{"model":"gpt-image-1","prompt":"cat"}`,
+		},
+		{
+			name:     "chat completions api_key mode",
+			path:     "/v1/chat/completions",
+			body:     `{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`,
+			authPref: "api_key",
+		},
+		{
+			name:     "responses credits mode",
+			path:     "/v1/responses",
+			body:     `{"model":"gpt-5.4","input":"hi"}`,
+			authPref: "credits",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			if tc.authPref != "" {
+				req.Header.Set("X-Quotaswitch-Auth", tc.authPref)
+			}
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("status = %d, want 429; body = %s", rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error struct {
+					Code    string `json:"code"`
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+				t.Fatalf("decode error JSON: %v (%s)", err, rec.Body.String())
+			}
+			if errResp.Error.Code != "credit_balance_exhausted" || errResp.Error.Type != "credit_balance_exhausted" {
+				t.Fatalf("error code/type = %q/%q, want credit_balance_exhausted", errResp.Error.Code, errResp.Error.Type)
+			}
+			if !strings.Contains(strings.ToLower(errResp.Error.Message), "exhausted") {
+				t.Fatalf("unexpected error message: %q", errResp.Error.Message)
+			}
+		})
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("exhausted pool unexpectedly hit upstream %d times", upstreamHits.Load())
+	}
+
+	// Explicit X-Quotaswitch-Account probe still reaches upstream directly.
+	probeReq := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"probe"}`))
+	probeReq.Header.Set("X-Quotaswitch-Account", "api-1")
+	probeRec := httptest.NewRecorder()
+	srv.ServeHTTP(probeRec, probeReq)
+	if upstreamHits.Load() != 1 || probeRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("pinned probe hits=%d status=%d, want hits=1 status=429", upstreamHits.Load(), probeRec.Code)
+	}
+
+	// When no API key accounts exist at all, /v1/embeddings still returns 503 no_api_key_accounts.
+	oauthOnlyStore := codex.NewStore(filepath.Join(dir, "switcher-oauth-only"), filepath.Join(dir, "codex-oauth-only"))
+	if err := oauthOnlyStore.Save(&codex.AccountsStore{
+		Version:  1,
+		Accounts: []codex.StoredAccount{oauthAcct},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oauthOnlyPool := NewPool(oauthOnlyStore, nil, nil, nil)
+	oauthOnlyPool.Now = func() time.Time { return now }
+	oauthOnlySrv := NewServer(oauthOnlyPool, filepath.Join(dir, "codex-oauth-only"), "")
+	recNoKeys := httptest.NewRecorder()
+	oauthOnlySrv.ServeHTTP(recNoKeys, httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hi"}`)))
+	if recNoKeys.Code != http.StatusServiceUnavailable || !strings.Contains(recNoKeys.Body.String(), `"code":"no_api_key_accounts"`) {
+		t.Fatalf("oauth-only /v1/embeddings status=%d body=%s, want 503 no_api_key_accounts", recNoKeys.Code, recNoKeys.Body.String())
+	}
+}

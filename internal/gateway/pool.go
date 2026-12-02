@@ -180,6 +180,8 @@ func sortAPIKeyAccountsByExpiry(accts []codex.StoredAccount) {
 	})
 }
 
+var ErrAPIKeyCreditsExhausted = errors.New("all configured OpenAI API key accounts have exhausted their credits")
+
 func (p *Pool) CodexCandidatesWithMode(accountFilter, authPref string) ([]CodexCandidate, error) {
 	var useAPI, useOAuth bool
 	switch strings.ToLower(strings.TrimSpace(authPref)) {
@@ -214,6 +216,7 @@ func (p *Pool) CodexCandidatesWithMode(accountFilter, authPref string) ([]CodexC
 
 	var apiAccts []codex.StoredAccount
 	var oauthAccts []codex.StoredAccount
+	exhaustedAPICount := 0
 	for _, acct := range data.Accounts {
 		if !matchesAccountFilter(acct, accountFilter) {
 			continue
@@ -227,6 +230,7 @@ func (p *Pool) CodexCandidatesWithMode(accountFilter, authPref string) ([]CodexC
 			}
 			if strings.TrimSpace(accountFilter) == "" && ledger != nil {
 				if entry, ok := ledger.Lookup(acct); ok && entry.Exhausted {
+					exhaustedAPICount++
 					continue
 				}
 			}
@@ -299,6 +303,9 @@ func (p *Pool) CodexCandidatesWithMode(accountFilter, authPref string) ([]CodexC
 	out = append(out, coolingOAuth...)
 	out = append(out, coolingAPI...)
 	if len(out) == 0 {
+		if exhaustedAPICount > 0 {
+			return nil, ErrAPIKeyCreditsExhausted
+		}
 		return nil, codex.ErrNotFound
 	}
 	return out, nil

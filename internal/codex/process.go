@@ -7,7 +7,9 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -374,9 +376,6 @@ func captureInterruptedSessions(codexHome string, pids []int, now time.Time) []R
 	sort.Slice(targets, func(i, j int) bool {
 		return targets[i].Path > targets[j].Path
 	})
-	if len(targets) > 5 {
-		targets = targets[:5]
-	}
 	return targets
 }
 
@@ -404,6 +403,37 @@ func findOpenSessionFiles(pids []int) map[string]bool {
 	return result
 }
 
+const (
+	maxRolloutLineBytes        = 4 * 1024 * 1024
+	maxRecoverySessionsPerPass = 5
+)
+
+func readRolloutLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var buf []byte
+	oversized := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if !oversized {
+			if len(buf)+len(frag) > maxBytes {
+				oversized = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && (len(buf) > 0 || oversized) {
+				return buf, oversized, nil
+			}
+			return nil, oversized, err
+		}
+		return buf, oversized, nil
+	}
+}
+
 func inspectRolloutForRecovery(path string, isOpen bool) (string, bool, bool) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -416,18 +446,24 @@ func inspectRolloutForRecovery(path string, isOpen bool) (string, bool, bool) {
 	inTurn := false
 	quotaStopped := false
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		rawLine, oversized, readErr := readRolloutLine(reader, maxRolloutLineBytes)
+		if readErr != nil {
+			break
+		}
+		if oversized {
+			continue
+		}
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
 			continue
 		}
 		var entry struct {
 			Type    string          `json:"type"`
 			Payload json.RawMessage `json:"payload"`
 		}
-		if json.Unmarshal([]byte(line), &entry) != nil {
+		if json.Unmarshal(line, &entry) != nil {
 			quotaStopped = false
 			continue
 		}
@@ -472,7 +508,9 @@ func inspectRolloutForRecovery(path string, isOpen bool) (string, bool, bool) {
 				case "task_started", "turn_started":
 					inTurn = true
 					quotaStopped = false
-				case "user_message", "turn_aborted":
+				case "user_message":
+					quotaStopped = false
+				case "turn_aborted":
 					inTurn = false
 					quotaStopped = false
 				case "turn_complete":
@@ -590,6 +628,9 @@ func resumeInterruptedSessions(codexHome string, targets []RecoveryTarget) []str
 	pending := FilterUnrecoveredTargets(codexHome, targets)
 	if len(pending) == 0 {
 		return nil
+	}
+	if len(pending) > maxRecoverySessionsPerPass {
+		pending = pending[:maxRecoverySessionsPerPass]
 	}
 	codexBin := discoverCodexBinary()
 	if codexBin == "" {

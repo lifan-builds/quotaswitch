@@ -457,6 +457,10 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 	authPref := r.Header.Get("X-Quotaswitch-Auth")
 	candidates, err := s.Pool.CodexCandidatesWithMode(acctFilter, authPref)
 	if err != nil || len(candidates) == 0 {
+		if errors.Is(err, ErrAPIKeyCreditsExhausted) {
+			writeOpenAIError(w, http.StatusTooManyRequests, "credit_balance_exhausted", err.Error())
+			return
+		}
 		writeOpenAIError(w, http.StatusServiceUnavailable, "no_codex_accounts", fmt.Sprintf("no Codex accounts available: %v", err))
 		return
 	}

@@ -382,3 +382,215 @@ func TestPoolAgyLiveProjectCacheDoesNotCollideAcrossAccounts(t *testing.T) {
 		t.Fatalf("direct calls with cached fingerprints unexpectedly hit upstream: calls=%d, want 2", got)
 	}
 }
+
+func TestSanitizeVertexSchemaPreservesPropertyNamesAndResolvesRefs(t *testing.T) {
+	input := map[string]any{
+		"$schema":              "https://json-schema.org/draft/2020-12/schema",
+		"$id":                  "https://example.com/tool.schema.json",
+		"strict":               true,
+		"additionalProperties": false,
+		"$defs": map[string]any{
+			"Address/Info": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"city":    map[string]any{"type": "string", "default": "NYC", "examples": []any{"NYC"}},
+					"default": map[string]any{"type": "boolean", "description": "Primary address"},
+				},
+				"required": []any{"city", "default"},
+			},
+			"Node": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"label": map[string]any{"type": "string"},
+					"child": map[string]any{"$ref": "#/$defs/Node", "description": "Child node"},
+				},
+			},
+		},
+		"definitions": map[string]any{
+			"Tag": map[string]any{
+				"type":    "string",
+				"default": "misc",
+			},
+		},
+		"type": "object",
+		"properties": map[string]any{
+			"default":              map[string]any{"type": "string", "default": "fallback", "examples": []any{"a", "b"}},
+			"examples":             map[string]any{"type": "array", "items": map[string]any{"$ref": "#/definitions/Tag"}},
+			"strict":               map[string]any{"type": "boolean"},
+			"additionalProperties": map[string]any{"type": "string"},
+			"address":              map[string]any{"$ref": "#/$defs/Address~1Info", "description": "Mailing address"},
+			"tree":                 map[string]any{"$ref": "#/$defs/Node"},
+		},
+		"required": []any{"default", "examples", "address"},
+	}
+
+	got, ok := sanitizeVertexSchema(input).(map[string]any)
+	if !ok {
+		t.Fatalf("sanitizeVertexSchema returned %T, want map[string]any", got)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serialized := string(raw)
+
+	for _, forbidden := range []string{`"$schema"`, `"$id"`, `"$defs"`, `"definitions"`, `"$ref"`} {
+		if strings.Contains(serialized, forbidden) {
+			t.Fatalf("sanitized schema still contains %s:\n%s", forbidden, serialized)
+		}
+	}
+	if _, has := got["additionalProperties"]; has {
+		t.Fatalf("schema-level additionalProperties should be stripped: %s", serialized)
+	}
+	if _, has := got["strict"]; has {
+		t.Fatalf("schema-level strict should be stripped: %s", serialized)
+	}
+
+	props, ok := got["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing properties map: %s", serialized)
+	}
+	for _, propName := range []string{"default", "examples", "strict", "additionalProperties", "address", "tree"} {
+		if _, exists := props[propName]; !exists {
+			t.Fatalf("tool property %q was stripped:\n%s", propName, serialized)
+		}
+	}
+
+	// Schema-level default/examples inside the "default" property must still be stripped.
+	defaultProp := props["default"].(map[string]any)
+	if _, has := defaultProp["default"]; has {
+		t.Fatalf("schema-level default keyword inside property should be stripped: %+v", defaultProp)
+	}
+	if _, has := defaultProp["examples"]; has {
+		t.Fatalf("schema-level examples keyword inside property should be stripped: %+v", defaultProp)
+	}
+
+	// Resolved #/$defs/Address~1Info preserves sibling description and nested "default" property.
+	addr := props["address"].(map[string]any)
+	if addr["description"] != "Mailing address" || addr["type"] != "object" {
+		t.Fatalf("resolved address schema = %+v", addr)
+	}
+	addrProps := addr["properties"].(map[string]any)
+	if _, exists := addrProps["default"]; !exists {
+		t.Fatalf("nested default property inside resolved $ref was stripped: %+v", addrProps)
+	}
+	citySchema := addrProps["city"].(map[string]any)
+	if _, has := citySchema["default"]; has {
+		t.Fatalf("schema-level default inside resolved $ref should be stripped: %+v", citySchema)
+	}
+
+	// Resolved #/definitions/Tag inside items.
+	examplesProp := props["examples"].(map[string]any)
+	items := examplesProp["items"].(map[string]any)
+	if items["type"] != "string" {
+		t.Fatalf("resolved items schema = %+v, want type=string", items)
+	}
+
+	// Recursive $ref broke cleanly without dangling $ref and kept sibling description + type.
+	tree := props["tree"].(map[string]any)
+	treeChild := tree["properties"].(map[string]any)["child"].(map[string]any)
+	if treeChild["type"] != "object" || treeChild["description"] != "Child node" {
+		t.Fatalf("recursive $ref fallback = %+v", treeChild)
+	}
+}
+
+func TestAgySSEFailsClosedOnTruncatedOrMalformedStreams(t *testing.T) {
+	cases := []struct {
+		name           string
+		sse            string
+		expectPartial  bool
+		expectErrSub   string
+		expectStreamSt int
+	}{
+		{
+			name:           "empty stream",
+			sse:            "",
+			expectPartial:  false,
+			expectErrSub:   "before finishReason",
+			expectStreamSt: http.StatusBadGateway,
+		},
+		{
+			name:           "truncated after delta without finishReason",
+			sse:            `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}}` + "\n\n",
+			expectPartial:  true,
+			expectErrSub:   "before finishReason",
+			expectStreamSt: http.StatusOK,
+		},
+		{
+			name:           "FINISH_REASON_UNSPECIFIED only",
+			sse:            `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}}` + "\n\n",
+			expectPartial:  true,
+			expectErrSub:   "before finishReason",
+			expectStreamSt: http.StatusOK,
+		},
+		{
+			name: "DONE marker before finishReason",
+			sse: strings.Join([]string{
+				`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}}`,
+				`data: [DONE]`,
+				"",
+			}, "\n"),
+			expectPartial:  true,
+			expectErrSub:   "before finishReason",
+			expectStreamSt: http.StatusOK,
+		},
+		{
+			name:           "malformed JSON before any delta",
+			sse:            "data: {\"response\":\n\n",
+			expectPartial:  false,
+			expectErrSub:   "invalid Antigravity stream event JSON",
+			expectStreamSt: http.StatusBadGateway,
+		},
+		{
+			name: "malformed JSON after delta",
+			sse: strings.Join([]string{
+				`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}}`,
+				`data: {"response":{"candidates":[{"finishReason":"ST`,
+				"",
+			}, "\n"),
+			expectPartial:  true,
+			expectErrSub:   "invalid Antigravity stream event JSON",
+			expectStreamSt: http.StatusOK,
+		},
+		{
+			name:           "upstream error event",
+			sse:            `data: {"error":{"code":500,"status":"INTERNAL","message":"backend reset"}}` + "\n\n",
+			expectPartial:  false,
+			expectErrSub:   "backend reset",
+			expectStreamSt: http.StatusBadGateway,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recStream := httptest.NewRecorder()
+			streamAgyToChatCompletions(recStream, strings.NewReader(tc.sse), "gemini-3-flash")
+			streamBody := recStream.Body.String()
+			if recStream.Code != tc.expectStreamSt {
+				t.Fatalf("stream status = %d, want %d (body: %s)", recStream.Code, tc.expectStreamSt, streamBody)
+			}
+			if strings.Contains(streamBody, "[DONE]") {
+				t.Fatalf("truncated/malformed stream emitted [DONE]:\n%s", streamBody)
+			}
+			if strings.Contains(streamBody, `"finish_reason":"stop"`) {
+				t.Fatalf("truncated/malformed stream emitted synthetic stop finish_reason:\n%s", streamBody)
+			}
+			if !strings.Contains(streamBody, tc.expectErrSub) {
+				t.Fatalf("stream body missing %q:\n%s", tc.expectErrSub, streamBody)
+			}
+			if tc.expectPartial && !strings.Contains(streamBody, `"content":"partial"`) {
+				t.Fatalf("expected partial delta before error:\n%s", streamBody)
+			}
+
+			recCollect := httptest.NewRecorder()
+			collectAgyToChatCompletion(context.Background(), recCollect, strings.NewReader(tc.sse), "gemini-3-flash")
+			if recCollect.Code != http.StatusBadGateway {
+				t.Fatalf("collect status = %d, want 502 (body: %s)", recCollect.Code, recCollect.Body.String())
+			}
+			if !strings.Contains(recCollect.Body.String(), tc.expectErrSub) {
+				t.Fatalf("collect error body missing %q: %s", tc.expectErrSub, recCollect.Body.String())
+			}
+		})
+	}
+}

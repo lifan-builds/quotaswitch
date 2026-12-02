@@ -290,6 +290,10 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 	authPref := r.Header.Get("X-Quotaswitch-Auth")
 	candidates, err := s.Pool.CodexCandidatesWithMode(acctFilter, authPref)
 	if err != nil || len(candidates) == 0 {
+		if errors.Is(err, ErrAPIKeyCreditsExhausted) {
+			writeOpenAIError(w, http.StatusTooManyRequests, "credit_balance_exhausted", err.Error())
+			return
+		}
 		writeOpenAIError(w, http.StatusServiceUnavailable, "no_codex_accounts", fmt.Sprintf("no Codex accounts available: %v", err))
 		return
 	}
@@ -592,6 +596,10 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 	acctFilter := r.Header.Get("X-Quotaswitch-Account")
 	candidates, err := s.Pool.OpenAIAPIKeyCandidates(acctFilter)
 	if err != nil || len(candidates) == 0 {
+		if errors.Is(err, ErrAPIKeyCreditsExhausted) {
+			writeOpenAIError(w, http.StatusTooManyRequests, "credit_balance_exhausted", err.Error())
+			return
+		}
 		writeOpenAIError(w, http.StatusServiceUnavailable, "no_api_key_accounts", fmt.Sprintf("no OpenAI API key accounts available: %v", err))
 		return
 	}

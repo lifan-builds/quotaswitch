@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -459,6 +460,81 @@ func TestInspectRolloutForRecovery(t *testing.T) {
 	}
 	if _, ok, _ := inspectRolloutForRecovery(subFile, false); ok {
 		t.Fatal("subagent rollout must not be selected for recovery")
+	}
+
+	// user_message inside an active turn must NOT clear inTurn.
+	activeTurnFile := filepath.Join(dir, "active_turn.jsonl")
+	activeTurnContent := `{"type":"session_meta","payload":{"id":"thr-active","agent_path":"/root"}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"task_started"}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"user_message","message":"keep going"}}` + "\n"
+	if err := os.WriteFile(activeTurnFile, []byte(activeTurnContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok, qs := inspectRolloutForRecovery(activeTurnFile, true); !ok || qs || id != "thr-active" {
+		t.Fatalf("expected open active turn after user_message to be recoverable, got id=%q ok=%v qs=%v", id, ok, qs)
+	}
+
+	// turn_aborted must still clear inTurn.
+	abortedFile := filepath.Join(dir, "aborted.jsonl")
+	abortedContent := activeTurnContent + `{"type":"event_msg","payload":{"type":"turn_aborted"}}` + "\n"
+	if err := os.WriteFile(abortedFile, []byte(abortedContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := inspectRolloutForRecovery(abortedFile, true); ok {
+		t.Fatal("aborted turn must not remain recoverable")
+	}
+
+	// >4 MiB tool output line must be skipped without aborting the scan for later events.
+	hugeFile := filepath.Join(dir, "huge.jsonl")
+	hugeLine := `{"type":"response_item","payload":{"type":"function_call_output","output":"` + strings.Repeat("a", 5*1024*1024) + `"}}` + "\n"
+	hugeContent := `{"type":"session_meta","payload":{"id":"thr-huge","agent_path":"/root"}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"turn_started"}}` + "\n" +
+		hugeLine +
+		`{"type":"event_msg","payload":{"type":"error","codex_error_info":"usage_limit_exceeded","message":"You've hit your usage limit."}}` + "\n"
+	if err := os.WriteFile(hugeFile, []byte(hugeContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok, qs := inspectRolloutForRecovery(hugeFile, false); !ok || !qs || id != "thr-huge" {
+		t.Fatalf("expected rollout with >4 MiB line to still detect trailing quota error, got id=%q ok=%v qs=%v", id, ok, qs)
+	}
+}
+
+func TestCaptureInterruptedSessionsDoesNotTruncateBeforeFilter(t *testing.T) {
+	codexHome := t.TempDir()
+	now := time.Now().UTC()
+	sessionsDir := filepath.Join(codexHome, "sessions", "2026", "12", "01")
+	receiptDir := filepath.Join(codexHome, "switcher-recovery")
+	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(receiptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 7 quota-stopped sessions; mark the 5 newest (03..07) as already recovered.
+	for i := 1; i <= 7; i++ {
+		id := fmt.Sprintf("thr-%02d", i)
+		path := filepath.Join(sessionsDir, fmt.Sprintf("rollout-2026-12-01T10-%02d-00-%s.jsonl", i, id))
+		content := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"agent_path":"/root"}}`+"\n"+
+			`{"type":"event_msg","payload":{"type":"error","codex_error_info":"usage_limit_exceeded","message":"usage limit"}}`+"\n", id)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if i >= 3 {
+			receiptPath := filepath.Join(receiptDir, id+".offset")
+			if err := os.WriteFile(receiptPath, []byte(fmt.Sprintf("%d\n", len(content))), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	targets := captureInterruptedSessions(codexHome, nil, now)
+	if len(targets) != 7 {
+		t.Fatalf("captureInterruptedSessions returned %d targets, want all 7 before receipt filtering", len(targets))
+	}
+	pending := FilterUnrecoveredTargets(codexHome, targets)
+	if len(pending) != 2 || pending[0].SessionID != "thr-02" || pending[1].SessionID != "thr-01" {
+		t.Fatalf("pending unrecovered targets = %+v, want [thr-02, thr-01]", pending)
 	}
 }
 
