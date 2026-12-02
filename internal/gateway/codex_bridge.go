@@ -451,45 +451,70 @@ func (s *Server) tryRedeemCodexReset(ctx context.Context, cand *CodexCandidate) 
 	return true
 }
 
+func clearQuotaswitchRouteHeaders(w http.ResponseWriter) {
+	for _, h := range []string{"X-Quotaswitch-Provider", HeaderAccount, "X-Quotaswitch-Account-ID", HeaderAuth, HeaderTier, HeaderModel} {
+		w.Header().Del(h)
+	}
+}
+
 func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Request, req ChatCompletionRequest, upstreamModel, defaultEffort string) {
-	ctx := r.Context()
-	acctFilter := r.Header.Get("X-Quotaswitch-Account")
-	authPref := r.Header.Get("X-Quotaswitch-Auth")
-	candidates, err := s.Pool.CodexCandidatesWithMode(acctFilter, authPref)
-	if err != nil || len(candidates) == 0 {
-		if errors.Is(err, ErrAPIKeyCreditsExhausted) {
-			writeOpenAIError(w, http.StatusTooManyRequests, "credit_balance_exhausted", err.Error())
-			return
-		}
-		writeOpenAIError(w, http.StatusServiceUnavailable, "no_codex_accounts", fmt.Sprintf("no Codex accounts available: %v", err))
+	decision, err := ClassifyRequest(req.Model, r.Header.Get(HeaderTier), r.Header.Get(HeaderTask))
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_routing_tier", err.Error())
 		return
+	}
+	handled, status, cErr := s.tryCodexChatCompletions(w, r, req, decision, upstreamModel, defaultEffort, r.Header.Get(HeaderAccount), r.Header.Get(HeaderAuth), false)
+	if !handled {
+		writeCodexPoolError(w, status, cErr)
+	}
+}
+
+func (s *Server) tryCodexChatCompletions(
+	w http.ResponseWriter,
+	r *http.Request,
+	req ChatCompletionRequest,
+	decision RouteDecision,
+	upstreamModel, defaultEffort, acctFilter, authPref string,
+	promoFallback bool,
+) (bool, int, error) {
+	ctx := r.Context()
+	if s.Pool == nil {
+		return false, 0, errors.New("Codex account store is not configured")
+	}
+	candidates, err := s.Pool.CodexCandidatesForTier(acctFilter, authPref, decision.Tier)
+	if err != nil || len(candidates) == 0 {
+		return false, 0, err
 	}
 
 	oauthPayload := buildCodexResponsesPayload(req, upstreamModel, defaultEffort)
-	oauthPayload.ServiceTier = "priority"
+	if decision.Tier == TierPrimary {
+		oauthPayload.ServiceTier = "priority"
+	}
 	rawOAuthBody, err := json.Marshal(oauthPayload)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
+		return true, http.StatusBadRequest, err
 	}
-	apiPayload := oauthPayload
+	apiModel := openAIAPIKeyModelFor(decision)
+	apiPayload := buildCodexResponsesPayload(req, apiModel, defaultEffort)
 	apiPayload.ServiceTier = ""
 	rawAPIBody, err := json.Marshal(apiPayload)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
+		return true, http.StatusBadRequest, err
 	}
 
+	hadAPIKeyConfigured := s.hasMatchingCodexAPIKey(acctFilter)
 	var lastStatus int
 	var lastErr error
 	for i := range candidates {
 		if ctx.Err() != nil {
-			return
+			return true, 0, ctx.Err()
 		}
 		cand := candidates[i]
 		if err := s.Pool.EnsureCodexToken(ctx, &cand, false); err != nil {
 			if requestCanceled(ctx, err) {
-				return
+				return true, 0, ctx.Err()
 			}
 			s.logf("attempt model=%q candidate=%d status=token_unavailable", upstreamModel, i+1)
 			lastErr = err
@@ -498,17 +523,19 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 		}
 
 		rawBody := rawOAuthBody
+		candModel := upstreamModel
 		if cand.AuthMode == codex.AuthModeAPIKey {
 			rawBody = rawAPIBody
+			candModel = apiModel
 		}
 		resetAttempted := false
 	retryAfterReset:
 		resp, status, doErr := s.doCodexResponsesRequest(r, cand, rawBody)
-		s.logf("attempt model=%q candidate=%d status=%d payload_bytes=%d", upstreamModel, i+1, status, len(rawBody))
+		s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, decision.Tier, i+1, status, len(rawBody))
 		if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
 			refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
 			if requestCanceled(ctx, refreshErr) {
-				return
+				return true, 0, ctx.Err()
 			}
 			if refreshErr == nil {
 				resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
@@ -516,7 +543,7 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 		}
 		if doErr != nil {
 			if requestCanceled(ctx, doErr) {
-				return
+				return true, 0, ctx.Err()
 			}
 			if !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, doErr.Error()) {
 				resetAttempted = true
@@ -528,6 +555,8 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 			lastErr = doErr
 			if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(doErr.Error()) {
 				s.Pool.MarkAPIKeyExhausted(cand.Account)
+			} else if cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, doErr.Error()) {
+				s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, 0)
 			}
 			if cand.AuthMode != codex.AuthModeAPIKey && isOAuthUnsupportedModelError(status, doErr.Error()) {
 				continue
@@ -537,31 +566,35 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 				continue
 			}
 			writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", doErr.Error())
-			return
+			return true, status, doErr
 		}
 		if ctx.Err() != nil {
 			_ = resp.Body.Close()
-			return
+			return true, 0, ctx.Err()
 		}
 
-		setQuotaswitchHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name)
+		respModel := req.Model
+		if respModel == "" || decision.ProfileModel {
+			respModel = candModel
+		}
+		setQuotaswitchRouteHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name, authHeaderValue(cand.AuthMode), decision.Tier, candModel)
 
 		var committed bool
 		var usage *ChatCompletionUsage
 		var streamErr error
 		if req.Stream {
-			committed, usage, streamErr = streamCodexToChatCompletions(w, resp.Body, req.Model)
+			committed, usage, streamErr = streamCodexToChatCompletions(w, resp.Body, respModel)
 		} else {
-			committed, usage, streamErr = collectCodexToChatCompletion(w, resp.Body, req.Model)
+			committed, usage, streamErr = collectCodexToChatCompletion(w, resp.Body, respModel)
 		}
 		_ = resp.Body.Close()
 		if streamErr != nil {
 			if requestCanceled(ctx, streamErr) || errors.Is(streamErr, errDownstreamWrite) {
-				return
+				return true, 0, streamErr
 			}
 			var retryable bool
 			lastStatus, retryable = codexStreamFailureStatus(streamErr)
-			s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", upstreamModel, i+1, lastStatus, committed, fmt.Sprintf("%T", streamErr))
+			s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", candModel, i+1, lastStatus, committed, fmt.Sprintf("%T", streamErr))
 			lastErr = streamErr
 			if !committed && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(lastStatus, streamErr.Error()) {
 				resetAttempted = true
@@ -571,6 +604,8 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 			}
 			if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(streamErr.Error()) {
 				s.Pool.MarkAPIKeyExhausted(cand.Account)
+			} else if cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(lastStatus, streamErr.Error()) {
+				s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, 0)
 			}
 			if retryable {
 				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(lastStatus, streamErr.Error()))
@@ -580,15 +615,18 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 				if req.Stream {
 					writeChatStreamError(w, streamErr)
 				}
-				return
+				return true, lastStatus, streamErr
 			}
+			clearQuotaswitchRouteHeaders(w)
 			if retryable {
 				continue
 			}
 			writeOpenAIError(w, lastStatus, "upstream_error", streamErr.Error())
-			return
+			return true, lastStatus, streamErr
 		}
 		s.Pool.MarkHealthy(BackendCodex, cand.ID)
+		usedFallback := promoFallback || (decision.Tier == TierBackground && cand.AuthMode != codex.AuthModeAPIKey && hadAPIKeyConfigured)
+		s.Stats.Record(decision.Tier, authHeaderValue(cand.AuthMode), usedFallback)
 		if cand.AuthMode == codex.AuthModeAPIKey {
 			var inTok, cachedTok, outTok int
 			if usage != nil {
@@ -597,21 +635,21 @@ func (s *Server) handleCodexChatCompletions(w http.ResponseWriter, r *http.Reque
 				outTok = usage.CompletionTokens
 			}
 			s.Pool.RecordAPIKeyUsage(cand.Account, codex.CreditCallDelta{
-				Model:        upstreamModel,
-				CostUSD:      codex.EstimateTokenCostUSD(upstreamModel, inTok, cachedTok, outTok, false),
+				Model:        candModel,
+				CostUSD:      codex.EstimateTokenCostUSD(candModel, inTok, cachedTok, outTok, false),
 				Requests:     1,
 				InputTokens:  int64(inTok),
 				CachedTokens: int64(cachedTok),
 				OutputTokens: int64(outTok),
 			})
 		}
-		return
+		return true, http.StatusOK, nil
 	}
 
 	if lastErr == nil {
 		lastErr = errors.New("all Codex accounts exhausted or unavailable")
 	}
-	writeOpenAIError(w, nonZeroStatus(lastStatus, http.StatusTooManyRequests), "quota_exhausted", fmt.Sprintf("Codex pool exhausted: %v", lastErr))
+	return false, lastStatus, lastErr
 }
 
 func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandidate, rawBody []byte) (*http.Response, int, error) {

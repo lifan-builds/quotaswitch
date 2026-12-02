@@ -39,10 +39,14 @@ type activeSeatStatus struct {
 }
 
 type apiCreditSummary struct {
-	Orgs              int                `json:"orgs"`
-	ActiveOrgs        int                `json:"active_orgs"`
-	TotalRemainingUSD float64            `json:"total_remaining_usd"`
-	EarliestExpiry    *creditGrantExpiry `json:"earliest_expiry"`
+	Orgs                  int                `json:"orgs"`
+	ActiveOrgs            int                `json:"active_orgs"`
+	TotalRemainingUSD     float64            `json:"total_remaining_usd"`
+	BurnRateUSDPerDay     float64            `json:"burn_rate_usd_per_day"`
+	RequiredBurnUSDPerDay float64            `json:"required_burn_usd_per_day,omitempty"`
+	DepletesInDays        *float64           `json:"depletes_in_days,omitempty"`
+	ProjectedUnspentUSD   float64            `json:"projected_unspent_usd,omitempty"`
+	EarliestExpiry        *creditGrantExpiry `json:"earliest_expiry"`
 }
 
 type creditGrantExpiry struct {
@@ -50,6 +54,7 @@ type creditGrantExpiry struct {
 	Name           string    `json:"name"`
 	ExpiresAt      time.Time `json:"expires_at"`
 	ExpiresInHours float64   `json:"expires_in_hours"`
+	ExpiresInDays  float64   `json:"expires_in_days"`
 	RemainingUSD   float64   `json:"remaining_usd"`
 }
 
@@ -96,9 +101,9 @@ func (a *App) cmdCodexSummary(args []string) int {
 		fmt.Fprintf(a.Out, "Active:      %s (%s)\n", o.Active.Name, o.Active.AuthMode)
 	}
 	c := summary.APICredits
-	fmt.Fprintf(a.Out, "API credits: $%.2f across %d/%d active org(s)\n", c.TotalRemainingUSD, c.ActiveOrgs, c.Orgs)
+	fmt.Fprintf(a.Out, "API credits: $%.2f across %d/%d active org(s) (burn $%.2f/d)\n", c.TotalRemainingUSD, c.ActiveOrgs, c.Orgs, c.BurnRateUSDPerDay)
 	if e := c.EarliestExpiry; e != nil {
-		fmt.Fprintf(a.Out, "Expires next: %s $%.2f on %s (%s)\n", e.Name, e.RemainingUSD, e.ExpiresAt.UTC().Format("2006-01-02"), humanUntil(e.ExpiresAt, now))
+		fmt.Fprintf(a.Out, "Expires next: %s $%.2f on %s (%s, %.1fd)\n", e.Name, e.RemainingUSD, e.ExpiresAt.UTC().Format("2006-01-02"), humanUntil(e.ExpiresAt, now), e.ExpiresInDays)
 	}
 	return 0
 }
@@ -151,6 +156,10 @@ func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.
 	out.APICredits.Orgs = len(credits.Accounts)
 	out.APICredits.ActiveOrgs = credits.ActivePoolAccounts
 	out.APICredits.TotalRemainingUSD = credits.TotalRemainingUSD
+	out.APICredits.BurnRateUSDPerDay = credits.TotalBurnRateUSDPerDay
+	out.APICredits.RequiredBurnUSDPerDay = credits.RequiredBurnUSDPerDay
+	out.APICredits.DepletesInDays = credits.DepletesInDays
+	out.APICredits.ProjectedUnspentUSD = credits.ProjectedUnspentUSD
 	for _, st := range credits.Accounts {
 		if st.ExpiresAt == nil || st.Expired || st.Exhausted || st.RemainingUSD <= 0 {
 			continue
@@ -162,11 +171,13 @@ func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.
 		if name == "" {
 			name = st.Email
 		}
+		hours := st.ExpiresAt.Sub(now).Hours()
 		out.APICredits.EarliestExpiry = &creditGrantExpiry{
 			ID:             st.ID,
 			Name:           name,
 			ExpiresAt:      st.ExpiresAt.UTC(),
-			ExpiresInHours: math.Round(st.ExpiresAt.Sub(now).Hours()*10) / 10,
+			ExpiresInHours: math.Round(hours*10) / 10,
+			ExpiresInDays:  math.Round((hours/24.0)*10) / 10,
 			RemainingUSD:   st.RemainingUSD,
 		}
 	}

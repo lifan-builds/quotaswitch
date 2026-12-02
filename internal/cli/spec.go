@@ -220,12 +220,13 @@ var commandSpecs = []CommandSpec{
 		Name:     "dash",
 		Group:    "Account management",
 		Synopsis: "dash [--watch]",
-		Summary:  "Show Antigravity, Codex, API credit, and gateway status at a glance",
+		Summary:  "Show Antigravity, Codex, API credit burn-rate/expiry, routing, and gateway status",
 		Usage:    []string{"quotaswitch dash [--watch]"},
 		Description: "Show one compact table per pool: Antigravity accounts with 5-hour/weekly quota,\n" +
-			"Codex OAuth seat headroom, API credit grants ordered by expiry, and the local\n" +
-			"gateway on 127.0.0.1:18455. --watch repaints in place every live refresh\n" +
-			"interval (`quotaswitch config live`); with --json it emits one document per refresh.",
+			"Codex OAuth seat headroom, API credit grants ordered by expiry with live $/d burn\n" +
+			"rate and days-until-expiry depletion forecasts, active primary/background routing\n" +
+			"targets, and the local gateway on 127.0.0.1:18455. --watch repaints in place every\n" +
+			"live refresh interval (`quotaswitch config live`); with --json it emits one document per refresh.",
 		Options:  []OptionSpec{{Flag: "--watch", Description: "Refresh continuously until interrupted"}},
 		Examples: []string{"quotaswitch dash", "quotaswitch dash --watch", "quotaswitch --json dash"},
 	},

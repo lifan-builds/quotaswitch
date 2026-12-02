@@ -343,22 +343,19 @@ func agyModelEntries() []ModelEntry {
 	return BuiltinAgyModelEntries()
 }
 
-// CombinedModelEntries merges Codex and Antigravity model entries for ~/.antigravity/settings.json.
+// CombinedModelEntries merges Codex, Antigravity, and Smart Router model entries for ~/.antigravity/settings.json.
 func CombinedModelEntries(codexHome string) []ModelEntry {
 	codexModels := LoadCodexModelEntries(codexHome)
 	agyModels := agyModelEntries()
-	out := make([]ModelEntry, 0, len(codexModels)+len(agyModels))
-	seen := make(map[string]bool, len(codexModels)+len(agyModels))
-	for _, m := range codexModels {
-		if !seen[m.ModelID] {
-			seen[m.ModelID] = true
-			out = append(out, m)
-		}
-	}
-	for _, m := range agyModels {
-		if !seen[m.ModelID] {
-			seen[m.ModelID] = true
-			out = append(out, m)
+	routerModels := RouterModelEntries()
+	out := make([]ModelEntry, 0, len(codexModels)+len(agyModels)+len(routerModels))
+	seen := make(map[string]bool, len(codexModels)+len(agyModels)+len(routerModels))
+	for _, list := range [][]ModelEntry{codexModels, agyModels, routerModels} {
+		for _, m := range list {
+			if !seen[m.ModelID] {
+				seen[m.ModelID] = true
+				out = append(out, m)
+			}
 		}
 	}
 	return out

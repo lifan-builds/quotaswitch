@@ -31,7 +31,7 @@ Pull requests back to this repository are welcome.
   - Preserve schema compatibility (`auth_mode: "chat_g_p_t"` | `"api_key"`, distinct multi-workspace rows per `chatgpt_account_id`) and `~/.codex/auth.json`.
   - OpenAI refresh tokens are single-use: reconcile live `auth.json` (`SyncActiveFromLiveAuth`) before rotating or refreshing, and never refresh the active account's token while Codex is running.
 - **Local LLM gateway (`internal/gateway`):**
-  - Default listener `127.0.0.1:18455` (`Bearer quotaswitch-local`) exposes `/v1/models`, `/v1/chat/completions`, `/v1/responses`, and OpenAI Platform routes (`/v1/images/*`, `/v1/audio/*`, `/v1/embeddings`, `/v1/files*`, `/v1/batches*`, `/v1/videos*` on `api_key` orgs), emitting `X-Quotaswitch-{Provider,Account,Account-ID,Auth}` headers.
+  - Default listener `127.0.0.1:18455` (`Bearer quotaswitch-local`) exposes `/v1/models`, `/v1/credits`, `/v1/routing`, `/v1/chat/completions`, `/v1/responses`, and OpenAI Platform routes (`/v1/images/*`, `/v1/audio/*`, `/v1/embeddings`, `/v1/files*`, `/v1/batches*`, `/v1/videos*` on `api_key` orgs), classifying `primary` vs `background` via `X-Quotaswitch-{Tier,Task}` or `quotaswitch/{auto,primary,background}` and emitting `X-Quotaswitch-{Provider,Account,Account-ID,Auth,Tier,Model}` headers.
 - **Safety & harness (`cmd/harness`, `internal/harness`):**
   - Use `backup.WriteFileAtomic` for state writes in `internal/{backup,agy,registry,desktop,codex}`.
   - Production packages must not import `internal/harness`, call `panic`/`os.Exit`, or write directly to `os.Stdout`/`os.Stderr` outside `internal/cli/app.go` (JSON encoding lives in `internal/cli/render.go`).

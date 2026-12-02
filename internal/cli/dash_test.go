@@ -5,12 +5,14 @@ package cli
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/gateway"
 )
 
 func newDashEnv(t *testing.T) (*testEnv, *codex.Store) {
@@ -224,5 +226,133 @@ func TestTruncateStyledKeepsEscapesOutOfWidth(t *testing.T) {
 	}
 	if got := truncateStyled("short", 12); got != "short" {
 		t.Fatalf("short value changed: %q", got)
+	}
+}
+
+func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
+	env := newTestEnv(t, true)
+	seedApp, _, seedErr := env.app("")
+	if code := seedApp.Run([]string{"add", "--alias", "primary-agy"}); code != 0 {
+		t.Fatalf("add failed: %s", seedErr)
+	}
+
+	codexHome := filepath.Join(env.dir, "codex-home")
+	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), codexHome)
+	expSoon := testNow.Add(48 * time.Hour).UTC() // 2.0d
+	k1 := "test-dash-promo-key"
+	acctPromo := codex.StoredAccount{
+		ID:                    "api-promo",
+		Name:                  "promo-org",
+		SubscriptionExpiresAt: &expSoon,
+		AuthMode:              codex.AuthModeAPIKey,
+		AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &k1},
+		CreatedAt:             testNow.Add(-4 * 24 * time.Hour),
+	}
+	if err := codexStore.Save(&codex.AccountsStore{
+		Version:  1,
+		Accounts: []codex.StoredAccount{acctPromo},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Calibrate $40 grant, $0 baseline, then meter $2 over 12h ($4.00/d -> at risk of leaving $30 unspent over 2.0d).
+	grant, zero := 40.0, 0.0
+	if _, err := codexStore.CalibrateCredit(acctPromo, codex.CreditCalibration{GrantUSD: &grant, UsedUSD: &zero, ResetMetered: true}, testNow.Add(-12*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := codexStore.RecordCreditCall(acctPromo, codex.CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 2.00, Requests: 10}, testNow.Add(-12*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Spin up an isolated live gateway server with real routing counters and wire settings.json to it.
+	pool := gateway.NewPool(codexStore, seedApp.Store, seedApp.Storage, nil)
+	pool.Now = func() time.Time { return testNow }
+	gwSrv := gateway.NewServer(pool, codexHome, "dash-gw-key")
+	gwSrv.Stats.PrimaryRequests.Store(7)
+	gwSrv.Stats.BackgroundRequests.Store(19)
+	gwSrv.Stats.PromoCreditRequests.Store(17)
+	gwSrv.Stats.PromoFallbackRequests.Store(2)
+	liveGW := httptest.NewServer(gwSrv)
+	defer liveGW.Close()
+
+	settingsPath := filepath.Join(env.dir, "settings.json")
+	if _, err := gateway.EnableAntigravitySettings(settingsPath, liveGW.URL, "dash-gw-key", "", codexHome); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Check --json dash contract for burn-rate, days-until-expiry, forecast, and live routing summary.
+	jsonApp, jsonOut, jsonErr := env.app("")
+	jsonApp.CodexStore = codexStore
+	jsonApp.GatewaySettingsPath = settingsPath
+	if code := jsonApp.Run([]string{"--json", "dash"}); code != 0 {
+		t.Fatalf("--json dash exit %d: %s", code, jsonErr)
+	}
+	var envDoc struct {
+		Data dashReport `json:"data"`
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &envDoc); err != nil {
+		t.Fatalf("decode json dash: %v\n%s", err, jsonOut.String())
+	}
+	d := envDoc.Data
+	if d.Codex.APICredits.BurnRateUSDPerDay != 4 || d.Codex.APICredits.EarliestExpiry == nil || d.Codex.APICredits.EarliestExpiry.ExpiresInDays != 2 {
+		t.Fatalf("unexpected api_credits summary: %+v", d.Codex.APICredits)
+	}
+	if len(d.CreditGrants) != 1 || d.CreditGrants[0].ForecastStatus != "at_risk" || d.CreditGrants[0].ProjectedUnspentUSD != 30 {
+		t.Fatalf("unexpected credit grant forecast: %+v", d.CreditGrants)
+	}
+	if d.Routing.AutopilotState != "draining_expiring_credits" || d.Routing.Background.Account != "promo-org" || d.Routing.Background.Mode != "promo_credits_first" {
+		t.Fatalf("unexpected routing summary: %+v", d.Routing)
+	}
+	if d.Routing.PrimaryRequests != 7 || d.Routing.BackgroundRequests != 19 || d.Routing.PromoCreditRequests != 17 || d.Routing.PromoFallbackRequests != 2 {
+		t.Fatalf("unexpected live gateway routing stats: %+v", d.Routing)
+	}
+
+	// 2. Check human text output and --watch incremental repaint when burn accelerates to on_track!
+	txtApp, txtOut, txtErr := env.app("")
+	txtApp.CodexStore = codexStore
+	txtApp.GatewaySettingsPath = settingsPath
+	txtApp.Width = 100
+	var frame []string
+	if code := txtApp.dashOnce(&frame); code != 0 {
+		t.Fatalf("dashOnce frame 1 exit %d: %s", code, txtErr)
+	}
+	firstFrame := strings.Join(frame, "\n")
+	for _, want := range []string{
+		"Burn $4.00/d · soonest 2.0d · need $19.00/d · ~$30.00 at risk",
+		"BURN",
+		"FORECAST",
+		"$4.00/d",
+		"2.0d · -$30",
+		"Routing  primary -> primary-agy (gemini-4-carbon-high) · bg -> promo-org (credits gpt-5.4-mini)",
+		"Traffic  primary=7 · background=19 (promo=17, fallback=2)",
+	} {
+		if !strings.Contains(firstFrame, want) {
+			t.Errorf("frame 1 missing %q:\n%s", want, firstFrame)
+		}
+	}
+
+	// Simulate background autopilot burning another $12 in the window ($14 over 12h = $28.00/d -> on track to finish $26 in 0.9d < 2.0d!).
+	if err := codexStore.RecordCreditCall(acctPromo, codex.CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 12.00, Requests: 40}, testNow); err != nil {
+		t.Fatal(err)
+	}
+	gwSrv.Stats.BackgroundRequests.Store(59)
+	gwSrv.Stats.PromoCreditRequests.Store(57)
+
+	txtOut.Reset()
+	if code := txtApp.dashOnce(&frame); code != 0 {
+		t.Fatalf("dashOnce frame 2 exit %d: %s", code, txtErr)
+	}
+	if txtOut.Len() == 0 {
+		t.Fatalf("expected watch diff repaint when burn rate and router counters changed")
+	}
+	secondFrame := strings.Join(frame, "\n")
+	for _, want := range []string{
+		"Burn $28.00/d · soonest 2.0d · on track (0 in 0.9d)",
+		"0 in 0.9d",
+		"Traffic  primary=7 · background=59 (promo=57, fallback=2)",
+	} {
+		if !strings.Contains(secondFrame, want) {
+			t.Errorf("frame 2 missing %q:\n%s", want, secondFrame)
+		}
 	}
 }

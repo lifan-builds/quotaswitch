@@ -471,24 +471,44 @@ func buildAgyGeneratePayload(req ChatCompletionRequest, projectID, upstreamModel
 }
 
 func (s *Server) handleAgyChatCompletions(w http.ResponseWriter, r *http.Request, req ChatCompletionRequest, upstreamModel string) {
-	ctx := r.Context()
-	candidates, err := s.Pool.AgyCandidates()
-	if err != nil || len(candidates) == 0 {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "no_agy_accounts", fmt.Sprintf("no Antigravity accounts available: %v", err))
+	decision, err := ClassifyRequest(req.Model, r.Header.Get(HeaderTier), r.Header.Get(HeaderTask))
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_routing_tier", err.Error())
 		return
+	}
+	handled, status, aErr := s.tryAgyChatCompletions(w, r, req, agyModelFor(decision, upstreamModel), r.Header.Get(HeaderAccount), decision.Tier, false)
+	if !handled {
+		writeAgyPoolError(w, status, aErr)
+	}
+}
+
+func (s *Server) tryAgyChatCompletions(
+	w http.ResponseWriter,
+	r *http.Request,
+	req ChatCompletionRequest,
+	upstreamModel, acctFilter, tier string,
+	promoFallback bool,
+) (bool, int, error) {
+	ctx := r.Context()
+	if s.Pool == nil {
+		return false, 0, errors.New("Antigravity account store is not configured")
+	}
+	candidates, err := s.Pool.AgyCandidatesForTier(acctFilter, tier)
+	if err != nil || len(candidates) == 0 {
+		return false, 0, err
 	}
 
 	var lastStatus int
 	var lastErr error
 	for i := range candidates {
 		if ctx.Err() != nil {
-			return
+			return true, 0, ctx.Err()
 		}
 		cand := candidates[i]
 		accessToken, projectID, err := s.Pool.ResolveAgySession(ctx, &cand, false)
 		if err != nil {
 			if requestCanceled(ctx, err) {
-				return
+				return true, 0, ctx.Err()
 			}
 			lastErr = err
 			s.Pool.MarkCooldown(BackendAgy, cand.ID, defaultCooldown)
@@ -499,14 +519,14 @@ func (s *Server) handleAgyChatCompletions(w http.ResponseWriter, r *http.Request
 		rawBody, err := json.Marshal(payload)
 		if err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return
+			return true, http.StatusBadRequest, err
 		}
 
 		resp, status, doErr := s.doAgyStreamRequest(ctx, accessToken, rawBody)
 		if status == http.StatusUnauthorized && !requestCanceled(ctx, doErr) {
 			tok2, proj2, refreshErr := s.Pool.ResolveAgySession(ctx, &cand, true)
 			if requestCanceled(ctx, refreshErr) {
-				return
+				return true, 0, ctx.Err()
 			}
 			if refreshErr == nil {
 				payload["project"] = proj2
@@ -517,40 +537,48 @@ func (s *Server) handleAgyChatCompletions(w http.ResponseWriter, r *http.Request
 		}
 		if doErr != nil {
 			if requestCanceled(ctx, doErr) {
-				return
+				return true, 0, ctx.Err()
 			}
 			lastStatus = status
 			lastErr = doErr
+			if status == http.StatusTooManyRequests || strings.Contains(strings.ToLower(doErr.Error()), "resource_exhausted") {
+				s.Pool.UpdateSeatHeadroom(BackendAgy, cand.ID, 0)
+			}
 			if shouldFailoverStatus(status, doErr.Error()) {
 				s.Pool.MarkCooldown(BackendAgy, cand.ID, cooldownForStatus(status))
 				continue
 			}
 			writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", doErr.Error())
-			return
+			return true, status, doErr
 		}
 
 		defer resp.Body.Close()
 		if ctx.Err() != nil {
-			return
+			return true, 0, ctx.Err()
 		}
-		setQuotaswitchHeaders(w, BackendAgy, cand.DisplayName, "")
+		respModel := req.Model
+		if respModel == "" || strings.HasPrefix(strings.ToLower(respModel), "quotaswitch/") || strings.HasPrefix(strings.ToLower(respModel), "qs/") || strings.EqualFold(respModel, "auto") || strings.HasPrefix(strings.ToLower(respModel), "auto:") {
+			respModel = upstreamModel
+		}
+		setQuotaswitchRouteHeaders(w, BackendAgy, cand.DisplayName, "", "oauth", tier, upstreamModel)
 
 		var streamErr error
 		if req.Stream {
-			streamErr = writeAgyChatCompletionsStream(ctx, w, resp.Body, req.Model)
+			streamErr = writeAgyChatCompletionsStream(ctx, w, resp.Body, respModel)
 		} else {
-			streamErr = writeAgyChatCompletion(ctx, w, resp.Body, req.Model)
+			streamErr = writeAgyChatCompletion(ctx, w, resp.Body, respModel)
 		}
 		if streamErr == nil {
 			s.Pool.MarkHealthy(BackendAgy, cand.ID)
+			s.Stats.Record(tier, "oauth", promoFallback)
 		}
-		return
+		return true, http.StatusOK, nil
 	}
 
 	if lastErr == nil {
 		lastErr = errors.New("all Antigravity accounts exhausted or unavailable")
 	}
-	writeOpenAIError(w, nonZeroStatus(lastStatus, http.StatusTooManyRequests), "quota_exhausted", fmt.Sprintf("Antigravity pool exhausted: %v", lastErr))
+	return false, lastStatus, lastErr
 }
 
 func (s *Server) doAgyStreamRequest(ctx context.Context, accessToken string, rawBody []byte) (*http.Response, int, error) {

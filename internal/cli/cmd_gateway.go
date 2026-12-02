@@ -97,6 +97,24 @@ func (a *App) cmdGatewayServe(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
+		syncOnce := func() {
+			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			srv.Pool.SyncSeatHeadroom(syncCtx, srv.CodexUsage)
+		}
+		syncOnce()
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				syncOnce()
+			}
+		}
+	}()
+	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

@@ -42,30 +42,38 @@ func lockFile(path string, mu *sync.Mutex) (func(), error) {
 	}, nil
 }
 
+type CreditSpendBucket struct {
+	HourUnix int64   `json:"hour_unix"`
+	CostUSD  float64 `json:"cost_usd"`
+	Requests int64   `json:"requests"`
+}
+
 // CreditLedger persists zero-browser OpenAI API credit grants, baseline usage,
 // and live gateway token/multimodal metering in <SwitcherDir>/credit_ledger.json.
 type CreditLedger struct {
-	Version  int                    `json:"version"`
-	Accounts map[string]CreditEntry `json:"accounts"`
+	Version      int                            `json:"version"`
+	Accounts     map[string]CreditEntry         `json:"accounts"`
+	SpendBuckets map[string][]CreditSpendBucket `json:"spend_buckets,omitempty"`
 }
 
 type CreditEntry struct {
-	AccountID       string     `json:"account_id"`
-	Alias           string     `json:"alias,omitempty"`
-	GrantUSD        float64    `json:"grant_usd"`
-	BaselineUsedUSD float64    `json:"baseline_used_usd"`
-	MeteredUSD      float64    `json:"metered_usd"`
-	Requests        int64      `json:"requests"`
-	InputTokens     int64      `json:"input_tokens"`
-	CachedTokens    int64      `json:"cached_tokens"`
-	OutputTokens    int64      `json:"output_tokens"`
-	EmbeddingTokens int64      `json:"embedding_tokens,omitempty"`
-	Images          int64      `json:"images,omitempty"`
-	AudioChars      int64      `json:"audio_chars,omitempty"`
-	Exhausted       bool       `json:"exhausted,omitempty"`
-	LastModel       string     `json:"last_model,omitempty"`
-	LastSyncedAt    *time.Time `json:"last_synced_at,omitempty"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	AccountID        string     `json:"account_id"`
+	Alias            string     `json:"alias,omitempty"`
+	GrantUSD         float64    `json:"grant_usd"`
+	BaselineUsedUSD  float64    `json:"baseline_used_usd"`
+	MeteredUSD       float64    `json:"metered_usd"`
+	FirstMeteredUnix int64      `json:"first_metered_unix,omitempty"`
+	Requests         int64      `json:"requests"`
+	InputTokens      int64      `json:"input_tokens"`
+	CachedTokens     int64      `json:"cached_tokens"`
+	OutputTokens     int64      `json:"output_tokens"`
+	EmbeddingTokens  int64      `json:"embedding_tokens,omitempty"`
+	Images           int64      `json:"images,omitempty"`
+	AudioChars       int64      `json:"audio_chars,omitempty"`
+	Exhausted        bool       `json:"exhausted,omitempty"`
+	LastModel        string     `json:"last_model,omitempty"`
+	LastSyncedAt     *time.Time `json:"last_synced_at,omitempty"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 type CreditCallDelta struct {
@@ -163,23 +171,149 @@ func (l *CreditLedger) Lookup(acct StoredAccount) (CreditEntry, bool) {
 	return CreditEntry{}, false
 }
 
+const creditSpendRetention = 7 * 24 * time.Hour
+
+func creditAccountKey(acct StoredAccount) string {
+	if acct.ID != "" {
+		return acct.ID
+	}
+	return acct.Name
+}
+
 func (l *CreditLedger) upsert(acct StoredAccount, entry CreditEntry) {
 	if l.Accounts == nil {
 		l.Accounts = make(map[string]CreditEntry)
 	}
-	key := acct.ID
-	if key == "" {
-		key = acct.Name
-	}
+	key := creditAccountKey(acct)
 	if old, ok := l.Accounts[acct.Name]; ok && acct.Name != "" && acct.Name != key &&
 		(old.AccountID == "" || strings.EqualFold(old.AccountID, acct.ID)) {
 		delete(l.Accounts, acct.Name)
+		if l.SpendBuckets != nil {
+			if oldBuckets, hasB := l.SpendBuckets[acct.Name]; hasB {
+				l.SpendBuckets[key] = append(oldBuckets, l.SpendBuckets[key]...)
+				delete(l.SpendBuckets, acct.Name)
+			}
+		}
 	}
 	entry.AccountID = acct.ID
 	if acct.Name != "" {
 		entry.Alias = acct.Name
 	}
 	l.Accounts[key] = entry
+}
+
+func (l *CreditLedger) recordSpendBucket(acct StoredAccount, costUSD float64, reqs int64, now time.Time) {
+	if costUSD <= 0 && reqs <= 0 {
+		return
+	}
+	if l.SpendBuckets == nil {
+		l.SpendBuckets = make(map[string][]CreditSpendBucket)
+	}
+	key := creditAccountKey(acct)
+	hourUnix := now.UTC().Truncate(time.Hour).Unix()
+	cutoffUnix := now.UTC().Add(-creditSpendRetention).Truncate(time.Hour).Unix()
+
+	existing := l.SpendBuckets[key]
+	pruned := make([]CreditSpendBucket, 0, len(existing)+1)
+	merged := false
+	for _, b := range existing {
+		if b.HourUnix < cutoffUnix {
+			continue
+		}
+		if b.HourUnix == hourUnix {
+			b.CostUSD += math.Max(0, costUSD)
+			b.Requests += reqs
+			merged = true
+		}
+		pruned = append(pruned, b)
+	}
+	if !merged {
+		pruned = append(pruned, CreditSpendBucket{
+			HourUnix: hourUnix,
+			CostUSD:  math.Max(0, costUSD),
+			Requests: reqs,
+		})
+	}
+	l.SpendBuckets[key] = pruned
+}
+
+func (l *CreditLedger) clearSpendBuckets(acct StoredAccount) {
+	if l == nil || len(l.SpendBuckets) == 0 {
+		return
+	}
+	delete(l.SpendBuckets, creditAccountKey(acct))
+	if acct.Name != "" {
+		delete(l.SpendBuckets, acct.Name)
+	}
+}
+
+func (l *CreditLedger) spendBucketsFor(acct StoredAccount) []CreditSpendBucket {
+	if l == nil || len(l.SpendBuckets) == 0 {
+		return nil
+	}
+	if acct.ID != "" {
+		if b, ok := l.SpendBuckets[acct.ID]; ok {
+			return b
+		}
+		for k, b := range l.SpendBuckets {
+			if strings.EqualFold(k, acct.ID) {
+				return b
+			}
+		}
+	}
+	if acct.Name != "" {
+		if entry, ok := l.Accounts[acct.Name]; ok && entry.AccountID == "" {
+			return l.SpendBuckets[acct.Name]
+		}
+	}
+	return nil
+}
+
+// BurnRateUSDPerDay returns the observed USD/day burn rate for an API-key credit org,
+// preferring live trailing-24h metered gateway spend and falling back to elapsed grant spend.
+func (l *CreditLedger) BurnRateUSDPerDay(acct StoredAccount, now time.Time) float64 {
+	entry, ok := l.Lookup(acct)
+	if !ok {
+		return 0
+	}
+	nowUTC := now.UTC()
+	cutoff24h := nowUTC.Add(-24 * time.Hour).Truncate(time.Hour).Unix()
+	nowHour := nowUTC.Truncate(time.Hour).Unix()
+
+	var cost24h float64
+	var earliestBucket int64
+	for _, b := range l.spendBucketsFor(acct) {
+		if b.HourUnix < cutoff24h || b.HourUnix > nowHour+3600 {
+			continue
+		}
+		cost24h += b.CostUSD
+		if earliestBucket == 0 || b.HourUnix < earliestBucket {
+			earliestBucket = b.HourUnix
+		}
+	}
+	if cost24h > 0 {
+		originUnix := earliestBucket
+		if entry.FirstMeteredUnix > 0 && (originUnix == 0 || entry.FirstMeteredUnix < originUnix) {
+			originUnix = entry.FirstMeteredUnix
+		}
+		elapsedHours := 1.0
+		if originUnix > 0 {
+			elapsedHours = nowUTC.Sub(time.Unix(originUnix, 0).UTC()).Hours()
+		}
+		if elapsedHours < 1.0 {
+			elapsedHours = 1.0
+		} else if elapsedHours > 24.0 {
+			elapsedHours = 24.0
+		}
+		return cost24h / (elapsedHours / 24.0)
+	}
+
+	used := entry.UsedUSD()
+	if used > 0 && !acct.CreatedAt.IsZero() && nowUTC.Sub(acct.CreatedAt.UTC()) >= time.Minute {
+		days := math.Max(nowUTC.Sub(acct.CreatedAt.UTC()).Hours()/24.0, 1.0/24.0)
+		return used / days
+	}
+	return 0
 }
 
 func (s *Store) LoadCreditLedger() (*CreditLedger, error) {
@@ -250,6 +384,10 @@ func (s *Store) RecordCreditCall(acct StoredAccount, delta CreditCallDelta, now 
 	if reqs <= 0 {
 		reqs = 1
 	}
+	ts := now.UTC()
+	if entry.FirstMeteredUnix == 0 {
+		entry.FirstMeteredUnix = ts.Unix()
+	}
 	entry.Requests += reqs
 	entry.MeteredUSD += math.Max(0, delta.CostUSD)
 	entry.InputTokens += delta.InputTokens
@@ -261,8 +399,9 @@ func (s *Store) RecordCreditCall(acct StoredAccount, delta CreditCallDelta, now 
 	if strings.TrimSpace(delta.Model) != "" {
 		entry.LastModel = strings.TrimSpace(delta.Model)
 	}
-	entry.UpdatedAt = now.UTC()
+	entry.UpdatedAt = ts
 	ledger.upsert(acct, entry)
+	ledger.recordSpendBucket(acct, delta.CostUSD, reqs, ts)
 	return s.saveCreditLedgerUnlocked(ledger)
 }
 
@@ -301,6 +440,8 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 	}
 	if cal.ResetMetered {
 		entry.MeteredUSD = 0
+		entry.FirstMeteredUnix = 0
+		ledger.clearSpendBuckets(acct)
 	}
 	if cal.UsedUSD != nil {
 		entry.BaselineUsedUSD = math.Max(0, *cal.UsedUSD)

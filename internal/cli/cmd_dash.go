@@ -6,6 +6,7 @@ package cli
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ type dashReport struct {
 	CodexSeats   []accountRow                  `json:"codex_seats"`
 	Codex        codexSummary                  `json:"codex"`
 	CreditGrants []gateway.AccountCreditStatus `json:"credit_grants"`
+	Routing      gateway.RoutingSummary        `json:"routing"`
 	Gateway      gatewayStatus                 `json:"gateway"`
 	UpdatedAt    time.Time                     `json:"updated_at"`
 }
@@ -98,6 +100,10 @@ func (a *App) collectDash() (dashReport, error) {
 	var agyErr, creditsErr error
 	var codexRows []accountRow
 	var credits *gateway.CreditsReport
+	var store *codex.Store
+	if a.CodexStore != nil && a.CodexStore.Exists() {
+		store = a.CodexStore
+	}
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
@@ -106,9 +112,7 @@ func (a *App) collectDash() (dashReport, error) {
 	}()
 	go func() {
 		defer wg.Done()
-		var store *codex.Store
-		if a.CodexStore != nil && a.CodexStore.Exists() {
-			store = a.CodexStore
+		if store != nil {
 			if data, err := store.Load(); err == nil {
 				_, _ = store.SyncActiveFromLiveAuth(data, now)
 				codexRows = a.buildCodexAccountRows(store, data, now, true)
@@ -120,7 +124,14 @@ func (a *App) collectDash() (dashReport, error) {
 	}()
 	go func() {
 		defer wg.Done()
-		report.Gateway = gatewayStatusFor(gateway.DefaultListenAddr, a.gatewaySettingsPath(""))
+		sPath := a.gatewaySettingsPath("")
+		listen := gateway.DefaultListenAddr
+		if s, err := gateway.LoadAntigravitySettings(sPath); err == nil && s.Gateway != nil && s.Gateway.Enabled {
+			if custom := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(s.Gateway.URL), "http://"), "https://"); custom != "" {
+				listen = strings.TrimRight(custom, "/")
+			}
+		}
+		report.Gateway = gatewayStatusFor(listen, sPath)
 		report.Gateway.CodexPooling = codex.CodexPoolEnabled(a.gatewayCodexHome())
 	}()
 	wg.Wait()
@@ -139,7 +150,65 @@ func (a *App) collectDash() (dashReport, error) {
 		}
 	}
 	report.CreditGrants = credits.Accounts
+
+	pool := gateway.NewPool(store, a.Store, a.Storage, nil)
+	pool.Now = a.now
+	for _, row := range report.Antigravity {
+		if pct, ok := minRowRemainingPct(row); ok {
+			pool.UpdateSeatHeadroom(gateway.BackendAgy, row.ID, pct)
+		}
+	}
+	for _, row := range report.CodexSeats {
+		if pct, ok := minRowRemainingPct(row); ok {
+			pool.UpdateSeatHeadroom(gateway.BackendCodex, row.ID, pct)
+		}
+	}
+	report.Routing = pool.RoutingSummary(a.gatewayCodexHome(), nil)
+	mergeLiveRoutingStats(&report.Routing, report.Gateway.Health)
 	return report, nil
+}
+
+func minRowRemainingPct(row accountRow) (int, bool) {
+	if row.Usage == nil {
+		return 0, false
+	}
+	pct := 100
+	has := false
+	if row.Usage.FiveHour != nil {
+		pct = row.Usage.FiveHour.RemainingPercent
+		has = true
+	}
+	if row.Usage.Weekly != nil && (!has || row.Usage.Weekly.RemainingPercent < pct) {
+		pct = row.Usage.Weekly.RemainingPercent
+		has = true
+	}
+	return pct, has
+}
+
+func mergeLiveRoutingStats(dst *gateway.RoutingSummary, health map[string]any) {
+	if dst == nil || health == nil {
+		return
+	}
+	rm, ok := health["routing"].(map[string]any)
+	if !ok {
+		return
+	}
+	readInt64 := func(k string) int64 {
+		switch v := rm[k].(type) {
+		case float64:
+			return int64(v)
+		case int64:
+			return v
+		case int:
+			return int64(v)
+		default:
+			return 0
+		}
+	}
+	dst.PrimaryRequests = readInt64("primary_requests")
+	dst.BackgroundRequests = readInt64("background_requests")
+	dst.PromoCreditRequests = readInt64("promo_credit_requests")
+	dst.PromoFallbackRequests = readInt64("promo_fallback_requests")
 }
 
 func (a *App) dashLines(r dashReport) []string {
@@ -185,6 +254,9 @@ func (a *App) dashLines(r dashReport) []string {
 		detail += fmt.Sprintf(" · next expiry %s %s", e.Name, humanUntil(e.ExpiresAt, now))
 	}
 	section("API credits", detail)
+	if forecast := a.dashCreditForecastLine(c); forecast != "" {
+		fmt.Fprintln(&buf, forecast)
+	}
 	if warn := a.dashCreditExpiryWarning(r.CreditGrants, now); warn != "" {
 		fmt.Fprintln(&buf, warn)
 	}
@@ -192,7 +264,11 @@ func (a *App) dashLines(r dashReport) []string {
 		a.renderDashCredits(&buf, width, r.CreditGrants, now)
 	}
 
-	fmt.Fprintf(&buf, "\n%s  %s\n", a.bold("Gateway"), a.dashGatewayLine(r.Gateway))
+	fmt.Fprintf(&buf, "\n%s  %s\n", a.bold("Routing"), a.dashRoutingLine(r.Routing))
+	if r.Routing.PrimaryRequests+r.Routing.BackgroundRequests > 0 {
+		fmt.Fprintf(&buf, "%s  %s\n", a.bold("Traffic"), a.dashTrafficLine(r.Routing))
+	}
+	fmt.Fprintf(&buf, "%s  %s\n", a.bold("Gateway"), a.dashGatewayLine(r.Gateway))
 	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
 	for i := range lines {
 		lines[i] = truncateStyled(lines[i], width)
@@ -406,13 +482,67 @@ func (a *App) dashCreditExpiryWarning(grants []gateway.AccountCreditStatus, now 
 	return a.bold(a.yellow(msg))
 }
 
+func (a *App) dashCreditForecastLine(c apiCreditSummary) string {
+	if c.Orgs == 0 {
+		return ""
+	}
+	if c.TotalRemainingUSD <= 0 {
+		return a.dim("Burn $0.00/d · all grants exhausted")
+	}
+	if c.EarliestExpiry == nil {
+		if c.DepletesInDays != nil {
+			return a.dim(fmt.Sprintf("Burn $%.2f/d · depletes in %.1fd", c.BurnRateUSDPerDay, *c.DepletesInDays))
+		}
+		return a.dim(fmt.Sprintf("Burn $%.2f/d · no expiry", c.BurnRateUSDPerDay))
+	}
+	parts := []string{
+		fmt.Sprintf("Burn $%.2f/d", c.BurnRateUSDPerDay),
+		fmt.Sprintf("soonest %.1fd", c.EarliestExpiry.ExpiresInDays),
+	}
+	switch {
+	case c.BurnRateUSDPerDay > 0 && c.ProjectedUnspentUSD <= 0.005 && c.DepletesInDays != nil:
+		parts = append(parts, a.green(fmt.Sprintf("on track (0 in %.1fd)", *c.DepletesInDays)))
+	case c.BurnRateUSDPerDay > 0:
+		parts = append(parts, a.yellow(fmt.Sprintf("need $%.2f/d · ~$%.2f at risk", c.RequiredBurnUSDPerDay, c.ProjectedUnspentUSD)))
+	default:
+		parts = append(parts, fmt.Sprintf("need $%.2f/d · idle ($%.2f unspent)", c.RequiredBurnUSDPerDay, c.ProjectedUnspentUSD))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (a *App) dashGrantForecastCell(g gateway.AccountCreditStatus) string {
+	switch g.ForecastStatus {
+	case "expired", "exhausted":
+		return a.dim("-")
+	case "on_track":
+		if g.DepletesInDays != nil {
+			return a.green(fmt.Sprintf("0 in %.1fd", *g.DepletesInDays))
+		}
+	case "at_risk":
+		if g.DaysUntilExpiry != nil {
+			return a.yellow(fmt.Sprintf("%.1fd · -$%.0f", *g.DaysUntilExpiry, math.Ceil(g.ProjectedUnspentUSD)))
+		}
+	case "idle":
+		if g.DaysUntilExpiry != nil && g.RequiredBurnUSDPerDay != nil {
+			return a.dim(fmt.Sprintf("%.1fd · $%.0f/d", *g.DaysUntilExpiry, math.Ceil(*g.RequiredBurnUSDPerDay)))
+		}
+	case "depleting":
+		if g.DepletesInDays != nil {
+			return fmt.Sprintf("0 in %.1fd", *g.DepletesInDays)
+		}
+	}
+	return "-"
+}
+
 func (a *App) renderDashCredits(buf *bytes.Buffer, width int, grants []gateway.AccountCreditStatus, now time.Time) {
 	columns := []tableColumn{
-		{Header: "ORG", Min: 12, Max: 40, Required: true, Flex: true},
-		{Header: "LEFT", Min: 8, Max: 10, Right: true, Required: true},
-		{Header: "GRANT", Min: 8, Max: 10, Right: true, Priority: 2},
-		{Header: "EXPIRES", Min: 10, Max: 10, Priority: 1},
+		{Header: "ORG", Min: 10, Max: 32, Required: true, Flex: true},
+		{Header: "LEFT", Min: 7, Max: 10, Right: true, Required: true},
+		{Header: "GRANT", Min: 7, Max: 10, Right: true, Priority: 3},
+		{Header: "BURN", Min: 8, Max: 10, Right: true, Priority: 1},
+		{Header: "EXPIRES", Min: 10, Max: 10, Priority: 2},
 		{Header: "IN", Min: 7, Max: 16, Required: true},
+		{Header: "FORECAST", Min: 8, Max: 16, Priority: 0},
 	}
 	table := make([]tableRow, len(grants))
 	for i, g := range grants {
@@ -426,6 +556,10 @@ func (a *App) renderDashCredits(buf *bytes.Buffer, width int, grants []gateway.A
 			left = a.dim(left)
 		case g.RemainingPercent <= 20:
 			left = a.red(left)
+		}
+		burn := fmt.Sprintf("$%.2f/d", g.BurnRateUSDPerDay)
+		if g.Expired || g.Exhausted || g.BurnRateUSDPerDay <= 0 {
+			burn = a.dim(burn)
 		}
 		expires, in := "-", "-"
 		if g.ExpiresAt != nil {
@@ -449,9 +583,37 @@ func (a *App) renderDashCredits(buf *bytes.Buffer, width int, grants []gateway.A
 		} else if g.Exhausted && !g.Expired {
 			in = a.dim("exhausted")
 		}
-		table[i] = tableRow{Cells: []string{name, left, fmt.Sprintf("$%.2f", g.GrantUSD), expires, in}}
+		table[i] = tableRow{Cells: []string{name, left, fmt.Sprintf("$%.2f", g.GrantUSD), burn, expires, in, a.dashGrantForecastCell(g)}}
 	}
 	a.renderTable(buf, width, columns, table, "\n")
+}
+
+func shortRouteAccount(label string) string {
+	if idx := strings.Index(label, " ("); idx > 0 && strings.HasSuffix(label, ")") {
+		return label[:idx]
+	}
+	return label
+}
+
+func (a *App) dashRoutingLine(rt gateway.RoutingSummary) string {
+	prim := "primary -> none"
+	if rt.Primary.Account != "" {
+		prim = fmt.Sprintf("primary -> %s (%s)", shortRouteAccount(rt.Primary.Account), rt.Primary.Model)
+	}
+	bg := "bg -> none"
+	if rt.Background.Account != "" {
+		mode := "flash"
+		if rt.Background.Mode == "promo_credits_first" {
+			mode = "credits"
+		}
+		bg = fmt.Sprintf("bg -> %s (%s %s)", shortRouteAccount(rt.Background.Account), mode, rt.Background.Model)
+	}
+	return prim + " · " + bg
+}
+
+func (a *App) dashTrafficLine(rt gateway.RoutingSummary) string {
+	return fmt.Sprintf("primary=%d · background=%d (promo=%d, fallback=%d)",
+		rt.PrimaryRequests, rt.BackgroundRequests, rt.PromoCreditRequests, rt.PromoFallbackRequests)
 }
 
 func (a *App) dashGatewayLine(g gatewayStatus) string {

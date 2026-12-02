@@ -378,3 +378,68 @@ func TestFetchOpenAIOrgCostsTruncatedPaginationErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestCreditBurnRateRollingWindowAndBaselineFallback(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	now := time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC)
+	k1, k2 := "test-burn-key-1", "test-burn-key-2"
+
+	// 1. Baseline fallback: created 4 days ago, $20 used -> $5.00/day.
+	acctHist := StoredAccount{
+		ID:        "burn-hist",
+		Name:      "burn-hist",
+		AuthMode:  AuthModeAPIKey,
+		AuthData:  AuthData{Type: AuthModeAPIKey, Key: &k1},
+		CreatedAt: now.Add(-4 * 24 * time.Hour),
+	}
+	grant, used := 100.0, 20.0
+	if _, err := store.CalibrateCredit(acctHist, CreditCalibration{GrantUSD: &grant, UsedUSD: &used, ResetMetered: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := store.LoadCreditLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ledger.BurnRateUSDPerDay(acctHist, now); math.Abs(got-5.0) > 1e-6 {
+		t.Fatalf("historical burn rate = %.4f, want 5.0", got)
+	}
+
+	// 2. Live metered spend over 6 hours: $6.00 over 0.25d -> $24.00/day.
+	acctLive := StoredAccount{
+		ID:        "burn-live",
+		Name:      "burn-live",
+		AuthMode:  AuthModeAPIKey,
+		AuthData:  AuthData{Type: AuthModeAPIKey, Key: &k2},
+		CreatedAt: now.Add(-5 * 24 * time.Hour),
+	}
+	zero := 0.0
+	if _, err := store.CalibrateCredit(acctLive, CreditCalibration{GrantUSD: &grant, UsedUSD: &zero, ResetMetered: true}, now.Add(-6*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordCreditCall(acctLive, CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 2.50, Requests: 5}, now.Add(-6*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordCreditCall(acctLive, CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 3.50, Requests: 7}, now); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err = store.LoadCreditLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ledger.BurnRateUSDPerDay(acctLive, now); math.Abs(got-24.0) > 1e-6 {
+		t.Fatalf("6h live burn rate = %.4f, want 24.0", got)
+	}
+
+	// 3. ResetMetered clears rolling spend buckets.
+	if _, err := store.CalibrateCredit(acctLive, CreditCalibration{GrantUSD: &grant, UsedUSD: &zero, ResetMetered: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err = store.LoadCreditLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ledger.BurnRateUSDPerDay(acctLive, now); got != 0 {
+		t.Fatalf("burn rate after reset = %.4f, want 0", got)
+	}
+}
