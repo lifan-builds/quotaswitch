@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-01
+
+### Added
+
+- Native Codex pooling in the local gateway, automatic reset-credit redemption for expiring/exhausted weekly windows, and `gpt-6.2-astra` fast mode defaults for gateway and `codex exec`.
+- GitHub Actions OIDC Trusted Publishing for npm releases.
+
+### Fixed
+
+- Hardened Antigravity and Codex gateway bridges: preserved tool property names (`default`, `examples`, etc.) and resolved local `$ref` pointers in `sanitizeVertexSchema`, failed closed on truncated or malformed Antigravity SSE streams, preserved >53-bit integer precision, forwarded `max_tokens`/`max_completion_tokens` with `finish_reason: "length"` mapping, bounded the `thoughtSignatures` LRU cache, avoided synthetic `call_1` collisions, and keyed live Antigravity project caches by credential fingerprint.
+- Returned HTTP 429 `credit_balance_exhausted` instead of generic 503 `no_api_key_accounts` when every candidate OpenAI API key account is exhausted in the credit ledger.
+- Fixed Codex rollout recovery scanning: preserved active turns across `user_message`, skipped >4 MiB lines without aborting scans, and moved the 5-session cap after receipt filtering.
+- Hardened gateway authentication, SSE exhaustion detection, cancellation handling, prompt cache headers, single-flight OAuth refresh, pooled Codex rotation, and truncated OpenAI org cost pagination detection.
+- Fixed CLI JSON help envelope and unknown-topic error handling.
+
 ## [0.5.1] - 2026-11-25
 
 ### Added
