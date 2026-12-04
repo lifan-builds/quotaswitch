@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-03
+
+### Added
+
+- Task-aware smart model router in the local `:18455` gateway: classifies primary vs. background/subagent/batch/cheap requests via `X-Quotaswitch-Tier`, `X-Quotaswitch-Task`, and `quotaswitch/{auto,primary,background}` model profiles, emitting `X-Quotaswitch-{Provider,Account,Account-ID,Auth,Tier,Model}` response headers and exposing live routing telemetry on `/v1/routing` and `/healthz`.
+- Credit-expiry autopilot for background traffic: drains soonest-expiring promotional OpenAI API credits first (`gpt-5.4-mini`, round-robined within a 24h expiry bucket) and falls back to secondary Flash/mini OAuth seats before touching active primary Opus/Pro/Carbon seats, while keeping interactive primary requests on the highest-headroom primary OAuth seat.
+- Rolling 24h credit burn rates, earliest-deadline-first (EDF) depletion/at-risk forecasts, and active routing tier status in `quotaswitch dash` (`--watch` and `--json`) and `quotaswitch codex summary`.
+
 ## [0.5.2] - 2026-12-01
 
 ### Added
