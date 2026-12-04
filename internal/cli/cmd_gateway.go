@@ -515,7 +515,9 @@ func (a *App) cmdGatewayStatus(args []string) int {
 	fmt.Fprintf(a.Out, "service:   %v\n", status.ServiceFile)
 	fmt.Fprintf(a.Out, "running:   %v on http://%s\n", status.Running, *listen)
 	if h := status.Health; h != nil {
-		fmt.Fprintf(a.Out, "accounts:  codex=%v agy=%v, models=%v\n", h["codex_accounts"], h["agy_accounts"], h["models_count"])
+		if _, ok := h["codex_accounts"]; ok {
+			fmt.Fprintf(a.Out, "accounts:  codex=%v agy=%v, models=%v\n", h["codex_accounts"], h["agy_accounts"], h["models_count"])
+		}
 	}
 	return 0
 }
@@ -534,18 +536,27 @@ type gatewayStatus struct {
 
 func gatewayStatusFor(listen, settingsPath string) gatewayStatus {
 	status := gatewayStatus{Listen: listen, SettingsPath: settingsPath, ServiceFile: fileExists(gatewayLaunchAgentPath())}
+	apiKey := gateway.DefaultAPIKey
 	if s, err := gateway.LoadAntigravitySettings(settingsPath); err == nil && s.Gateway != nil {
 		status.SettingsActive = s.Gateway.Enabled
 		status.GatewayURL = s.Gateway.URL
+		if k := strings.TrimSpace(s.Gateway.APIKey); k != "" {
+			apiKey = k
+		}
 		if s.Models != nil {
 			status.DefaultModel = s.Models.DefaultModelID
 		}
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
-	if resp, err := client.Get("http://" + listen + "/healthz"); err == nil {
-		_ = json.NewDecoder(resp.Body).Decode(&status.Health)
-		_ = resp.Body.Close()
-		status.Running = resp.StatusCode == http.StatusOK
+	if req, err := http.NewRequest(http.MethodGet, "http://"+listen+"/healthz", nil); err == nil {
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		if resp, err := client.Do(req); err == nil {
+			_ = json.NewDecoder(resp.Body).Decode(&status.Health)
+			_ = resp.Body.Close()
+			status.Running = resp.StatusCode == http.StatusOK
+		}
 	}
 	return status
 }

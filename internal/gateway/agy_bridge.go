@@ -470,22 +470,11 @@ func buildAgyGeneratePayload(req ChatCompletionRequest, projectID, upstreamModel
 	}
 }
 
-func (s *Server) handleAgyChatCompletions(w http.ResponseWriter, r *http.Request, req ChatCompletionRequest, upstreamModel string) {
-	decision, err := ClassifyRequest(req.Model, r.Header.Get(HeaderTier), r.Header.Get(HeaderTask))
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_routing_tier", err.Error())
-		return
-	}
-	handled, status, aErr := s.tryAgyChatCompletions(w, r, req, agyModelFor(decision, upstreamModel), r.Header.Get(HeaderAccount), decision.Tier, false)
-	if !handled {
-		writeAgyPoolError(w, status, aErr)
-	}
-}
-
 func (s *Server) tryAgyChatCompletions(
 	w http.ResponseWriter,
 	r *http.Request,
 	req ChatCompletionRequest,
+	decision RouteDecision,
 	upstreamModel, acctFilter, tier string,
 	promoFallback bool,
 ) (bool, int, error) {
@@ -552,26 +541,46 @@ func (s *Server) tryAgyChatCompletions(
 			return true, status, doErr
 		}
 
-		defer resp.Body.Close()
 		if ctx.Err() != nil {
+			_ = resp.Body.Close()
 			return true, 0, ctx.Err()
 		}
-		respModel := req.Model
-		if respModel == "" || strings.HasPrefix(strings.ToLower(respModel), "quotaswitch/") || strings.HasPrefix(strings.ToLower(respModel), "qs/") || strings.EqualFold(respModel, "auto") || strings.HasPrefix(strings.ToLower(respModel), "auto:") {
-			respModel = upstreamModel
-		}
+		respModel := responseModelFor(req.Model, decision, upstreamModel)
 		setQuotaswitchRouteHeaders(w, BackendAgy, cand.DisplayName, "", "oauth", tier, upstreamModel)
 
+		var committed bool
 		var streamErr error
 		if req.Stream {
-			streamErr = writeAgyChatCompletionsStream(ctx, w, resp.Body, respModel)
+			committed, streamErr = writeAgyChatCompletionsStream(ctx, w, resp.Body, respModel)
 		} else {
-			streamErr = writeAgyChatCompletion(ctx, w, resp.Body, respModel)
+			committed, streamErr = writeAgyChatCompletion(ctx, w, resp.Body, respModel)
 		}
-		if streamErr == nil {
-			s.Pool.MarkHealthy(BackendAgy, cand.ID)
-			s.Stats.Record(tier, "oauth", promoFallback)
+		_ = resp.Body.Close()
+		if streamErr != nil {
+			if requestCanceled(ctx, streamErr) || errors.Is(streamErr, errDownstreamWrite) {
+				return true, 0, streamErr
+			}
+			var retryable bool
+			lastStatus, retryable = agyStreamFailureStatus(streamErr)
+			lastErr = streamErr
+			if lastStatus == http.StatusTooManyRequests || strings.Contains(strings.ToLower(streamErr.Error()), "resource_exhausted") {
+				s.Pool.UpdateSeatHeadroom(BackendAgy, cand.ID, 0)
+			}
+			if retryable {
+				s.Pool.MarkCooldown(BackendAgy, cand.ID, cooldownForStatus(lastStatus))
+			}
+			if committed {
+				return true, lastStatus, streamErr
+			}
+			clearQuotaswitchRouteHeaders(w)
+			if retryable {
+				continue
+			}
+			writeOpenAIError(w, lastStatus, "upstream_error", streamErr.Error())
+			return true, lastStatus, streamErr
 		}
+		s.Pool.markHealthy(BackendAgy, cand.ID, tier != TierBackground)
+		s.Stats.Record(tier, "oauth", promoFallback)
 		return true, http.StatusOK, nil
 	}
 
@@ -730,25 +739,67 @@ func consumeAgySSE(
 	return respID, finishReason, usage, nil
 }
 
+type agyStreamFailure struct {
+	status    int
+	retryable bool
+	message   string
+}
+
+func (e *agyStreamFailure) Error() string { return e.message }
+
+func agyStreamFailureStatus(err error) (int, bool) {
+	var failure *agyStreamFailure
+	if errors.As(err, &failure) {
+		return failure.status, failure.retryable
+	}
+	return http.StatusBadGateway, true
+}
+
 func agyStreamError(raw any) error {
+	httpStatus := http.StatusBadGateway
+	var message string
 	if m, ok := raw.(map[string]any); ok {
 		msg, _ := m["message"].(string)
 		status, _ := m["status"].(string)
+		code := intFromAny(m["code"])
 		msg = strings.TrimSpace(msg)
 		status = strings.TrimSpace(status)
 		switch {
 		case status != "" && msg != "":
-			return fmt.Errorf("Antigravity stream error (%s): %s", status, msg)
+			message = fmt.Sprintf("Antigravity stream error (%s): %s", status, msg)
 		case msg != "":
-			return fmt.Errorf("Antigravity stream error: %s", msg)
+			message = fmt.Sprintf("Antigravity stream error: %s", msg)
 		case status != "":
-			return fmt.Errorf("Antigravity stream error: %s", status)
+			message = fmt.Sprintf("Antigravity stream error: %s", status)
+		}
+		upperStatus := strings.ToUpper(status)
+		lowerMsg := strings.ToLower(msg)
+		switch {
+		case upperStatus == "RESOURCE_EXHAUSTED" || code == http.StatusTooManyRequests ||
+			strings.Contains(lowerMsg, "resource_exhausted") || strings.Contains(lowerMsg, "quota") || strings.Contains(lowerMsg, "rate_limit"):
+			httpStatus = http.StatusTooManyRequests
+		case upperStatus == "UNAUTHENTICATED" || code == http.StatusUnauthorized:
+			httpStatus = http.StatusUnauthorized
+		case upperStatus == "PERMISSION_DENIED" || code == http.StatusForbidden:
+			httpStatus = http.StatusForbidden
+		case upperStatus == "INVALID_ARGUMENT" || code == http.StatusBadRequest:
+			httpStatus = http.StatusBadRequest
+		case upperStatus == "NOT_FOUND" || code == http.StatusNotFound:
+			httpStatus = http.StatusNotFound
 		}
 	}
-	if b, err := json.Marshal(raw); err == nil {
-		return fmt.Errorf("Antigravity stream error: %s", string(b))
+	if message == "" {
+		if b, err := json.Marshal(raw); err == nil {
+			message = fmt.Sprintf("Antigravity stream error: %s", string(b))
+		} else {
+			message = "Antigravity stream error"
+		}
 	}
-	return errors.New("Antigravity stream error")
+	return &agyStreamFailure{
+		status:    httpStatus,
+		retryable: shouldFailoverStatus(httpStatus, message),
+		message:   message,
+	}
 }
 
 func mapAgyFinishReason(rawFinish string, hasToolCalls bool) string {
@@ -765,10 +816,13 @@ func mapAgyFinishReason(rawFinish string, hasToolCalls bool) string {
 }
 
 func streamAgyToChatCompletions(w http.ResponseWriter, body io.Reader, model string) {
-	_ = writeAgyChatCompletionsStream(context.Background(), w, body, model)
+	committed, err := writeAgyChatCompletionsStream(context.Background(), w, body, model)
+	if err != nil && !committed && !errors.Is(err, errDownstreamWrite) {
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", err.Error())
+	}
 }
 
-func writeAgyChatCompletionsStream(ctx context.Context, w http.ResponseWriter, body io.Reader, model string) error {
+func writeAgyChatCompletionsStream(ctx context.Context, w http.ResponseWriter, body io.Reader, model string) (bool, error) {
 	created := time.Now().Unix()
 	chunkID := fmt.Sprintf("chatcmpl-qs-agy-%d-%d", time.Now().UnixNano(), agyCallIDSeq.Add(1))
 	sentRole := false
@@ -838,28 +892,29 @@ func writeAgyChatCompletionsStream(ctx context.Context, w http.ResponseWriter, b
 	)
 	if err != nil {
 		if requestCanceled(ctx, err) || errors.Is(err, errDownstreamWrite) {
-			return err
+			return committed, err
 		}
 		if committed {
 			writeChatStreamError(w, err)
-		} else {
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", err.Error())
 		}
-		return err
+		return committed, err
 	}
 
 	finish := mapAgyFinishReason(rawFinish, hasToolCalls)
 	if err := emitDelta(finalID, ChatChunkDelta{}, &finish, lastUsage); err != nil {
-		return err
+		return committed, err
 	}
-	return writeSSEData(w, []byte("[DONE]"))
+	return true, writeSSEData(w, []byte("[DONE]"))
 }
 
 func collectAgyToChatCompletion(ctx context.Context, w http.ResponseWriter, body io.Reader, model string) {
-	_ = writeAgyChatCompletion(ctx, w, body, model)
+	committed, err := writeAgyChatCompletion(ctx, w, body, model)
+	if err != nil && !committed && !requestCanceled(ctx, err) && !errors.Is(err, errDownstreamWrite) {
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", err.Error())
+	}
 }
 
-func writeAgyChatCompletion(ctx context.Context, w http.ResponseWriter, body io.Reader, model string) error {
+func writeAgyChatCompletion(ctx context.Context, w http.ResponseWriter, body io.Reader, model string) (bool, error) {
 	created := time.Now().Unix()
 	initialID := fmt.Sprintf("chatcmpl-qs-agy-%d-%d", time.Now().UnixNano(), agyCallIDSeq.Add(1))
 	var contentBuf strings.Builder
@@ -890,11 +945,7 @@ func writeAgyChatCompletion(ctx context.Context, w http.ResponseWriter, body io.
 		},
 	)
 	if err != nil {
-		if requestCanceled(ctx, err) {
-			return err
-		}
-		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", err.Error())
-		return err
+		return false, err
 	}
 
 	finishReason := mapAgyFinishReason(rawFinish, len(toolCalls) > 0)
@@ -924,9 +975,9 @@ func writeAgyChatCompletion(ctx context.Context, w http.ResponseWriter, body io.
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(out); err != nil {
-		return fmt.Errorf("%w: %w", errDownstreamWrite, err)
+		return true, fmt.Errorf("%w: %w", errDownstreamWrite, err)
 	}
-	return nil
+	return true, nil
 }
 
 func parseAgyUsage(raw any) *ChatCompletionUsage {

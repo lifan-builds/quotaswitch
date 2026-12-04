@@ -269,21 +269,21 @@ func (l *CreditLedger) spendBucketsFor(acct StoredAccount) []CreditSpendBucket {
 	return nil
 }
 
-// BurnRateUSDPerDay returns the observed USD/day burn rate for an API-key credit org,
-// preferring live trailing-24h metered gateway spend and falling back to elapsed grant spend.
-func (l *CreditLedger) BurnRateUSDPerDay(acct StoredAccount, now time.Time) float64 {
+// Trailing24hBurnRateUSDPerDay returns the live trailing-24h metered USD/day burn rate
+// across the exact 24 hourly buckets ending at now's hour (zero if no trailing-24h spend).
+func (l *CreditLedger) Trailing24hBurnRateUSDPerDay(acct StoredAccount, now time.Time) float64 {
 	entry, ok := l.Lookup(acct)
 	if !ok {
 		return 0
 	}
 	nowUTC := now.UTC()
-	cutoff24h := nowUTC.Add(-24 * time.Hour).Truncate(time.Hour).Unix()
 	nowHour := nowUTC.Truncate(time.Hour).Unix()
+	cutoff24h := nowHour - 23*3600
 
 	var cost24h float64
 	var earliestBucket int64
 	for _, b := range l.spendBucketsFor(acct) {
-		if b.HourUnix < cutoff24h || b.HourUnix > nowHour+3600 {
+		if b.HourUnix < cutoff24h || b.HourUnix > nowHour {
 			continue
 		}
 		cost24h += b.CostUSD
@@ -291,23 +291,36 @@ func (l *CreditLedger) BurnRateUSDPerDay(acct StoredAccount, now time.Time) floa
 			earliestBucket = b.HourUnix
 		}
 	}
-	if cost24h > 0 {
-		originUnix := earliestBucket
-		if entry.FirstMeteredUnix > 0 && (originUnix == 0 || entry.FirstMeteredUnix < originUnix) {
-			originUnix = entry.FirstMeteredUnix
-		}
-		elapsedHours := 1.0
-		if originUnix > 0 {
-			elapsedHours = nowUTC.Sub(time.Unix(originUnix, 0).UTC()).Hours()
-		}
-		if elapsedHours < 1.0 {
-			elapsedHours = 1.0
-		} else if elapsedHours > 24.0 {
-			elapsedHours = 24.0
-		}
-		return cost24h / (elapsedHours / 24.0)
+	if cost24h <= 0 {
+		return 0
 	}
+	originUnix := earliestBucket
+	if entry.FirstMeteredUnix > 0 && (originUnix == 0 || entry.FirstMeteredUnix < originUnix) {
+		originUnix = entry.FirstMeteredUnix
+	}
+	elapsedHours := 1.0
+	if originUnix > 0 {
+		elapsedHours = nowUTC.Sub(time.Unix(originUnix, 0).UTC()).Hours()
+	}
+	if elapsedHours < 1.0 {
+		elapsedHours = 1.0
+	} else if elapsedHours > 24.0 {
+		elapsedHours = 24.0
+	}
+	return cost24h / (elapsedHours / 24.0)
+}
 
+// BurnRateUSDPerDay returns the observed USD/day burn rate for an API-key credit org,
+// preferring live trailing-24h metered gateway spend and falling back to elapsed grant spend.
+func (l *CreditLedger) BurnRateUSDPerDay(acct StoredAccount, now time.Time) float64 {
+	if live := l.Trailing24hBurnRateUSDPerDay(acct, now); live > 0 {
+		return live
+	}
+	entry, ok := l.Lookup(acct)
+	if !ok {
+		return 0
+	}
+	nowUTC := now.UTC()
 	used := entry.UsedUSD()
 	if used > 0 && !acct.CreatedAt.IsZero() && nowUTC.Sub(acct.CreatedAt.UTC()) >= time.Minute {
 		days := math.Max(nowUTC.Sub(acct.CreatedAt.UTC()).Hours()/24.0, 1.0/24.0)

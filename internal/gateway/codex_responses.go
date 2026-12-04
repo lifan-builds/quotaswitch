@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds and contributors, including MIT-licensed agy-auth code by ahmad fikril (THIRD_PARTY_NOTICES.md). QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
+
+package gateway
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
+)
+
+type codexResponseOutcome struct {
+	committed bool
+	complete  bool
+	usage     *ChatCompletionUsage
+	err       error
+}
+
+type codexCandidateLoopConfig struct {
+	candidates          []CodexCandidate
+	decision            RouteDecision
+	oauthBody           []byte
+	apiBody             []byte
+	oauthModel          string
+	apiModel            string
+	meterAPIModel       bool
+	native              bool
+	promoFallback       bool
+	hadAPIKeyConfigured bool
+	logAttempt          bool
+	handleResponse      func(resp *http.Response, cand CodexCandidate, candModel string, hasNext bool) codexResponseOutcome
+}
+
+func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, cfg codexCandidateLoopConfig) (bool, int, error) {
+	ctx := r.Context()
+	var lastStatus int
+	var lastErr error
+	for i := range cfg.candidates {
+		if ctx.Err() != nil {
+			return true, 0, ctx.Err()
+		}
+		cand := cfg.candidates[i]
+		if err := s.Pool.EnsureCodexToken(ctx, &cand, false); err != nil {
+			if requestCanceled(ctx, err) {
+				return true, 0, ctx.Err()
+			}
+			if cfg.logAttempt {
+				s.logf("attempt model=%q candidate=%d status=token_unavailable", cfg.oauthModel, i+1)
+			}
+			lastErr = err
+			s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
+			continue
+		}
+		if cfg.native {
+			if status, err, skip := s.verifyNativeCodexQuota(ctx, cand); skip {
+				if requestCanceled(ctx, err) {
+					return true, 0, ctx.Err()
+				}
+				lastStatus, lastErr = status, err
+				continue
+			}
+		}
+
+		rawBody := cfg.oauthBody
+		candModel := cfg.oauthModel
+		if cand.AuthMode == codex.AuthModeAPIKey {
+			rawBody = cfg.apiBody
+			candModel = cfg.apiModel
+		}
+
+		resetAttempted := false
+	retryAfterReset:
+		resp, status, doErr := s.doCodexResponsesRequest(r, cand, rawBody)
+		if cfg.logAttempt {
+			s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
+		}
+		if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
+			refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
+			if requestCanceled(ctx, refreshErr) {
+				return true, 0, ctx.Err()
+			}
+			if refreshErr == nil {
+				resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
+			}
+		}
+		if doErr != nil {
+			if requestCanceled(ctx, doErr) {
+				return true, 0, ctx.Err()
+			}
+			if !cfg.native && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, doErr.Error()) {
+				resetAttempted = true
+				if s.tryRedeemCodexReset(ctx, &cand) {
+					goto retryAfterReset
+				}
+			}
+			lastStatus, lastErr = status, doErr
+			s.recordCodexQuotaFailure(cand, status, doErr.Error())
+			if cand.AuthMode != codex.AuthModeAPIKey && isOAuthUnsupportedModelError(status, doErr.Error()) {
+				continue
+			}
+			if shouldFailoverStatus(status, doErr.Error()) {
+				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, doErr.Error()))
+				continue
+			}
+			writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", doErr.Error())
+			return true, status, doErr
+		}
+		if ctx.Err() != nil {
+			_ = resp.Body.Close()
+			return true, 0, ctx.Err()
+		}
+
+		outcome := cfg.handleResponse(resp, cand, candModel, i+1 < len(cfg.candidates))
+		_ = resp.Body.Close()
+		if outcome.err != nil {
+			if requestCanceled(ctx, outcome.err) || errors.Is(outcome.err, errDownstreamWrite) {
+				return true, 0, outcome.err
+			}
+			var retryable bool
+			lastStatus, retryable = codexStreamFailureStatus(outcome.err)
+			if cfg.logAttempt {
+				s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", candModel, i+1, lastStatus, outcome.committed, fmt.Sprintf("%T", outcome.err))
+			}
+			lastErr = outcome.err
+			if !cfg.native && !outcome.committed && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(lastStatus, outcome.err.Error()) {
+				resetAttempted = true
+				if s.tryRedeemCodexReset(ctx, &cand) {
+					goto retryAfterReset
+				}
+			}
+			s.recordCodexQuotaFailure(cand, lastStatus, outcome.err.Error())
+			if retryable {
+				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(lastStatus, outcome.err.Error()))
+			}
+			if outcome.committed {
+				return true, lastStatus, outcome.err
+			}
+			clearQuotaswitchRouteHeaders(w)
+			if retryable {
+				continue
+			}
+			writeOpenAIError(w, lastStatus, "upstream_error", outcome.err.Error())
+			return true, lastStatus, outcome.err
+		}
+
+		if outcome.complete {
+			s.Pool.markHealthy(BackendCodex, cand.ID, cfg.decision.Tier != TierBackground && cand.AuthMode != codex.AuthModeAPIKey)
+		}
+		if !cfg.native {
+			usedFallback := cfg.promoFallback || (cfg.decision.Tier == TierBackground && cand.AuthMode != codex.AuthModeAPIKey && cfg.hadAPIKeyConfigured)
+			s.Stats.Record(cfg.decision.Tier, authHeaderValue(cand.AuthMode), usedFallback)
+		}
+		if cand.AuthMode == codex.AuthModeAPIKey {
+			meterModel := ""
+			if cfg.meterAPIModel {
+				meterModel = candModel
+			}
+			s.recordAPIKeyTokenUsage(cand.Account, meterModel, outcome.usage)
+		}
+		return true, http.StatusOK, nil
+	}
+
+	if lastErr == nil {
+		lastErr = errors.New("all Codex accounts exhausted or unavailable")
+	}
+	return false, lastStatus, lastErr
+}
+
+func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate) (int, error, bool) {
+	activeRunning := cand.Active && s.Pool.CodexRunning != nil && s.Pool.CodexRunning()
+	quota, reset, err := s.CodexUsage.FetchUsageWithAutoReset(ctx, s.Pool.CodexStore, cand.Account, activeRunning)
+	if reset.Redeemed() {
+		s.logf("reset_credit_redeemed account=%q credit_id=%q outcome=%q", cand.DisplayName, reset.CreditID, reset.Outcome)
+	}
+	if err != nil {
+		return http.StatusServiceUnavailable, fmt.Errorf("could not verify included subscription quota: %w", err), true
+	}
+	remaining := quota.MinRemainingPercent()
+	s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, remaining)
+	if quota.WeeklyResetPending || quota.IncludedLimitReached || remaining == 0 {
+		return http.StatusTooManyRequests, errors.New("no included subscription quota available"), true
+	}
+	if cand.Active && remaining == 1 {
+		return http.StatusTooManyRequests, errors.New("preserving the signed-in workspace’s last 1% of included quota"), true
+	}
+	return 0, nil, false
+}
+
+func (s *Server) recordCodexQuotaFailure(cand CodexCandidate, status int, errMsg string) {
+	if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(errMsg) {
+		s.Pool.MarkAPIKeyExhausted(cand.Account)
+	} else if cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, errMsg) {
+		s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, 0)
+	}
+}
+
+func (s *Server) recordAPIKeyTokenUsage(acct codex.StoredAccount, model string, usage *ChatCompletionUsage) {
+	var inTok, cachedTok, outTok int
+	if usage != nil {
+		inTok = usage.PromptTokens
+		cachedTok = usage.CachedTokens
+		outTok = usage.CompletionTokens
+	}
+	s.Pool.RecordAPIKeyUsage(acct, codex.CreditCallDelta{
+		Model:        model,
+		CostUSD:      codex.EstimateTokenCostUSD(model, inTok, cachedTok, outTok, false),
+		Requests:     1,
+		InputTokens:  int64(inTok),
+		CachedTokens: int64(cachedTok),
+		OutputTokens: int64(outTok),
+	})
+}
+
+func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.Request) {
+	bodyBytes, ok := readRequestBody(w, r, maxJSONRequestBytes)
+	if !ok {
+		return
+	}
+	var oauthModel, apiModel string
+	var hasModelField bool
+	decision := RouteDecision{Tier: TierPrimary}
+	oauthBodyBytes := bodyBytes
+	apiBodyBytes := bodyBytes
+	native := strings.HasPrefix(r.URL.Path, nativeCodexPath+"/")
+
+	if !native {
+		var rawInputModel string
+		var rawMap map[string]json.RawMessage
+		if json.Unmarshal(bodyBytes, &rawMap) == nil {
+			if rawMap == nil {
+				writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "expected a JSON object")
+				return
+			}
+			if rawModel, exists := rawMap["model"]; exists {
+				var m *string
+				if json.Unmarshal(rawModel, &m) == nil && m != nil {
+					rawInputModel = *m
+					hasModelField = true
+				}
+			}
+		}
+		var cErr error
+		decision, cErr = ClassifyRequest(rawInputModel, r.Header.Get(HeaderTier), r.Header.Get(HeaderTask))
+		if cErr != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_routing_tier", cErr.Error())
+			return
+		}
+		if _, authErr := normalizeAuthPref(r.Header.Get(HeaderAuth)); authErr != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", authErr.Error())
+			return
+		}
+		oauthModel, _ = codexOAuthModelFor(decision, s.CodexHome)
+		apiModel = openAIAPIKeyModelFor(decision)
+		if rawMap != nil {
+			apiBodyBytes, oauthBodyBytes = prepareResponsesBodies(rawMap, bodyBytes, decision, hasModelField, apiModel, oauthModel)
+		}
+	}
+
+	acctFilter := r.Header.Get(HeaderAccount)
+	authPref := r.Header.Get(HeaderAuth)
+	var candidates []CodexCandidate
+	var err error
+	if native || s.Pool == nil {
+		if s.Pool != nil {
+			candidates, err = s.Pool.CodexCandidatesWithMode(acctFilter, authPref)
+		} else {
+			err = errors.New("Codex account store is not configured")
+		}
+	} else {
+		candidates, err = s.Pool.CodexCandidatesForTier(acctFilter, authPref, decision.Tier)
+	}
+	if err != nil || len(candidates) == 0 {
+		writeCodexPoolError(w, 0, err)
+		return
+	}
+
+	handled, lastStatus, lastErr := s.runCodexCandidateLoop(w, r, codexCandidateLoopConfig{
+		candidates:          candidates,
+		decision:            decision,
+		oauthBody:           oauthBodyBytes,
+		apiBody:             apiBodyBytes,
+		oauthModel:          oauthModel,
+		apiModel:            apiModel,
+		meterAPIModel:       hasModelField,
+		native:              native,
+		hadAPIKeyConfigured: !native && s.Pool.hasMatchingCodexAPIKey(acctFilter, authPref),
+		handleResponse: func(resp *http.Response, cand CodexCandidate, candModel string, hasNext bool) codexResponseOutcome {
+			if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+				usage, complete, committed, streamErr := s.forwardResponsesStream(r.Context(), w, resp, cand, decision.Tier, candModel, hasNext)
+				return codexResponseOutcome{committed: committed, complete: complete, usage: usage, err: streamErr}
+			}
+			writeCodexResponsesHeaders(w, resp, cand, decision.Tier, candModel)
+			complete, usage := streamResponsesJSONOutcome(w, resp.Body)
+			return codexResponseOutcome{committed: true, complete: complete, usage: usage}
+		},
+	})
+	if !handled {
+		writeCodexPoolError(w, lastStatus, lastErr)
+	}
+}
+
+func prepareResponsesBodies(rawMap map[string]json.RawMessage, origBody []byte, decision RouteDecision, hasModelField bool, apiModel, oauthModel string) (apiBody, oauthBody []byte) {
+	apiBody = origBody
+	if hasModelField {
+		if encoded, err := json.Marshal(apiModel); err == nil {
+			rawMap["model"] = encoded
+		}
+		if updatedAPI, err := json.Marshal(rawMap); err == nil {
+			apiBody = updatedAPI
+		}
+	}
+
+	if _, hasStore := rawMap["store"]; !hasStore {
+		rawMap["store"] = json.RawMessage("false")
+	}
+	if _, hasInst := rawMap["instructions"]; !hasInst {
+		if encoded, err := json.Marshal(defaultDirectInstructions); err == nil {
+			rawMap["instructions"] = encoded
+		}
+	}
+	if hasModelField {
+		if encoded, err := json.Marshal(oauthModel); err == nil {
+			rawMap["model"] = encoded
+		}
+	}
+	if decision.Tier == TierPrimary {
+		if _, hasTier := rawMap["service_tier"]; !hasTier {
+			rawMap["service_tier"] = json.RawMessage(`"priority"`)
+		}
+	}
+	rawMap["stream"] = json.RawMessage("true")
+
+	oauthBody = origBody
+	if updatedOAuth, err := json.Marshal(rawMap); err == nil {
+		oauthBody = updatedOAuth
+	}
+	return apiBody, oauthBody
+}
+
+func writeCodexResponsesHeaders(w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string) {
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	setQuotaswitchRouteHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name, authHeaderValue(cand.AuthMode), tier, model)
+	w.WriteHeader(resp.StatusCode)
+}
+
+func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string, hasNext bool) (*ChatCompletionUsage, bool, bool, error) {
+	reader := bufio.NewReader(resp.Body)
+	var usage *ChatCompletionUsage
+	var completed, failed, committed bool
+	var name string
+	var prelude bytes.Buffer
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if requestCanceled(ctx, readErr) {
+			return usage, false, committed, context.Canceled
+		}
+		var failure error
+		var eventType string
+		content := bytes.TrimSpace(line)
+		field, value, _ := bytes.Cut(content, []byte(":"))
+		switch string(field) {
+		case "":
+			if len(content) == 0 {
+				name = ""
+			}
+		case "event":
+			name = string(bytes.TrimSpace(value))
+		case "data":
+			data := bytes.TrimSpace(value)
+			if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+				break
+			}
+			var event map[string]any
+			if err := json.Unmarshal(data, &event); err != nil {
+				failed = true
+				break
+			}
+			eventType, _ = event["type"].(string)
+			if eventType == "" {
+				eventType = name
+			}
+			switch {
+			case eventType == "codex.rate_limits":
+				if s.Pool != nil && cand.AuthMode != codex.AuthModeAPIKey {
+					if rem, ok := extractCodexStreamHeadroom(event); ok {
+						s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, rem)
+					}
+				}
+			case eventType == "error", eventType == "response.failed", eventType == "response.incomplete", event["error"] != nil:
+				failed = true
+				failure = codexEventFailure(event, eventType)
+				_, retryable := codexStreamFailureStatus(failure)
+				if hasNext && !committed && retryable {
+					return nil, false, false, failure
+				}
+			case eventType == "response.completed":
+				completed = true
+				response, _ := event["response"].(map[string]any)
+				usage = parseResponsesUsage(response["usage"])
+			}
+		}
+		if !committed {
+			if hasNext && readErr != nil && !completed {
+				if readErr == io.EOF {
+					return nil, false, false, errors.New("Codex stream ended before response.completed")
+				}
+				return nil, false, false, fmt.Errorf("reading Codex stream: %w", readErr)
+			}
+			if hasNext && readErr == nil && prelude.Len()+len(line) < maxResponseCaptureBytes &&
+				(eventType == "" || eventType == "response.created" || eventType == "response.in_progress" ||
+					eventType == "response.metadata" || eventType == "codex.rate_limits") {
+				prelude.Write(line)
+				continue
+			}
+			writeCodexResponsesHeaders(w, resp, cand, tier, model)
+			committed = true
+			if prelude.Len() > 0 {
+				prelude.Write(line)
+				line = prelude.Bytes()
+			}
+		}
+		if len(line) > 0 {
+			if _, err := w.Write(line); err != nil {
+				return usage, false, committed, errDownstreamWrite
+			}
+			if err := flushResponse(w); err != nil {
+				return usage, false, committed, errDownstreamWrite
+			}
+		}
+		if ctx.Err() != nil {
+			return usage, false, committed, ctx.Err()
+		}
+		if failure != nil {
+			status, _ := codexStreamFailureStatus(failure)
+			if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(failure.Error()) {
+				s.Pool.MarkAPIKeyExhausted(cand.Account)
+			} else if isCodexQuotaLimitError(status, failure.Error()) {
+				s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, 0)
+				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForStatus(http.StatusTooManyRequests))
+			}
+		}
+		if readErr != nil {
+			return usage, readErr == io.EOF && completed && !failed, committed, nil
+		}
+	}
+}
+
+func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatCompletionUsage) {
+	tee := io.TeeReader(body, w)
+	dec := json.NewDecoder(tee)
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		_, _ = io.Copy(io.Discard, tee)
+		return false, nil
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		_, _ = io.Copy(io.Discard, tee)
+		return false, nil
+	}
+	var status string
+	var errVal any
+	var usageVal any
+	parseOK := true
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			parseOK = false
+			break
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			parseOK = false
+			break
+		}
+		switch key {
+		case "status":
+			if err := dec.Decode(&status); err != nil {
+				parseOK = false
+			}
+		case "error":
+			if err := dec.Decode(&errVal); err != nil {
+				parseOK = false
+			}
+		case "usage":
+			if err := dec.Decode(&usageVal); err != nil {
+				parseOK = false
+			}
+		default:
+			if err := skipJSONValue(dec); err != nil {
+				parseOK = false
+			}
+		}
+		if !parseOK {
+			break
+		}
+	}
+	if parseOK {
+		if endTok, err := dec.Token(); err != nil {
+			parseOK = false
+		} else if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+			parseOK = false
+		} else if _, err := dec.Token(); err != io.EOF {
+			parseOK = false
+		}
+	}
+	_, _ = io.Copy(io.Discard, tee)
+	usage := parseResponsesUsage(usageVal)
+	if !parseOK {
+		return false, usage
+	}
+	return errVal == nil && status != "incomplete" && status != "failed", usage
+}
+
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || (delim != '{' && delim != '[') {
+		return nil
+	}
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandidate, rawBody []byte) (*http.Response, int, error) {
+	endpoint := strings.TrimSpace(s.CodexResponsesURL)
+	if endpoint == "" {
+		if cand.AuthMode == codex.AuthModeAPIKey {
+			endpoint = DefaultOpenAIResponsesURL
+		} else {
+			endpoint = DefaultCodexResponsesURL
+		}
+	}
+	req, err := http.NewRequestWithContext(incoming.Context(), http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return nil, 0, err
+	}
+	token := cand.AccessToken
+	if cand.AuthMode == codex.AuthModeAPIKey {
+		token = cand.APIKey
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", codexCLIUserAgent)
+	if cand.AuthMode == codex.AuthModeAPIKey {
+		req.Header.Set("Accept", "application/json, text/event-stream")
+	} else {
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("originator", "codex_cli_rs")
+		headers := []string{"session_id", "conversation_id"}
+		if strings.HasPrefix(incoming.URL.Path, nativeCodexPath+"/") {
+			headers = append(headers, "session-id", "thread-id", "version", "User-Agent", "Originator",
+				"x-client-request-id", "x-codex-beta-features", "x-codex-window-id",
+				"x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-turn-state",
+				"x-openai-internal-codex-responses-lite", "Content-Encoding")
+		}
+		for _, name := range headers {
+			if value := strings.TrimSpace(incoming.Header.Get(name)); value != "" {
+				req.Header.Set(name, value)
+			}
+		}
+	}
+	if cand.AccountID != "" && cand.AuthMode != codex.AuthModeAPIKey {
+		req.Header.Set("ChatGPT-Account-Id", cand.AccountID)
+	}
+
+	client := s.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Minute}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+		if errors.Is(readErr, context.Canceled) {
+			return nil, resp.StatusCode, readErr
+		}
+		msg := strings.TrimSpace(string(bodyBytes))
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return nil, resp.StatusCode, fmt.Errorf("Codex upstream HTTP %d: %s", resp.StatusCode, msg)
+	}
+	return resp, resp.StatusCode, nil
+}
+
+func isCodexQuotaLimitError(status int, errMsg string) bool {
+	if status == http.StatusTooManyRequests {
+		return true
+	}
+	lower := strings.ToLower(errMsg)
+	for _, tok := range []string{"usage_limit", "rate_limit", "out of credits", "quota"} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) tryRedeemCodexReset(ctx context.Context, cand *CodexCandidate) bool {
+	if s == nil || s.CodexUsage == nil || cand == nil || cand.AuthMode == codex.AuthModeAPIKey {
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	_, res, err := s.CodexUsage.FetchUsageWithAutoReset(ctx, s.Pool.CodexStore, cand.Account, true)
+	if err != nil || !res.Redeemed() {
+		return false
+	}
+	s.logf("reset_credit_redeemed account=%q credit_id=%q outcome=%q", cand.DisplayName, res.CreditID, res.Outcome)
+	return true
+}
+
+func clearQuotaswitchRouteHeaders(w http.ResponseWriter) {
+	for _, h := range []string{"X-Quotaswitch-Provider", HeaderAccount, "X-Quotaswitch-Account-ID", HeaderAuth, HeaderTier, HeaderModel} {
+		w.Header().Del(h)
+	}
+}

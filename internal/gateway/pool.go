@@ -6,8 +6,7 @@ package gateway
 import (
 	"context"
 	"errors"
-	"fmt"
-	"math"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -20,7 +19,11 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
-const defaultCooldown = 2 * time.Minute
+const (
+	defaultCooldown     = 2 * time.Minute
+	seatHeadroomTTL     = 10 * time.Minute
+	seatZeroHeadroomTTL = 5 * time.Minute
+)
 
 type CodexCandidate struct {
 	Active      bool
@@ -111,16 +114,26 @@ func (p *Pool) MarkCooldown(provider, id string, d time.Duration) {
 }
 
 func (p *Pool) MarkHealthy(provider, id string) {
-	if id == "" {
+	p.markHealthy(provider, id, true)
+}
+
+func (p *Pool) markHealthy(provider, id string, updatePreferred bool) {
+	if p == nil || id == "" {
 		return
 	}
 	p.mu.Lock()
-	delete(p.cooldownUntil, p.cooldownKey(provider, id))
-	switch provider {
-	case BackendCodex:
-		p.preferredCodex = id
-	case BackendAgy:
-		p.preferredAgy = id
+	key := p.cooldownKey(provider, id)
+	delete(p.cooldownUntil, key)
+	if e, ok := p.seatHeadroom[key]; ok && e.remainingPct == 0 {
+		delete(p.seatHeadroom, key)
+	}
+	if updatePreferred {
+		switch provider {
+		case BackendCodex:
+			p.preferredCodex = id
+		case BackendAgy:
+			p.preferredAgy = id
+		}
 	}
 	p.mu.Unlock()
 }
@@ -163,10 +176,23 @@ func (p *Pool) SeatHeadroom(provider, id string) (int, bool) {
 	if p == nil || strings.TrimSpace(id) == "" {
 		return 0, false
 	}
+	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e, ok := p.seatHeadroom[p.cooldownKey(provider, id)]
+	key := p.cooldownKey(provider, id)
+	e, ok := p.seatHeadroom[key]
 	if !ok {
+		return 0, false
+	}
+	ttl := seatHeadroomTTL
+	if e.remainingPct == 0 {
+		ttl = seatZeroHeadroomTTL
+		if until, cooling := p.cooldownUntil[key]; cooling && until.After(now) {
+			return 0, true
+		}
+	}
+	if !e.updatedAt.IsZero() && now.Sub(e.updatedAt) >= ttl {
+		delete(p.seatHeadroom, key)
 		return 0, false
 	}
 	return e.remainingPct, true
@@ -292,19 +318,21 @@ func (p *Pool) CodexCandidatesWithMode(accountFilter, authPref string) ([]CodexC
 }
 
 func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]CodexCandidate, error) {
+	normAuth, err := normalizeAuthPref(authPref)
+	if err != nil {
+		return nil, err
+	}
 	var useAPI, useOAuth, apiFirst bool
-	switch strings.ToLower(strings.TrimSpace(authPref)) {
-	case "", "auto":
+	switch normAuth {
+	case "auto":
 		useAPI, useOAuth = true, true
 		apiFirst = strings.EqualFold(strings.TrimSpace(tier), TierBackground)
-	case "credits_first", "background", "autopilot":
+	case "credits_first":
 		useAPI, useOAuth, apiFirst = true, true, true
-	case "api_key", "apikey", "credits":
+	case "api_key":
 		useAPI, apiFirst = true, true
 	case "oauth":
 		useOAuth = true
-	default:
-		return nil, fmt.Errorf("unknown Codex auth mode %q", authPref)
 	}
 	if p.CodexStore == nil {
 		return nil, errors.New("Codex account store is not configured")
@@ -733,248 +761,77 @@ func (p *Pool) Summary() (codexCount int, agyCount int) {
 	return codexCount, agyCount
 }
 
-type AccountCreditStatus struct {
-	ID                    string     `json:"id"`
-	Alias                 string     `json:"alias"`
-	Email                 string     `json:"email,omitempty"`
-	GrantUSD              float64    `json:"grant_usd"`
-	BaselineUsedUSD       float64    `json:"baseline_used_usd"`
-	MeteredUSD            float64    `json:"metered_usd"`
-	UsedUSD               float64    `json:"used_usd"`
-	RemainingUSD          float64    `json:"remaining_usd"`
-	RemainingPercent      int        `json:"remaining_percent"`
-	BurnRateUSDPerDay     float64    `json:"burn_rate_usd_per_day"`
-	DaysUntilExpiry       *float64   `json:"days_until_expiry,omitempty"`
-	RequiredBurnUSDPerDay *float64   `json:"required_burn_usd_per_day,omitempty"`
-	DepletesInDays        *float64   `json:"depletes_in_days,omitempty"`
-	ProjectedUnspentUSD   float64    `json:"projected_unspent_usd,omitempty"`
-	ForecastStatus        string     `json:"forecast_status,omitempty"`
-	Requests              int64      `json:"requests"`
-	InputTokens           int64      `json:"input_tokens"`
-	CachedTokens          int64      `json:"cached_tokens"`
-	OutputTokens          int64      `json:"output_tokens"`
-	EmbeddingTokens       int64      `json:"embedding_tokens,omitempty"`
-	Images                int64      `json:"images,omitempty"`
-	AudioChars            int64      `json:"audio_chars,omitempty"`
-	Exhausted             bool       `json:"exhausted"`
-	Expired               bool       `json:"expired"`
-	CoolingDown           bool       `json:"cooling_down"`
-	HasAdminKey           bool       `json:"has_admin_key"`
-	LastModel             string     `json:"last_model,omitempty"`
-	ExpiresAt             *time.Time `json:"expires_at,omitempty"`
-	LastSyncedAt          *time.Time `json:"last_synced_at,omitempty"`
-	UpdatedAt             *time.Time `json:"updated_at,omitempty"`
-}
-
-type CreditsReport struct {
-	Accounts               []AccountCreditStatus `json:"accounts"`
-	TotalGrantUSD          float64               `json:"total_grant_usd"`
-	TotalUsedUSD           float64               `json:"total_used_usd"`
-	TotalRemainingUSD      float64               `json:"total_remaining_usd"`
-	RemainingPercent       int                   `json:"remaining_percent"`
-	TotalBurnRateUSDPerDay float64               `json:"total_burn_rate_usd_per_day"`
-	RequiredBurnUSDPerDay  float64               `json:"required_burn_usd_per_day,omitempty"`
-	DepletesInDays         *float64              `json:"depletes_in_days,omitempty"`
-	ProjectedUnspentUSD    float64               `json:"projected_unspent_usd,omitempty"`
-	ActivePoolAccounts     int                   `json:"active_pool_accounts"`
-	UpdatedAt              time.Time             `json:"updated_at"`
-}
-
-func roundCents(v float64) float64 {
-	return math.Round(v*100) / 100
-}
-
-func roundTenths(v float64) float64 {
-	return math.Round(v*10) / 10
-}
-
-func roundMicroUSD(v float64) float64 {
-	return math.Round(v*1_000_000) / 1_000_000
-}
-
-func (p *Pool) RecordAPIKeyUsage(acct codex.StoredAccount, delta codex.CreditCallDelta) {
-	if p == nil || p.CodexStore == nil || acct.AuthMode != codex.AuthModeAPIKey {
-		return
-	}
-	_ = p.CodexStore.RecordCreditCall(acct, delta, p.now())
-}
-
-func (p *Pool) MarkAPIKeyExhausted(acct codex.StoredAccount) {
-	if p == nil || p.CodexStore == nil || acct.AuthMode != codex.AuthModeAPIKey {
-		return
-	}
-	_ = p.CodexStore.MarkCreditExhausted(acct, p.now())
-}
-
-func (p *Pool) CreditsSummary() (*CreditsReport, error) {
-	now := p.now()
-	if p == nil || p.CodexStore == nil {
-		return &CreditsReport{Accounts: []AccountCreditStatus{}, UpdatedAt: now.UTC()}, nil
+func (p *Pool) hasMatchingCodexAPIKey(filter, authPref string) bool {
+	normAuth, err := normalizeAuthPref(authPref)
+	if err != nil || normAuth == "oauth" || p == nil || p.CodexStore == nil {
+		return false
 	}
 	data, err := p.CodexStore.Load()
 	if err != nil {
-		return nil, err
+		return false
 	}
-	ledger, err := p.CodexStore.LoadCreditLedger()
-	if err != nil {
-		return nil, err
-	}
-
-	var apiAccts []codex.StoredAccount
+	now := p.now()
 	for _, acct := range data.Accounts {
-		if acct.AuthMode == codex.AuthModeAPIKey {
-			apiAccts = append(apiAccts, acct)
-		}
-	}
-	sortAPIKeyAccountsByExpiry(apiAccts)
-
-	out := &CreditsReport{
-		Accounts:  make([]AccountCreditStatus, 0, len(apiAccts)),
-		UpdatedAt: now.UTC(),
-	}
-	var rawTotalBurn float64
-	for _, acct := range apiAccts {
-		entry, ok := ledger.Lookup(acct)
-		expired := acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now)
-		used := entry.UsedUSD()
-		rem := entry.RemainingUSD(now, acct.SubscriptionExpiresAt)
-		pct := entry.RemainingPercent(now, acct.SubscriptionExpiresAt)
-		cooling := p.isCoolingDown(BackendCodex, acct.ID, now)
-		rawBurn := ledger.BurnRateUSDPerDay(acct, now)
-		burn := roundCents(rawBurn)
-		if rawBurn > 0 && burn == 0 {
-			burn = 0.01
-		}
-
-		var updatedPtr *time.Time
-		if ok && !entry.UpdatedAt.IsZero() {
-			t := entry.UpdatedAt
-			updatedPtr = &t
-		}
-		hasAdmin := acct.AuthData.AdminKey != nil && strings.TrimSpace(*acct.AuthData.AdminKey) != ""
-
-		st := AccountCreditStatus{
-			ID:                acct.ID,
-			Alias:             acct.Name,
-			Email:             acct.EmailString(),
-			GrantUSD:          roundCents(entry.GrantUSD),
-			BaselineUsedUSD:   roundMicroUSD(entry.BaselineUsedUSD),
-			MeteredUSD:        roundMicroUSD(entry.MeteredUSD),
-			UsedUSD:           roundCents(used),
-			RemainingUSD:      roundCents(rem),
-			RemainingPercent:  pct,
-			BurnRateUSDPerDay: burn,
-			Requests:          entry.Requests,
-			InputTokens:       entry.InputTokens,
-			CachedTokens:      entry.CachedTokens,
-			OutputTokens:      entry.OutputTokens,
-			EmbeddingTokens:   entry.EmbeddingTokens,
-			Images:            entry.Images,
-			AudioChars:        entry.AudioChars,
-			Exhausted:         entry.Exhausted,
-			Expired:           expired,
-			CoolingDown:       cooling,
-			HasAdminKey:       hasAdmin,
-			LastModel:         entry.LastModel,
-			ExpiresAt:         acct.SubscriptionExpiresAt,
-			LastSyncedAt:      entry.LastSyncedAt,
-			UpdatedAt:         updatedPtr,
-		}
-		switch {
-		case expired:
-			zero := 0.0
-			st.DaysUntilExpiry = &zero
-			st.ForecastStatus = "expired"
-		case entry.Exhausted || (entry.GrantUSD > 0 && rem <= 0):
-			if acct.SubscriptionExpiresAt != nil {
-				d := roundTenths(math.Max(0, acct.SubscriptionExpiresAt.Sub(now).Hours()/24.0))
-				st.DaysUntilExpiry = &d
-			}
-			st.ForecastStatus = "exhausted"
-		default:
-			if acct.SubscriptionExpiresAt != nil {
-				rawDays := math.Max(0, acct.SubscriptionExpiresAt.Sub(now).Hours()/24.0)
-				d := roundTenths(rawDays)
-				st.DaysUntilExpiry = &d
-				if rem > 0 {
-					req := roundCents(rem / math.Max(rawDays, 1.0/24.0))
-					st.RequiredBurnUSDPerDay = &req
-				}
-			}
-			if rem > 0 && burn > 0 {
-				dep := roundTenths(rem / burn)
-				st.DepletesInDays = &dep
-				if acct.SubscriptionExpiresAt != nil {
-					rawDays := math.Max(0, acct.SubscriptionExpiresAt.Sub(now).Hours()/24.0)
-					projectedSpend := burn * rawDays
-					if projectedSpend+0.005 >= rem {
-						st.ForecastStatus = "on_track"
-					} else {
-						st.ForecastStatus = "at_risk"
-						st.ProjectedUnspentUSD = roundCents(rem - projectedSpend)
-					}
-				} else {
-					st.ForecastStatus = "depleting"
-				}
-			} else if rem > 0 {
-				st.ForecastStatus = "idle"
-				if acct.SubscriptionExpiresAt != nil {
-					st.ProjectedUnspentUSD = roundCents(rem)
-				}
-			}
-		}
-
-		out.Accounts = append(out.Accounts, st)
-		out.TotalGrantUSD += entry.GrantUSD
-		if !expired {
-			out.TotalRemainingUSD += rem
-			rawTotalBurn += burn
-		}
-		out.TotalUsedUSD += used
-		if !expired && !entry.Exhausted && !cooling {
-			out.ActivePoolAccounts++
-		}
-	}
-	out.TotalGrantUSD = roundCents(out.TotalGrantUSD)
-	out.TotalUsedUSD = roundCents(out.TotalUsedUSD)
-	out.TotalRemainingUSD = roundCents(out.TotalRemainingUSD)
-	out.TotalBurnRateUSDPerDay = roundCents(rawTotalBurn)
-	if out.TotalGrantUSD > 0 {
-		out.RemainingPercent = int(math.Round((out.TotalRemainingUSD / out.TotalGrantUSD) * 100))
-	}
-	if out.TotalRemainingUSD > 0 && out.TotalBurnRateUSDPerDay > 0 {
-		dep := roundTenths(out.TotalRemainingUSD / out.TotalBurnRateUSDPerDay)
-		out.DepletesInDays = &dep
-	}
-
-	// Compute sequential soonest-expiry-first (EDF) required burn rate and projected unspent USD.
-	cumRem := 0.0
-	maxReqPerDay := 0.0
-	availHours := 0.0
-	prevHours := 0.0
-	unspent := 0.0
-	burnPerHour := out.TotalBurnRateUSDPerDay / 24.0
-	for _, st := range out.Accounts {
-		if st.ExpiresAt == nil || st.Expired || st.Exhausted || st.RemainingUSD <= 0 {
+		if acct.AuthMode != codex.AuthModeAPIKey {
 			continue
 		}
-		hours := math.Max(0, st.ExpiresAt.Sub(now).Hours())
-		cumRem += st.RemainingUSD
-		reqPerDay := cumRem / math.Max(hours/24.0, 1.0/24.0)
-		if reqPerDay > maxReqPerDay {
-			maxReqPerDay = reqPerDay
+		if acct.AuthData.Key == nil || strings.TrimSpace(*acct.AuthData.Key) == "" {
+			continue
 		}
-		availHours += hours - prevHours
-		prevHours = hours
-		budget := burnPerHour * availHours
-		if burnPerHour > 0 && budget >= st.RemainingUSD {
-			availHours -= st.RemainingUSD / burnPerHour
-		} else {
-			unspent += st.RemainingUSD - budget
-			availHours = 0
+		if acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now) {
+			continue
+		}
+		if matchesAccountFilter(acct, filter) {
+			return true
 		}
 	}
-	out.RequiredBurnUSDPerDay = roundCents(maxReqPerDay)
-	out.ProjectedUnspentUSD = roundCents(math.Max(0, unspent))
-	return out, nil
+	return false
+}
+
+func shouldFailoverStatus(status int, errMsg string) bool {
+	if status == 0 || status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests || status >= 500 {
+		return true
+	}
+	lower := strings.ToLower(errMsg)
+	return strings.Contains(lower, "quota") ||
+		strings.Contains(lower, "rate_limit") ||
+		strings.Contains(lower, "usage_limit") ||
+		strings.Contains(lower, "resource_exhausted") ||
+		strings.Contains(lower, "exhausted")
+}
+
+func isQuotaHardExhausted(errMsg string) bool {
+	lower := strings.ToLower(errMsg)
+	return strings.Contains(lower, "insufficient_quota") ||
+		strings.Contains(lower, "credit_balance_exhausted") ||
+		strings.Contains(lower, "billing_hard_limit_reached") ||
+		strings.Contains(lower, "exceeded your current quota")
+}
+
+func isOAuthUnsupportedModelError(status int, errMsg string) bool {
+	if status != http.StatusBadRequest && status != http.StatusNotFound {
+		return false
+	}
+	lower := strings.ToLower(errMsg)
+	return strings.Contains(lower, "not supported when using codex") ||
+		strings.Contains(lower, "model_not_found") ||
+		(strings.Contains(lower, "model") && strings.Contains(lower, "does not exist"))
+}
+
+func cooldownForError(status int, errMsg string) time.Duration {
+	if isQuotaHardExhausted(errMsg) {
+		return 6 * time.Hour
+	}
+	return cooldownForStatus(status)
+}
+
+func cooldownForStatus(status int) time.Duration {
+	switch status {
+	case http.StatusTooManyRequests:
+		return 5 * time.Minute
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return 10 * time.Minute
+	default:
+		return defaultCooldown
+	}
 }

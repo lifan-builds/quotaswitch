@@ -570,11 +570,14 @@ func TestResponsesPreservesLargeInt64Precision(t *testing.T) {
 		`"seed":9007199254740993`,
 		`"max_i64":9223372036854775807`,
 		`"min_i64":-9223372036854775808`,
-		`"store":false`,
-		`"instructions":`,
 	} {
 		if !strings.Contains(seenRaw, want) {
 			t.Fatalf("upstream body missing %s:\n%s", want, seenRaw)
+		}
+	}
+	for _, forbidden := range []string{`"store"`, `"instructions"`} {
+		if strings.Contains(seenRaw, forbidden) {
+			t.Fatalf("API-key /v1/responses unexpectedly injected %s:\n%s", forbidden, seenRaw)
 		}
 	}
 }
@@ -589,11 +592,13 @@ func TestResponsesJSONPassthroughOutcome(t *testing.T) {
 	}{
 		{"failed", `{"status":"failed"}`, false},
 		{"incomplete", `{"status":"incomplete"}`, false},
+		{"malformed", `{"status":"completed"`, false},
 		{"at capture limit", atLimit, true},
-		{"beyond capture limit", atLimit + strings.Repeat(" ", 4096), false},
+		{"beyond capture limit", atLimit + strings.Repeat(" ", 4096), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := platformTestServer(t)
+			srv.Pool.MarkCooldown(BackendCodex, "id-soon", time.Minute)
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, tc.body)
@@ -602,12 +607,16 @@ func TestResponsesJSONPassthroughOutcome(t *testing.T) {
 			srv.CodexResponsesURL = up.URL
 			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader("{}"))
 			req.Header.Set("Authorization", "Bearer quotaswitch-local")
+			req.Header.Set(HeaderAccount, "api-soon")
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
 			if rec.Code != http.StatusOK || rec.Body.String() != tc.body {
 				t.Fatalf("passthrough status = %d, forwarded %d of %d bytes", rec.Code, rec.Body.Len(), len(tc.body))
 			}
-			if got := srv.Pool.preferredCodex != ""; got != tc.healthy {
+			if srv.Pool.preferredCodex != "" {
+				t.Fatalf("API-key call unexpectedly overwrote preferredCodex = %q", srv.Pool.preferredCodex)
+			}
+			if got := !srv.Pool.isCoolingDown(BackendCodex, "id-soon", srv.Pool.now()); got != tc.healthy {
 				t.Fatalf("marked healthy = %t, want %t", got, tc.healthy)
 			}
 		})

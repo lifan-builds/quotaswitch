@@ -443,3 +443,41 @@ func TestCreditBurnRateRollingWindowAndBaselineFallback(t *testing.T) {
 		t.Fatalf("burn rate after reset = %.4f, want 0", got)
 	}
 }
+
+func TestCreditBurnRateExact24HourlyBuckets(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	now := time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC)
+	key := "test-24h-buckets"
+	acct := StoredAccount{
+		ID:        "burn-24h",
+		Name:      "burn-24h",
+		AuthMode:  AuthModeAPIKey,
+		AuthData:  AuthData{Type: AuthModeAPIKey, Key: &key},
+		CreatedAt: now.Add(-5 * 24 * time.Hour),
+	}
+	grant, zero := 200.0, 0.0
+	if _, err := store.CalibrateCredit(acct, CreditCalibration{GrantUSD: &grant, UsedUSD: &zero, ResetMetered: true}, now.Add(-30*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// Seed 30 consecutive hourly buckets at $1/hour (now-29h .. now) plus 1 future bucket (now+1h).
+	for h := 29; h >= 0; h-- {
+		if err := store.RecordCreditCall(acct, CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 1.0, Requests: 1}, now.Add(-time.Duration(h)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.RecordCreditCall(acct, CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 99.0, Requests: 1}, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	ledger, err := store.LoadCreditLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ledger.BurnRateUSDPerDay(acct, now); math.Abs(got-24.0) > 1e-6 {
+		t.Fatalf("24-bucket burn rate = %.4f, want 24.0 (not 25.0 or including future bucket)", got)
+	}
+	if got := ledger.Trailing24hBurnRateUSDPerDay(acct, now); math.Abs(got-24.0) > 1e-6 {
+		t.Fatalf("Trailing24hBurnRateUSDPerDay = %.4f, want 24.0", got)
+	}
+}

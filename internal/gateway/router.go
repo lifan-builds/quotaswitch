@@ -103,7 +103,7 @@ func ClassifyRequest(model, tierHeader, taskHeader string) (RouteDecision, error
 }
 
 func isCheapOpenAIModel(lower string) bool {
-	if strings.HasPrefix(lower, "gemini-") || strings.HasPrefix(lower, "claude-") || strings.HasPrefix(lower, "gpt-oss-") {
+	if isAgyFamilyModel(lower) {
 		return false
 	}
 	return strings.Contains(lower, "-mini") || strings.Contains(lower, "-nano")
@@ -124,24 +124,155 @@ func isFastCodexSlug(model string) bool {
 	return strings.Contains(l, "astra") || strings.Contains(l, "terra") || strings.Contains(l, "mini")
 }
 
-func stripCodexEffortSuffix(model string) string {
+func splitCodexEffortSuffix(model string) (base, effort string) {
 	cleaned := strings.TrimSpace(model)
 	lower := strings.ToLower(cleaned)
 	for _, eff := range []string{"xhigh", "high", "medium", "low", "minimal"} {
 		suffix := "-" + eff
 		if strings.HasSuffix(lower, suffix) {
-			base := cleaned[:len(cleaned)-len(suffix)]
-			if base != "" && !strings.EqualFold(base, "gpt-3.1-pro") && !strings.EqualFold(base, "gemini-3.1-pro") {
-				return base
+			b := cleaned[:len(cleaned)-len(suffix)]
+			if b != "" && !strings.EqualFold(b, "gpt-3.1-pro") && !strings.EqualFold(b, "gemini-3.1-pro") {
+				if eff == "xhigh" {
+					eff = "high"
+				}
+				return b, eff
 			}
 		}
 	}
-	return cleaned
+	return cleaned, ""
+}
+
+func normalizeAuthPref(authPref string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(authPref)) {
+	case "", "auto":
+		return "auto", nil
+	case "credits_first", "background", "autopilot":
+		return "credits_first", nil
+	case "api_key", "apikey", "credits":
+		return "api_key", nil
+	case "oauth":
+		return "oauth", nil
+	default:
+		return "", fmt.Errorf("unknown Codex auth mode %q", authPref)
+	}
+}
+
+type routeStep struct {
+	Backend       string
+	AcctFilter    string
+	AuthPref      string
+	Tier          string
+	PromoFallback bool
+}
+
+// PlanChatRoutes returns the ordered backend/auth attempts for /v1/chat/completions.
+func PlanChatRoutes(decision RouteDecision, acctFilter, authPref string) ([]routeStep, error) {
+	normAuth, err := normalizeAuthPref(authPref)
+	if err != nil {
+		return nil, err
+	}
+	pinned := strings.TrimSpace(acctFilter) != ""
+
+	if decision.Tier == TierBackground && decision.Explicit {
+		var steps []routeStep
+		if normAuth != "oauth" {
+			steps = append(steps, routeStep{
+				Backend:    BackendCodex,
+				AcctFilter: acctFilter,
+				AuthPref:   "api_key",
+				Tier:       TierBackground,
+			})
+			if normAuth == "api_key" {
+				return steps, nil
+			}
+		}
+		promoFallback := normAuth != "oauth"
+		if isAgyFamilyModel(decision.RequestedModel) {
+			steps = append(steps, routeStep{
+				Backend:       BackendAgy,
+				AcctFilter:    acctFilter,
+				AuthPref:      "oauth",
+				Tier:          TierBackground,
+				PromoFallback: promoFallback,
+			})
+			if !pinned {
+				steps = append(steps, routeStep{
+					Backend:       BackendCodex,
+					AcctFilter:    "",
+					AuthPref:      "oauth",
+					Tier:          TierBackground,
+					PromoFallback: promoFallback,
+				})
+			}
+			return steps, nil
+		}
+		steps = append(steps, routeStep{
+			Backend:       BackendCodex,
+			AcctFilter:    acctFilter,
+			AuthPref:      "oauth",
+			Tier:          TierBackground,
+			PromoFallback: promoFallback,
+		})
+		if !pinned && normAuth == "auto" {
+			steps = append(steps, routeStep{
+				Backend:       BackendAgy,
+				AcctFilter:    "",
+				AuthPref:      "oauth",
+				Tier:          TierBackground,
+				PromoFallback: true,
+			})
+		}
+		return steps, nil
+	}
+
+	if decision.ProfileModel {
+		steps := []routeStep{{
+			Backend:    BackendCodex,
+			AcctFilter: acctFilter,
+			AuthPref:   authPref,
+			Tier:       TierPrimary,
+		}}
+		if normAuth == "auto" {
+			steps = append(steps, routeStep{
+				Backend:    BackendAgy,
+				AcctFilter: acctFilter,
+				AuthPref:   "oauth",
+				Tier:       TierPrimary,
+			})
+		}
+		return steps, nil
+	}
+
+	if isAgyFamilyModel(decision.RequestedModel) {
+		return []routeStep{{
+			Backend:    BackendAgy,
+			AcctFilter: acctFilter,
+			AuthPref:   "oauth",
+			Tier:       decision.Tier,
+		}}, nil
+	}
+	return []routeStep{{
+		Backend:    BackendCodex,
+		AcctFilter: acctFilter,
+		AuthPref:   authPref,
+		Tier:       decision.Tier,
+	}}, nil
+}
+
+func responseModelFor(reqModel string, d RouteDecision, servedModel string) string {
+	trimmed := strings.TrimSpace(reqModel)
+	if servedModel != "" && (trimmed == "" || d.ProfileModel || (d.Explicit && d.Tier == TierBackground)) {
+		return servedModel
+	}
+	if trimmed == "" {
+		return servedModel
+	}
+	return reqModel
 }
 
 func openAIAPIKeyModelFor(d RouteDecision) string {
 	if !d.ProfileModel && d.RequestedModel != "" && !isAgyFamilyModel(d.RequestedModel) {
-		base := stripCodexEffortSuffix(d.RequestedModel)
+		base, _ := splitCodexEffortSuffix(d.RequestedModel)
 		lower := strings.ToLower(base)
 		codexOnly := strings.HasPrefix(lower, "gpt-6") || strings.HasPrefix(lower, "gpt-5.6") ||
 			strings.Contains(lower, "-codex") || lower == "codex"
@@ -277,6 +408,27 @@ type RoutingSummary struct {
 	PromoFallbackRequests int64             `json:"promo_fallback_requests"`
 }
 
+func (p *Pool) preferAgyPrimary(acctFilter, authPref string) bool {
+	if p == nil {
+		return false
+	}
+	normAuth, err := normalizeAuthPref(authPref)
+	if err != nil || normAuth != "auto" {
+		return false
+	}
+	codexCands, _ := p.CodexCandidatesForTier(acctFilter, "oauth", TierPrimary)
+	agyCands, _ := p.AgyCandidatesForTier(acctFilter, TierPrimary)
+	if len(codexCands) == 0 {
+		return len(agyCands) > 0
+	}
+	if len(agyCands) == 0 {
+		return false
+	}
+	cPct, hasC := p.SeatHeadroom(BackendCodex, codexCands[0].ID)
+	aPct, hasA := p.SeatHeadroom(BackendAgy, agyCands[0].ID)
+	return hasA && (!hasC || aPct > cPct)
+}
+
 func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) RoutingSummary {
 	out := RoutingSummary{
 		AutopilotState: "idle",
@@ -349,7 +501,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) RoutingSumma
 	if credits, err := p.CreditsSummary(); err == nil && credits != nil {
 		for i := range credits.Accounts {
 			st := &credits.Accounts[i]
-			if st.Expired || st.Exhausted || st.CoolingDown || (st.GrantUSD > 0 && st.RemainingUSD <= 0) {
+			if st.Expired || st.CoolingDown || st.depleted() {
 				continue
 			}
 			activeCredit = st

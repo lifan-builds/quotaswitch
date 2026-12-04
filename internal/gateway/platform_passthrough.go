@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds and contributors, including MIT-licensed agy-auth code by ahmad fikril (THIRD_PARTY_NOTICES.md). QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
+
+package gateway
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
+)
+
+func isOpenAIPlatformRoute(method, path string) bool {
+	norm := path
+	if !strings.HasPrefix(norm, "/v1/") {
+		norm = "/v1" + norm
+	}
+	if tail, ok := strings.CutPrefix(norm, "/v1/responses/"); ok {
+		id, action, nested := strings.Cut(tail, "/")
+		return id != "" && ((!nested && (method == http.MethodGet || method == http.MethodDelete)) ||
+			(nested && action == "cancel" && method == http.MethodPost))
+	}
+	for _, prefix := range []string{
+		"/v1/images/",
+		"/v1/audio/",
+		"/v1/embeddings",
+		"/v1/files",
+		"/v1/batches",
+		"/v1/moderations",
+		"/v1/videos",
+	} {
+		if strings.HasPrefix(norm, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.Request) {
+	const maxPlatformBodyBytes = 128 * 1024 * 1024
+	var bodyBytes []byte
+	if r.Body != nil {
+		var ok bool
+		bodyBytes, ok = readRequestBody(w, r, maxPlatformBodyBytes)
+		if !ok {
+			return
+		}
+	}
+
+	acctFilter := r.Header.Get(HeaderAccount)
+	candidates, err := s.Pool.OpenAIAPIKeyCandidates(acctFilter)
+	if err != nil || len(candidates) == 0 {
+		if errors.Is(err, ErrAPIKeyCreditsExhausted) {
+			writeOpenAIError(w, http.StatusTooManyRequests, "credit_balance_exhausted", err.Error())
+			return
+		}
+		writeOpenAIError(w, http.StatusServiceUnavailable, "no_api_key_accounts", fmt.Sprintf("no OpenAI API key accounts available: %v", err))
+		return
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(s.OpenAIBaseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://api.openai.com"
+	}
+	upPath := r.URL.Path
+	if !strings.HasPrefix(upPath, "/v1/") {
+		upPath = "/v1" + upPath
+	}
+	collection := strings.TrimSuffix(upPath, "/")
+	creatingJob := r.Method == http.MethodPost && (collection == "/v1/batches" || collection == "/v1/videos")
+	targetURL := baseURL + upPath
+	if r.URL.RawQuery != "" {
+		targetURL += "?" + r.URL.RawQuery
+	}
+
+	client := s.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Minute}
+	}
+
+	var lastStatus int
+	var lastErr error
+	for i := range candidates {
+		if r.Context().Err() != nil {
+			return
+		}
+		cand := candidates[i]
+		var reqReader io.Reader
+		if len(bodyBytes) > 0 {
+			reqReader = bytes.NewReader(bodyBytes)
+		}
+		upReq, reqErr := http.NewRequestWithContext(r.Context(), r.Method, targetURL, reqReader)
+		if reqErr != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", reqErr.Error())
+			return
+		}
+		for k, vals := range r.Header {
+			lk := strings.ToLower(k)
+			if lk == "authorization" || lk == "x-api-key" || lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "x-quotaswitch-") {
+				continue
+			}
+			for _, v := range vals {
+				upReq.Header.Add(k, v)
+			}
+		}
+		upReq.Header.Set("Authorization", "Bearer "+cand.APIKey)
+
+		resp, doErr := client.Do(upReq)
+		if doErr != nil {
+			if requestCanceled(r.Context(), doErr) {
+				return
+			}
+			if creatingJob || acctFilter != "" {
+				setQuotaswitchHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name)
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", doErr.Error())
+				return
+			}
+			lastErr = doErr
+			s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			errBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			_ = resp.Body.Close()
+			if requestCanceled(r.Context(), readErr) {
+				return
+			}
+			errMsg := strings.TrimSpace(string(errBytes))
+			if errMsg == "" {
+				errMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			}
+			lastStatus = resp.StatusCode
+			lastErr = fmt.Errorf("OpenAI Platform HTTP %d: %s", resp.StatusCode, errMsg)
+			s.logf("platform method=%s path=%q candidate=%d status=%d", r.Method, upPath, i+1, resp.StatusCode)
+			if isQuotaHardExhausted(errMsg) {
+				s.Pool.MarkAPIKeyExhausted(cand.Account)
+			}
+			retry := shouldFailoverStatus(resp.StatusCode, errMsg)
+			if creatingJob {
+				retry = resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+					resp.StatusCode == http.StatusTooManyRequests ||
+					(resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && isQuotaHardExhausted(errMsg))
+			}
+			if acctFilter == "" && retry {
+				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(resp.StatusCode, errMsg))
+				continue
+			}
+			w.Header().Set("Content-Type", "application/json")
+			setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, "api_key", "", "")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(errBytes)
+			return
+		}
+
+		s.Pool.markHealthy(BackendCodex, cand.ID, false)
+		platTier := TierBackground
+		if d, dErr := ClassifyRequest("", r.Header.Get(HeaderTier), r.Header.Get(HeaderTask)); dErr == nil && d.Explicit {
+			platTier = d.Tier
+		}
+		s.Stats.Record(platTier, "api_key", false)
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, "api_key", platTier, "")
+		w.WriteHeader(resp.StatusCode)
+
+		if r.Method == http.MethodGet && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+			copyPlatformEventStream(w, resp.Body)
+			return
+		}
+		var embedBuf bytes.Buffer
+		var bodyReader io.Reader = resp.Body
+		if r.Method == http.MethodPost && strings.HasPrefix(upPath, "/v1/embeddings") {
+			bodyReader = io.TeeReader(resp.Body, &embedBuf)
+		}
+		_, _ = io.Copy(w, bodyReader)
+		if r.Method == http.MethodPost {
+			if delta, ok := buildPlatformCreditDelta(upPath, r.Header.Get("Content-Type"), bodyBytes, embedBuf.Bytes()); ok {
+				s.Pool.RecordAPIKeyUsage(cand.Account, delta)
+			}
+		}
+		return
+	}
+
+	writeOpenAIError(w, nonZeroStatus(lastStatus, http.StatusTooManyRequests), "quota_exhausted", fmt.Sprintf("OpenAI API key pool exhausted: %v", lastErr))
+}
+
+func copyPlatformEventStream(w http.ResponseWriter, body io.Reader) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := body.Read(buf)
+		if n > 0 {
+			if _, err := w.Write(buf[:n]); err != nil {
+				return
+			}
+			if err := flushResponse(w); err != nil {
+				return
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+func buildPlatformCreditDelta(upPath, contentType string, reqBody, respBody []byte) (codex.CreditCallDelta, bool) {
+	switch {
+	case strings.HasPrefix(upPath, "/v1/embeddings"):
+		var reqObj struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(reqBody, &reqObj)
+		var respObj struct {
+			Model string `json:"model"`
+			Usage struct {
+				PromptTokens int `json:"prompt_tokens"`
+				TotalTokens  int `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		_ = json.Unmarshal(respBody, &respObj)
+		toks := respObj.Usage.TotalTokens
+		if toks == 0 {
+			toks = respObj.Usage.PromptTokens
+		}
+		m := reqObj.Model
+		if m == "" {
+			m = respObj.Model
+		}
+		return codex.CreditCallDelta{
+			Model:           m,
+			CostUSD:         codex.EstimateEmbeddingCostUSD(m, toks),
+			Requests:        1,
+			EmbeddingTokens: int64(toks),
+		}, true
+	case strings.HasPrefix(upPath, "/v1/images/generations"), strings.HasPrefix(upPath, "/v1/images/edits"):
+		var reqObj struct {
+			Model   string `json:"model"`
+			Quality string `json:"quality"`
+			Size    string `json:"size"`
+			N       int    `json:"n"`
+		}
+		mediaType, params, _ := mime.ParseMediaType(contentType)
+		if mediaType == "multipart/form-data" {
+			fields, err := multipartImageFields(reqBody, params["boundary"])
+			if err != nil {
+				return codex.CreditCallDelta{}, false
+			}
+			reqObj.Model, reqObj.Quality, reqObj.Size = fields["model"], fields["quality"], fields["size"]
+			if count, ok := fields["n"]; ok {
+				reqObj.N, err = strconv.Atoi(count)
+				if err != nil {
+					return codex.CreditCallDelta{}, false
+				}
+			}
+		} else if err := json.Unmarshal(reqBody, &reqObj); err != nil {
+			return codex.CreditCallDelta{}, false
+		}
+		n := reqObj.N
+		if n <= 0 {
+			n = 1
+		}
+		return codex.CreditCallDelta{
+			Model:    reqObj.Model,
+			CostUSD:  codex.EstimateImageCostUSD(reqObj.Model, reqObj.Quality, reqObj.Size, n),
+			Requests: 1,
+			Images:   int64(n),
+		}, true
+	case strings.HasPrefix(upPath, "/v1/audio/speech"):
+		var reqObj struct {
+			Model string `json:"model"`
+			Input string `json:"input"`
+		}
+		_ = json.Unmarshal(reqBody, &reqObj)
+		chars := utf8.RuneCountInString(reqObj.Input)
+		return codex.CreditCallDelta{
+			Model:      reqObj.Model,
+			CostUSD:    codex.EstimateAudioSpeechCostUSD(reqObj.Model, chars),
+			Requests:   1,
+			AudioChars: int64(chars),
+		}, true
+	default:
+		return codex.CreditCallDelta{}, false
+	}
+}
+
+func multipartImageFields(body []byte, boundary string) (map[string]string, error) {
+	reader := multipart.NewReader(bytes.NewReader(body), boundary)
+	fields := make(map[string]string)
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			return fields, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		name := part.FormName()
+		switch name {
+		case "model", "quality", "size", "n":
+			value, err := io.ReadAll(part)
+			if err != nil {
+				return nil, err
+			}
+			fields[name] = string(value)
+		}
+	}
+}

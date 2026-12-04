@@ -332,6 +332,7 @@ func TestResponsesPassthroughStreamOutcome(t *testing.T) {
 			defer upstream.Close()
 			pool := NewPool(store, nil, nil, nil)
 			pool.Now = func() time.Time { return now }
+			pool.MarkCooldown(BackendCodex, acct.ID, 30*time.Second)
 			srv := NewServer(pool, filepath.Join(dir, "codex"), "")
 			srv.CodexResponsesURL = upstream.URL
 
@@ -341,11 +342,14 @@ func TestResponsesPassthroughStreamOutcome(t *testing.T) {
 			if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), []byte(tc.body)) || !rec.Flushed {
 				t.Fatalf("passthrough status = %d, body length = %d, flushed = %t", rec.Code, rec.Body.Len(), rec.Flushed)
 			}
-			if got := pool.preferredCodex == acct.ID; got != tc.completed {
-				t.Errorf("marked healthy = %t, want %t", got, tc.completed)
+			if pool.preferredCodex != "" {
+				t.Errorf("API-key call unexpectedly overwrote preferredCodex = %q", pool.preferredCodex)
 			}
-			if got := pool.isCoolingDown(BackendCodex, acct.ID, now); got != tc.cooldown {
-				t.Errorf("cooling down = %t, want %t", got, tc.cooldown)
+			if got := !pool.isCoolingDown(BackendCodex, acct.ID, now); got != tc.completed {
+				t.Errorf("marked healthy (cooldown cleared) = %t, want %t", got, tc.completed)
+			}
+			if got := pool.isCoolingDown(BackendCodex, acct.ID, now.Add(2*time.Minute)); got != tc.cooldown {
+				t.Errorf("rate-limit cooldown extended = %t, want %t", got, tc.cooldown)
 			}
 			ledger, err := store.LoadCreditLedger()
 			if err != nil {

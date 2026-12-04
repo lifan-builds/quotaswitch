@@ -364,35 +364,13 @@ func CombinedModelEntries(codexHome string) []ModelEntry {
 // ResolveModel maps an incoming model ID to its backend ("codex" or "agy"),
 // the canonical upstream model slug, and an optional default reasoning effort.
 func ResolveModel(modelID, codexHome string) (backend string, upstreamModel string, effort string) {
-	cleaned := strings.TrimSpace(modelID)
-	cleaned = strings.TrimPrefix(cleaned, "models/")
-	lower := strings.ToLower(cleaned)
-
-	// Antigravity CloudCode models
-	switch {
-	case strings.HasPrefix(lower, "claude-"),
-		strings.HasPrefix(lower, "gemini-"),
-		strings.HasPrefix(lower, "gpt-oss-"):
+	cleaned := strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	if isAgyFamilyModel(cleaned) {
 		return BackendAgy, cleaned, ""
 	}
 
-	// Check optional reasoning effort suffix on Codex models (e.g. gpt-6.1-sol-high)
-	for _, eff := range []string{"xhigh", "high", "medium", "low", "minimal"} {
-		suffix := "-" + eff
-		if strings.HasSuffix(lower, suffix) {
-			base := cleaned[:len(cleaned)-len(suffix)]
-			// Only strip suffix if base is not itself a known model with that suffix
-			if base != "" && !strings.EqualFold(base, "gpt-3.1-pro") && !strings.EqualFold(base, "gemini-3.1-pro") {
-				cleaned = base
-				lower = strings.ToLower(cleaned)
-				effort = eff
-				if effort == "xhigh" {
-					effort = "high"
-				}
-				break
-			}
-		}
-	}
+	cleaned, effort = splitCodexEffortSuffix(cleaned)
+	lower := strings.ToLower(cleaned)
 
 	codexEntries := LoadCodexModelEntries(codexHome)
 	primaryCodex, fastCodex := primaryAndFastCodex(codexEntries)
@@ -432,30 +410,29 @@ func ResolveModel(modelID, codexHome string) (backend string, upstreamModel stri
 }
 
 func primaryAndFastCodex(entries []ModelEntry) (string, string) {
-	primary := "gpt-6.2-astra"
-	fast := "gpt-6.2-astra"
-	if len(entries) > 0 {
+	if len(entries) == 0 {
+		return "gpt-6.2-sol", "gpt-6.2-astra"
+	}
+	var primary, fast string
+	for _, e := range entries {
+		if !isFastCodexSlug(e.ModelID) && primary == "" {
+			primary = e.ModelID
+		}
+		if isFastCodexSlug(e.ModelID) && fast == "" {
+			fast = e.ModelID
+		}
+	}
+	if primary == "" {
 		primary = entries[0].ModelID
-		for _, e := range entries {
-			if strings.EqualFold(e.ModelID, "gpt-6.2-astra") {
-				primary = e.ModelID
-				fast = e.ModelID
-				return primary, fast
-			}
-		}
-		for _, e := range entries {
-			if strings.Contains(e.ModelID, "astra") || strings.Contains(e.ModelID, "terra") || strings.Contains(e.ModelID, "mini") {
-				fast = e.ModelID
-				break
-			}
-		}
+	}
+	if fast == "" {
+		fast = primary
 	}
 	return primary, fast
 }
 
 func defaultEffortForModel(modelID string) string {
-	lower := strings.ToLower(modelID)
-	if strings.Contains(lower, "astra") || strings.Contains(lower, "terra") {
+	if isFastCodexSlug(modelID) {
 		return "low"
 	}
 	return "medium"
