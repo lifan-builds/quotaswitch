@@ -27,36 +27,38 @@ var Version = "0.5.3"
 const Attribution = "Based on QuotaSwitch by lifan-builds (https://github.com/lifan-builds/quotaswitch)"
 
 type App struct {
-	In                  io.Reader
-	Out                 io.Writer
-	Err                 io.Writer
-	Store               *registry.Store
-	Storage             *agy.Storage
-	Desktop             *desktop.Manager
-	CodexStore          *codex.Store
-	CodexUsage          *codex.UsageClient
-	CodexOps            *codex.ProcessOps
-	AntigravityDataDir  string
-	GatewaySettingsPath string
-	AutoContinueTimeout time.Duration
-	Usage               usage.Provider
-	UsageFull           usage.FullProvider
-	UsageGroups         usage.GroupsProvider
-	UsageIgniter        usage.GroupIgniter
-	UpdateURL           string
-	UpdateReleaseURL    string
-	Now                 func() time.Time
-	TTY                 bool
-	OutTTY              bool
-	JSON                bool
-	NoColor             bool
-	Width               int
-	Height              int
-	Command             string
-	StdinFile           *os.File
-	StdoutFile          *os.File
-	StderrFile          *os.File
-	reader              *bufio.Reader
+	In                    io.Reader
+	Out                   io.Writer
+	Err                   io.Writer
+	Store                 *registry.Store
+	Storage               *agy.Storage
+	Desktop               *desktop.Manager
+	CodexStore            *codex.Store
+	CodexUsage            *codex.UsageClient
+	CodexOps              *codex.ProcessOps
+	AntigravityDataDir    string
+	GatewaySettingsPath   string
+	AutoContinueTimeout   time.Duration
+	Usage                 usage.Provider
+	UsageFull             usage.FullProvider
+	UsageGroups           usage.GroupsProvider
+	UsageIgniter          usage.GroupIgniter
+	UpdateURL             string
+	UpdateReleaseURL      string
+	ExecutablePath        func() (string, error)
+	SpawnBackgroundUpdate func(executable string, args []string, env []string) error
+	Now                   func() time.Time
+	TTY                   bool
+	OutTTY                bool
+	JSON                  bool
+	NoColor               bool
+	Width                 int
+	Height                int
+	Command               string
+	StdinFile             *os.File
+	StdoutFile            *os.File
+	StderrFile            *os.File
+	reader                *bufio.Reader
 }
 
 func New() (*App, error) {
@@ -127,6 +129,8 @@ func (a *App) Run(args []string) int {
 		return a.printHelp()
 	case "version", "--version", "-v":
 		return a.cmdVersion(rest)
+	case "update":
+		return a.cmdUpdate(rest)
 	case "list", "ls":
 		return a.cmdList(rest)
 	case "add":

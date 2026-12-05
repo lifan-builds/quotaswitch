@@ -79,6 +79,7 @@ func (a *App) cmdRotate(args []string) int {
 			ignEvery = time.Minute
 		}
 		watchStep := func() int {
+			a.maybeNotifyUpdate()
 			code := runCycle()
 			if !*noIgnite {
 				now := a.now()

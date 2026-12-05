@@ -396,6 +396,22 @@ var commandSpecs = []CommandSpec{
 		Examples: []string{"quotaswitch config live", "quotaswitch config live --interval 30"},
 	},
 	{
+		Name:        "update",
+		Group:       "Other",
+		Synopsis:    "update [--check]",
+		Summary:     "Check for or install updates",
+		Usage:       []string{"quotaswitch update", "quotaswitch update --check"},
+		Description: "Check for a newer release of quotaswitch or install it immediately. Standalone\nrelease binaries verify the SHA-256 checksum before atomic replacement. Background\nauto-updates are enabled by default for writable standalone and npm installs.",
+		Options: []OptionSpec{
+			{Flag: "--check", Description: "Check the latest published version without installing"},
+		},
+		Examples: []string{"quotaswitch update", "quotaswitch update --check", "quotaswitch update --check --json"},
+		Notes: []string{
+			"Disable background auto-updates with DISABLE_AUTOUPDATER=1 or QUOTASWITCH_NO_AUTO_UPDATE=1.",
+			"Disable all update checks with QUOTASWITCH_NO_UPDATE_CHECK=1.",
+		},
+	},
+	{
 		Name:        "version",
 		Group:       "Other",
 		Synopsis:    "version [--check]",

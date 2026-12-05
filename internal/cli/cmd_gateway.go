@@ -98,6 +98,7 @@ func (a *App) cmdGatewayServe(args []string) int {
 	defer stop()
 	go func() {
 		syncOnce := func() {
+			a.maybeNotifyUpdate()
 			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			srv.Pool.SyncSeatHeadroom(syncCtx, srv.CodexUsage)

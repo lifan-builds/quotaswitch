@@ -1,0 +1,26 @@
+{
+  "name": "quotaswitch",
+  "version": "0.5.3",
+  "description": "Unified multi-account quota switcher, 30s background auto-rotator, and local OpenAI-compatible gateway for Google Antigravity (agy) and OpenAI Codex, bundled with the quotaswitch and quotaswitch-relogin skills.",
+  "author": {
+    "name": "lifan-builds",
+    "url": "https://github.com/lifan-builds"
+  },
+  "homepage": "https://clifan.com/quotaswitch/",
+  "repository": "https://github.com/lifan-builds/quotaswitch",
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "quotaswitch",
+    "antigravity",
+    "agy",
+    "openai",
+    "codex",
+    "account-switcher",
+    "quota",
+    "gateway"
+  ],
+  "skills": [
+    "./.agents/skills/quotaswitch",
+    "./.agents/skills/quotaswitch-relogin"
+  ]
+}

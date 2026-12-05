@@ -123,6 +123,7 @@ After switching, restart `agy`; a running session keeps the old credential in me
 | `quotaswitch export [--dir <directory>] [<query>...]` | Export credentials |
 | `quotaswitch path` | Print storage locations |
 | `quotaswitch clean [--dry-run]` | Prune old backups and orphan snapshots |
+| `quotaswitch update [--check]` | Check for or install updates immediately |
 | `quotaswitch version [--check]` | Print the version; `--check` queries the latest release |
 
 Queries match row number, account ID, alias, email, or account ID prefix.
@@ -167,13 +168,14 @@ quotaswitch list --provider=all
 
 ## Updates
 
-`quotaswitch` checks the latest GitHub release at most once every 24 hours. Run:
+`quotaswitch` checks the latest GitHub release at most once every 24 hours and **auto-updates in the background by default** for writable standalone release binaries (SHA-256 verified atomic replacement) and global npm installs—without blocking CLI commands, non-TTY agent runs (`codex exec`), `rotate --watch`, or `gateway serve`. Homebrew, git checkouts, and unwritable installs are never modified automatically and print package-manager instructions instead.
 
 ```shell
-quotaswitch version --check
+quotaswitch update --check   # check latest version and auto-update status (--json supported)
+quotaswitch update           # install the latest release immediately
 ```
 
-to check immediately, or update with `go install github.com/lifan-builds/quotaswitch/cmd/quotaswitch@latest`. Disable automatic checks with `QUOTASWITCH_NO_UPDATE_CHECK=1`; standalone release binaries verify the release checksum before replacing themselves.
+Opt out of background auto-updates with `DISABLE_AUTOUPDATER=1` or `QUOTASWITCH_NO_AUTO_UPDATE=1`, or disable all update checks with `QUOTASWITCH_NO_UPDATE_CHECK=1` (also respects `NO_UPDATE_NOTIFIER=1` and `CI=true`). Claude Code users can also add this repo as a marketplace plugin (`.claude-plugin/marketplace.json`) with `autoUpdate: true` to keep the bundled `quotaswitch` and `quotaswitch-relogin` skills updated automatically.
 
 ## Storage and safety
 
