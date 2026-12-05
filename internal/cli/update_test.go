@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -91,12 +92,14 @@ func TestCheckForUpdateCaches(t *testing.T) {
 	if !strings.Contains(string(raw), `"`+newerTestVersion()+`"`) {
 		t.Errorf("cache = %q", raw)
 	}
-	info, err := os.Stat(filepath.Join(dir, updateCacheFilename))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("cache permissions = %o", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(dir, updateCacheFilename))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("cache permissions = %o", info.Mode().Perm())
+		}
 	}
 }
 
@@ -189,12 +192,14 @@ func TestInstallReleaseBinary(t *testing.T) {
 	if string(got) != string(binary) {
 		t.Errorf("target = %q", got)
 	}
-	info, err := os.Stat(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o755 {
-		t.Errorf("target mode = %o", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Errorf("target mode = %o", info.Mode().Perm())
+		}
 	}
 }
 

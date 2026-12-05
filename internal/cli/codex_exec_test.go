@@ -159,12 +159,14 @@ printf '{"status":"completed","summary":"ran %s","commands_run":["sh"],"data":"o
 		if err != nil || string(got) != want {
 			t.Errorf("%s restored as %q (error %v), want %q", filepath.Base(path), got, err, want)
 		}
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if mode := info.Mode().Perm(); mode != 0o755 {
-			t.Errorf("%s mode = %04o, want 0755", filepath.Base(path), mode)
+		if runtime.GOOS != "windows" {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode := info.Mode().Perm(); mode != 0o755 {
+				t.Errorf("%s mode = %04o, want 0755", filepath.Base(path), mode)
+			}
 		}
 	}
 }

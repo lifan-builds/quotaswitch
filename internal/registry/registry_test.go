@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -465,12 +466,14 @@ func TestRemoveAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("account permissions = %o", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("account permissions = %o", info.Mode().Perm())
+		}
 	}
 	reg, _ := store.Load()
 	if !reg.Remove(result.Account.ID) {
@@ -532,12 +535,14 @@ func TestSaveTokenEncryptsAtRest(t *testing.T) {
 	if !store.Vault.IsEncrypted(after) {
 		t.Error("reading the snapshot decrypted it on disk")
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("snapshot permissions = %o", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("snapshot permissions = %o", info.Mode().Perm())
+		}
 	}
 	if _, err := os.Stat(store.Vault.KeyPath); err != nil {
 		t.Errorf("key file missing: %v", err)
