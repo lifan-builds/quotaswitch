@@ -30,6 +30,8 @@ type pattern struct {
 var patterns = []pattern{
 	{"google-oauth-client-secret", "Google OAuth client secret", regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{10,}`)},
 	{"google-oauth-client-id", "Google OAuth client ID", regexp.MustCompile(`[0-9]{10,}-[a-z0-9]{20,}\.apps\.googleusercontent\.com`)},
+	{"google-oauth-access-token", "Google OAuth access token", regexp.MustCompile(`ya29\.[A-Za-z0-9_-]{20,}`)},
+	{"google-oauth-refresh-token", "Google OAuth refresh token", regexp.MustCompile(`1//0[A-Za-z0-9_-]{20,}`)},
 	{"npm-token", "npm access token", regexp.MustCompile(`npm_[A-Za-z0-9]{30,}`)},
 	{"github-token", "GitHub access token", regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{30,}`)},
 	{"github-fine-grained-token", "GitHub fine-grained token", regexp.MustCompile(`github_pat_[A-Za-z0-9_]{30,}`)},

@@ -42,12 +42,14 @@ func hasRule(findings []Finding, rule string) bool {
 }
 
 func TestRuleOutputBoundary(t *testing.T) {
-	findings := checkSource(t, "internal/agy/x.go", `package agy
+	for _, rel := range []string{"internal/agy/x.go", "internal/gateway/x.go", "internal/desktop/x.go"} {
+		findings := checkSource(t, rel, `package x
 import "fmt"
 func f() { fmt.Println("x") }
 `)
-	if !hasRule(findings, "output-boundary") {
-		t.Errorf("expected output-boundary, got %v", findings)
+		if !hasRule(findings, "output-boundary") {
+			t.Errorf("%s: expected output-boundary, got %v", rel, findings)
+		}
 	}
 }
 
@@ -90,12 +92,14 @@ func WriteFileAtomic() { _ = os.WriteFile("x", []byte("x"), 0o600) }
 }
 
 func TestRuleFilePermissions(t *testing.T) {
-	findings := checkSource(t, "internal/agy/x.go", `package agy
+	for _, rel := range []string{"internal/agy/x.go", "internal/desktop/x.go", "internal/gateway/x.go", "internal/backup/x.go"} {
+		findings := checkSource(t, rel, `package x
 import "os"
 func f() { _, _ = os.OpenFile("x", os.O_CREATE, 0o644) }
 `)
-	if !hasRule(findings, "file-permissions") {
-		t.Errorf("expected file-permissions, got %v", findings)
+		if !hasRule(findings, "file-permissions") {
+			t.Errorf("%s: expected file-permissions, got %v", rel, findings)
+		}
 	}
 }
 
@@ -135,11 +139,11 @@ func f() { os.Exit(1) }
 }
 
 func TestRuleTestIsolation(t *testing.T) {
-	findings := checkSource(t, "internal/cli/x_test.go", `package cli
-func f() { _ = registry.DefaultStore() }
-`)
-	if !hasRule(findings, "test-isolation") {
-		t.Errorf("expected test-isolation, got %v", findings)
+	for _, call := range []string{"registry.DefaultStore()", "gateway.DefaultAntigravitySettingsPath()"} {
+		findings := checkSource(t, "internal/cli/x_test.go", "package cli\nfunc f() { _ = "+call+" }\n")
+		if !hasRule(findings, "test-isolation") {
+			t.Errorf("%s: expected test-isolation, got %v", call, findings)
+		}
 	}
 }
 

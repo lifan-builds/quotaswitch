@@ -38,8 +38,8 @@ var Rules = []RuleInfo{
 	{"architecture", "Internal packages must respect the declared import graph."},
 	{"no-panic", "Library packages must return errors instead of panicking."},
 	{"no-os-exit", "Only cmd/* main packages may call os.Exit."},
-	{"file-permissions", "Credential and registry files must use 0600/0700 modes."},
-	{"test-isolation", "Tests must not use the default registry/storage or the real keyring."},
+	{"file-permissions", "State, credential, desktop, and gateway files must use 0600/0700 modes."},
+	{"test-isolation", "Tests must not use the default registry/storage/settings or the real keyring."},
 }
 
 type fileInfo struct {
@@ -179,8 +179,7 @@ func checkOutputBoundary(info *fileInfo) []Finding {
 }
 
 func isOutputGuarded(dir string) bool {
-	return repo.Under(dir, "internal/agy") || repo.Under(dir, "internal/registry") ||
-		repo.Under(dir, "internal/oauth") || repo.Under(dir, "internal/codex") || repo.Under(dir, "internal/cli")
+	return strings.HasPrefix(dir, "internal/") && !repo.Under(dir, "internal/harness")
 }
 
 func isStandardStream(expr ast.Expr) bool {
@@ -396,7 +395,9 @@ func checkNoOSExit(info *fileInfo) []Finding {
 }
 
 func checkPermissions(info *fileInfo) []Finding {
-	if !repo.Under(info.dir, "internal/agy") && !repo.Under(info.dir, "internal/registry") && !repo.Under(info.dir, "internal/codex") {
+	if info.isTest || (!repo.Under(info.dir, "internal/agy") && !repo.Under(info.dir, "internal/registry") &&
+		!repo.Under(info.dir, "internal/codex") && !repo.Under(info.dir, "internal/backup") &&
+		!repo.Under(info.dir, "internal/desktop") && !repo.Under(info.dir, "internal/gateway")) {
 		return nil
 	}
 	var findings []Finding
@@ -444,8 +445,8 @@ func checkTestIsolation(info *fileInfo) []Finding {
 			return true
 		}
 		name := callName(call)
-		if name == "registry.DefaultStore" || name == "agy.DefaultStorage" || name == "codex.DefaultStore" {
-			findings = append(findings, info.add("test-isolation", call.Pos(), "tests must use a temporary registry/storage with NoKeyring"))
+		if name == "registry.DefaultStore" || name == "agy.DefaultStorage" || name == "codex.DefaultStore" || name == "gateway.DefaultAntigravitySettingsPath" {
+			findings = append(findings, info.add("test-isolation", call.Pos(), "tests must use temporary state paths with NoKeyring"))
 		}
 		if strings.HasPrefix(name, "keyring.") {
 			findings = append(findings, info.add("test-isolation", call.Pos(), "tests must not touch the real OS keyring"))

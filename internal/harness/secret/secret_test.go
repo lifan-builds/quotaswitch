@@ -26,12 +26,14 @@ func TestScanFindsHighConfidencePatterns(t *testing.T) {
 	root := t.TempDir()
 	oauthSecret := "GOCSPX-" + strings.Repeat("a", 24)
 	npmToken := "npm_" + strings.Repeat("b", 40)
-	path := writeText(t, root, "notes.md", "a "+oauthSecret+"\nb "+npmToken+"\n")
+	accessToken := "ya29." + strings.Repeat("c", 28)
+	refreshToken := "1//0" + strings.Repeat("d", 28)
+	path := writeText(t, root, "notes.md", "a "+oauthSecret+"\nb "+npmToken+"\nc "+accessToken+"\nd "+refreshToken+"\n")
 	findings, err := Scan(root, []string{path})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(findings) != 2 {
+	if len(findings) != 4 {
 		t.Fatalf("findings = %v", findings)
 	}
 }
