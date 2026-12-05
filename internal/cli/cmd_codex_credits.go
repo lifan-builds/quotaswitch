@@ -22,6 +22,8 @@ func (a *App) cmdCodexCredits(args []string) int {
 	grantStr := fs.String("grant", "", "total promotional credit grant in USD (e.g. 120)")
 	usedStr := fs.String("used", "", "current used USD baseline (e.g. 0.07)")
 	remStr := fs.String("remaining", "", "current remaining USD balance (e.g. 119.93)")
+	expiresStr := fs.String("expires", "", "promotional credit expiry date (YYYY-MM-DD or RFC3339)")
+	aliasStr := fs.String("alias", "", "rename the API-key account alias")
 	resetMetered := fs.Bool("reset-metered", true, "reset incremental gateway metered_usd when calibrating --used/--remaining")
 	exhaustedStr := fs.String("exhausted", "", "explicitly mark account exhausted (true or false)")
 	adminKeyStdin := fs.Bool("admin-key-stdin", false, "read an optional sk-admin-... key from stdin (or empty stdin to clear)")
@@ -50,6 +52,8 @@ func (a *App) cmdCodexCredits(args []string) int {
 			*grantStr,
 			*usedStr,
 			*remStr,
+			*expiresStr,
+			*aliasStr,
 			*exhaustedStr,
 			*resetMetered,
 			*adminKeyStdin,
@@ -155,7 +159,7 @@ func (a *App) cmdCodexCredits(args []string) int {
 func (a *App) applyCodexCreditCalibration(
 	store *codex.Store,
 	data *codex.AccountsStore,
-	query, grantStr, usedStr, remStr, exhaustedStr string,
+	query, grantStr, usedStr, remStr, expiresStr, aliasStr, exhaustedStr string,
 	resetMetered, adminKeyStdin, syncNow bool,
 	now time.Time,
 ) int {
@@ -199,6 +203,24 @@ func (a *App) applyCodexCreditCalibration(
 		cal.Exhausted = &b
 	}
 
+	var newExpiresAt *time.Time
+	if strings.TrimSpace(expiresStr) != "" {
+		t, pErr := parseExpiryFlag(expiresStr)
+		if pErr != nil {
+			return a.failCode("invalid_argument", "", "invalid --expires value %q (expected YYYY-MM-DD or RFC3339): %v", expiresStr, pErr)
+		}
+		newExpiresAt = &t
+	}
+	newAlias := strings.TrimSpace(aliasStr)
+	if newAlias != "" {
+		for _, acct := range data.Accounts {
+			if acct.ID != target.ID && strings.EqualFold(strings.TrimSpace(acct.Name), newAlias) {
+				return a.failCode("invalid_argument", "", "alias %q is already in use by another Codex account", newAlias)
+			}
+		}
+	}
+
+	var adminKeyVal *string
 	if adminKeyStdin {
 		if a.In == nil {
 			return a.failCode("invalid_argument", "", "stdin is unavailable for --admin-key-stdin")
@@ -208,12 +230,26 @@ func (a *App) applyCodexCreditCalibration(
 			return a.failCode("input_error", "", "could not read admin key from stdin: %v", rErr)
 		}
 		trimmed := strings.TrimSpace(string(rawKey))
+		adminKeyVal = &trimmed
+	}
+
+	if newExpiresAt != nil || newAlias != "" || adminKeyVal != nil {
 		for i := range data.Accounts {
 			if data.Accounts[i].ID == target.ID {
-				if trimmed == "" {
-					data.Accounts[i].AuthData.AdminKey = nil
-				} else {
-					data.Accounts[i].AuthData.AdminKey = &trimmed
+				if newExpiresAt != nil {
+					exp := *newExpiresAt
+					data.Accounts[i].SubscriptionExpiresAt = &exp
+				}
+				if newAlias != "" {
+					data.Accounts[i].Name = newAlias
+				}
+				if adminKeyVal != nil {
+					if *adminKeyVal == "" {
+						data.Accounts[i].AuthData.AdminKey = nil
+					} else {
+						v := *adminKeyVal
+						data.Accounts[i].AuthData.AdminKey = &v
+					}
 				}
 				target = &data.Accounts[i]
 				break
@@ -239,7 +275,7 @@ func (a *App) applyCodexCreditCalibration(
 
 	rem := entry.RemainingUSD(now, target.SubscriptionExpiresAt)
 	if a.JSON {
-		return a.okJSON(map[string]any{
+		payload := map[string]any{
 			"account":           target.DisplayName(),
 			"id":                target.ID,
 			"grant_usd":         entry.GrantUSD,
@@ -248,7 +284,11 @@ func (a *App) applyCodexCreditCalibration(
 			"remaining_percent": entry.RemainingPercent(now, target.SubscriptionExpiresAt),
 			"exhausted":         entry.Exhausted,
 			"has_admin_key":     target.AuthData.AdminKey != nil && strings.TrimSpace(*target.AuthData.AdminKey) != "",
-		})
+		}
+		if target.SubscriptionExpiresAt != nil {
+			payload["expires_at"] = target.SubscriptionExpiresAt.UTC().Format(time.RFC3339)
+		}
+		return a.okJSON(payload)
 	}
 
 	fmt.Fprintf(
@@ -288,4 +328,17 @@ func (a *App) syncSingleAdminCredit(store *codex.Store, acct codex.StoredAccount
 func parseUSDFlag(raw string) (float64, error) {
 	cleaned := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "$"))
 	return strconv.ParseFloat(cleaned, 64)
+}
+
+func parseExpiryFlag(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if d, err := time.Parse("2006-01-02", s); err == nil {
+		return time.Date(d.Year(), d.Month(), d.Day(), 23, 59, 59, 0, time.UTC), nil
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognized date %q", raw)
 }

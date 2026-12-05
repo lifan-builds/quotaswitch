@@ -254,7 +254,7 @@ var commandSpecs = []CommandSpec{
 		Usage: []string{
 			"quotaswitch codex list [--active] [--no-sync] [--no-usage]",
 			"quotaswitch codex usage [<query> | --all]",
-			"quotaswitch codex credits [--sync] [--set <query> --grant <usd> --used <usd> --remaining <usd> --admin-key-stdin]",
+			"quotaswitch codex credits [--sync] [--set <query> --grant <usd> --used <usd> --remaining <usd> --expires <date> --alias <name> --admin-key-stdin]",
 			"quotaswitch codex billing [--all] [--no-sync]",
 			"quotaswitch codex summary [--no-usage]",
 			"quotaswitch codex exec [--allow <path>] [-m <model>] [-C <dir>] [--json] [--timeout <duration>] <goal>",

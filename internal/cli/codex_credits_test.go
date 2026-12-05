@@ -213,3 +213,106 @@ func TestCodexRotateFallsBackToEarliestAPIKeyAndReturnsToOAuth(t *testing.T) {
 		t.Fatalf("expected return to %s, got: %s", oauthAcct.DisplayName(), out3.String())
 	}
 }
+
+func TestCodexCreditsRolloverExpiresAndAlias(t *testing.T) {
+	env := newTestEnv(t, true)
+	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), filepath.Join(env.dir, "codex-home"))
+	expired := testNow.Add(-5 * 24 * time.Hour).UTC()
+	future := testNow.Add(15 * 24 * time.Hour).UTC()
+	k1 := "sk-rollover-1"
+	k2 := "sk-rollover-2"
+	email1 := "org1@example.com"
+	email2 := "org2@example.com"
+
+	if err := codexStore.Save(&codex.AccountsStore{
+		Version: 1,
+		Accounts: []codex.StoredAccount{
+			{
+				ID:                    "acct-rollover-1",
+				Name:                  "api-org1-exp1129",
+				Email:                 &email1,
+				SubscriptionExpiresAt: &expired,
+				AuthMode:              codex.AuthModeAPIKey,
+				AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &k1},
+				CreatedAt:             testNow.Add(-20 * 24 * time.Hour),
+			},
+			{
+				ID:                    "acct-rollover-2",
+				Name:                  "api-org2-exp1210",
+				Email:                 &email2,
+				SubscriptionExpiresAt: &future,
+				AuthMode:              codex.AuthModeAPIKey,
+				AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &k2},
+				CreatedAt:             testNow.Add(-20 * 24 * time.Hour),
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := codexStore.MarkCreditExhausted(codex.StoredAccount{ID: "acct-rollover-1", Name: "api-org1-exp1129"}, testNow.Add(-7*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	nextExpDate := testNow.Add(24 * 24 * time.Hour).UTC().Format("2006-01-02")
+
+	// Reject invalid expiry date.
+	appBadDate, _, errBadDate := env.app("")
+	appBadDate.CodexStore = codexStore
+	if code := appBadDate.Run([]string{"codex", "credits", "--set", "api-org1-exp1129", "--expires", "not-a-date"}); code == 0 {
+		t.Fatalf("expected invalid --expires to fail")
+	} else if !strings.Contains(errBadDate.String(), "invalid --expires") {
+		t.Fatalf("unexpected error for invalid --expires: %s", errBadDate.String())
+	}
+
+	// Reject colliding alias.
+	appDup, _, errDup := env.app("")
+	appDup.CodexStore = codexStore
+	if code := appDup.Run([]string{"codex", "credits", "--set", "api-org1-exp1129", "--alias", "api-org2-exp1210"}); code == 0 {
+		t.Fatalf("expected duplicate --alias to fail")
+	} else if !strings.Contains(errDup.String(), "already in use") {
+		t.Fatalf("unexpected error for duplicate --alias: %s", errDup.String())
+	}
+
+	// Roll over expired+exhausted org onto new monthly promo grant.
+	appRoll, outRoll, errRoll := env.app("")
+	appRoll.CodexStore = codexStore
+	if code := appRoll.Run([]string{
+		"--json", "codex", "credits",
+		"--set", "api-org1-exp1129",
+		"--alias", "api-org1-exp1229",
+		"--expires", nextExpDate,
+		"--grant", "40",
+		"--remaining", "18.58",
+	}); code != 0 {
+		t.Fatalf("rollover calibration exit %d: %s", code, errRoll.String())
+	}
+	var envJSON struct {
+		Data struct {
+			Account      string  `json:"account"`
+			GrantUSD     float64 `json:"grant_usd"`
+			RemainingUSD float64 `json:"remaining_usd"`
+			Exhausted    bool    `json:"exhausted"`
+			ExpiresAt    string  `json:"expires_at"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(outRoll.Bytes(), &envJSON); err != nil {
+		t.Fatalf("decode rollover JSON: %v\n%s", err, outRoll.String())
+	}
+	wantExpRFC3339 := nextExpDate + "T23:59:59Z"
+	if envJSON.Data.Account != "api-org1-exp1229 (org1@example.com)" || envJSON.Data.GrantUSD != 40 || envJSON.Data.RemainingUSD != 18.58 || envJSON.Data.Exhausted || envJSON.Data.ExpiresAt != wantExpRFC3339 {
+		t.Fatalf("unexpected rollover response: %+v", envJSON.Data)
+	}
+
+	// Verify table now reports active promo credits with updated alias and expiry.
+	appTable, outTable, errTable := env.app("")
+	appTable.CodexStore = codexStore
+	if code := appTable.Run([]string{"codex", "credits"}); code != 0 {
+		t.Fatalf("codex credits exit %d: %s", code, errTable.String())
+	}
+	rendered := outTable.String()
+	for _, want := range []string{"api-org1-exp1229", "$18.58", nextExpDate, "Pool Total: $18.58 / $40.00 remaining"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("expected %q in table:\n%s", want, rendered)
+		}
+	}
+}
