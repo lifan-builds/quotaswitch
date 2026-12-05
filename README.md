@@ -175,7 +175,7 @@ quotaswitch update --check   # check latest version and auto-update status (--js
 quotaswitch update           # install the latest release immediately
 ```
 
-Opt out of background auto-updates with `DISABLE_AUTOUPDATER=1` or `QUOTASWITCH_NO_AUTO_UPDATE=1`, or disable all update checks with `QUOTASWITCH_NO_UPDATE_CHECK=1` (also respects `NO_UPDATE_NOTIFIER=1` and `CI=true`). Claude Code users can also add this repo as a marketplace plugin (`.claude-plugin/marketplace.json`) with `autoUpdate: true` to keep the bundled `quotaswitch` and `quotaswitch-relogin` skills updated automatically.
+Opt out of background auto-updates with `DISABLE_AUTOUPDATER=1` or `QUOTASWITCH_NO_AUTO_UPDATE=1`, or disable all update checks with `QUOTASWITCH_NO_UPDATE_CHECK=1` (also respects `NO_UPDATE_NOTIFIER=1` and `CI=true`).
 
 ## Storage and safety
 
