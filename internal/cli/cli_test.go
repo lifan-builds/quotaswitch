@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -166,12 +167,14 @@ func TestCLILifecycle(t *testing.T) {
 	if code := app.Run([]string{"switch", "1"}); code != 0 {
 		t.Fatalf("switch exit = %d", code)
 	}
-	info, err := os.Stat(env.tokenPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("token permissions = %o", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(env.tokenPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("token permissions = %o", info.Mode().Perm())
+		}
 	}
 
 	app, _, errOut = env.app("")
