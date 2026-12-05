@@ -60,7 +60,7 @@ func EnableAntigravitySettings(settingsPath, gatewayURL, apiKey, defaultModel, c
 		_ = json.Unmarshal(existing, &rawMap)
 		bakPath := settingsPath + ".quotaswitch.bak"
 		if _, statErr := os.Stat(bakPath); os.IsNotExist(statErr) {
-			_ = os.WriteFile(bakPath, existing, 0o600)
+			_ = writePrivateFile(bakPath, existing)
 		}
 	}
 
@@ -83,15 +83,17 @@ func EnableAntigravitySettings(settingsPath, gatewayURL, apiKey, defaultModel, c
 	rawMap["gateway"] = gwCfg
 	rawMap["models"] = modelsCfg
 
-	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
-		return nil, err
+	if dir := filepath.Dir(settingsPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
 	}
 	encoded, err := json.MarshalIndent(rawMap, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	encoded = append(encoded, '\n')
-	if err := os.WriteFile(settingsPath, encoded, 0o600); err != nil {
+	if err := writePrivateFile(settingsPath, encoded); err != nil {
 		return nil, err
 	}
 
@@ -128,5 +130,12 @@ func DisableAntigravitySettings(settingsPath string) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	return os.WriteFile(settingsPath, encoded, 0o600)
+	return writePrivateFile(settingsPath, encoded)
+}
+
+func writePrivateFile(path string, data []byte) error {
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }

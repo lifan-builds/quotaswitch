@@ -203,13 +203,36 @@ func (s *Store) now() time.Time {
 	return time.Now()
 }
 
+func isSafeNewParentDir(dir string) bool {
+	cleaned := filepath.Clean(dir)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || cleaned == string(filepath.Separator) {
+		return false
+	}
+	if vol := filepath.VolumeName(cleaned); vol != "" && cleaned == vol+string(filepath.Separator) {
+		return false
+	}
+	if cleaned == filepath.Clean(os.TempDir()) {
+		return false
+	}
+	if home, err := os.UserHomeDir(); err == nil && cleaned == filepath.Clean(home) {
+		return false
+	}
+	return true
+}
+
 func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return err
+	if dir != "" && dir != "." {
+		_, statErr := os.Stat(dir)
+		existed := statErr == nil
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if !existed && isSafeNewParentDir(dir) {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return err
+			}
+		}
 	}
 	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
 		return os.Chmod(path, mode)

@@ -147,6 +147,79 @@ func TestRuleTestIsolation(t *testing.T) {
 	}
 }
 
+func TestRuleParentDirChmod(t *testing.T) {
+	findings := checkSource(t, "internal/gateway/x.go", `package gateway
+import (
+	"os"
+	"path/filepath"
+)
+func f(p string) { _ = os.Chmod(filepath.Dir(p), 0o700) }
+`)
+	if !hasRule(findings, "parent-dir-chmod") {
+		t.Errorf("expected parent-dir-chmod, got %v", findings)
+	}
+}
+
+func TestRuleWindowsPermGuard(t *testing.T) {
+	unguarded := checkSource(t, "internal/gateway/x_test.go", `package gateway
+import "os"
+func TestX() {
+	info, _ := os.Stat("x")
+	_ = info.Mode().Perm()
+}
+`)
+	if !hasRule(unguarded, "windows-perm-guard") {
+		t.Errorf("expected windows-perm-guard for unguarded Mode().Perm(), got %v", unguarded)
+	}
+
+	ifGuarded := checkSource(t, "internal/gateway/x_test.go", `package gateway
+import (
+	"os"
+	"runtime"
+)
+func TestX() {
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat("x")
+		_ = info.Mode().Perm()
+	}
+}
+`)
+	if hasRule(ifGuarded, "windows-perm-guard") {
+		t.Errorf("runtime.GOOS != windows guard should pass, got %v", ifGuarded)
+	}
+
+	skipGuarded := checkSource(t, "internal/gateway/x_test.go", `package gateway
+import (
+	"os"
+	"runtime"
+	"testing"
+)
+func TestX(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix perms")
+	}
+	info, _ := os.Stat("x")
+	_ = info.Mode().Perm()
+}
+`)
+	if hasRule(skipGuarded, "windows-perm-guard") {
+		t.Errorf("early runtime.GOOS skip guard should pass, got %v", skipGuarded)
+	}
+
+	tagGuarded := checkSource(t, "internal/gateway/x_test.go", `//go:build !windows
+
+package gateway
+import "os"
+func TestX() {
+	info, _ := os.Stat("x")
+	_ = info.Mode().Perm()
+}
+`)
+	if hasRule(tagGuarded, "windows-perm-guard") {
+		t.Errorf("//go:build !windows tag should pass, got %v", tagGuarded)
+	}
+}
+
 func TestCleanSource(t *testing.T) {
 	findings := checkSource(t, "internal/cli/x.go", `package cli
 func f() {}

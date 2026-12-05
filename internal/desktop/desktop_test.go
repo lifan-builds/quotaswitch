@@ -67,13 +67,11 @@ func TestSnapshotRestoreAndBackup(t *testing.T) {
 
 	mgr := NewManager(configDir, "", backupDir)
 
-	// Snapshot
 	accountSnap := filepath.Join(snapDir, "acct_test")
 	if err := mgr.Snapshot(accountSnap); err != nil {
 		t.Fatalf("Snapshot failed: %v", err)
 	}
 
-	// Verify snapshot contents
 	if !HasProfile(accountSnap) {
 		t.Fatal("snapshot should be a valid profile")
 	}
@@ -82,23 +80,19 @@ func TestSnapshotRestoreAndBackup(t *testing.T) {
 		t.Fatalf("unexpected snapshot cookies: %v, %s", err, string(snapCookies))
 	}
 
-	// Modify config dir to simulate a different session
 	if err := os.WriteFile(filepath.Join(configDir, "Cookies"), []byte("new-cookies-content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Restore snapshot
 	if err := mgr.Restore(accountSnap); err != nil {
 		t.Fatalf("Restore failed: %v", err)
 	}
 
-	// Verify restored cookies
 	restoredCookies, err := os.ReadFile(filepath.Join(configDir, "Cookies"))
 	if err != nil || string(restoredCookies) != "sqlite-cookies-content" {
 		t.Fatalf("unexpected restored cookies: %v, %s", err, string(restoredCookies))
 	}
 
-	// Verify backup was created
 	desktopBackups := filepath.Join(backupDir, "desktop")
 	entries, err := os.ReadDir(desktopBackups)
 	if err != nil || len(entries) != 1 {

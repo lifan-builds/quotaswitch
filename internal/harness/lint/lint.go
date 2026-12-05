@@ -39,6 +39,8 @@ var Rules = []RuleInfo{
 	{"no-panic", "Library packages must return errors instead of panicking."},
 	{"no-os-exit", "Only cmd/* main packages may call os.Exit."},
 	{"file-permissions", "State, credential, desktop, and gateway files must use 0600/0700 modes."},
+	{"parent-dir-chmod", "Do not unconditionally os.Chmod(filepath.Dir(...), 0o700) on caller-supplied paths."},
+	{"windows-perm-guard", "Tests asserting Unix Mode().Perm() bits must guard with runtime.GOOS != \"windows\" or //go:build !windows."},
 	{"test-isolation", "Tests must not use the default registry/storage/settings or the real keyring."},
 }
 
@@ -91,6 +93,8 @@ func Check(root string, files []string) ([]Finding, error) {
 		findings = append(findings, checkNoPanic(info)...)
 		findings = append(findings, checkNoOSExit(info)...)
 		findings = append(findings, checkPermissions(info)...)
+		findings = append(findings, checkParentDirChmod(info)...)
+		findings = append(findings, checkWindowsPermGuard(info)...)
 		findings = append(findings, checkTestIsolation(info)...)
 	}
 	sort.Slice(findings, func(i, j int) bool {
@@ -453,5 +457,168 @@ func checkTestIsolation(info *fileInfo) []Finding {
 		}
 		return true
 	})
+	return findings
+}
+
+func checkParentDirChmod(info *fileInfo) []Finding {
+	if info.isTest || !strings.HasPrefix(info.rel, "internal/") {
+		return nil
+	}
+	var findings []Finding
+	ast.Inspect(info.file, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok || callName(call) != "os.Chmod" || len(call.Args) < 1 {
+			return true
+		}
+		if argCall, ok := call.Args[0].(*ast.CallExpr); ok && callName(argCall) == "filepath.Dir" {
+			findings = append(findings, info.add("parent-dir-chmod", call.Pos(), "do not call os.Chmod(filepath.Dir(...), ...) unconditionally on arbitrary/relative parent directories"))
+		}
+		return true
+	})
+	return findings
+}
+
+func hasNonWindowsBuildTag(file *ast.File) bool {
+	pkgPos := file.Package
+	for _, group := range file.Comments {
+		if group.Pos() > pkgPos {
+			continue
+		}
+		for _, c := range group.List {
+			text := strings.TrimSpace(c.Text)
+			if strings.HasPrefix(text, "//go:build") && strings.Contains(text, "!windows") {
+				return true
+			}
+			if strings.HasPrefix(text, "// +build") && strings.Contains(text, "!windows") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exprChecksRuntimeGOOS(expr ast.Expr) bool {
+	found := false
+	ast.Inspect(expr, func(node ast.Node) bool {
+		if sel, ok := node.(*ast.SelectorExpr); ok && selectorName(sel) == "runtime.GOOS" {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func isWindowsEarlySkipStmt(stmt ast.Stmt) bool {
+	ifStmt, ok := stmt.(*ast.IfStmt)
+	if !ok || !exprChecksRuntimeGOOS(ifStmt.Cond) || ifStmt.Body == nil {
+		return false
+	}
+	terminates := false
+	ast.Inspect(ifStmt.Body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.ReturnStmt:
+			terminates = true
+			return false
+		case *ast.CallExpr:
+			if sel, ok := n.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Skip" || sel.Sel.Name == "Skipf" || sel.Sel.Name == "SkipNow") {
+				terminates = true
+				return false
+			}
+		}
+		return true
+	})
+	return terminates
+}
+
+func isModePermCall(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Perm" || len(call.Args) != 0 {
+		return false
+	}
+	inner, ok := sel.X.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	innerSel, ok := inner.Fun.(*ast.SelectorExpr)
+	return ok && innerSel.Sel.Name == "Mode" && len(inner.Args) == 0
+}
+
+func checkWindowsPermGuard(info *fileInfo) []Finding {
+	if !info.isTest || hasNonWindowsBuildTag(info.file) {
+		return nil
+	}
+	var findings []Finding
+	var inspectBlock func(stmts []ast.Stmt, guarded bool)
+	var inspectNode func(node ast.Node, guarded bool)
+
+	inspectNode = func(node ast.Node, guarded bool) {
+		if node == nil {
+			return
+		}
+		switch n := node.(type) {
+		case *ast.BlockStmt:
+			inspectBlock(n.List, guarded)
+		case *ast.IfStmt:
+			nextGuarded := guarded || exprChecksRuntimeGOOS(n.Cond)
+			if n.Init != nil {
+				inspectNode(n.Init, guarded)
+			}
+			inspectNode(n.Cond, guarded)
+			inspectNode(n.Body, nextGuarded)
+			if n.Else != nil {
+				inspectNode(n.Else, nextGuarded)
+			}
+		case *ast.CallExpr:
+			if !guarded && isModePermCall(n) {
+				findings = append(findings, info.add("windows-perm-guard", n.Pos(), "guard Unix Mode().Perm() assertions in tests with runtime.GOOS != \"windows\" or //go:build !windows"))
+				return
+			}
+			ast.Inspect(n, func(child ast.Node) bool {
+				if child == n {
+					return true
+				}
+				if fl, ok := child.(*ast.FuncLit); ok {
+					inspectNode(fl.Body, guarded)
+					return false
+				}
+				if c, ok := child.(*ast.CallExpr); ok && !guarded && isModePermCall(c) {
+					findings = append(findings, info.add("windows-perm-guard", c.Pos(), "guard Unix Mode().Perm() assertions in tests with runtime.GOOS != \"windows\" or //go:build !windows"))
+					return false
+				}
+				return true
+			})
+		default:
+			ast.Inspect(n, func(child ast.Node) bool {
+				if child == n {
+					return true
+				}
+				switch child.(type) {
+				case *ast.BlockStmt, *ast.IfStmt, *ast.CallExpr:
+					inspectNode(child, guarded)
+					return false
+				}
+				return true
+			})
+		}
+	}
+
+	inspectBlock = func(stmts []ast.Stmt, guarded bool) {
+		curGuarded := guarded
+		for _, stmt := range stmts {
+			inspectNode(stmt, curGuarded)
+			if !curGuarded && isWindowsEarlySkipStmt(stmt) {
+				curGuarded = true
+			}
+		}
+	}
+
+	for _, decl := range info.file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		inspectBlock(fn.Body.List, false)
+	}
 	return findings
 }

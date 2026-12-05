@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -58,20 +59,22 @@ func TestSnapshotRetentionAndPermissions(t *testing.T) {
 	if string(newest) != "payload-5" {
 		t.Errorf("newest backup = %q", newest)
 	}
-	info, err := os.Stat(store.Dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o700 {
-		t.Errorf("backup dir permissions = %o", info.Mode().Perm())
-	}
-	for _, path := range managed {
-		info, err := os.Stat(path)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(store.Dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o600 {
-			t.Errorf("%s permissions = %o", filepath.Base(path), info.Mode().Perm())
+		if info.Mode().Perm() != 0o700 {
+			t.Errorf("backup dir permissions = %o", info.Mode().Perm())
+		}
+		for _, path := range managed {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Errorf("%s permissions = %o", filepath.Base(path), info.Mode().Perm())
+			}
 		}
 	}
 }
@@ -236,11 +239,86 @@ func TestSnapshotRehardensDirectory(t *testing.T) {
 	if err := store.Snapshot(Active, []byte("payload")); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(store.Dir)
-	if err != nil {
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(store.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Errorf("backup dir permissions = %o", info.Mode().Perm())
+		}
+	}
+}
+
+func TestWriteFileAtomicTightensExisting0644File(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret.json")
+	if err := os.WriteFile(path, []byte("same"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o700 {
-		t.Errorf("backup dir permissions = %o", info.Mode().Perm())
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(path, []byte("same"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("same-content fast path permissions = %04o, want 0600", got)
+		}
+	}
+
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(path, []byte("updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("rename path permissions = %04o, want 0600", got)
+		}
+	}
+}
+
+func TestWriteFileAtomicDoesNotChmodRelativeOrSharedParentDir(t *testing.T) {
+	sharedDir := filepath.Join(t.TempDir(), "shared")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(sharedDir, "abs.json"), []byte("abs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(sharedDir)
+	if err := WriteFileAtomic("rel.json", []byte("rel"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		for _, name := range []string{"abs.json", "rel.json"} {
+			info, err := os.Stat(filepath.Join(sharedDir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != 0o600 {
+				t.Fatalf("%s permissions = %04o, want 0600", name, got)
+			}
+		}
+		dirInfo, err := os.Stat(sharedDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := dirInfo.Mode().Perm(); got != 0o755 {
+			t.Fatalf("shared parent dir permissions mutated to %04o, want 0755", got)
+		}
 	}
 }
