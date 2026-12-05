@@ -4,6 +4,16 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-05
+
+### Added
+
+- Zero-latency background auto-update across CLI invocations and the new `quotaswitch update` subcommand (`--check`, `--yes`, `--json`) supporting npm, Homebrew, and Go installs.
+
+### Fixed
+
+- Hardened local gateway audit findings, modularized gateway packages, enforced file-permission harness invariants with Windows test guards, and adopted the canonical zero-`pull_request_target` CLA workflow.
+
 ## [0.5.3] - 2026-12-03
 
 ### Added
