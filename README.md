@@ -208,8 +208,12 @@ This project is not affiliated with Google. Use it at your own risk. The default
 
 ## License
 
-Open source under [AGPL-3.0-only](https://github.com/lifan-builds/quotaswitch/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/quotaswitch/blob/main/ATTRIBUTION.md). Copies and modified versions must keep this credit in their README and `--version` or About output, mark their changes, and may not use the QuotaSwitch name:
+Open source under [AGPL-3.0-only](LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](ATTRIBUTION.md) and summary notices in [NOTICE](NOTICE). Copies and modified versions must keep this credit in their README and `--version` or About output and mark their changes:
 
 > Based on QuotaSwitch by lifan-builds (https://github.com/lifan-builds/quotaswitch)
 
-Copyright © 2026 [lifan-builds](https://github.com/lifan-builds). Pull requests are welcome under [CONTRIBUTING.md](https://github.com/lifan-builds/quotaswitch/blob/main/CONTRIBUTING.md) with a one-time [CLA](https://github.com/lifan-builds/quotaswitch/blob/main/CLA.md). For licensing outside AGPL, open an issue.
+**Network copyleft (AGPL-3.0 Section 13):** If you modify or host QuotaSwitch (including its local gateway or proxy) for remote users over a network, you must prominently offer all users the Complete Corresponding Source under `AGPL-3.0-only` and retain all legal and attribution notices.
+
+**Trademarks:** `QuotaSwitch`, `quotaswitch`, and `lifan-builds` are proprietary marks of lifan-builds — no license in this repository grants trademark rights (see [TRADEMARKS.md](TRADEMARKS.md)).
+
+Copyright © 2026 [lifan-builds](https://github.com/lifan-builds). Pull requests are welcome under [CONTRIBUTING.md](CONTRIBUTING.md) with a one-time [CLA](CLA.md). For licensing outside AGPL, open an issue.

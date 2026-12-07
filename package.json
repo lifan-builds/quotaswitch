@@ -21,11 +21,14 @@
     "README.md",
     "LICENSE",
     "ATTRIBUTION.md",
+    "TRADEMARKS.md",
+    "NOTICE",
     "THIRD_PARTY_NOTICES.md",
     "assets/"
   ],
   "scripts": {
     "build": "go build -o bin/quotaswitch ./cmd/quotaswitch",
+    "check:legal": "node scripts/check-legal.mjs",
     "dev:prepare": "node scripts/build-npm.mjs --current",
     "prepack": "node scripts/build-npm.mjs --all",
     "test": "go test ./..."

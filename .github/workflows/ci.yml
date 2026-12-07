@@ -17,5 +17,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Legal and SPDX header check
+        run: npm run check:legal
       - name: Canonical harness verification
         run: go run ./cmd/harness verify --profile ci

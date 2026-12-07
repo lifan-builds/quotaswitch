@@ -1,0 +1,31 @@
+QuotaSwitch
+Copyright (C) 2026 lifan-builds and contributors
+https://github.com/lifan-builds/quotaswitch
+
+This repository contains:
+
+1. QuotaSwitch CLI, Local Gateway, Multi-Provider Account Switcher, Harness,
+   and Scripts (cmd/, internal/, npm/bin/, scripts/):
+   Licensed under the GNU Affero General Public License, Version 3 only
+   (SPDX-License-Identifier: AGPL-3.0-only), with Section 7 attribution,
+   origin, and non-endorsement terms specified in ATTRIBUTION.md.
+
+   REQUIRED ATTRIBUTION NOTICE (AGPL-3.0 Section 7(b)):
+   "Based on QuotaSwitch by lifan-builds (https://github.com/lifan-builds/quotaswitch)"
+
+   NETWORK COPYLEFT NOTICE (AGPL-3.0 Section 13):
+   If you modify or host this software to allow users to interact with it
+   remotely over a computer network (including via a hosted gateway, OpenAI-
+   compatible proxy, web interface, or SaaS API), you must prominently offer
+   all users the Complete Corresponding Source under AGPL-3.0-only and retain
+   all legal and attribution notices.
+
+2. Third-Party Portions:
+   Original MIT-licensed agy-auth portions keep their upstream notice in
+   THIRD_PARTY_NOTICES.md.
+
+3. Trademarks:
+   "QuotaSwitch", "quotaswitch", and "lifan-builds" are trademarks of
+   lifan-builds (see TRADEMARKS.md). No license in this repository grants
+   trademark rights except as needed to reproduce the required attribution
+   notice above.
