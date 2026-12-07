@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-07
+
+### Added
+
+- `quotaswitch codex credits --set`: support `--expires` (`YYYY-MM-DD` or RFC3339) and `--alias` flags for setting promotional credit expiry dates and renaming API-key account aliases.
+- Added `TRADEMARKS.md`, `NOTICE`, CI legal/SPDX header verification (`npm run check:legal`), CodeRabbit config, and the `verify-quotaswitch` project verification skill.
+
 ## [0.5.4] - 2026-12-05
 
 ### Added
