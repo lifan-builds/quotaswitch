@@ -5,6 +5,7 @@ package cli
 
 import (
 	"encoding/json"
+	"net"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,17 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 	"github.com/lifan-builds/quotaswitch/internal/gateway"
 )
+
+func closedGatewayAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
 
 func newDashEnv(t *testing.T) (*testEnv, *codex.Store) {
 	t.Helper()
@@ -44,6 +56,7 @@ func TestDashJSONContract(t *testing.T) {
 	app, out, errOut := env.app("")
 	app.CodexStore = codexStore
 	app.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
+	app.GatewayListenAddr = closedGatewayAddr(t)
 	if code := app.Run([]string{"--json", "dash"}); code != 0 {
 		t.Fatalf("dash exit %d: %s", code, errOut)
 	}
@@ -71,15 +84,17 @@ func TestDashJSONContract(t *testing.T) {
 
 func TestDashTextAndWatchRepaint(t *testing.T) {
 	env, codexStore := newDashEnv(t)
+	closedAddr := closedGatewayAddr(t)
 	app, out, errOut := env.app("")
 	app.CodexStore = codexStore
 	app.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
+	app.GatewayListenAddr = closedAddr
 	app.Width = 100
 	if code := app.Run([]string{"dash"}); code != 0 {
 		t.Fatalf("dash exit %d: %s", code, errOut)
 	}
 	text := out.String()
-	for _, want := range []string{"Antigravity  1 account(s) · active personal (user@example.com)", "Codex OAuth  0/0 with headroom", "API credits  $15.00 across 1/1 active org(s) · next expiry api-exp in 20h", "WARNING: $15.00 expiring <5d (api-exp in 20h)", "api-exp", "$15.00", "in 20h !", "Gateway  ", "on http://127.0.0.1:18455"} {
+	for _, want := range []string{"Antigravity  1 account(s) · active personal (user@example.com)", "Codex OAuth  0/0 with headroom", "API credits  $15.00 across 1/1 active org(s) · next expiry api-exp in 20h", "WARNING: $15.00 expiring <5d (api-exp in 20h)", "api-exp", "$15.00", "in 20h !", "Gateway  down on http://" + closedAddr} {
 		if !strings.Contains(text, want) {
 			t.Errorf("dash output missing %q:\n%s", want, text)
 		}
@@ -146,9 +161,11 @@ func TestDashCreditExpiryWarningThresholds(t *testing.T) {
 		}
 	}
 
+	closedAddr := closedGatewayAddr(t)
 	app, out, errOut := env.app("")
 	app.CodexStore = codexStore
 	app.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
+	app.GatewayListenAddr = closedAddr
 	app.Width = 100
 	if code := app.Run([]string{"dash"}); code != 0 {
 		t.Fatalf("dash exit %d: %s", code, errOut)
@@ -186,6 +203,7 @@ func TestDashCreditExpiryWarningThresholds(t *testing.T) {
 	appRed, outRed, errRed := envRed.app("")
 	appRed.CodexStore = storeRed
 	appRed.GatewaySettingsPath = filepath.Join(envRed.dir, "settings.json")
+	appRed.GatewayListenAddr = closedAddr
 	appRed.Width = 100
 	appRed.OutTTY = true
 	if code := appRed.Run([]string{"dash"}); code != 0 {
@@ -210,6 +228,7 @@ func TestDashCreditExpiryWarningThresholds(t *testing.T) {
 	appSafe, outSafe, errSafe := env.app("")
 	appSafe.CodexStore = codexStoreSafe
 	appSafe.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
+	appSafe.GatewayListenAddr = closedAddr
 	appSafe.Width = 100
 	if code := appSafe.Run([]string{"dash"}); code != 0 {
 		t.Fatalf("safe dash exit %d: %s", code, errSafe)

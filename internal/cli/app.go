@@ -38,6 +38,7 @@ type App struct {
 	CodexOps              *codex.ProcessOps
 	AntigravityDataDir    string
 	GatewaySettingsPath   string
+	GatewayListenAddr     string
 	AutoContinueTimeout   time.Duration
 	Usage                 usage.Provider
 	UsageFull             usage.FullProvider

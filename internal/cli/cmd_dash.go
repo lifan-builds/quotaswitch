@@ -125,7 +125,10 @@ func (a *App) collectDash() (dashReport, error) {
 	go func() {
 		defer wg.Done()
 		sPath := a.gatewaySettingsPath("")
-		listen := gateway.DefaultListenAddr
+		listen := strings.TrimSpace(a.GatewayListenAddr)
+		if listen == "" {
+			listen = gateway.DefaultListenAddr
+		}
 		if s, err := gateway.LoadAntigravitySettings(sPath); err == nil && s.Gateway != nil && s.Gateway.Enabled {
 			if custom := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(s.Gateway.URL), "http://"), "https://"); custom != "" {
 				listen = strings.TrimRight(custom, "/")
