@@ -132,25 +132,43 @@ func openBrowser(url string) error {
 // runningAgyCount reports the number of agy processes. It returns -1 when the
 // platform does not expose an inexpensive way to check.
 func runningAgyCount() int {
-	if runtime.GOOS != "linux" {
-		return -1
-	}
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return -1
-	}
-	count := 0
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		comm, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
+	switch runtime.GOOS {
+	case "darwin":
+		out, err := exec.Command("pgrep", "-x", "agy").Output()
 		if err != nil {
-			continue
+			var ee *exec.ExitError
+			if errors.As(err, &ee) && ee.ExitCode() == 1 {
+				return 0
+			}
+			return -1
 		}
-		if strings.TrimSpace(string(comm)) == "agy" {
-			count++
+		count := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if strings.TrimSpace(line) != "" {
+				count++
+			}
 		}
+		return count
+	case "linux":
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			return -1
+		}
+		count := 0
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			comm, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
+			if err != nil {
+				continue
+			}
+			if strings.TrimSpace(string(comm)) == "agy" {
+				count++
+			}
+		}
+		return count
+	default:
+		return -1
 	}
-	return count
 }
