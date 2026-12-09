@@ -30,6 +30,7 @@ type Server struct {
 	AgyEndpoint   string
 	HTTPClient    *http.Client
 	Stats         RouterStats
+	Metrics       LocalMetrics
 	// Logf receives request metadata only, never prompts, tool arguments, or tokens.
 	Logf func(string, ...any)
 }
@@ -88,6 +89,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.Method == http.MethodGet && (path == "/v1/metrics" || path == "/metrics"):
+		s.handleMetrics(w, r)
 	case r.Method == http.MethodGet && (path == "/v1/credits" || path == "/credits"):
 		s.handleCredits(w, r)
 	case r.Method == http.MethodGet && (path == "/v1/routing" || path == "/routing"):
@@ -95,14 +98,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && (path == "/v1/models" || path == "/models"):
 		s.handleModels(w, r)
 	case r.Method == http.MethodPost && (path == "/v1/chat/completions" || path == "/chat/completions"):
-		s.handleChatCompletions(w, r)
+		s.observeRoute("chat_completions", w, r, s.handleChatCompletions)
 	case r.Method == http.MethodPost && (path == "/v1/responses" || path == "/responses"):
-		s.handleCodexResponsesPassthrough(w, r)
+		s.observeRoute("responses", w, r, s.handleCodexResponsesPassthrough)
 	case isOpenAIPlatformRoute(r.Method, path):
-		s.handleOpenAIPlatformPassthrough(w, r)
+		s.observeRoute("platform_passthrough", w, r, s.handleOpenAIPlatformPassthrough)
 	default:
 		writeOpenAIError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown gateway route %s %s", r.Method, path))
 	}
+}
+
+func (s *Server) observeRoute(route string, w http.ResponseWriter, r *http.Request, fn func(http.ResponseWriter, *http.Request)) {
+	t0 := time.Now()
+	cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	fn(cw, r)
+	s.Metrics.Record(route, cw.status, time.Since(t0))
 }
 
 func setQuotaswitchHeaders(w http.ResponseWriter, provider, account, accountID string) {
