@@ -1,31 +1,15 @@
 # ADR-0006: Gateway owns automatic Antigravity failover
 
-- **Status:** Accepted
-- **Date:** 2026-11-08
-- **Related:** [Local gateway](0005-local-llm-gateway.md)
+- **Status:** Accepted | **Date:** 2026-11-08 | **Related:** [Local gateway](0005-local-llm-gateway.md)
 
 ## Context
 
-The native quota watcher continued switching the Hub to Gemini and restarting
-the language server after the gateway was enabled. Native account quota does
-not determine which pooled GPT model a gateway conversation can use.
+With gateway mode enabled, the native watcher still switched the Hub to Gemini and restarted `language_server`, even though native account quota does not govern pooled gateway models.
 
 ## Decision
 
-When the Desktop gateway settings contain an enabled gateway with a URL,
-ordinary Antigravity rotation and live-picker automatic switching defer to the
-gateway. They preserve the selected model, live credential, and Desktop process.
-The watcher rereads this configuration each cycle. Codex desktop rotation still
-runs under `--provider=all`. Explicit `rotate --force` remains available but
-does not select a Claude/Gemini model while gateway mode is enabled.
+When Desktop settings configure an enabled gateway URL, ordinary Antigravity rotation and live-picker auto-switching defer to the gateway—preserving model selection, live credential, and Desktop process—and reload settings each cycle. Codex rotation still runs under `--provider=all`; `rotate --force` skips Claude/Gemini selection while gateway mode is active.
 
 ## Consequences
 
-GPT selections are no longer overwritten by the native quota waterfall. A
-gateway outage must be repaired or disabled; silently switching native accounts
-would not repair it. Disabling gateway mode restores native rotation.
-
-## Confirmation
-
-`internal/cli/gateway_rotation_test.go` verifies the early return, unchanged
-credentials, configuration reload, and explicit-force behavior.
+Gateway GPT selections are never overwritten by the native waterfall; disabling gateway mode restores native rotation (`internal/cli/gateway_rotation_test.go`).
