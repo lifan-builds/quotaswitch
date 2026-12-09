@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-09
+
+### Added
+
+- Local gateway `GET /v1/metrics` endpoint exposing strictly local-only per-route request counts, HTTP 429 totals, failure rates, p50/p95 latencies, routing breakdown, and threshold alerts.
+
+### Fixed
+
+- Detect running `agy` processes on macOS via `pgrep -x agy` in `quotaswitch status` instead of returning unknown on non-Linux hosts.
+- Isolate `quotaswitch dash` CLI tests from live local gateway traffic via configurable `App.GatewayListenAddr`.
+
+### Changed
+
+- Pruned redundant prose across `AGENTS.md` and architecture docs (`docs/adr/`, `docs/harness.md`, `docs/internals.md`) to keep documentation concise and legal/harness hygiene green.
+
 ## [0.5.5] - 2026-12-07
 
 ### Added
