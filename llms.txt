@@ -1,0 +1,12 @@
+# QuotaSwitch
+
+> Unified quota-driven multi-account switcher, 30s auto-rotator, and local `:18455/v1` gateway for Antigravity (`agy`) and OpenAI Codex.
+
+## Links
+- GitHub: https://github.com/lifan-builds/quotaswitch
+- Showcase: https://clifan.com/quotaswitch/
+
+## Key Capabilities
+- Tracks live per-account model quotas across Antigravity and Codex accounts from a single CLI (`quotaswitch`).
+- Silently rotates active credentials on quota exhaustion and exposes a local OpenAI-compatible `:18455/v1` gateway.
+- Includes scope-enforced worker execution (`codex exec`) and default-on background auto-update (`DISABLE_AUTOUPDATER=1` to opt out).
