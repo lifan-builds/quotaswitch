@@ -183,7 +183,7 @@ Opt out of background auto-updates with `DISABLE_AUTOUPDATER=1` or `QUOTASWITCH_
 
 Codex accounts use `os.UserConfigDir()/quotaswitch/codex/accounts.json` (`~/Library/Application Support/quotaswitch/codex/accounts.json` on macOS). An existing `~/.codex-switcher/accounts.json` remains the fallback until a native store is present. Codex JSON contains plaintext tokens with private file permissions; see the [Codex storage and migration guide](docs/user-guide.md#codex-accounts).
 
-> Back up `~/.config/quotaswitch/encryption.key` separately. Without it, encrypted snapshots cannot be recovered. Exported credentials are plaintext; delete them after use.
+> Back up the encryption key separately. The default path is `~/Library/Application Support/quotaswitch/encryption.key` on macOS and `~/.config/quotaswitch/encryption.key` on Linux. Without it, encrypted snapshots cannot be recovered. Exported credentials are plaintext; delete them after use.
 
 See [Security](SECURITY.md) and the [user guide](docs/user-guide.md#storage-and-switching) for the trust model and recovery details.
 

@@ -57,6 +57,9 @@ func (m liveMode) help() string {
 }
 
 type liveState struct {
+	switchOptions switchOptions
+	logout        bool
+
 	rows         []accountRow
 	selectedID   string
 	checked      map[string]bool
@@ -367,7 +370,10 @@ func (a *App) maybeAutoSwitch(state *liveState, mode liveMode) string {
 		deskDir = a.Desktop.ConfigDir
 	}
 	if !quotaExhausted(active) {
-		switchedModel, resumed := reconcileActiveAccountModelAndContinue(storeDir, deskDir, a.AntigravityDataDir, active, a.now(), false)
+		if state.switchOptions.Target == "cli" {
+			return ""
+		}
+		switchedModel, resumed := reconcileActiveAccountModelAndContinue(storeDir, deskDir, a.AntigravityDataDir, active, a.now(), state.switchOptions.NoAutoContinue)
 		if switchedModel != "" {
 			if len(resumed) > 0 {
 				return fmt.Sprintf("Switched model to %s and continued %d conversation(s).", switchedModel, len(resumed))
@@ -383,7 +389,7 @@ func (a *App) maybeAutoSwitch(state *liveState, mode liveMode) string {
 	if candidate == nil {
 		return "Active account is out of quota; no activated account has quota left."
 	}
-	action := a.liveSwitch(candidate.ID, candidate.displayName())
+	action := a.liveSwitch(candidate, state.switchOptions)
 	if strings.HasPrefix(action, "Switched to") {
 		state.setActive(candidate.ID)
 		return fmt.Sprintf("Auto-switched to %s (quota exhausted).", candidate.displayName())
@@ -621,7 +627,7 @@ func quotaNextReset(row *accountRow) time.Time {
 	return next
 }
 
-func (a *App) runLive(mode liveMode, logout bool) int {
+func (a *App) runLive(mode liveMode, state *liveState) int {
 	command := mode.command()
 	if a.JSON {
 		return a.usageFor(command, "--live cannot be used with --json")
@@ -646,7 +652,7 @@ func (a *App) runLive(mode liveMode, logout bool) int {
 	if cache, ok := a.UsageFull.(*usage.FullCache); ok {
 		cache.SetTTL(interval)
 	}
-	state := &liveState{checked: map[string]bool{}, interval: interval}
+	state.interval = interval
 	rows, source, loadErr := a.loadLiveRows(mode, false)
 	state.apply(rows, source, loadErr, a.now(), state.interval)
 	state.gen = 1
@@ -680,7 +686,7 @@ func (a *App) runLive(mode liveMode, logout bool) int {
 			if !ok {
 				return 0
 			}
-			quit, refresh := a.handleLiveKey(state, key, mode, logout)
+			quit, refresh := a.handleLiveKey(state, key, mode)
 			if quit {
 				return 0
 			}
@@ -721,7 +727,7 @@ func (a *App) runLive(mode liveMode, logout bool) int {
 	}
 }
 
-func (a *App) handleLiveKey(state *liveState, key keyEvent, mode liveMode, logout bool) (bool, bool) {
+func (a *App) handleLiveKey(state *liveState, key keyEvent, mode liveMode) (bool, bool) {
 	if key.kind == keyCtrlC || (key.kind == keyRune && key.r == 'q') {
 		return true, false
 	}
@@ -753,7 +759,7 @@ func (a *App) handleLiveKey(state *liveState, key keyEvent, mode liveMode, logou
 		switch mode {
 		case liveModeSwitch:
 			if row := state.selectedRow(); row != nil {
-				action := a.liveSwitch(row.ID, row.displayName())
+				action := a.liveSwitch(row, state.switchOptions)
 				state.action = action
 				if strings.HasPrefix(action, "Switched to") {
 					state.autoSwitched = true
@@ -767,7 +773,7 @@ func (a *App) handleLiveKey(state *liveState, key keyEvent, mode liveMode, logou
 				state.action = "No accounts checked."
 				return false, false
 			}
-			state.action = a.liveRemove(ids, logout)
+			state.action = a.liveRemove(ids, state.logout)
 			return false, true
 		}
 	case keyRune:
@@ -798,12 +804,19 @@ func (a *App) liveChild() *App {
 	return &child
 }
 
-func (a *App) liveSwitch(id, label string) string {
-	child := a.liveChild()
-	if code := child.Run([]string{"switch", id, "--relaunch", "--json"}); code != 0 {
+func (a *App) liveSwitch(row *accountRow, opts switchOptions) string {
+	reg, err := a.Store.Load()
+	if err != nil {
 		return "Switch failed."
 	}
-	return fmt.Sprintf("Switched to %s.", label)
+	account := reg.FindByID(row.ID)
+	if account == nil {
+		return "Switch failed."
+	}
+	if _, code := a.liveChild().switchAccount(reg, account, opts); code != 0 {
+		return "Switch failed."
+	}
+	return fmt.Sprintf("Switched to %s.", row.displayName())
 }
 
 func (a *App) liveRemove(ids []string, logout bool) string {

@@ -26,7 +26,7 @@ func (a *App) cmdRemove(args []string) int {
 		if fs.NArg() > 0 || *all {
 			return a.usageFor("remove", "remove --live does not take selectors or --all")
 		}
-		return a.runLive(liveModeRemove, *logout)
+		return a.runLive(liveModeRemove, &liveState{logout: *logout})
 	}
 	if *all && fs.NArg() > 0 {
 		return a.usageFor("remove", "remove --all cannot be combined with a query")

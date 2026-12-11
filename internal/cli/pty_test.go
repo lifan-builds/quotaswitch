@@ -115,3 +115,88 @@ func TestLivePTY(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveSwitchOptionsPTY(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		flags         []string
+		switchCLI     bool
+		switchDesktop bool
+		relaunch      bool
+	}{
+		{name: "default keeps running desktop", switchCLI: true},
+		{name: "cli only", flags: []string{"--target", " CLI ", "--relaunch"}, switchCLI: true},
+		{name: "running desktop without relaunch", flags: []string{"--target=desktop"}},
+		{name: "close desktop", flags: []string{"--target=desktop", "--close-desktop", "--no-relaunch"}, switchDesktop: true},
+		{name: "relaunch desktop", flags: []string{"--target=desktop", "--relaunch", "--no-auto-continue"}, switchDesktop: true, relaunch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, true)
+			app, out, errOut := env.app("")
+			next := makeCLIToken(t, "next@example.com", "next", "refresh-next")
+			added, err := app.Store.Upsert(next, "next", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile := app.Store.DesktopProfilePath(added.Account.ID)
+			if err := os.MkdirAll(profile, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(profile, "Preferences"), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stopped, started bool
+			app.Desktop.Ops.FindProcesses = func() ([]int, error) {
+				if stopped {
+					return nil, nil
+				}
+				return []int{1234}, nil
+			}
+			app.Desktop.Ops.KillProcess = func(int) error {
+				stopped = true
+				return nil
+			}
+			app.Desktop.Ops.StartProcess = func(string) error {
+				started = true
+				return nil
+			}
+
+			input, tty, err := pty.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			defer tty.Close()
+			app.StdinFile, app.StdoutFile = tty, tty
+			app.TTY, app.OutTTY = true, true
+			if _, err := input.WriteString("\nq\n"); err != nil {
+				t.Fatal(err)
+			}
+			if code := app.Run(append([]string{"switch", "--live"}, tc.flags...)); code != 0 {
+				t.Fatalf("exit = %d, stderr = %s", code, errOut)
+			}
+
+			wantAction := "Switch failed."
+			if tc.switchCLI || tc.switchDesktop {
+				wantAction = "Switched to next"
+			}
+			if !strings.Contains(out.String(), wantAction) {
+				t.Errorf("live view did not report %q", wantAction)
+			}
+			wantCLI := env.raw
+			if tc.switchCLI {
+				wantCLI = next
+			}
+			if raw, err := os.ReadFile(env.tokenPath); err != nil || !bytes.Equal(raw, wantCLI) {
+				t.Errorf("unexpected live CLI credential (read error: %v)", err)
+			}
+			_, err = os.Stat(filepath.Join(app.Desktop.ConfigDir, "Preferences"))
+			if tc.switchDesktop && err != nil || !tc.switchDesktop && !os.IsNotExist(err) {
+				t.Errorf("desktop profile stat = %v, wanted restored = %v", err, tc.switchDesktop)
+			}
+			if stopped != tc.switchDesktop || started != tc.relaunch {
+				t.Errorf("desktop stopped = %v, started = %v", stopped, started)
+			}
+		})
+	}
+}

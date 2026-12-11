@@ -25,32 +25,32 @@ import (
 func (a *App) cmdSwitch(args []string) int {
 	fs := a.newFlagSet("switch")
 	live := fs.Bool("live", false, "interactive live view")
-	target := fs.String("target", "all", "switch target: all, cli, or desktop")
-	relaunch := fs.Bool("relaunch", false, "relaunch Antigravity desktop after switching")
-	noRelaunch := fs.Bool("no-relaunch", false, "do not restart Antigravity desktop language_server after switching")
-	noAutoContinue := fs.Bool("no-auto-continue", false, "do not auto-continue quota-stopped conversations after relaunching Desktop")
-	closeDesktop := fs.Bool("close-desktop", false, "gracefully close Antigravity desktop before switching")
+	var opts switchOptions
+	fs.StringVar(&opts.Target, "target", "all", "switch target: all, cli, or desktop")
+	fs.BoolVar(&opts.Relaunch, "relaunch", false, "relaunch Antigravity desktop after switching")
+	fs.BoolVar(&opts.NoRelaunch, "no-relaunch", false, "do not restart Antigravity desktop language_server after switching")
+	fs.BoolVar(&opts.NoAutoContinue, "no-auto-continue", false, "do not auto-continue quota-stopped conversations after relaunching Desktop")
+	fs.BoolVar(&opts.CloseDesktop, "close-desktop", false, "gracefully close Antigravity desktop before switching")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 1 {
 		return a.usageFor("switch", "switch accepts at most one query")
 	}
+	opts.Target = strings.ToLower(strings.TrimSpace(opts.Target))
+	switch opts.Target {
+	case "all", "cli", "desktop":
+	default:
+		return a.usageFor("switch", "target must be 'all', 'cli', or 'desktop'")
+	}
 	if *live {
 		if fs.NArg() > 0 {
 			return a.usageFor("switch", "switch --live does not take a query")
 		}
-		return a.runLive(liveModeSwitch, false)
+		return a.runLive(liveModeSwitch, &liveState{switchOptions: opts})
 	}
 	if a.JSON && fs.NArg() == 0 {
 		return a.usageFor("switch", "switch --json requires a query")
-	}
-
-	tgt := strings.ToLower(strings.TrimSpace(*target))
-	switch tgt {
-	case "all", "cli", "desktop":
-	default:
-		return a.usageFor("switch", "target must be 'all', 'cli', or 'desktop'")
 	}
 
 	reg, err := a.Store.Load()
@@ -88,13 +88,7 @@ func (a *App) cmdSwitch(args []string) int {
 		account = selected
 	}
 
-	res, code := a.switchAccount(reg, account, switchOptions{
-		Target:         tgt,
-		Relaunch:       *relaunch,
-		NoRelaunch:     *noRelaunch,
-		NoAutoContinue: *noAutoContinue,
-		CloseDesktop:   *closeDesktop,
-	})
+	res, code := a.switchAccount(reg, account, opts)
 	if code != 0 {
 		return code
 	}

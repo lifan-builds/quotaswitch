@@ -57,7 +57,7 @@ func (a *App) cmdList(args []string) int {
 		if *activeOnly {
 			return a.usageFor("list", "list --live cannot be combined with --active")
 		}
-		return a.runLive(liveModeList, false)
+		return a.runLive(liveModeList, &liveState{})
 	}
 
 	reg, err := a.Store.Load()

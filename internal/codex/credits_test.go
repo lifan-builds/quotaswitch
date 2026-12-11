@@ -148,6 +148,112 @@ func TestCreditLedgerKeepsReusedAliasAccountsSeparate(t *testing.T) {
 	}
 }
 
+func TestCreditLedgerLegacyNameMatchingAccountID(t *testing.T) {
+	owner := StoredAccount{ID: "seat-id", Name: "owner"}
+	legacy := StoredAccount{Name: owner.ID}
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	for _, key := range []string{owner.ID, owner.Name} {
+		t.Run(key, func(t *testing.T) {
+			store := NewStore(t.TempDir(), "")
+			ownerEntry := CreditEntry{AccountID: owner.ID, Alias: owner.Name, GrantUSD: 100, MeteredUSD: 2}
+			prefixedAlias := StoredAccount{Name: "alias:" + legacy.Name}
+			seed := CreditLedger{
+				Accounts: map[string]CreditEntry{
+					key:                ownerEntry,
+					prefixedAlias.Name: {GrantUSD: 20},
+				},
+				SpendBuckets: map[string][]CreditSpendBucket{
+					key: {{HourUnix: now.Unix(), CostUSD: 2, Requests: 1}},
+				},
+			}
+			if err := store.saveCreditLedgerUnlocked(&seed); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.RecordCreditCall(legacy, CreditCallDelta{CostUSD: 3}, now); err != nil {
+				t.Fatal(err)
+			}
+			ledger, err := store.LoadCreditLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := ledger.Lookup(owner); !ok || got != ownerEntry {
+				t.Errorf("owner entry = %+v, found = %t", got, ok)
+			}
+			if got, ok := ledger.Lookup(prefixedAlias); !ok || got.GrantUSD != 20 {
+				t.Errorf("literal alias entry = %+v, found = %t", got, ok)
+			}
+			if got, ok := ledger.Lookup(legacy); !ok || got.AccountID != "" || got.GrantUSD != 0 || got.MeteredUSD != 3 {
+				t.Errorf("name-only entry = %+v, found = %t", got, ok)
+			}
+			if got := ledger.Trailing24hBurnRateUSDPerDay(legacy, now); got != 3*24 {
+				t.Errorf("name-only burn rate = %g, want %d", got, 3*24)
+			}
+			if _, err := store.CalibrateCredit(legacy, CreditCalibration{ResetMetered: true}, now); err != nil {
+				t.Fatal(err)
+			}
+			ledger, err = store.LoadCreditLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ledger.Trailing24hBurnRateUSDPerDay(legacy, now); got != 0 {
+				t.Errorf("name-only burn rate after reset = %g, want 0", got)
+			}
+			if got := ledger.Trailing24hBurnRateUSDPerDay(owner, now); got != 2*24 {
+				t.Errorf("owner burn rate after name-only reset = %g, want %d", got, 2*24)
+			}
+		})
+	}
+}
+
+func TestCreditLedgerMigratesNameOnlySpendToItsOwnID(t *testing.T) {
+	owner := StoredAccount{ID: "seat-id", Name: "owner"}
+	legacy := StoredAccount{Name: owner.ID}
+	promoted := StoredAccount{ID: "assigned-id", Name: legacy.Name}
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	store := NewStore(t.TempDir(), "")
+	seed := CreditLedger{
+		Accounts: map[string]CreditEntry{legacy.Name: {GrantUSD: 100, MeteredUSD: 2}},
+		SpendBuckets: map[string][]CreditSpendBucket{
+			legacy.Name: {{HourUnix: now.Unix(), CostUSD: 2, Requests: 1}},
+		},
+	}
+	if err := store.saveCreditLedgerUnlocked(&seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordCreditCall(owner, CreditCallDelta{CostUSD: 3}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordCreditCall(promoted, CreditCallDelta{CostUSD: 5}, now); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := store.LoadCreditLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ledger.Lookup(promoted); !ok || got.AccountID != promoted.ID || got.GrantUSD != 100 || got.MeteredUSD != 7 {
+		t.Errorf("migrated entry = %+v, found = %t", got, ok)
+	}
+	if _, ok := ledger.Lookup(legacy); ok {
+		t.Error("name-only row still exists after promotion")
+	}
+	if got := ledger.Trailing24hBurnRateUSDPerDay(promoted, now); got != 7*24 {
+		t.Errorf("migrated burn rate = %g, want %d", got, 7*24)
+	}
+	if _, err := store.CalibrateCredit(promoted, CreditCalibration{ResetMetered: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err = store.LoadCreditLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ledger.Lookup(owner); !ok || got.AccountID != owner.ID || got.GrantUSD != 0 || got.MeteredUSD != 3 {
+		t.Errorf("owner entry = %+v, found = %t", got, ok)
+	}
+	if got := ledger.Trailing24hBurnRateUSDPerDay(owner, now); got != 3*24 {
+		t.Errorf("owner burn rate after migration and reset = %g, want %d", got, 3*24)
+	}
+}
+
 func TestCreditLedgerConcurrentGoroutines(t *testing.T) {
 	const workers = 16
 	store := NewStore(t.TempDir(), "")

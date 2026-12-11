@@ -145,54 +145,63 @@ func FormatCreditGrantLabel(rem, grant float64) string {
 }
 
 func (l *CreditLedger) Lookup(acct StoredAccount) (CreditEntry, bool) {
-	if l == nil || len(l.Accounts) == 0 {
+	key, ok := l.lookupKey(acct)
+	if !ok {
 		return CreditEntry{}, false
 	}
+	return l.Accounts[key], true
+}
+
+func (l *CreditLedger) lookupKey(acct StoredAccount) (string, bool) {
+	if l == nil || len(l.Accounts) == 0 {
+		return "", false
+	}
 	if acct.ID != "" {
-		if entry, ok := l.Accounts[acct.ID]; ok {
-			return entry, true
+		if entry, ok := l.Accounts[acct.ID]; ok && strings.EqualFold(entry.AccountID, acct.ID) {
+			return acct.ID, true
 		}
-		for _, entry := range l.Accounts {
+		for key, entry := range l.Accounts {
 			if strings.EqualFold(entry.AccountID, acct.ID) {
-				return entry, true
+				return key, true
 			}
 		}
 	}
 	if acct.Name != "" {
-		if entry, ok := l.Accounts[acct.Name]; ok && entry.AccountID == "" {
-			return entry, true
+		if entry, ok := l.Accounts[acct.Name]; ok && entry.AccountID == "" && (entry.Alias == "" || strings.EqualFold(entry.Alias, acct.Name)) {
+			return acct.Name, true
 		}
-		for _, entry := range l.Accounts {
+		for key, entry := range l.Accounts {
 			if entry.AccountID == "" && strings.EqualFold(entry.Alias, acct.Name) {
-				return entry, true
+				return key, true
 			}
 		}
 	}
-	return CreditEntry{}, false
+	return "", false
 }
 
 const creditSpendRetention = 7 * 24 * time.Hour
 
-func creditAccountKey(acct StoredAccount) string {
-	if acct.ID != "" {
-		return acct.ID
-	}
-	return acct.Name
-}
-
-func (l *CreditLedger) upsert(acct StoredAccount, entry CreditEntry) {
+func (l *CreditLedger) upsert(acct StoredAccount, entry CreditEntry) string {
 	if l.Accounts == nil {
 		l.Accounts = make(map[string]CreditEntry)
 	}
-	key := creditAccountKey(acct)
-	if old, ok := l.Accounts[acct.Name]; ok && acct.Name != "" && acct.Name != key &&
-		(old.AccountID == "" || strings.EqualFold(old.AccountID, acct.ID)) {
-		delete(l.Accounts, acct.Name)
-		if l.SpendBuckets != nil {
-			if oldBuckets, hasB := l.SpendBuckets[acct.Name]; hasB {
-				l.SpendBuckets[key] = append(oldBuckets, l.SpendBuckets[key]...)
-				delete(l.SpendBuckets, acct.Name)
-			}
+	oldKey, found := l.lookupKey(acct)
+	key := acct.ID
+	if key == "" {
+		key = "alias:" + acct.Name
+	}
+	// An older ledger can have any raw ID or alias at the preferred key.
+	for !found || key != oldKey {
+		if _, occupied := l.Accounts[key]; !occupied {
+			break
+		}
+		key = ":" + key
+	}
+	if found && oldKey != key {
+		delete(l.Accounts, oldKey)
+		if buckets, ok := l.SpendBuckets[oldKey]; ok {
+			l.SpendBuckets[key] = buckets
+			delete(l.SpendBuckets, oldKey)
 		}
 	}
 	entry.AccountID = acct.ID
@@ -200,16 +209,16 @@ func (l *CreditLedger) upsert(acct StoredAccount, entry CreditEntry) {
 		entry.Alias = acct.Name
 	}
 	l.Accounts[key] = entry
+	return key
 }
 
-func (l *CreditLedger) recordSpendBucket(acct StoredAccount, costUSD float64, reqs int64, now time.Time) {
+func (l *CreditLedger) recordSpendBucket(key string, costUSD float64, reqs int64, now time.Time) {
 	if costUSD <= 0 && reqs <= 0 {
 		return
 	}
 	if l.SpendBuckets == nil {
 		l.SpendBuckets = make(map[string][]CreditSpendBucket)
 	}
-	key := creditAccountKey(acct)
 	hourUnix := now.UTC().Truncate(time.Hour).Unix()
 	cutoffUnix := now.UTC().Add(-creditSpendRetention).Truncate(time.Hour).Unix()
 
@@ -237,52 +246,21 @@ func (l *CreditLedger) recordSpendBucket(acct StoredAccount, costUSD float64, re
 	l.SpendBuckets[key] = pruned
 }
 
-func (l *CreditLedger) clearSpendBuckets(acct StoredAccount) {
-	if l == nil || len(l.SpendBuckets) == 0 {
-		return
-	}
-	delete(l.SpendBuckets, creditAccountKey(acct))
-	if acct.Name != "" {
-		delete(l.SpendBuckets, acct.Name)
-	}
-}
-
-func (l *CreditLedger) spendBucketsFor(acct StoredAccount) []CreditSpendBucket {
-	if l == nil || len(l.SpendBuckets) == 0 {
-		return nil
-	}
-	if acct.ID != "" {
-		if b, ok := l.SpendBuckets[acct.ID]; ok {
-			return b
-		}
-		for k, b := range l.SpendBuckets {
-			if strings.EqualFold(k, acct.ID) {
-				return b
-			}
-		}
-	}
-	if acct.Name != "" {
-		if entry, ok := l.Accounts[acct.Name]; ok && entry.AccountID == "" {
-			return l.SpendBuckets[acct.Name]
-		}
-	}
-	return nil
-}
-
 // Trailing24hBurnRateUSDPerDay returns the live trailing-24h metered USD/day burn rate
 // across the exact 24 hourly buckets ending at now's hour (zero if no trailing-24h spend).
 func (l *CreditLedger) Trailing24hBurnRateUSDPerDay(acct StoredAccount, now time.Time) float64 {
-	entry, ok := l.Lookup(acct)
+	key, ok := l.lookupKey(acct)
 	if !ok {
 		return 0
 	}
+	entry := l.Accounts[key]
 	nowUTC := now.UTC()
 	nowHour := nowUTC.Truncate(time.Hour).Unix()
 	cutoff24h := nowHour - 23*3600
 
 	var cost24h float64
 	var earliestBucket int64
-	for _, b := range l.spendBucketsFor(acct) {
+	for _, b := range l.SpendBuckets[key] {
 		if b.HourUnix < cutoff24h || b.HourUnix > nowHour {
 			continue
 		}
@@ -413,8 +391,8 @@ func (s *Store) RecordCreditCall(acct StoredAccount, delta CreditCallDelta, now 
 		entry.LastModel = strings.TrimSpace(delta.Model)
 	}
 	entry.UpdatedAt = ts
-	ledger.upsert(acct, entry)
-	ledger.recordSpendBucket(acct, delta.CostUSD, reqs, ts)
+	key := ledger.upsert(acct, entry)
+	ledger.recordSpendBucket(key, delta.CostUSD, reqs, ts)
 	return s.saveCreditLedgerUnlocked(ledger)
 }
 
@@ -454,7 +432,6 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 	if cal.ResetMetered {
 		entry.MeteredUSD = 0
 		entry.FirstMeteredUnix = 0
-		ledger.clearSpendBuckets(acct)
 	}
 	if cal.UsedUSD != nil {
 		entry.BaselineUsedUSD = math.Max(0, *cal.UsedUSD)
@@ -486,7 +463,10 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 		}
 	}
 	entry.UpdatedAt = ts
-	ledger.upsert(acct, entry)
+	key := ledger.upsert(acct, entry)
+	if cal.ResetMetered {
+		delete(ledger.SpendBuckets, key)
+	}
 	if err := s.saveCreditLedgerUnlocked(ledger); err != nil {
 		return CreditEntry{}, err
 	}

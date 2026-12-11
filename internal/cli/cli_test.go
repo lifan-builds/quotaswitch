@@ -1451,6 +1451,16 @@ func TestLiveRequiresTTY(t *testing.T) {
 	}
 }
 
+func TestLiveSwitchRejectsInvalidTarget(t *testing.T) {
+	app, _, errOut := newTestEnv(t, false).app("")
+	if code := app.Run([]string{"switch", "--live", "--target=typo"}); code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut.String(), "target must be 'all', 'cli', or 'desktop'") {
+		t.Fatalf("unexpected usage error: %s", errOut)
+	}
+}
+
 func TestLiveViewport(t *testing.T) {
 	state := liveState{rows: makeLiveRows(10), selectedID: "acct_10"}
 	start, end := state.viewport(10)
@@ -1520,25 +1530,25 @@ func TestLiveNavigationAndToggle(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, _, _ := env.app("")
 	state := liveState{rows: makeLiveRows(5), selectedID: "acct_1", checked: map[string]bool{}}
-	if quit, refresh := app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'j'}, liveModeRemove, false); quit || refresh {
+	if quit, refresh := app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'j'}, liveModeRemove); quit || refresh {
 		t.Fatalf("j = quit %v refresh %v", quit, refresh)
 	}
 	if state.selectedID != "acct_2" {
 		t.Errorf("selected = %q", state.selectedID)
 	}
-	app.handleLiveKey(&state, keyEvent{kind: keySpace}, liveModeRemove, false)
+	app.handleLiveKey(&state, keyEvent{kind: keySpace}, liveModeRemove)
 	if !state.checked["acct_2"] {
 		t.Errorf("checked = %+v", state.checked)
 	}
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'G'}, liveModeRemove, false)
+	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'G'}, liveModeRemove)
 	if state.selectedID != "acct_5" {
 		t.Errorf("end selected = %q", state.selectedID)
 	}
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'g'}, liveModeRemove, false)
+	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'g'}, liveModeRemove)
 	if state.selectedID != "acct_1" {
 		t.Errorf("home selected = %q", state.selectedID)
 	}
-	if quit, _ := app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'q'}, liveModeRemove, false); !quit {
+	if quit, _ := app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'q'}, liveModeRemove); !quit {
 		t.Error("q did not quit")
 	}
 }
@@ -1547,17 +1557,17 @@ func TestLiveTypeahead(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, _, _ := env.app("")
 	state := liveState{rows: makeLiveRows(12), selectedID: "acct_1"}
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: '1'}, liveModeRemove, false)
+	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: '1'}, liveModeRemove)
 	if state.selectedID != "acct_1" {
 		t.Errorf("first digit selected = %q", state.selectedID)
 	}
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: '2'}, liveModeRemove, false)
+	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: '2'}, liveModeRemove)
 	if state.selectedID != "acct_12" {
 		t.Errorf("two-digit selected = %q", state.selectedID)
 	}
 	state.digits = "1"
 	state.digitAt = testNow.Add(-2 * time.Second)
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: '2'}, liveModeRemove, false)
+	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: '2'}, liveModeRemove)
 	if state.selectedID != "acct_2" {
 		t.Errorf("expired typeahead selected = %q", state.selectedID)
 	}
@@ -1581,7 +1591,8 @@ func TestLiveSilentActions(t *testing.T) {
 	}
 
 	app, _, _ = env.app("")
-	action := app.liveSwitch(second[0].ID, second[0].DisplayName())
+	row := accountRow{ID: second[0].ID, Alias: second[0].Alias}
+	action := app.liveSwitch(&row, switchOptions{Target: "all"})
 	if !strings.Contains(action, "Switched to") {
 		t.Errorf("switch action = %q", action)
 	}
@@ -2441,8 +2452,15 @@ func TestMaybeAutoSwitch(t *testing.T) {
 	if len(first) != 1 || len(second) != 1 {
 		t.Fatalf("resolution first=%v second=%v", first, second)
 	}
+	profile := store.DesktopProfilePath(second[0].ID)
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profile, "Preferences"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	reset := testNow.Add(time.Hour)
-	state := &liveState{rows: []accountRow{
+	state := &liveState{switchOptions: switchOptions{Target: "desktop"}, rows: []accountRow{
 		{ID: first[0].ID, Active: true, Usage: &usage.Snapshot{
 			FiveHour: &usage.Window{RemainingPercent: 0, ResetsAt: &reset},
 			Weekly:   &usage.Window{RemainingPercent: 50, ResetsAt: &reset},
@@ -2466,8 +2484,35 @@ func TestMaybeAutoSwitch(t *testing.T) {
 	if reg.Active != second[0].ID {
 		t.Errorf("registry active = %q, want %q", reg.Active, second[0].ID)
 	}
+	if _, err := os.Stat(filepath.Join(app.Desktop.ConfigDir, "Preferences")); err != nil {
+		t.Errorf("desktop profile was not restored: %v", err)
+	}
+	if raw, err := os.ReadFile(env.tokenPath); err != nil || !bytes.Equal(raw, env.raw) {
+		t.Errorf("desktop auto-switch changed CLI credentials (read error: %v)", err)
+	}
 	if action := app.maybeAutoSwitch(state, liveModeSwitch); action != "" {
 		t.Errorf("second auto-switch = %q", action)
+	}
+}
+
+func TestLiveCLISwitchSkipsDesktopModelChange(t *testing.T) {
+	app, _, _ := newTestEnv(t, false).app("")
+	app.AntigravityDataDir = t.TempDir()
+	modelPath := filepath.Join(app.AntigravityDataDir, "antigravity_state.pbtxt")
+	const model = "last_selected_agent_model: MODEL_PLACEHOLDER_M405\n"
+	if err := os.WriteFile(modelPath, []byte(model), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	groups := makePriorityGroups(0, 100, 100)
+	state := &liveState{
+		switchOptions: switchOptions{Target: "cli"},
+		rows:          []accountRow{{ID: "first", Active: true, groups: &groups}},
+	}
+	if action := app.maybeAutoSwitch(state, liveModeSwitch); action != "" {
+		t.Fatalf("unexpected action for healthy CLI account: %q", action)
+	}
+	if raw, err := os.ReadFile(modelPath); err != nil || string(raw) != model {
+		t.Errorf("unexpected desktop model: %q, %v", raw, err)
 	}
 }
 
