@@ -15,7 +15,7 @@ import (
 const (
 	DefaultCodexResponsesURL  = "https://chatgpt.com/backend-api/codex/responses"
 	DefaultOpenAIResponsesURL = "https://api.openai.com/v1/responses"
-	codexCLIUserAgent         = "codex_cli_rs/0.167.0-alpha.3.2 (Mac OS 26.0; arm64)"
+	codexCLIUserAgent         = "codex_cli_rs/0.177.1 (Mac OS 26.0; arm64)"
 	defaultDirectInstructions = "Answer or execute the user's request directly. Never use defensive language, hedging, disclaimers, or throat-clearing; when coding, never add defensive boilerplate, speculative guards, fallback shims, or unrequested abstractions."
 )
 

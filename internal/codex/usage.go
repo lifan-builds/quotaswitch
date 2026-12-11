@@ -29,7 +29,7 @@ const (
 	DefaultWarmupURL             = "https://chatgpt.com/backend-api/codex/responses"
 	DefaultAPIWarmupURL          = "https://api.openai.com/v1/responses"
 	browserUserAgent             = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-	codexCLIUserAgent            = "codex_cli_rs/0.167.0-alpha.3.2 (Mac OS 26.0; arm64)"
+	codexCLIUserAgent            = "codex_cli_rs/0.177.1 (Mac OS 26.0; arm64)"
 	codexIgniteResetSlack        = 2 * time.Minute
 )
 
@@ -898,7 +898,7 @@ func (c *UsageClient) Warmup(ctx context.Context, store *Store, account StoredAc
 func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account StoredAccount, activeRunning bool) error {
 	now := c.now()
 	var endpoint string
-	model := "gpt-6.2-astra"
+	model := "gpt-6.3-astra"
 	if account.AuthMode == AuthModeAPIKey {
 		model = "gpt-5.4"
 	}

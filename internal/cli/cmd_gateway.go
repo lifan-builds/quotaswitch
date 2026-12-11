@@ -637,7 +637,7 @@ func (a *App) activateGatewayFallback(noRelaunch, noAutoContinue bool) (string, 
 	if a.Desktop != nil && a.Desktop.Ops == nil {
 		_ = a.ensureGatewayLaunchAgent(gateway.DefaultListenAddr, gateway.DefaultAPIKey)
 	}
-	defaultModel := "gpt-6.2-astra"
+	defaultModel := "gpt-6.3-astra"
 	if cfg.Models != nil && cfg.Models.DefaultModelID != "" {
 		defaultModel = cfg.Models.DefaultModelID
 	}

@@ -172,9 +172,23 @@ func BuiltinCodexModelEntries() []ModelEntry {
 	mimes := defaultImageMimeTypes()
 	return []ModelEntry{
 		{
+			ModelID:            "gpt-6.3-astra",
+			DisplayName:        "GPT-6.3-Astra (Codex Pool)",
+			Description:        "Default fast, capable Codex model for execution and coding (272k context)",
+			Provider:           "openai",
+			MaxTokens:          272000,
+			MaxOutputTokens:    65536,
+			SupportsThinking:   boolPtr(true),
+			ThinkingBudget:     32768,
+			SupportedMimeTypes: mimes,
+			SupportsImages:     boolPtr(true),
+			SupportsVideo:      boolPtr(false),
+			SupportsPdf:        boolPtr(false),
+		},
+		{
 			ModelID:            "gpt-6.2-astra",
 			DisplayName:        "GPT-6.2-Astra (Codex Pool)",
-			Description:        "Default fast, capable Codex model for execution and coding (272k context)",
+			Description:        "Previous generation fast Codex model for execution and coding (272k context)",
 			Provider:           "openai",
 			MaxTokens:          272000,
 			MaxOutputTokens:    65536,
@@ -395,7 +409,7 @@ func ResolveModel(modelID, codexHome string) (backend string, upstreamModel stri
 		return BackendCodex, primaryCodex, effort
 	case "gpt-5.4-mini", "gpt-5.1-codex-mini", "gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini":
 		if effort == "" {
-			effort = defaultEffortForModel(fastCodex)
+			effort = "low"
 		}
 		return BackendCodex, fastCodex, effort
 	}
@@ -411,7 +425,7 @@ func ResolveModel(modelID, codexHome string) (backend string, upstreamModel stri
 
 func primaryAndFastCodex(entries []ModelEntry) (string, string) {
 	if len(entries) == 0 {
-		return "gpt-6.2-sol", "gpt-6.2-astra"
+		return "gpt-6.2-sol", "gpt-6.3-astra"
 	}
 	var primary, fast string
 	for _, e := range entries {
@@ -432,6 +446,9 @@ func primaryAndFastCodex(entries []ModelEntry) (string, string) {
 }
 
 func defaultEffortForModel(modelID string) string {
+	if strings.EqualFold(strings.TrimSpace(modelID), "gpt-6.3-astra") {
+		return "high"
+	}
 	if isFastCodexSlug(modelID) {
 		return "low"
 	}

@@ -22,12 +22,13 @@ import (
 )
 
 const (
-	defaultExecModel         = "gpt-6.2-astra"
-	defaultBoundedCodeModel  = "gpt-6.2-astra"
-	defaultAPIKeyExecModel   = "gpt-5.4"
-	maxCodexExecQuotaRetries = 4
-	codexRotateLockWait      = 15 * time.Second
-	codexRotateLockStale     = 60 * time.Second
+	defaultExecModel           = "gpt-6.3-astra"
+	defaultBoundedCodeModel    = "gpt-6.3-astra"
+	defaultExecReasoningEffort = "high"
+	defaultAPIKeyExecModel     = "gpt-5.4"
+	maxCodexExecQuotaRetries   = 4
+	codexRotateLockWait        = 15 * time.Second
+	codexRotateLockStale       = 60 * time.Second
 )
 
 const codexExecWorkerContract = `You are executing a bounded task delegated via quotaswitch.
@@ -70,7 +71,7 @@ func (a *App) cmdCodexExec(args []string) int {
 	fs.Func("config", "Codex configuration override (repeatable)", addConfig)
 	fs.Func("c", "shorthand for --config", addConfig)
 	rawPrompt := fs.Bool("raw-prompt", false, "pass the goal verbatim as the Codex prompt")
-	model := fs.String("model", "", "optional Codex model override (default: gpt-6.2-astra, or gpt-5.4 on API keys)")
+	model := fs.String("model", "", "optional Codex model override (default: gpt-6.3-astra, or gpt-5.4 on API keys)")
 	modelShort := fs.String("m", "", "shorthand for --model")
 	cd := fs.String("cd", ".", "working directory")
 	cdShort := fs.String("C", "", "shorthand for --cd")
@@ -382,6 +383,7 @@ func buildCodexExecArgs(workDir string, inGit bool, model string, useAPIKey bool
 		"-C", workDir,
 		"-s", "danger-full-access",
 		"-c", `service_tier="fast"`,
+		"-c", fmt.Sprintf(`model_reasoning_effort="%s"`, defaultExecReasoningEffort),
 		"-c", "features.memories=false",
 		"-c", "notify=[]",
 		"-c", `plugins."computer-use@openai-bundled".enabled=false`,

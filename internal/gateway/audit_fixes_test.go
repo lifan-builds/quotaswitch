@@ -102,8 +102,8 @@ func TestHealthEndpointsRestrictUnauthenticatedDetails(t *testing.T) {
 
 func TestPrimaryAndFastCodexBuiltinCatalog(t *testing.T) {
 	primary, fast := primaryAndFastCodex(BuiltinCodexModelEntries())
-	if primary != "gpt-6.2-sol" || fast != "gpt-6.2-astra" {
-		t.Fatalf("primaryAndFastCodex(builtin) = (%q, %q), want (gpt-6.2-sol, gpt-6.2-astra)", primary, fast)
+	if primary != "gpt-6.2-sol" || fast != "gpt-6.3-astra" {
+		t.Fatalf("primaryAndFastCodex(builtin) = (%q, %q), want (gpt-6.2-sol, gpt-6.3-astra)", primary, fast)
 	}
 
 	emptyCodexHome := t.TempDir()
@@ -112,16 +112,20 @@ func TestPrimaryAndFastCodexBuiltinCatalog(t *testing.T) {
 		t.Fatalf("primary profile = (%q, %q), want (gpt-6.2-sol, medium)", pModel, pEffort)
 	}
 	bModel, bEffort := codexOAuthModelFor(RouteDecision{Tier: TierBackground, Explicit: true, ProfileModel: true}, emptyCodexHome)
-	if bModel != "gpt-6.2-astra" || bEffort != "low" {
-		t.Fatalf("background profile = (%q, %q), want (gpt-6.2-astra, low)", bModel, bEffort)
+	if bModel != "gpt-6.3-astra" || bEffort != "low" {
+		t.Fatalf("background profile = (%q, %q), want (gpt-6.3-astra, low)", bModel, bEffort)
 	}
 	_, aliasPrim, aliasPrimEff := ResolveModel("gpt-5.4", emptyCodexHome)
 	if aliasPrim != "gpt-6.2-sol" || aliasPrimEff != "medium" {
 		t.Fatalf("ResolveModel(gpt-5.4, builtin) = (%q, %q), want (gpt-6.2-sol, medium)", aliasPrim, aliasPrimEff)
 	}
 	_, aliasFast, aliasFastEff := ResolveModel("gpt-5.4-mini", emptyCodexHome)
-	if aliasFast != "gpt-6.2-astra" || aliasFastEff != "low" {
-		t.Fatalf("ResolveModel(gpt-5.4-mini, builtin) = (%q, %q), want (gpt-6.2-astra, low)", aliasFast, aliasFastEff)
+	if aliasFast != "gpt-6.3-astra" || aliasFastEff != "low" {
+		t.Fatalf("ResolveModel(gpt-5.4-mini, builtin) = (%q, %q), want (gpt-6.3-astra, low)", aliasFast, aliasFastEff)
+	}
+	_, astra63, astra63Eff := ResolveModel("gpt-6.3-astra", emptyCodexHome)
+	if astra63 != "gpt-6.3-astra" || astra63Eff != "high" {
+		t.Fatalf("ResolveModel(gpt-6.3-astra, builtin) = (%q, %q), want (gpt-6.3-astra, high)", astra63, astra63Eff)
 	}
 
 	// End-to-end quotaswitch/primary against builtin catalog (no models_cache.json).
@@ -585,7 +589,7 @@ func TestPlanChatRoutesAndBackgroundAuthValidationAndServedModel(t *testing.T) {
 		t.Fatalf("invalid X-Quotaswitch-Auth status = %d, want 400: %s", badAuthRec.Code, badAuthRec.Body.String())
 	}
 
-	// Expired API key must NOT increment PromoFallbackRequests, and downgraded response JSON must report actual served model (gpt-6.2-astra, not gpt-6.2-sol!).
+	// Expired API key must NOT increment PromoFallbackRequests, and downgraded response JSON must report actual served model (gpt-6.3-astra, not gpt-6.2-sol!).
 	bgReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":false,"messages":[{"role":"user","content":"lint"}]}`))
 	bgReq.Header.Set(HeaderTier, "background")
 	bgRec := httptest.NewRecorder()
@@ -600,8 +604,8 @@ func TestPlanChatRoutesAndBackgroundAuthValidationAndServedModel(t *testing.T) {
 	if err := json.Unmarshal(bgRec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Model != "gpt-6.2-astra" {
-		t.Fatalf("response JSON model = %q, want actual downgraded model gpt-6.2-astra", resp.Model)
+	if resp.Model != "gpt-6.3-astra" {
+		t.Fatalf("response JSON model = %q, want actual downgraded model gpt-6.3-astra", resp.Model)
 	}
 
 	// With an active unexpired API key present, explicit X-Quotaswitch-Auth=oauth or pinned OAuth account must NOT increment PromoFallbackRequests.

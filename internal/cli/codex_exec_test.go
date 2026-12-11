@@ -20,14 +20,14 @@ import (
 )
 
 func TestResolveCodexExecModel(t *testing.T) {
-	if got := resolveCodexExecModel("", false, false); got != "gpt-6.2-astra" {
-		t.Fatalf("read-only OAuth default = %q, want gpt-6.2-astra", got)
+	if got := resolveCodexExecModel("", false, false); got != "gpt-6.3-astra" {
+		t.Fatalf("read-only OAuth default = %q, want gpt-6.3-astra", got)
 	}
-	if got := resolveCodexExecModel("", true, false); got != "gpt-6.2-astra" {
-		t.Fatalf("--allow OAuth default = %q, want gpt-6.2-astra", got)
+	if got := resolveCodexExecModel("", true, false); got != "gpt-6.3-astra" {
+		t.Fatalf("--allow OAuth default = %q, want gpt-6.3-astra", got)
 	}
-	if got := resolveCodexExecModel("gpt-6.2-astra", true, true); got != "gpt-5.4" {
-		t.Fatalf("API-key fallback for gpt-6.2-astra = %q, want gpt-5.4", got)
+	if got := resolveCodexExecModel("gpt-6.3-astra", true, true); got != "gpt-5.4" {
+		t.Fatalf("API-key fallback for gpt-6.3-astra = %q, want gpt-5.4", got)
 	}
 	if got := resolveCodexExecModel("gpt-5.4-mini", false, true); got != "gpt-5.4-mini" {
 		t.Fatalf("explicit API-key model = %q, want gpt-5.4-mini", got)
@@ -133,8 +133,8 @@ printf '{"status":"completed","summary":"ran %s","commands_run":["sh"],"data":"o
 	if code != 0 {
 		t.Fatalf("codex exec failed (code=%d): stderr=%s stdout=%s", code, errBuf.String(), outBuf.String())
 	}
-	if !strings.Contains(outBuf.String(), "ran gpt-6.2-astra") {
-		t.Fatalf("expected gpt-6.2-astra model with --allow, got %q", outBuf.String())
+	if !strings.Contains(outBuf.String(), "ran gpt-6.3-astra") {
+		t.Fatalf("expected gpt-6.3-astra model with --allow, got %q", outBuf.String())
 	}
 	if got, _ := os.ReadFile(allowedFile); string(got) != "package pkg\nvar x = 2\n" {
 		t.Fatalf("allowed file not preserved: %q", string(got))
@@ -190,7 +190,7 @@ printf 'forbidden\n' > "$CODEX_EXEC_TEST_REPO/forbidden.txt"
 		apiKey    string
 		wantModel string
 	}{
-		{name: "argument", args: []string{prompt}, wantModel: "gpt-6.2-astra"},
+		{name: "argument", args: []string{prompt}, wantModel: "gpt-6.3-astra"},
 		{name: "stdin", stdin: prompt, apiKey: "test-api-key", wantModel: "gpt-5.4"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -441,9 +441,10 @@ func TestCodexExecRepoIgnoresWorktreeEnvOverrides(t *testing.T) {
 }
 
 func TestBuildCodexExecArgsEnablesFastModeAndDisablesOverhead(t *testing.T) {
-	args := buildCodexExecArgs("/tmp/repo", true, "gpt-6.2-astra", false, "/tmp/out.txt", "", []string{`model_reasoning_effort="low"`}, "check")
+	args := buildCodexExecArgs("/tmp/repo", true, "gpt-6.3-astra", false, "/tmp/out.txt", "", []string{`model_reasoning_effort="low"`}, "check")
 	for _, want := range []string{
 		`service_tier="fast"`,
+		`model_reasoning_effort="high"`,
 		"features.memories=false",
 		"notify=[]",
 		`model_reasoning_effort="low"`,
@@ -451,6 +452,9 @@ func TestBuildCodexExecArgsEnablesFastModeAndDisablesOverhead(t *testing.T) {
 		if !slices.Contains(args, want) {
 			t.Errorf("buildCodexExecArgs missing %q in %v", want, args)
 		}
+	}
+	if slices.Index(args, `model_reasoning_effort="high"`) > slices.Index(args, `model_reasoning_effort="low"`) {
+		t.Errorf("caller reasoning override must come after default high effort: %v", args)
 	}
 }
 
