@@ -203,9 +203,6 @@ func buildCodexResponsesPayload(req ChatCompletionRequest, upstreamModel, defaul
 	if effort == "" {
 		effort = defaultEffort
 	}
-	if effort == "xhigh" {
-		effort = "high"
-	}
 	var reasoning *codexReasoning
 	if effort != "" && effort != "none" {
 		reasoning = &codexReasoning{

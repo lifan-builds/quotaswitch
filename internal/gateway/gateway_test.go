@@ -48,6 +48,25 @@ func TestResolveModelAndCatalog(t *testing.T) {
 		t.Fatalf("unexpected ResolveModel for gpt-6.1-sol-high: backend=%q upstream=%q effort=%q", backend, upstream, effort)
 	}
 
+	backend, upstream, effort = ResolveModel("gpt-6-astra-max", tmp)
+	if backend != BackendCodex || upstream != "gpt-6-astra" || effort != "max" {
+		t.Fatalf("unexpected ResolveModel for gpt-6-astra-max: backend=%q upstream=%q effort=%q", backend, upstream, effort)
+	}
+
+	backend, upstream, effort = ResolveModel("gpt-6-astra-xhigh", tmp)
+	if backend != BackendCodex || upstream != "gpt-6-astra" || effort != "xhigh" {
+		t.Fatalf("unexpected ResolveModel for gpt-6-astra-xhigh: backend=%q upstream=%q effort=%q", backend, upstream, effort)
+	}
+
+	reqMax := buildCodexResponsesPayload(ChatCompletionRequest{Model: "gpt-6-astra", ReasoningEffort: "max"}, "gpt-6-astra", "")
+	if reqMax.Reasoning == nil || reqMax.Reasoning.Effort != "max" {
+		t.Fatalf("expected max reasoning effort preserved, got %+v", reqMax.Reasoning)
+	}
+	reqXHigh := buildCodexResponsesPayload(ChatCompletionRequest{Model: "gpt-6-astra", ReasoningEffort: "xhigh"}, "gpt-6-astra", "")
+	if reqXHigh.Reasoning == nil || reqXHigh.Reasoning.Effort != "xhigh" {
+		t.Fatalf("expected xhigh reasoning effort preserved, got %+v", reqXHigh.Reasoning)
+	}
+
 	backend, upstream, _ = ResolveModel("gpt-5.4", tmp)
 	if backend != BackendCodex || upstream != "gpt-6.1-sol" {
 		t.Fatalf("expected gpt-5.4 alias to resolve to gpt-6.1-sol, got backend=%q upstream=%q", backend, upstream)

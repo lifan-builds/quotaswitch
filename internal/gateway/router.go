@@ -127,14 +127,11 @@ func isFastCodexSlug(model string) bool {
 func splitCodexEffortSuffix(model string) (base, effort string) {
 	cleaned := strings.TrimSpace(model)
 	lower := strings.ToLower(cleaned)
-	for _, eff := range []string{"xhigh", "high", "medium", "low", "minimal"} {
+	for _, eff := range []string{"max", "xhigh", "high", "medium", "low", "minimal"} {
 		suffix := "-" + eff
 		if strings.HasSuffix(lower, suffix) {
 			b := cleaned[:len(cleaned)-len(suffix)]
 			if b != "" && !strings.EqualFold(b, "gpt-3.1-pro") && !strings.EqualFold(b, "gemini-3.1-pro") {
-				if eff == "xhigh" {
-					eff = "high"
-				}
 				return b, eff
 			}
 		}
