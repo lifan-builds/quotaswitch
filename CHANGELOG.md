@@ -4,6 +4,18 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-12
+
+### Fixed
+
+- Honor the requested live switch target, protect credits keyed by account ID, and use the correct key path on macOS.
+- Keep Codex edits isolated, validate CLI arguments, and preserve model errors.
+- Preserve `max` and `xhigh` reasoning efforts for Codex models in the gateway.
+
+### Changed
+
+- Default `quotaswitch codex exec` and the gateway to `gpt-6.3-astra` with high reasoning effort.
+
 ## [0.5.6] - 2026-12-09
 
 ### Added
