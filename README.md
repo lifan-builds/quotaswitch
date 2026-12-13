@@ -14,7 +14,7 @@
 
 ## Highlights
 
-- **Scope-Enforced Codex Execution Worker (`quotaswitch codex exec`):** Keep your main orchestrator (e.g. Gemini 4 / Antigravity) on architecture, design, open-ended coding, and diff review while offloading observation and execution work (CLI/ops/logs/build-test loops or strictly file-allowlisted edits) onto your ChatGPT/Codex subscription seats. Both read-only tasks and `--allow <files>` bounded edits default to `gpt-6.3-astra` with high reasoning and fast mode enabled (`service_tier="fast"`, falling back to `gpt-5.4` on API keys), out-of-scope edits are reverted deterministically via Git, and quota errors (`usage_limit_exceeded` / `out of credits`) automatically redeem soonest-expiring rate-limit reset credits in place or rotate across healthy seats (prioritizing soonest-expiring reset seats) and retry.
+- **Scope-Enforced Codex Execution Worker (`quotaswitch codex exec`):** Keep your main orchestrator (e.g. Gemini 4 / Antigravity) on architecture, design, open-ended coding, and diff review while offloading observation and execution work (CLI/ops/logs/build-test loops or strictly file-allowlisted edits) onto your ChatGPT/Codex subscription seats. Both read-only tasks and `--allow <files>` bounded edits default to `gpt-6.3-astra` with high reasoning and fast mode enabled (`service_tier="fast"`, falling back to `gpt-5.4` on API keys). Read-only runs use the read-only sandbox. In Git repositories, bounded edits run in a temporary checkout that includes local changes. Only allowed changes are applied back, and conflicting patches fail without overwriting concurrent work. Quota errors (`usage_limit_exceeded` / `out of credits`) automatically redeem soonest-expiring rate-limit reset credits in place or rotate across healthy seats (prioritizing soonest-expiring reset seats) and retry.
 - **Unified Antigravity + OpenAI Codex Support (`--provider=agy|codex|all`):** Manage both Google Antigravity (`Keychain` + `~/.gemini/antigravity-cli/antigravity-oauth-token`) and OpenAI Codex (`codex/accounts.json` in the Quotaswitch config home + `~/.codex/auth.json`) from a single binary and a single background LaunchAgent. Existing Codex Switcher stores remain supported.
 - **OpenAI Codex Account Management (`quotaswitch codex ...`):** PKCE S256 login (`quotaswitch codex login`), live credential ingest (`quotaswitch codex add`), safe single-use refresh-token sync (`SyncActiveFromLiveAuth`), ChatGPT `wham/usage` 5-hour/weekly quota + **`wham/rate-limit-reset-credits` manual/auto reset redemption (`RESETS` / `codex reset`)**, expiry-first API credit ledger (`codex credits`), graceful `Codex.app` + VS Code/Antigravity `app-server` reload, and interrupted rollout auto-continuation (`codex queue --thread <id>` + `codex://threads/<id>`).
 - **Batch Google OAuth Login (`scripts/batch-login.mjs`):** Onboard multiple Google accounts in ~4–8s per account using a single off-screen Chrome instance seeded with your existing Chrome session cookies (no proxy needed, BotGuard-safe).
@@ -65,7 +65,7 @@ quotaswitch codex list
 # 4. Delegate execution work (strictly READ-ONLY workspace by default, gpt-6.3-astra high)
 quotaswitch codex exec --json "Run the Go test suite and return failing test names"
 
-# 5. Or delegate strictly bounded code edits (gpt-6.3-astra high, auto-reverts anything outside --allow)
+# 5. Or delegate strictly bounded code edits (gpt-6.3-astra high, only applies allowed changes in Git repositories)
 quotaswitch codex exec --allow internal/foo.go --json "Add ParseBar(s string) per the spec above"
 ```
 

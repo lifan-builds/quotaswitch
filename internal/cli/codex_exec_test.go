@@ -56,11 +56,98 @@ func writeFakeCodexExec(t *testing.T, script string) string {
 		t.Skip("fake Codex executable uses sh")
 	}
 	path := filepath.Join(t.TempDir(), "fake-codex")
-	preamble := "#!/bin/sh\nset -eu\nfor v in $(env | sed -n 's/^\\(GIT_[^=]*\\)=.*/\\1/p'); do unset \"$v\"; done\n"
+	preamble := `#!/bin/sh
+set -eu
+for arg in "$@"; do
+  if [ "${prev:-}" = "-C" ]; then cd "$arg"; break; fi
+  prev="$arg"
+done
+`
 	if err := os.WriteFile(path, []byte(preamble+script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestCodexExecPreservesSiblingEdits(t *testing.T) {
+	fakeCodex := writeFakeCodexExec(t, `while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -s) sandbox="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$sandbox"
+if [ "$sandbox" = workspace-write ]; then
+  printf 'worker\n' > allowed.txt
+  printf 'forbidden\n' > forbidden.txt
+fi
+cd "$SIBLING_REPO"
+printf 'staged\n' > tracked.txt
+git add tracked.txt
+printf 'sibling\n' > tracked.txt
+printf 'new\n' > new.txt
+`)
+	for _, sandbox := range []string{"read-only", "workspace-write"} {
+		t.Run(sandbox, func(t *testing.T) {
+			repo, git := newCodexExecRepo(t)
+			t.Setenv("SIBLING_REPO", repo)
+			if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("original\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			git("add", ".")
+			git("commit", "-qm", "init")
+			if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("dirty\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"codex", "exec", "-C", repo, "--codex-bin", fakeCodex}
+			want := map[string]string{"tracked.txt": "sibling\n", "new.txt": "new\n"}
+			if sandbox == "workspace-write" {
+				args = append(args, "--allow", "allowed.txt")
+				want["allowed.txt"] = "worker\n"
+			}
+			app, out, stderr := newTestEnv(t, false).app("")
+			if code := app.Run(append(args, "Check workspace")); code != 0 || strings.TrimSpace(out.String()) != sandbox {
+				t.Errorf("exit = %d, sandbox = %q, stderr = %q", code, out, stderr)
+			}
+			if sandbox == "workspace-write" && !strings.Contains(stderr.String(), "quotaswitch: reverted out-of-scope file(s): forbidden.txt") {
+				t.Errorf("missing scope report: %q", stderr)
+			}
+			for name, content := range want {
+				if got, err := os.ReadFile(filepath.Join(repo, name)); err != nil || string(got) != content {
+					t.Errorf("%s = %q, error = %v, want %q", name, got, err, content)
+				}
+			}
+			if got := codexExecGitOutput(t, repo, "show", ":tracked.txt"); got != "staged" {
+				t.Errorf("staged content = %q", got)
+			}
+			if _, err := os.Stat(filepath.Join(repo, "forbidden.txt")); !os.IsNotExist(err) {
+				t.Errorf("forbidden file survived: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexExecRejectsConflictingAllowedChange(t *testing.T) {
+	repo, git := newCodexExecRepo(t)
+	git("commit", "--allow-empty", "-qm", "init")
+	file := filepath.Join(repo, "allowed.txt")
+	if err := os.WriteFile(file, []byte("local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SIBLING_REPO", repo)
+	fakeCodex := writeFakeCodexExec(t, `grep -qx local allowed.txt
+printf 'worker\n' > allowed.txt
+git add allowed.txt
+printf 'sibling\n' > "$SIBLING_REPO/allowed.txt"
+`)
+	app, _, stderr := newTestEnv(t, false).app("")
+	code := app.Run([]string{"codex", "exec", "-C", repo, "--codex-bin", fakeCodex, "--allow", "allowed.txt", "Edit file"})
+	if code != 1 || !strings.Contains(stderr.String(), "git apply") {
+		t.Fatalf("exit = %d, stderr = %q", code, stderr)
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != "sibling\n" {
+		t.Fatalf("conflicting file = %q, error = %v", got, err)
+	}
 }
 
 func TestCodexExecEnforcesScopeAndRevertsStagedOrDeletedFiles(t *testing.T) {
@@ -73,7 +160,7 @@ while [ "$#" -gt 0 ]; do
     *) shift ;;
   esac
 done
-cd "$CODEX_EXEC_TEST_REPO"
+cd "$(git rev-parse --show-toplevel)"
 printf 'package pkg\nvar x = 2\n' > pkg/allowed.go
 printf 'package main\nvar slop = true\n' > forbidden.go
 git add forbidden.go
@@ -88,7 +175,6 @@ printf '{"status":"completed","summary":"ran %s","commands_run":["sh"],"data":"o
 `)
 	repo, runGit := newCodexExecRepo(t)
 	runGit("config", "core.filemode", "true")
-	t.Setenv("CODEX_EXEC_TEST_REPO", repo)
 	sub := filepath.Join(repo, "pkg")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
@@ -173,8 +259,8 @@ printf '{"status":"completed","summary":"ran %s","commands_run":["sh"],"data":"o
 
 func TestCodexExecForwardsRawPromptAndConfig(t *testing.T) {
 	fakeCodex := writeFakeCodexExec(t, `printf '%s\000' "$@" > "$CODEX_EXEC_TEST_ARGS"
-printf 'allowed\n' > "$CODEX_EXEC_TEST_REPO/allowed.txt"
-printf 'forbidden\n' > "$CODEX_EXEC_TEST_REPO/forbidden.txt"
+printf 'allowed\n' > allowed.txt
+printf 'forbidden\n' > forbidden.txt
 `)
 	prompt := " \tReturn this exact instruction.\nKeep both newlines.\n\n "
 	configs := []string{
@@ -198,7 +284,6 @@ printf 'forbidden\n' > "$CODEX_EXEC_TEST_REPO/forbidden.txt"
 			runGit("commit", "--allow-empty", "-qm", "init")
 			argsPath := filepath.Join(t.TempDir(), "args")
 			t.Setenv("CODEX_EXEC_TEST_ARGS", argsPath)
-			t.Setenv("CODEX_EXEC_TEST_REPO", repo)
 
 			env := newTestEnv(t, false)
 			app, _, stderr := env.app(tc.stdin)
@@ -332,7 +417,7 @@ printf 'retried on next seat\n'
 }
 
 func TestCodexExecEnforcesRecursiveAllowGlobs(t *testing.T) {
-	fakeCodex := writeFakeCodexExec(t, `cd "$CODEX_EXEC_TEST_REPO"
+	fakeCodex := writeFakeCodexExec(t, `cd "$(git rev-parse --show-toplevel)"
 mkdir -p pkg/deeper/dir other
 for path in a.go pkg/a.go pkg/deeper/dir/a.go pkg/a.txt pkg/deeper/dir/a.txt other/a.go other/a.txt; do
   printf 'edited\n' > "$path"
@@ -357,7 +442,6 @@ done
 			if err := os.MkdirAll(workDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("CODEX_EXEC_TEST_REPO", repo)
 			env := newTestEnv(t, false)
 			app, _, stderr := env.app("")
 			if code := app.Run([]string{
@@ -441,7 +525,7 @@ func TestCodexExecRepoIgnoresWorktreeEnvOverrides(t *testing.T) {
 }
 
 func TestBuildCodexExecArgsEnablesFastModeAndDisablesOverhead(t *testing.T) {
-	args := buildCodexExecArgs("/tmp/repo", true, "gpt-6.3-astra", false, "/tmp/out.txt", "", []string{`model_reasoning_effort="low"`}, "check")
+	args := buildCodexExecArgs("/tmp/repo", true, "read-only", "gpt-6.3-astra", false, "/tmp/out.txt", "", []string{`model_reasoning_effort="low"`}, "check")
 	for _, want := range []string{
 		`service_tier="fast"`,
 		`model_reasoning_effort="high"`,

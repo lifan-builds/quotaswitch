@@ -506,6 +506,9 @@ func (a *App) cmdGatewayStatus(args []string) int {
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
+	if fs.NArg() > 0 {
+		return a.usageFor("gateway", "gateway status takes no positional arguments")
+	}
 	status := gatewayStatusFor(*listen, *settingsPath)
 	status.CodexPooling = codex.CodexPoolEnabled(a.gatewayCodexHome())
 	if a.JSON {

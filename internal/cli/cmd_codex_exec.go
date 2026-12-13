@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -33,7 +32,7 @@ const (
 
 const codexExecWorkerContract = `You are executing a bounded task delegated via quotaswitch.
 Strict execution rules:
-1. Follow the exact goal directly with zero scope creep. Touch ONLY the listed Allowed Output Files (or leave the workspace strictly READ-ONLY when none are listed; any out-of-scope edits are reverted automatically).
+1. Follow the exact goal directly with zero scope creep. Touch ONLY the listed Allowed Output Files (or leave the workspace strictly READ-ONLY when none are listed; any out-of-scope edits are discarded automatically).
 2. Zero defensive code: never add speculative nil/type/bounds guards for trusted internal callers, fallback shims, backwards-compatibility layers, wrapper structs/classes, retry wrappers, or unrequested CLI/env/config flags.
 3. Verify your work by running the real CLI, build, or test command. Stop only for external human gates (CAPTCHA, missing login/2FA, unapproved payment). Never print secrets, tokens, passwords, or OTPs.
 4. Report pure factual results directly with zero hedging, caveats, or disclaimers.`
@@ -50,13 +49,6 @@ func (f *stringListFlag) Set(v string) error {
 		}
 	}
 	return nil
-}
-
-type gitEntrySnapshot struct {
-	XY      string
-	Exists  bool
-	Content []byte
-	Mode    os.FileMode
 }
 
 func (a *App) cmdCodexExec(args []string) int {
@@ -110,16 +102,13 @@ func (a *App) cmdCodexExec(args []string) int {
 		return a.usageFor("codex", "codex exec requires a goal argument or stdin")
 	}
 
+	workDir, err = filepath.EvalSymlinks(workDir)
+	if err != nil {
+		return a.failCode("invalid_path", "", "could not resolve working directory %q: %v", workDirRaw, err)
+	}
 	gitRoot := gitTopLevel(workDir)
 	inGit := gitRoot != ""
 	allowed := normalizeAllowPatterns(rawAllow, workDir, gitRoot)
-	var before map[string]gitEntrySnapshot
-	if inGit {
-		before, err = snapshotGitStatus(gitRoot)
-		if err != nil {
-			return a.failCode("git_error", "", "could not snapshot git status: %v", err)
-		}
-	}
 
 	wantJSON := a.JSON || *jsonFlag
 	prompt := goal
@@ -149,26 +138,39 @@ func (a *App) cmdCodexExec(args []string) int {
 		}
 	}
 
-	var reverted []string
-	defer func() {
-		if inGit {
-			_, reverted = enforceAllowedScope(gitRoot, before, allowed)
-			if len(reverted) > 0 {
-				fmt.Fprintf(a.Err, "quotaswitch: reverted out-of-scope file(s): %s\n", strings.Join(reverted, ", "))
-			}
+	sandbox := "read-only"
+	if len(allowed) > 0 {
+		sandbox = "workspace-write"
+	}
+	var workerRoot, baseTree string
+	if inGit && len(allowed) > 0 {
+		rel, err := filepath.Rel(gitRoot, workDir)
+		if err != nil {
+			return a.failCode("invalid_path", "", "could not locate working directory: %v", err)
 		}
-	}()
+		workerRoot = filepath.Join(tmpDir, "workspace")
+		baseTree, err = prepareCodexWorkspace(gitRoot, workerRoot)
+		if err != nil {
+			return a.failCode("git_error", "", "could not prepare Codex workspace: %v", err)
+		}
+		workDir = filepath.Join(workerRoot, rel)
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			return a.failCode("io_error", "", "could not create working directory: %v", err)
+		}
+	}
 
 	runOnce := func(remaining time.Duration) (string, string, int, bool) {
 		if remaining <= 0 {
 			return "", "", 124, true
 		}
 		useAPIKey := !pooled && liveCodexUsesAPIKey(codexHome)
-		cmdArgs := buildCodexExecArgs(workDir, inGit, resolveCodexExecModel(reqModel, len(allowed) > 0, useAPIKey), useAPIKey, outMsgPath, schemaPath, config, prompt)
+		execModel := resolveCodexExecModel(reqModel, len(allowed) > 0, useAPIKey)
+		cmdArgs := buildCodexExecArgs(workDir, inGit, sandbox, execModel, useAPIKey, outMsgPath, schemaPath, config, prompt)
 		ctx, cancel := context.WithTimeout(context.Background(), remaining)
 		defer cancel()
 
 		cmd := exec.CommandContext(ctx, *codexBin, cmdArgs...)
+		cmd.Env = cleanGitEnv()
 		cmd.WaitDelay = 2 * time.Second
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -218,6 +220,11 @@ func (a *App) cmdCodexExec(args []string) int {
 		_ = os.Remove(outMsgPath)
 	}
 
+	if workerRoot != "" {
+		if err := applyCodexChanges(gitRoot, workerRoot, baseTree, allowed, a.Err); err != nil {
+			return a.failCode("git_error", "", "could not apply Codex changes: %v", err)
+		}
+	}
 	if timedOut {
 		if trimmed := strings.TrimSpace(errText); trimmed != "" {
 			if len(trimmed) > 2000 {
@@ -376,12 +383,12 @@ func buildCodexExecPrompt(goal string, allowed []string) string {
 	return fmt.Sprintf("%s\n\n%s\n\nGoal:\n%s\n", codexExecWorkerContract, scopeBlock, strings.TrimSpace(goal))
 }
 
-func buildCodexExecArgs(workDir string, inGit bool, model string, useAPIKey bool, outMsgPath, schemaPath string, config []string, prompt string) []string {
+func buildCodexExecArgs(workDir string, inGit bool, sandbox, model string, useAPIKey bool, outMsgPath, schemaPath string, config []string, prompt string) []string {
 	args := []string{
 		"exec",
 		"--ephemeral",
 		"-C", workDir,
-		"-s", "danger-full-access",
+		"-s", sandbox,
 		"-c", `service_tier="fast"`,
 		"-c", fmt.Sprintf(`model_reasoning_effort="%s"`, defaultExecReasoningEffort),
 		"-c", "features.memories=false",
@@ -481,9 +488,6 @@ func normalizeAllowPatterns(raw []string, workDir, gitRoot string) []string {
 	if gitRoot != "" {
 		base = gitRoot
 	}
-	if resolvedWork, err := filepath.EvalSymlinks(workDir); err == nil {
-		workDir = resolvedWork
-	}
 	var out []string
 	for _, pat := range raw {
 		clean := strings.TrimSpace(pat)
@@ -555,41 +559,6 @@ func matchPathGlob(pattern, name string) bool {
 	return !more || matchPathGlob(rest, tail)
 }
 
-func snapshotGitStatus(gitRoot string) (map[string]gitEntrySnapshot, error) {
-	out, err := gitCommand(gitRoot, "status", "--porcelain=v1", "-z", "-uall").Output()
-	if err != nil {
-		return nil, err
-	}
-	entries := make(map[string]gitEntrySnapshot)
-	parts := bytes.Split(out, []byte{0})
-	for i := 0; i < len(parts); i++ {
-		raw := parts[i]
-		if len(raw) < 4 {
-			continue
-		}
-		xy := string(raw[:2])
-		rel := string(raw[3:])
-		if strings.ContainsAny(xy, "RC") {
-			i++
-		}
-		full := filepath.Join(gitRoot, filepath.FromSlash(rel))
-		info, statErr := os.Lstat(full)
-		snap := gitEntrySnapshot{XY: xy}
-		if statErr == nil && info.Mode().IsRegular() {
-			if data, rErr := os.ReadFile(full); rErr == nil {
-				snap.Exists = true
-				snap.Content = data
-				snap.Mode = info.Mode().Perm()
-				if snap.Mode == 0 {
-					snap.Mode = 0o644
-				}
-			}
-		}
-		entries[rel] = snap
-	}
-	return entries, nil
-}
-
 func isEphemeralToolCachePath(rel string) bool {
 	parts := strings.Split(strings.TrimPrefix(filepath.ToSlash(rel), "./"), "/")
 	for i, seg := range parts {
@@ -605,80 +574,71 @@ func isEphemeralToolCachePath(rel string) bool {
 	return false
 }
 
-func pruneEmptyParentDirs(gitRoot, fullPath string) {
-	for dir := filepath.Dir(fullPath); dir != gitRoot && strings.HasPrefix(dir, gitRoot+string(filepath.Separator)); dir = filepath.Dir(dir) {
-		if os.Remove(dir) != nil {
-			return
+// Only the worker's private index and worktree are mutable during execution.
+// Include dirty and untracked inputs so the patch baseline matches the live files.
+func prepareCodexWorkspace(gitRoot, workerRoot string) (string, error) {
+	if err := gitCommand(gitRoot, "clone", "--quiet", "--shared", "--no-checkout", "--", gitRoot, workerRoot).Run(); err != nil {
+		return "", fmt.Errorf("clone: %w", err)
+	}
+	for _, args := range [][]string{
+		{"reset", "--mixed", "-q"},
+		{"--work-tree=" + gitRoot, "add", "-A"},
+		{"checkout-index", "-a"},
+	} {
+		if err := gitCommand(workerRoot, args...).Run(); err != nil {
+			return "", fmt.Errorf("git %s: %w", args[0], err)
 		}
 	}
+	tree, err := gitCommand(workerRoot, "write-tree").Output()
+	if err != nil {
+		return "", err
+	}
+	// Show the worker local changes relative to HEAD as unstaged edits.
+	return strings.TrimSpace(string(tree)), gitCommand(workerRoot, "reset", "--mixed", "-q").Run()
 }
 
-func enforceAllowedScope(gitRoot string, before map[string]gitEntrySnapshot, allowed []string) ([]string, []string) {
-	after, err := snapshotGitStatus(gitRoot)
+func applyCodexChanges(gitRoot, workerRoot, baseTree string, allowed []string, stderr io.Writer) error {
+	// Compare the worker's final files against its inputs, regardless of staging.
+	if err := gitCommand(workerRoot, "read-tree", "--reset", baseTree).Run(); err != nil {
+		return err
+	}
+	paths, err := gitCommand(workerRoot, "ls-files", "-z", "--modified", "--others", "--exclude-standard").Output()
 	if err != nil {
-		return nil, nil
+		return err
 	}
-	allKeys := make(map[string]struct{}, len(before)+len(after))
-	for k := range before {
-		allKeys[k] = struct{}{}
-	}
-	for k := range after {
-		allKeys[k] = struct{}{}
-	}
-	sorted := make([]string, 0, len(allKeys))
-	for k := range allKeys {
-		sorted = append(sorted, k)
-	}
-	sort.Strings(sorted)
-
-	var kept, reverted []string
-	for _, rel := range sorted {
-		prev, hadPrev := before[rel]
-		curr, hasCurr := after[rel]
-		if hadPrev == hasCurr && (!hadPrev || (prev.XY == curr.XY && prev.Exists == curr.Exists && prev.Mode == curr.Mode && bytes.Equal(prev.Content, curr.Content))) {
+	var selected bytes.Buffer
+	var discarded []string
+	for _, rel := range strings.Split(strings.TrimSuffix(string(paths), "\x00"), "\x00") {
+		if rel == "" {
 			continue
 		}
 		if matchesAllowedPattern(rel, allowed) {
-			kept = append(kept, rel)
-			continue
-		}
-
-		full := filepath.Join(gitRoot, filepath.FromSlash(rel))
-		ephemeral := !hadPrev && hasCurr && curr.XY == "??" && isEphemeralToolCachePath(rel)
-		if !hadPrev {
-			_ = gitCommand(gitRoot, "reset", "-q", "HEAD", "--", rel).Run()
-			tracked := gitCommand(gitRoot, "ls-files", "--error-unmatch", "--", rel).Run() == nil
-			if !tracked || (hasCurr && curr.XY == "??") {
-				_ = os.Remove(full)
-				if ephemeral {
-					pruneEmptyParentDirs(gitRoot, full)
-				}
-			} else {
-				_ = gitCommand(gitRoot, "checkout", "--", rel).Run()
-			}
-		} else {
-			if hasCurr && len(curr.XY) > 0 && len(prev.XY) > 0 && curr.XY[0] != prev.XY[0] {
-				_ = gitCommand(gitRoot, "reset", "-q", "HEAD", "--", rel).Run()
-			}
-			if !prev.Exists {
-				_ = os.Remove(full)
-			} else {
-				_ = os.MkdirAll(filepath.Dir(full), 0o755)
-				if !curr.Exists {
-					if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
-						continue
-					}
-				} else if curr.Mode&0o200 == 0 {
-					_ = os.Chmod(full, curr.Mode|0o200)
-				}
-				if err := os.WriteFile(full, prev.Content, prev.Mode); err == nil {
-					_ = os.Chmod(full, prev.Mode)
-				}
-			}
-		}
-		if !ephemeral {
-			reverted = append(reverted, rel)
+			selected.WriteString(rel)
+			selected.WriteByte(0)
+		} else if !isEphemeralToolCachePath(rel) {
+			discarded = append(discarded, rel)
 		}
 	}
-	return kept, reverted
+	if len(discarded) > 0 {
+		fmt.Fprintf(stderr, "quotaswitch: reverted out-of-scope file(s): %s\n", strings.Join(discarded, ", "))
+	}
+	if selected.Len() == 0 {
+		return nil
+	}
+	stage := gitCommand(workerRoot, "update-index", "--add", "--remove", "-z", "--stdin")
+	stage.Stdin = &selected
+	if err := stage.Run(); err != nil {
+		return err
+	}
+	patch, err := gitCommand(workerRoot, "diff", "--cached", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", baseTree).Output()
+	if err != nil || len(patch) == 0 {
+		return err
+	}
+	// Git rejects conflicting hunks without changing the shared index or files.
+	apply := gitCommand(gitRoot, "apply", "--whitespace=nowarn", "-")
+	apply.Stdin = bytes.NewReader(patch)
+	if out, err := apply.CombinedOutput(); err != nil {
+		return fmt.Errorf("git apply: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

@@ -49,3 +49,30 @@ func TestUnknownHelpTopic(t *testing.T) {
 		t.Fatalf("unexpected error %+v", envelope.Error)
 	}
 }
+
+func TestRejectExtraHelpAndGatewayStatusArguments(t *testing.T) {
+	env := newTestEnv(t, false)
+	for _, args := range [][]string{
+		{"help", "path", "typo"},
+		{"help", "config", "bogus"},
+		{"gateway", "status", "typo"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			app, out, stderr := env.app("")
+			if code := app.Run(append(args, "--json")); code != 2 {
+				t.Fatalf("exit = %d, want 2, stderr = %s", code, stderr)
+			}
+			if doc := decodeTestEnvelope(t, out).Error; doc == nil || doc.Code != "usage" {
+				t.Fatalf("expected usage error, got %+v", doc)
+			}
+		})
+	}
+}
+
+func TestGlobalsStopAtDoubleDash(t *testing.T) {
+	app, out, stderr := newTestEnv(t, false).app("")
+	code := app.Run([]string{"clean", "--dry-run", "--", "--json", "--no-color"})
+	if code != 2 || app.JSON || app.NoColor || out.Len() != 0 || !strings.Contains(stderr.String(), "clean takes no positional arguments") {
+		t.Fatalf("exit = %d, JSON = %t, NoColor = %t, stdout = %q, stderr = %q", code, app.JSON, app.NoColor, out, stderr)
+	}
+}

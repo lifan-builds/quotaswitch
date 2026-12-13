@@ -124,6 +124,9 @@ func (a *App) Run(args []string) int {
 	}
 	switch command {
 	case "help", "-h", "--help":
+		if len(rest) > 1 {
+			return a.usageTop("help accepts at most one topic")
+		}
 		if len(rest) > 0 {
 			return a.printCommandHelp(canonicalCommand(rest[0]))
 		}
@@ -177,8 +180,10 @@ func (a *App) Run(args []string) int {
 
 func (a *App) extractGlobals(args []string) []string {
 	result := make([]string, 0, len(args))
-	for _, arg := range args {
+	for i, arg := range args {
 		switch arg {
+		case "--":
+			return append(result, args[i:]...)
 		case "--json":
 			a.JSON = true
 		case "--no-color":

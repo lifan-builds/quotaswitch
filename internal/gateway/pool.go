@@ -815,6 +815,7 @@ func isOAuthUnsupportedModelError(status int, errMsg string) bool {
 	lower := strings.ToLower(errMsg)
 	return strings.Contains(lower, "not supported when using codex") ||
 		strings.Contains(lower, "model_not_found") ||
+		strings.Contains(lower, "model_not_in_accessible_catalog") ||
 		(strings.Contains(lower, "model") && strings.Contains(lower, "does not exist"))
 }
 

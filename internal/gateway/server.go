@@ -251,6 +251,10 @@ func writeCodexPoolError(w http.ResponseWriter, status int, err error) {
 	if err == nil {
 		err = errors.New("all Codex accounts exhausted or unavailable")
 	}
+	if isOAuthUnsupportedModelError(status, err.Error()) {
+		writeOpenAIError(w, status, "model_not_found", err.Error())
+		return
+	}
 	writeOpenAIError(w, nonZeroStatus(status, http.StatusTooManyRequests), "quota_exhausted", fmt.Sprintf("Codex pool exhausted: %v", err))
 }
 
@@ -333,12 +337,16 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, message string) {
 	if status <= 0 {
 		status = http.StatusInternalServerError
 	}
+	errorType := code
+	if code == "model_not_found" {
+		errorType = "invalid_request_error"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]any{
 			"message": message,
-			"type":    code,
+			"type":    errorType,
 			"code":    code,
 		},
 	})

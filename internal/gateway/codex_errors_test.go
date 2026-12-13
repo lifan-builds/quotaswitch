@@ -331,6 +331,40 @@ type codexEndpointTransport func(*http.Request) (*http.Response, error)
 
 func (f codexEndpointTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestCodexOAuthUnsupportedModel(t *testing.T) {
+	for _, tc := range []struct {
+		path, code string
+		status     int
+	}{
+		{"/v1/chat/completions", "model_not_found", http.StatusNotFound},
+		{"/v1/responses", "model_not_in_accessible_catalog", http.StatusBadRequest},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			srv, _ := codexErrorTestServer(t, "", "")
+			calls := 0
+			srv.HTTPClient.Transport = codexEndpointTransport(func(*http.Request) (*http.Response, error) {
+				calls++
+				body := fmt.Sprintf(`{"error":{"code":%q,"message":"Model unavailable for this account"}}`, tc.code)
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"gpt-6.1-sol","messages":[{"role":"user","content":"hello"}],"input":"hello"}`))
+			req.Header.Set("Authorization", "Bearer test")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			var result struct {
+				Error struct{ Type, Code, Message string }
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 2 || rec.Code != tc.status || result.Error.Type != "invalid_request_error" || result.Error.Code != "model_not_found" ||
+				!strings.Contains(result.Error.Message, "Model unavailable") || strings.Contains(result.Error.Message, "pool exhausted") {
+				t.Fatalf("calls = %d, status = %d, error = %+v", calls, rec.Code, result.Error)
+			}
+		})
+	}
+}
+
 func TestCodexDefaultEndpointDependsOnAccountAuth(t *testing.T) {
 	for _, tc := range []struct {
 		name, authMode, endpoint, override string

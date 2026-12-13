@@ -24,6 +24,19 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
+func TestCodexAllRejectsQueryBeforeStoreAccess(t *testing.T) {
+	env := newTestEnv(t, false)
+	for _, sub := range []string{"usage", "warmup"} {
+		t.Run(sub, func(t *testing.T) {
+			app, _, stderr := env.app("")
+			code := app.Run([]string{"codex", sub, "--all", "work"})
+			if code != 2 || !strings.Contains(stderr.String(), "--all does not take a query") {
+				t.Fatalf("exit = %d, stderr = %q", code, stderr)
+			}
+		})
+	}
+}
+
 type staticFullUsageProvider struct {
 	full usage.Full
 }

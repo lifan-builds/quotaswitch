@@ -254,6 +254,9 @@ func (a *App) cmdCodexUsage(args []string) int {
 	if fs.NArg() > 1 {
 		return a.usageFor("codex", "codex usage accepts at most one query")
 	}
+	if *all && fs.NArg() > 0 {
+		return a.usageFor("codex", "codex usage --all does not take a query")
+	}
 
 	store, code := a.requireCodexStore()
 	if code != 0 {
@@ -1370,6 +1373,9 @@ func (a *App) cmdCodexWarmup(args []string) int {
 	}
 	if fs.NArg() > 1 {
 		return a.usageFor("codex", "codex warmup accepts at most one query")
+	}
+	if *all && fs.NArg() > 0 {
+		return a.usageFor("codex", "codex warmup --all does not take a query")
 	}
 
 	store, code := a.requireCodexStore()
