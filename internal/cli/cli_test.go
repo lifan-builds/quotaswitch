@@ -2679,9 +2679,6 @@ func TestUsageCommandAllFetchFailure(t *testing.T) {
 }
 
 func TestUsageCommand(t *testing.T) {
-	origLocal := time.Local
-	time.Local = time.UTC
-	t.Cleanup(func() { time.Local = origLocal })
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
 	if code := app.Run([]string{"add", "--alias", "personal"}); code != 0 {
@@ -2695,7 +2692,8 @@ func TestUsageCommand(t *testing.T) {
 	if code := app.Run([]string{"usage"}); code != 0 {
 		t.Fatalf("usage exit = %d, stderr = %s", code, errOut)
 	}
-	for _, want := range []string{"Account:", "GROUP", "Gemini Models", "Claude and GPT models", "58%", "100%", "2026-10-24"} {
+	weeklyReset := time.Date(2026, time.October, 24, 2, 39, 46, 0, time.UTC).Local()
+	for _, want := range []string{"Account:", "GROUP", "Gemini Models", "Claude and GPT models", "58%", "100%", weeklyReset.Format("2006-01-02 15:04")} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("usage output missing %q: %q", want, out.String())
 		}
