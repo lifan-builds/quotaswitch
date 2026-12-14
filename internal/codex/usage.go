@@ -341,13 +341,15 @@ func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account *Sto
 	}
 
 	if status == http.StatusUnauthorized && !activeRunning && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-		if refreshed, rErr := c.refreshAndPersist(ctx, store, *account, true); rErr == nil {
-			*account = *refreshed
-			snap, _, err = c.requestUsage(ctx, *account, now)
-			if err == nil && includeResets && c.resetCreditsEndpoint() != "" {
-				if rc, _, rcErr := c.requestResetCredits(ctx, *account); rcErr == nil {
-					resets = rc
-				}
+		refreshed, rErr := c.refreshAndPersist(ctx, store, *account, true)
+		if rErr != nil {
+			return QuotaSnapshot{}, rErr
+		}
+		*account = *refreshed
+		snap, _, err = c.requestUsage(ctx, *account, now)
+		if err == nil && includeResets && c.resetCreditsEndpoint() != "" {
+			if rc, _, rcErr := c.requestResetCredits(ctx, *account); rcErr == nil {
+				resets = rc
 			}
 		}
 	}
@@ -739,7 +741,7 @@ func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, accou
 		if errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: %v", usage.ErrRefresh, err)
+		return nil, fmt.Errorf("%w: %w", usage.ErrRefresh, err)
 	}
 	return &refreshed, nil
 }

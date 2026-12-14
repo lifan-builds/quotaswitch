@@ -110,6 +110,19 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
+		Name:        "prepare-session",
+		Group:       "Account management",
+		Synopsis:    "prepare-session",
+		Summary:     "Select a quota bucket for a new Antigravity CLI session",
+		Usage:       []string{"quotaswitch prepare-session --model <id> [--session <id>] [--readonly] [--json]", "quotaswitch prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]"},
+		Description: "Check fresh Gemini or 3P quota before starting a new agy process.\nConfirm the 60-second lease after verifying the launch identity, or roll it back on failure.",
+		Options: []OptionSpec{
+			{Flag: "--model <id>", Description: "Gemini, Claude or GPT model ID"},
+			{Flag: "--session <id>", Description: "Bind the launch lease to a session"},
+			{Flag: "--readonly", Description: "Preview the selection without switching or reserving a seat"},
+		},
+	},
+	{
 		Name:     "rotate",
 		Group:    "Account management",
 		Synopsis: "rotate",
@@ -288,6 +301,15 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch codex rotate --relaunch",
 			"quotaswitch rotate --provider=all --watch --interval=30s --relaunch",
 		},
+	},
+	{
+		Name:        "health",
+		Group:       "Account management",
+		Synopsis:    "health <events|probe>",
+		Summary:     "Consume local gateway events or probe loopback routing",
+		Usage:       []string{"quotaswitch health events [--json]", "quotaswitch health probe [--listen <addr>] [--json]"},
+		Description: "Events drains unread transitions. Probe checks health and authenticated routing without inference.",
+		Options:     []OptionSpec{{Flag: "--listen <addr>", Description: "Loopback gateway address for probe"}},
 	},
 	{
 		Name:     "gateway",

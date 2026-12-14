@@ -86,6 +86,9 @@ func (a *App) cmdGatewayServe(args []string) int {
 		return code
 	}
 	srv := a.newGatewayServer(*apiKey)
+	if err := srv.Pool.EnableHealth(a.Store.Dir); err != nil {
+		return a.failCode("health_state", "", "could not load gateway health state")
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return a.failCode("gateway_listen_failed", "Another gateway may already be running; check `quotaswitch gateway status`.", "could not listen on %s: %v", *listen, err)

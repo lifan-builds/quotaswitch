@@ -512,6 +512,11 @@ func (s *Server) tryAgyChatCompletions(
 		}
 
 		resp, status, doErr := s.doAgyStreamRequest(ctx, accessToken, rawBody)
+		if cand.Alias != "" && healthClass(doErr) == "refresh_failed" {
+			s.Pool.observeSeat(cand.Alias, BackendAgy, doErr, false)
+			lastStatus, lastErr = status, errors.New("OAuth seat refresh failed")
+			continue
+		}
 		if status == http.StatusUnauthorized && !requestCanceled(ctx, doErr) {
 			tok2, proj2, refreshErr := s.Pool.ResolveAgySession(ctx, &cand, true)
 			if requestCanceled(ctx, refreshErr) {
@@ -563,6 +568,9 @@ func (s *Server) tryAgyChatCompletions(
 			var retryable bool
 			lastStatus, retryable = agyStreamFailureStatus(streamErr)
 			lastErr = streamErr
+			if cand.Alias != "" && healthClass(streamErr) == "refresh_failed" {
+				s.Pool.observeSeat(cand.Alias, BackendAgy, streamErr, false)
+			}
 			if lastStatus == http.StatusTooManyRequests || strings.Contains(strings.ToLower(streamErr.Error()), "resource_exhausted") {
 				s.Pool.UpdateSeatHeadroom(BackendAgy, cand.ID, 0)
 			}

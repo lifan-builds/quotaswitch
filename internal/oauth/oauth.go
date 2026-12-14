@@ -209,6 +209,8 @@ func Refresh(ctx context.Context, refreshToken string) (*TokenResponse, error) {
 	return response, nil
 }
 
+var ErrServiceUnavailable = errors.New("OAuth service temporarily unavailable")
+
 func requestToken(ctx context.Context, form url.Values, action string) (*TokenResponse, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -222,6 +224,9 @@ func requestToken(ctx context.Context, form url.Values, action string) (*TokenRe
 		return nil, fmt.Errorf("%s request: %w", action, err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode >= 500 || response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusRequestTimeout {
+		return nil, ErrServiceUnavailable
+	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
 		return nil, fmt.Errorf("read token response: %w", err)

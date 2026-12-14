@@ -135,6 +135,37 @@ Codex failures delivered inside an HTTP 200 event stream now surface as errors. 
 
 Existing Antigravity chats can contain interrupted tool calls with no recorded result. The gateway supplies an explicit "execution and outcome unknown" result for each unmatched call in the outgoing GPT request. Saved conversation history and recorded tool results are preserved, and the gateway does not rerun tools. Invalid tool-history errors stop immediately instead of being hidden by a later account's quota error. Gateway logs include model, request size, attempt status, and upstream stream errors for diagnosis; request bodies and credentials are not logged.
 
+## Orca and Watchdog
+
+### Keep Codex on subscriptions
+
+Set the Orca OpenAI-compatible client base URL to `http://127.0.0.1:18455/quotaswitch/codex-oauth/v1` and use the local gateway bearer credential. Use this base URL for foreground and background workers, retries and resumed sessions. It forces OAuth even if a caller sets a different auth preference. API-only operations are rejected. An exhausted subscription pool returns HTTP 429 with `quota_exhausted`. On the shared `/v1` endpoint send `X-Quotaswitch-Auth: oauth` on **every** request. Native Codex pooling at `/quotaswitch/codex` continues to use its own local sign-in.
+
+Read `quotaswitch codex summary --json` before dispatch. Under `data.oauth`, `headroom_seats` sums the minimum known remaining fraction on each seat. `partial_visibility` flags missing windows and `seats_missing_five_hour` counts missing short readings. Use `full_window_headroom_seats` for conservative scheduling. It counts only seats reporting both windows.
+
+| Conservative headroom | Recommended new heavy workers |
+| --- | --- |
+| Zero | Pause dispatch immediately |
+| Below 0.5 twice in succession | Limit to one |
+| 0.5 to below 0.75 | Keep the previous limit |
+| At least 0.75 | Allow up to three |
+
+### Prepare a new ACP process
+
+Run `quotaswitch prepare-session --model gemini-4-neon --session job-42 --readonly --json` to preview. Neon and Carbon use `gemini`, Claude and GPT use `3p`. Both windows must be present and fresh within two minutes. The lower percentage controls selection. Switch from Ultra below 10% to Free at 20% or more. Return to Ultra at 25%. The command checks the shared CLI identity and never restarts Desktop.
+
+1. Omit `--readonly` immediately before launching a new process. Queue on a nonzero exit, including missing quota, a changed identity, a busy lease, or a running agy process that would require a cross-account switch.
+2. On success start the child and verify its identity against `data.account_alias`. Within 60 seconds run `quotaswitch prepare-session confirm <lease_id> --session job-42 --json` with the returned `data.lease_id`.
+3. If launch fails, run `quotaswitch prepare-session rollback <lease_id> --session job-42 --json` within the same lease. A changed login, running process, expired lease or different session prevents restoring the previous account.
+
+Use one shared QuotaSwitch home on the host. All launchers must follow the lease protocol. The OS lock serializes decisions and the lease covers the gap before launch confirmation. Keep cross-account launches serialized. An independent manual login can invalidate a lease. Existing sessions have no private credential namespace.
+
+### Read local health transitions
+
+Run `quotaswitch health events --json` from one consumer. Successful output acknowledges `data.events` in the local health file. Empty polls return an empty list. Auth failures isolate a seat. The gateway's minute sampler retries once after at least a minute, skips refresh of an active Codex seat in use, and reports `reauth_needed` after rejection. Network errors are separate. Recovery clears the incident. Positive balances emit one reminder in each 7-, 3- and 1-day window, rounding remaining days up.
+
+Run `quotaswitch health probe --listen 127.0.0.1:18455 --json` from the host supervisor every minute. For a custom gateway credential inject `QUOTASWITCH_GATEWAY_API_KEY` through the supervisor's secret store. The probe checks `HEAD /healthz` and authenticated `GET /v1/routing` without inference. Inspect `healthz`, `authenticated_routing`, `health_write_failed` and `oauth_candidates` separately. Zero candidates means pause dispatch. Any supervisor restart policy should verify service ownership and require three consecutive liveness failures. The probe itself never restarts a process.
+
 ## Updates
 
 After `list`, `switch`, `status`, or `usage`, `quotaswitch` checks the published npm version at most once every 24 hours. In an interactive terminal it asks `Update now? [y/N]`; non-interactive runs print the update commands. Live views and `--json` do not check. Failures are silent.

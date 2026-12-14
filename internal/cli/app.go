@@ -143,6 +143,8 @@ func (a *App) Run(args []string) int {
 		return a.cmdLogin(rest)
 	case "switch", "use":
 		return a.cmdSwitch(rest)
+	case "prepare-session":
+		return a.cmdPrepareSession(rest, runningAgyCount)
 	case "rotate":
 		return a.cmdRotate(rest)
 	case "ignite", "warmup":
@@ -171,6 +173,8 @@ func (a *App) Run(args []string) int {
 		return a.cmdUsage(rest)
 	case "codex":
 		return a.cmdCodex(rest)
+	case "health":
+		return a.cmdHealth(rest)
 	case "gateway":
 		return a.cmdGateway(rest)
 	default:

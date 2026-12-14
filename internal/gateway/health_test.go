@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds and contributors. QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
+
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/registry"
+	"github.com/lifan-builds/quotaswitch/internal/usage"
+)
+
+func drain(t *testing.T, dir string) []HealthEvent {
+	t.Helper()
+	var got []HealthEvent
+	if err := ConsumeHealthEvents(dir, func(events []HealthEvent) error { got = events; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestHealthTransitions(t *testing.T) {
+	dir := t.TempDir()
+	p := NewPool(nil, nil, nil, nil)
+	if err := p.EnableHealth(dir); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		p.observeSeat("seat", BackendCodex, fmt.Errorf("%w: %w", usage.ErrRefresh, usage.ErrNetwork), true)
+		p.observeSeat("seat", BackendAgy, errors.New("token_refresh_failed private-detail"), false)
+	}
+	if err := ConsumeHealthEvents(dir, func([]HealthEvent) error { return errors.New("delivery failed") }); err == nil {
+		t.Fatal("delivery failure ignored")
+	}
+	e := drain(t, dir)
+	if len(e) != 2 || e[0].Class != "network" || e[0].State != "failed" || e[1].Class != "refresh_failed" {
+		t.Fatal("failure classification or deduplication")
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "health.json")); err != nil || strings.Contains(string(raw), "private-detail") {
+		t.Fatal("unredacted or missing state")
+	}
+	p = NewPool(nil, nil, nil, nil)
+	if err := p.EnableHealth(dir); err != nil {
+		t.Fatal(err)
+	}
+	p.observeSeat("seat", BackendAgy, usage.ErrRefresh, false)
+	if len(drain(t, dir)) != 0 {
+		t.Fatal("restart repeated events")
+	}
+	for range 2 {
+		p.observeSeat("seat", BackendAgy, usage.ErrRefresh, true)
+	}
+	for range 2 {
+		p.observeSeat("seat", BackendAgy, nil, false)
+	}
+	p.observeSeat("seat", BackendAgy, usage.ErrRefresh, false)
+	e = drain(t, dir)
+	if len(e) != 3 || e[0].State != "reauth_needed" || e[1].State != "recovered" || e[2].State != "failed" {
+		t.Fatal("escalation, recovery or reset")
+	}
+}
+
+func TestHealthCreditWindows(t *testing.T) {
+	dir := t.TempDir()
+	p := NewPool(nil, nil, nil, nil)
+	if err := p.EnableHealth(dir); err != nil {
+		t.Fatal(err)
+	}
+	expiry := time.Now().UTC()
+	report := &CreditsReport{Accounts: []AccountCreditStatus{
+		{ID: "org", Alias: "user@example.com", RemainingUSD: 1, ExpiresAt: &expiry},
+		{Alias: "empty", ExpiresAt: &expiry},
+		{Alias: "used", RemainingUSD: 1, Exhausted: true, ExpiresAt: &expiry},
+	}}
+	for _, hours := range []int{193, 169, 168, 153, 144, 96, 72, 60, 48, 24, 1, 0, -1} {
+		p.Now = func() time.Time { return expiry.Add(-time.Duration(hours) * time.Hour) }
+		p.observeCredits(report)
+	}
+	got := drain(t, dir)
+	if len(got) != 3 || got[0].State != "7d" || got[1].State != "3d" || got[2].State != "1d" || strings.Contains(got[0].Alias, "@") {
+		t.Fatal("expected exactly three sanitized warnings")
+	}
+}
+
+func TestHealthRefreshIsolationRetryAndRecovery(t *testing.T) {
+	var refreshes atomic.Int32
+	var recovered atomic.Bool
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			refreshes.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !recovered.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprint(w, `{"rate_limit":{"primary_window":{"used_percent":25,"limit_window_seconds":18000}}}`)
+	}))
+	defer up.Close()
+	now := time.Now().UTC()
+	dir := t.TempDir()
+	store := codex.NewStore(t.TempDir(), t.TempDir())
+	active := "seat"
+	account := codex.StoredAccount{ID: active, Name: active, AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: makeGatewayTestJWT(t, now.Add(time.Hour)), RefreshToken: "fixture"}}
+	if err := store.Save(&codex.AccountsStore{ActiveAccountID: &active, Accounts: []codex.StoredAccount{account}}); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPool(store, nil, nil, nil)
+	p.Now = func() time.Time { return now }
+	if err := p.EnableHealth(dir); err != nil {
+		t.Fatal(err)
+	}
+	c := codex.NewUsageClient()
+	c.OAuth.Issuer = up.URL
+	c.UsageURL = up.URL + "/usage"
+	c.Now = p.Now
+	syncOnce := func() { p.SyncSeatHeadroom(t.Context(), c) }
+	syncOnce()
+	syncOnce()
+	if cand, _ := p.CodexCandidatesWithMode("", "auto"); len(cand) != 0 || refreshes.Load() != 1 {
+		t.Fatal("failed OAuth seat was not isolated")
+	}
+	now = now.Add(time.Minute)
+	p.CodexRunning = func() bool { return true }
+	syncOnce()
+	if refreshes.Load() != 1 {
+		t.Fatal("active Codex grant was rotated")
+	}
+	p.CodexRunning = func() bool { return false }
+	syncOnce()
+	now = now.Add(2 * time.Minute)
+	syncOnce()
+	got := drain(t, dir)
+	if len(got) != 2 || got[0].State != "failed" || got[1].State != "reauth_needed" || refreshes.Load() != 2 {
+		t.Fatalf("wanted one retry and escalation, got %d calls and %d events", refreshes.Load(), len(got))
+	}
+	recovered.Store(true)
+	syncOnce()
+	got = drain(t, dir)
+	if cand, _ := p.CodexCandidatesWithMode("", "oauth"); len(cand) != 1 || len(got) != 1 || got[0].State != "recovered" {
+		t.Fatal("seat did not recover")
+	}
+}
+
+func TestHealthAgyQuarantine(t *testing.T) {
+	dir := t.TempDir()
+	store := registry.NewStore(dir)
+	addTestAgyRegistryAccount(t, store, "spare", "seat@example.com", "fixture", true)
+	now := time.Now().UTC().Add(3 * time.Hour)
+	client := usage.NewClient("test")
+	client.Now = func() time.Time { return now }
+	attempts := 0
+	client.RefreshToken = func(context.Context, string) (string, time.Time, error) {
+		attempts++
+		return "", time.Time{}, errors.New("rejected")
+	}
+	p := NewPool(nil, store, nil, client)
+	p.Now = client.Now
+	if err := p.EnableHealth(dir); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		p.SyncSeatHeadroom(t.Context(), nil)
+		now = now.Add(time.Minute)
+		if c, _ := p.AgyCandidates(); len(c) != 0 {
+			t.Fatal("quarantined Antigravity seat was eligible")
+		}
+	}
+	events := drain(t, dir)
+	if attempts != 2 || len(events) != 2 || events[1].State != "reauth_needed" {
+		t.Fatalf("unexpected attempts %d events %d", attempts, len(events))
+	}
+}

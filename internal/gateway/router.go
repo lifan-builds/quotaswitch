@@ -396,6 +396,8 @@ type RoutingTierTarget struct {
 }
 
 type RoutingSummary struct {
+	OAuthCandidates       int               `json:"oauth_candidates"`
+	HealthWriteFailed     bool              `json:"health_write_failed"`
 	AutopilotState        string            `json:"autopilot_state"`
 	Primary               RoutingTierTarget `json:"primary"`
 	Background            RoutingTierTarget `json:"background"`
@@ -444,6 +446,14 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) RoutingSumma
 
 	primaryCodex, fastCodex := primaryAndFastCodex(LoadCodexModelEntries(codexHome))
 	codexOAuth, _ := p.CodexCandidatesForTier("", "oauth", TierPrimary)
+	for _, seat := range codexOAuth {
+		if pct, known := p.SeatHeadroom(BackendCodex, seat.ID); !known || pct > 0 {
+			out.OAuthCandidates++
+		}
+	}
+	p.health.mu.Lock()
+	out.HealthWriteFailed = p.health.writeFailed
+	p.health.mu.Unlock()
 	agyPrimary, _ := p.AgyCandidatesForTier("", TierPrimary)
 
 	// Determine primary interactive seat target (highest headroom across Codex & Antigravity).

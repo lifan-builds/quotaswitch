@@ -31,6 +31,9 @@ type OAuthConfig struct {
 	HTTPClient *http.Client
 }
 
+var ErrRefreshRejected = errors.New("Codex token refresh rejected")
+var ErrRefreshUnavailable = errors.New("Codex token refresh unavailable")
+
 var errCrossOriginRedirect = errors.New("refusing cross-origin redirect from OAuth token endpoint")
 
 func effectivePort(u *url.URL) string {
@@ -144,11 +147,11 @@ func RefreshTokens(ctx context.Context, cfg OAuthConfig, refreshToken string) (T
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
 
-	if resp.StatusCode >= 500 {
-		return TokenData{}, fmt.Errorf("Codex token refresh HTTP %d", resp.StatusCode)
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+		return TokenData{}, fmt.Errorf("%w (HTTP %d)", ErrRefreshUnavailable, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return TokenData{}, fmt.Errorf("Codex token refresh rejected (HTTP %d)", resp.StatusCode)
+		return TokenData{}, fmt.Errorf("%w (HTTP %d)", ErrRefreshRejected, resp.StatusCode)
 	}
 
 	var payload struct {

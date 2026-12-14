@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/registry"
 )
 
 type codexResponseOutcome struct {
@@ -49,6 +50,15 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			return true, 0, ctx.Err()
 		}
 		cand := cfg.candidates[i]
+		// Native Codex checks live inclusion and weekly reset eligibility.
+		if !cfg.native && strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderAuth)), "oauth") {
+			if pct, known := s.Pool.SeatHeadroom(BackendCodex, cand.ID); known && pct == 0 {
+				if lastErr == nil {
+					lastErr = errors.New("no remaining OAuth quota")
+				}
+				continue
+			}
+		}
 		if err := s.Pool.EnsureCodexToken(ctx, &cand, false); err != nil {
 			if requestCanceled(ctx, err) {
 				return true, 0, ctx.Err()
@@ -82,6 +92,11 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 		resp, status, doErr := s.doCodexResponsesRequest(r, cand, rawBody)
 		if cfg.logAttempt {
 			s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
+		}
+		if cand.AuthMode == codex.AuthModeChatGPT && healthClass(doErr) == "refresh_failed" {
+			s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, doErr, false)
+			lastStatus, lastErr = status, errors.New("OAuth seat refresh failed")
+			continue
 		}
 		if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
 			refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
@@ -131,6 +146,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", candModel, i+1, lastStatus, outcome.committed, fmt.Sprintf("%T", outcome.err))
 			}
 			lastErr = outcome.err
+			if cand.AuthMode == codex.AuthModeChatGPT && healthClass(outcome.err) == "refresh_failed" {
+				s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, outcome.err, false)
+			}
 			if !cfg.native && !outcome.committed && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(lastStatus, outcome.err.Error()) {
 				resetAttempted = true
 				if s.tryRedeemCodexReset(ctx, &cand) {
@@ -182,6 +200,7 @@ func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate
 		s.logf("reset_credit_redeemed account=%q credit_id=%q outcome=%q", cand.DisplayName, reset.CreditID, reset.Outcome)
 	}
 	if err != nil {
+		s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, err, false)
 		return http.StatusServiceUnavailable, fmt.Errorf("could not verify included subscription quota: %w", err), true
 	}
 	remaining := quota.MinRemainingPercent()

@@ -3,7 +3,7 @@
 
 //go:build windows
 
-package codex
+package filelock
 
 import (
 	"os"
@@ -14,7 +14,8 @@ import (
 
 const lockLength = 1
 
-func acquireFileLock(path string) (func(), error) {
+// Acquire blocks until this process holds the exclusive lock. Close it with the returned function.
+func Acquire(path string) (func(), error) {
 	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return nil, err

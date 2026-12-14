@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/lifan-builds/quotaswitch/internal/filelock"
 )
 
 const DefaultOpenAIBaseURL = "https://api.openai.com"
@@ -31,7 +32,7 @@ func lockFile(path string, mu *sync.Mutex) (func(), error) {
 		return nil, err
 	}
 	mu.Lock()
-	unlock, err := acquireFileLock(path)
+	unlock, err := filelock.Acquire(path)
 	if err != nil {
 		mu.Unlock()
 		return nil, err

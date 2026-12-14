@@ -3,14 +3,15 @@
 
 //go:build darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd
 
-package codex
+package filelock
 
 import (
 	"os"
 	"syscall"
 )
 
-func acquireFileLock(path string) (func(), error) {
+// Acquire blocks until this process holds the exclusive lock. Close it with the returned function.
+func Acquire(path string) (func(), error) {
 	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}

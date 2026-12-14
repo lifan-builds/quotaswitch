@@ -199,10 +199,11 @@ func (c *Client) Fetch(ctx context.Context, _ string, token *agy.TokenFile) (Sna
 	project, assist, err := c.loadCodeAssist(ctx, accessToken)
 	if errors.Is(err, ErrAuth) && token != nil && token.HasRefreshToken() {
 		c.evictCachedAccessToken(token)
-		if refreshed, rErr := c.accessToken(ctx, token); rErr == nil {
-			accessToken = refreshed
-			project, assist, err = c.loadCodeAssist(ctx, accessToken)
+		accessToken, err = c.accessToken(ctx, token)
+		if err != nil {
+			return Snapshot{}, err
 		}
+		project, assist, err = c.loadCodeAssist(ctx, accessToken)
 	}
 	if err != nil {
 		return Snapshot{}, err
@@ -345,10 +346,11 @@ func (c *Client) ResolveProject(ctx context.Context, token *agy.TokenFile) (stri
 	project, _, err := c.loadCodeAssist(ctx, accessToken)
 	if errors.Is(err, ErrAuth) && token != nil && token.HasRefreshToken() {
 		c.evictCachedAccessToken(token)
-		if refreshed, rErr := c.accessToken(ctx, token); rErr == nil {
-			accessToken = refreshed
-			project, _, err = c.loadCodeAssist(ctx, accessToken)
+		accessToken, err = c.accessToken(ctx, token)
+		if err != nil {
+			return "", "", err
 		}
+		project, _, err = c.loadCodeAssist(ctx, accessToken)
 	}
 	if err != nil {
 		return "", "", err
@@ -488,7 +490,7 @@ func (c *Client) refresh(ctx context.Context, token *agy.TokenFile) (string, tim
 	if c.RefreshToken != nil {
 		accessToken, expiry, err := c.RefreshToken(ctx, refreshToken)
 		if err != nil {
-			return "", time.Time{}, fmt.Errorf("%w: %v", ErrRefresh, err)
+			return "", time.Time{}, fmt.Errorf("%w: %w", ErrRefresh, err)
 		}
 		return accessToken, expiry, nil
 	}
@@ -500,8 +502,11 @@ func (c *Client) refresh(ctx context.Context, token *agy.TokenFile) (string, tim
 		return "", time.Time{}, fmt.Errorf("%w: %v", ErrRefresh, c.ensureErr)
 	}
 	response, err := oauth.Refresh(ctx, refreshToken)
+	if errors.Is(err, oauth.ErrServiceUnavailable) {
+		return "", time.Time{}, ErrNetwork
+	}
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("%w: %v", ErrRefresh, err)
+		return "", time.Time{}, fmt.Errorf("%w: %w", ErrRefresh, err)
 	}
 	expiresIn := response.ExpiresIn
 	if expiresIn <= 0 {

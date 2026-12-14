@@ -311,7 +311,7 @@ func checkArchitecture(info *fileInfo) []Finding {
 		allowed = []string{"internal/cli"}
 	case info.dir == "cmd/harness":
 		allowed = []string{"internal/harness"}
-	case info.dir == "internal/backup":
+	case info.dir == "internal/backup", info.dir == "internal/filelock":
 		allowed = nil
 	case info.dir == "internal/agy":
 		allowed = []string{"internal/backup"}
@@ -324,11 +324,11 @@ func checkArchitecture(info *fileInfo) []Finding {
 	case info.dir == "internal/desktop":
 		allowed = []string{"internal/backup"}
 	case info.dir == "internal/codex":
-		allowed = []string{"internal/backup", "internal/usage"}
+		allowed = []string{"internal/backup", "internal/filelock", "internal/usage"}
 	case info.dir == "internal/gateway":
-		allowed = []string{"internal/agy", "internal/registry", "internal/usage", "internal/codex"}
+		allowed = []string{"internal/agy", "internal/registry", "internal/usage", "internal/codex", "internal/backup", "internal/filelock"}
 	case info.dir == "internal/cli":
-		allowed = []string{"internal/agy", "internal/registry", "internal/oauth", "internal/backup", "internal/usage", "internal/desktop", "internal/codex", "internal/gateway"}
+		allowed = []string{"internal/agy", "internal/registry", "internal/oauth", "internal/backup", "internal/usage", "internal/desktop", "internal/codex", "internal/gateway", "internal/filelock"}
 	case repo.Under(info.dir, "internal/harness"):
 		allowed = []string{"internal/harness", "internal/agy", "internal/registry"}
 	default:

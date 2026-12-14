@@ -824,3 +824,14 @@ func dedupe(accounts []Account) []Account {
 	}
 	return result
 }
+
+var publicAlias = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
+
+// SafeAlias keeps email addresses and opaque account identifiers out of local events.
+func SafeAlias(alias, id string) string {
+	if publicAlias.MatchString(alias) && !strings.HasPrefix(strings.ToLower(alias), "sk-") {
+		return alias
+	}
+	sum := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("seat-%x", sum[:6])
+}

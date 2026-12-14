@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds and contributors. QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
+
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/filelock"
+	"github.com/lifan-builds/quotaswitch/internal/registry"
+	"github.com/lifan-builds/quotaswitch/internal/usage"
+)
+
+type HealthEvent struct {
+	Alias   string     `json:"account_alias"`
+	Bucket  string     `json:"bucket"`
+	Class   string     `json:"error_class"`
+	State   string     `json:"state"`
+	At      time.Time  `json:"timestamp"`
+	Expires *time.Time `json:"expires_at,omitempty"`
+}
+
+type healthFile struct {
+	Active map[string]HealthEvent `json:"active"`
+	Unread []HealthEvent          `json:"unread"`
+}
+
+func updateHealth(dir string, change func(*healthFile) bool) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "health.json")
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	state := healthFile{Active: map[string]HealthEvent{}}
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		if err = json.Unmarshal(raw, &state); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if !change(&state) {
+		return nil
+	}
+	raw, err = json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return backup.WriteFileAtomic(path, raw, 0600)
+}
+
+// ConsumeHealthEvents acknowledges transitions only after delivery succeeds.
+func ConsumeHealthEvents(dir string, send func([]HealthEvent) error) error {
+	var delivery error
+	err := updateHealth(dir, func(f *healthFile) bool {
+		delivery = send(append([]HealthEvent{}, f.Unread...))
+		if delivery != nil || len(f.Unread) == 0 {
+			return false
+		}
+		f.Unread = nil
+		return true
+	})
+	return errors.Join(delivery, err)
+}
+
+type healthTracker struct {
+	mu          sync.Mutex
+	dir         string
+	active      map[string]HealthEvent
+	writeFailed bool
+}
+
+func (p *Pool) EnableHealth(dir string) error {
+	p.health.dir = dir
+	return updateHealth(dir, func(f *healthFile) bool {
+		p.health.active = f.Active
+		return false
+	})
+}
+
+func (h *healthTracker) auth(alias, bucket string) HealthEvent {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.active[alias+"/"+bucket+"/refresh_failed"]
+}
+
+func (h *healthTracker) transition(e HealthEvent) {
+	if h.dir == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	key := e.Alias + "/" + e.Bucket + "/" + e.Class
+	old := h.active[key]
+	if e.State == "recovered" && old.State == "" {
+		return
+	}
+	if old.State == e.State && (e.Expires == nil || (old.Expires != nil && old.Expires.Equal(*e.Expires))) {
+		return
+	}
+	if old.State != "" && e.State == "failed" {
+		return
+	}
+	if e.State == "recovered" {
+		delete(h.active, key)
+	} else {
+		h.active[key] = e
+	}
+	err := updateHealth(h.dir, func(f *healthFile) bool {
+		f.Active = h.active
+		if e.State != "retrying" {
+			f.Unread = append(f.Unread, e)
+		}
+		return true
+	})
+	h.writeFailed = err != nil
+}
+
+func (p *Pool) observeCredits(report *CreditsReport) {
+	now := p.now().UTC()
+	for _, st := range report.Accounts {
+		if st.ExpiresAt == nil || st.Exhausted || st.Expired || (st.rawRemainingUSD <= 0 && st.RemainingUSD <= 0) {
+			continue
+		}
+		days := int(math.Ceil(st.ExpiresAt.Sub(now).Hours() / 24))
+		if days == 7 || days == 3 || days == 1 {
+			p.health.transition(HealthEvent{Alias: registry.SafeAlias(st.Alias, st.ID), Bucket: "api_credits", Class: "expiring", State: strconv.Itoa(days) + "d", At: now, Expires: st.ExpiresAt})
+		}
+	}
+}
+
+func healthClass(err error) string {
+	var transport net.Error
+	switch {
+	case err == nil || errors.Is(err, context.Canceled):
+		return ""
+	case errors.As(err, &transport), errors.Is(err, usage.ErrNetwork), errors.Is(err, usage.ErrTimeout), errors.Is(err, codex.ErrRefreshUnavailable):
+		return "network"
+	case errors.Is(err, usage.ErrRefresh), errors.Is(err, codex.ErrRefreshRejected), errors.Is(err, codex.ErrMissingTokens):
+		return "refresh_failed"
+	case strings.Contains(err.Error(), "refresh_failed"):
+		return "refresh_failed"
+	}
+	return ""
+}
+
+func (p *Pool) observeSeat(alias, bucket string, err error, retry bool) {
+	e := HealthEvent{Alias: alias, Bucket: bucket, At: p.now().UTC(), Class: healthClass(err), State: "failed"}
+	if err == nil {
+		e.State = "recovered"
+		for _, class := range []string{"refresh_failed", "network"} {
+			e.Class = class
+			p.health.transition(e)
+		}
+	} else if e.Class != "" {
+		if retry && e.Class == "refresh_failed" {
+			e.State = "reauth_needed"
+		}
+		p.health.transition(e)
+	}
+}
+
+// Retry only from the minute sampler. Never let queued requests bypass
+// quarantine, including when every other seat is cooling down.
+func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex.StoredAccount, activeRunning bool) {
+	alias := registry.SafeAlias(acct.Name, acct.ID)
+	failure := p.health.auth(alias, BackendCodex)
+	isolated := failure.State != ""
+	if isolated && p.now().Sub(failure.At) < time.Minute {
+		return
+	}
+	if failure.State == "failed" && !activeRunning {
+		// Persist the attempt before exchanging the grant. A timeout or a
+		// restart must not replay an ambiguous single-use refresh.
+		failure.State = "retrying"
+		p.health.transition(failure)
+		refreshed, err := p.CodexStore.RefreshAccount(ctx, codex.RefreshAccountOptions{
+			AccountID: acct.ID, OAuth: c.OAuth, Now: p.now(), Force: true, PreviousAccess: acct.AuthData.AccessToken,
+			PreviousRefresh: acct.AuthData.RefreshToken, ActiveCodexInUse: p.CodexRunning,
+		})
+		if err != nil {
+			p.observeSeat(alias, BackendCodex, err, true)
+			return
+		}
+		acct = refreshed
+		failure.State = "refreshed"
+	}
+	// After escalation only verify the current access token. Re-authorization
+	// can recover the seat without repeatedly exchanging a single-use grant.
+	snap, err := c.FetchUsage(ctx, p.CodexStore, acct, activeRunning || isolated)
+	if failure.State == "refreshed" && errors.Is(err, usage.ErrAuth) {
+		err = usage.ErrRefresh
+	}
+	p.observeSeat(alias, BackendCodex, err, isolated)
+	if err == nil {
+		p.UpdateSeatHeadroom(BackendCodex, acct.ID, snap.MinRemainingPercent())
+	}
+}

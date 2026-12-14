@@ -98,3 +98,21 @@ func TestCodexSummaryJSONContract(t *testing.T) {
 		t.Fatalf("unexpected summary: %s", out.String())
 	}
 }
+
+func TestSummaryPartialVisibility(t *testing.T) {
+	rows := []accountRow{}
+	for _, pct := range []int{39, 19} {
+		rows = append(rows, accountRow{AuthMethod: codex.AuthModeChatGPT, Usage: &usage.Snapshot{
+			FiveHour: &usage.Window{RemainingPercent: pct}, Weekly: &usage.Window{RemainingPercent: 46},
+		}})
+	}
+	o := summarizeCodex(rows, &gateway.CreditsReport{}, testNow).OAuth
+	if o.PartialVisibility || o.FullWindowHeadroomSeats != .58 {
+		t.Fatal("complete seats marked partial")
+	}
+	rows = append(rows, accountRow{AuthMethod: codex.AuthModeChatGPT, Usage: &usage.Snapshot{Weekly: &usage.Window{RemainingPercent: 39}}})
+	o = summarizeCodex(rows, &gateway.CreditsReport{}, testNow).OAuth
+	if !o.PartialVisibility || o.SeatsMissingFiveHour != 1 || o.FullWindowHeadroomSeats != .58 || o.HeadroomSeats != .97 {
+		t.Fatal("incorrect partial headroom")
+	}
+}

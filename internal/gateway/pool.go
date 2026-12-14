@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ type CodexCandidate struct {
 }
 
 type AgyCandidate struct {
+	Alias       string
 	Active      bool
 	ID          string
 	DisplayName string
@@ -50,6 +52,7 @@ type seatHeadroomEntry struct {
 }
 
 type Pool struct {
+	health     healthTracker
 	CodexStore *codex.Store
 	CodexOAuth codex.OAuthConfig
 	AgyStore   *registry.Store
@@ -212,19 +215,21 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 		return
 	}
 	if p.CodexStore != nil && codexUsage != nil {
-		if data, err := p.CodexStore.Load(); err == nil {
-			now := p.now()
-			_, _ = p.CodexStore.SyncActiveFromLiveAuth(data, now)
+		data := new(codex.AccountsStore)
+		if _, err := p.CodexStore.SyncActiveFromLiveAuth(data, p.now()); err == nil {
 			codexRunning := p.CodexRunning != nil && p.CodexRunning()
 			for _, acct := range data.Accounts {
 				if acct.AuthMode != codex.AuthModeChatGPT || ctx.Err() != nil {
 					continue
 				}
 				active := data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID
-				if snap, uErr := codexUsage.FetchUsage(ctx, p.CodexStore, acct, active && codexRunning); uErr == nil {
-					p.UpdateSeatHeadroom(BackendCodex, acct.ID, snap.MinRemainingPercent())
-				}
+				p.sampleCodex(ctx, codexUsage, acct, active && codexRunning)
 			}
+		}
+	}
+	if p.health.dir != "" {
+		if report, err := p.CreditsSummary(); err == nil {
+			p.observeCredits(report)
 		}
 	}
 	if p.AgyStore != nil && p.AgyUsage != nil {
@@ -241,7 +246,26 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 				if pErr != nil {
 					continue
 				}
-				if snap, uErr := p.AgyUsage.Fetch(ctx, acct.ID, tf); uErr == nil {
+				alias := registry.SafeAlias(acct.Alias, acct.ID)
+				failure := p.health.auth(alias, BackendAgy)
+				if failure.State != "" && p.now().Sub(failure.At) < time.Minute {
+					continue
+				}
+				if failure.State == "reauth_needed" || failure.State == "retrying" {
+					// A reauthorized account has a new snapshot. Leave the old grant alone.
+					path, err := p.AgyStore.AccountTokenPath(acct.ID)
+					info, statErr := os.Stat(path)
+					if err != nil || statErr != nil || !info.ModTime().After(failure.At) {
+						continue
+					}
+				} else if failure.State == "failed" {
+					failure.State = "retrying"
+					p.health.transition(failure)
+					p.AgyUsage.EvictAccessToken(tf)
+				}
+				snap, uErr := p.AgyUsage.Fetch(ctx, acct.ID, tf)
+				p.observeSeat(alias, BackendAgy, uErr, failure.State != "")
+				if uErr == nil {
 					pct := 100
 					has := false
 					if snap.FiveHour != nil {
@@ -357,6 +381,7 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 	var apiAccts []codex.StoredAccount
 	var oauthAccts []codex.StoredAccount
 	exhaustedAPICount := 0
+	isolatedOAuth := false
 	for _, acct := range data.Accounts {
 		if !matchesAccountFilter(acct, accountFilter) {
 			continue
@@ -375,7 +400,11 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 				}
 			}
 			apiAccts = append(apiAccts, acct)
-		} else if useOAuth {
+		} else if useOAuth && acct.AuthMode == codex.AuthModeChatGPT {
+			if p.health.auth(registry.SafeAlias(acct.Name, acct.ID), BackendCodex).State != "" {
+				isolatedOAuth = true
+				continue
+			}
 			oauthAccts = append(oauthAccts, acct)
 		}
 	}
@@ -476,6 +505,9 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 		out = append(out, coolingAPI...)
 	}
 	if len(out) == 0 {
+		if isolatedOAuth {
+			return nil, errors.New("all matching OAuth seats are isolated")
+		}
 		if exhaustedAPICount > 0 {
 			return nil, ErrAPIKeyCreditsExhausted
 		}
@@ -489,7 +521,7 @@ func (p *Pool) OpenAIAPIKeyCandidates(accountFilter string) ([]CodexCandidate, e
 }
 
 // EnsureCodexToken refreshes a Codex candidate's OAuth token if it is expired or Force is true.
-func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force bool) error {
+func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force bool) (result error) {
 	if cand == nil {
 		return errors.New("nil Codex candidate")
 	}
@@ -499,6 +531,19 @@ func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force
 		}
 		return nil
 	}
+	lock, _ := p.codexRefreshLocks.LoadOrStore(cand.ID, new(sync.Mutex))
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	alias := registry.SafeAlias(cand.Account.Name, cand.ID)
+	if p.health.auth(alias, BackendCodex).State != "" {
+		return errors.New("OAuth seat is isolated")
+	}
+	defer func() {
+		if result != nil {
+			p.observeSeat(alias, BackendCodex, result, false)
+		}
+	}()
 	now := p.now()
 	if !force && !codex.NeedsRefresh(cand.Account.AuthData.IDToken, cand.AccessToken, now) {
 		return nil
@@ -519,10 +564,6 @@ func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force
 		*cand = buildCodexCandidate(refreshed, cand.Active)
 		return nil
 	}
-	lock, _ := p.codexRefreshLocks.LoadOrStore(cand.ID, new(sync.Mutex))
-	mu := lock.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
 	refreshTok := strings.TrimSpace(cand.Account.AuthData.RefreshToken)
 	if refreshTok == "" {
 		if cand.AccessToken != "" && !force {
@@ -611,6 +652,7 @@ func (p *Pool) AgyCandidatesForTier(accountFilter, tier string) ([]AgyCandidate,
 				continue
 			}
 			all = append(all, AgyCandidate{
+				Alias:       registry.SafeAlias(acct.Alias, acct.ID),
 				Active:      reg.Active == acct.ID,
 				ID:          acct.ID,
 				DisplayName: acct.DisplayName(),
@@ -642,6 +684,9 @@ func (p *Pool) AgyCandidatesForTier(accountFilter, tier string) ([]AgyCandidate,
 	cooling := make([]AgyCandidate, 0, len(all))
 	anyHeadroom := false
 	for _, cand := range all {
+		if p.health.auth(cand.Alias, BackendAgy).State != "" {
+			continue
+		}
 		if p.isCoolingDown(BackendAgy, cand.ID, now) {
 			cooling = append(cooling, cand)
 		} else {
@@ -708,9 +753,19 @@ func agyProjectCacheKey(cand *AgyCandidate) string {
 }
 
 // ResolveAgySession returns a valid OAuth access token and CloudCode project ID for an Antigravity candidate.
-func (p *Pool) ResolveAgySession(ctx context.Context, cand *AgyCandidate, forceRefresh bool) (string, string, error) {
+func (p *Pool) ResolveAgySession(ctx context.Context, cand *AgyCandidate, forceRefresh bool) (access, project string, result error) {
 	if cand == nil || cand.Token == nil {
 		return "", "", usage.ErrMissingAuth
+	}
+	if cand.Alias != "" {
+		if p.health.auth(cand.Alias, BackendAgy).State != "" {
+			return "", "", errors.New("OAuth seat is isolated")
+		}
+		defer func() {
+			if result != nil {
+				p.observeSeat(cand.Alias, BackendAgy, result, false)
+			}
+		}()
 	}
 	if p.AgyUsage == nil {
 		p.AgyUsage = usage.NewClient("gateway")
@@ -726,7 +781,10 @@ func (p *Pool) ResolveAgySession(ctx context.Context, cand *AgyCandidate, forceR
 
 	if cachedProj != "" && !forceRefresh {
 		tok, err := p.AgyUsage.AccessToken(ctx, cand.Token)
-		if err == nil && tok != "" {
+		if err != nil {
+			return "", "", err
+		}
+		if tok != "" {
 			return tok, cachedProj, nil
 		}
 	}

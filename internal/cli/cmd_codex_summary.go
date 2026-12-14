@@ -21,13 +21,16 @@ type codexSummary struct {
 }
 
 type oauthSeatSummary struct {
-	Seats             int               `json:"seats"`
-	SeatsWithHeadroom int               `json:"seats_with_headroom"`
-	SeatsExhausted    int               `json:"seats_exhausted"`
-	SeatsUnknown      int               `json:"seats_unknown"`
-	HeadroomSeats     float64           `json:"headroom_seats"`
-	NextResetAt       *time.Time        `json:"next_reset_at"`
-	Active            *activeSeatStatus `json:"active"`
+	Seats                   int               `json:"seats"`
+	SeatsWithHeadroom       int               `json:"seats_with_headroom"`
+	SeatsExhausted          int               `json:"seats_exhausted"`
+	PartialVisibility       bool              `json:"partial_visibility"`
+	SeatsMissingFiveHour    int               `json:"seats_missing_five_hour"`
+	FullWindowHeadroomSeats float64           `json:"full_window_headroom_seats"`
+	SeatsUnknown            int               `json:"seats_unknown"`
+	HeadroomSeats           float64           `json:"headroom_seats"`
+	NextResetAt             *time.Time        `json:"next_reset_at"`
+	Active                  *activeSeatStatus `json:"active"`
 }
 
 type activeSeatStatus struct {
@@ -110,7 +113,7 @@ func (a *App) cmdCodexSummary(args []string) int {
 
 func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.Time) codexSummary {
 	out := codexSummary{UpdatedAt: now.UTC()}
-	headroomPercent := 0
+	headroomPercent, fullPercent := 0, 0
 	for _, row := range rows {
 		if row.Active {
 			out.OAuth.Active = &activeSeatStatus{ID: row.ID, Name: row.displayName(), AuthMode: row.AuthMethod}
@@ -125,6 +128,12 @@ func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.
 			continue
 		}
 		out.OAuth.Seats++
+		if row.Usage == nil || row.Usage.FiveHour == nil {
+			out.OAuth.SeatsMissingFiveHour++
+		}
+		if row.Usage == nil || row.Usage.FiveHour == nil || row.Usage.Weekly == nil {
+			out.OAuth.PartialVisibility = true
+		}
 		if row.Usage == nil || (row.Usage.FiveHour == nil && row.Usage.Weekly == nil) {
 			out.OAuth.SeatsUnknown++
 			continue
@@ -150,7 +159,11 @@ func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.
 		}
 		out.OAuth.SeatsWithHeadroom++
 		headroomPercent += headroom
+		if row.Usage.FiveHour != nil && row.Usage.Weekly != nil {
+			fullPercent += headroom
+		}
 	}
+	out.OAuth.FullWindowHeadroomSeats = float64(fullPercent) / 100
 	out.OAuth.HeadroomSeats = float64(headroomPercent) / 100
 
 	out.APICredits.Orgs = len(credits.Accounts)

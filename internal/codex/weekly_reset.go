@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/lifan-builds/quotaswitch/internal/filelock"
 )
 
 // WHAM can report the old weekly usage after consuming a credit. Keep the same
@@ -60,7 +61,7 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 			return quota, nil, nil
 		}
 	}
-	unlock, err := acquireFileLock(path + ".lock")
+	unlock, err := filelock.Acquire(path + ".lock")
 	if err != nil {
 		return QuotaSnapshot{}, nil, err
 	}

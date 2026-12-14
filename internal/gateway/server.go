@@ -88,6 +88,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "Invalid or missing gateway API key")
 		return
 	}
+	// Orca may rebuild headers for a retry or a resumed conversation. Pin
+	// the entire client base URL after gateway authentication.
+	if suffix, ok := strings.CutPrefix(path, "/quotaswitch/codex-oauth/"); ok {
+		path = "/" + suffix
+		r.Header.Set(HeaderAuth, "oauth")
+	}
 	switch {
 	case r.Method == http.MethodGet && (path == "/v1/metrics" || path == "/metrics"):
 		s.handleMetrics(w, r)
@@ -102,6 +108,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && (path == "/v1/responses" || path == "/responses"):
 		s.observeRoute("responses", w, r, s.handleCodexResponsesPassthrough)
 	case isOpenAIPlatformRoute(r.Method, path):
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderAuth)), "oauth") {
+			writeOpenAIError(w, http.StatusBadRequest, "oauth_unsupported", "this route requires API credits")
+			return
+		}
 		s.observeRoute("platform_passthrough", w, r, s.handleOpenAIPlatformPassthrough)
 	default:
 		writeOpenAIError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown gateway route %s %s", r.Method, path))
