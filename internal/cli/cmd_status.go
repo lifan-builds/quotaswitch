@@ -14,11 +14,19 @@ import (
 func (a *App) cmdStatus(args []string) int {
 	fs := a.newFlagSet("status")
 	fix := fs.Bool("fix", false, "self-heal keyring, file mirror, and unified-session slot drift")
+	recoverIdleAgy := fs.Bool("recover-idle-agy", false, "gracefully terminate confirmed-idle pre-switch Orca agy acp sessions")
+	dryRun := fs.Bool("dry-run", false, "preview --recover-idle-agy without terminating any process")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
 		return a.usageFor("status", "status takes no arguments")
+	}
+	if *dryRun && !*recoverIdleAgy {
+		return a.usageFor("status", "--dry-run requires --recover-idle-agy")
+	}
+	if *dryRun && *fix {
+		return a.usageFor("status", "--dry-run cannot be combined with --fix")
 	}
 
 	reg, err := a.Store.Load()
@@ -66,6 +74,11 @@ func (a *App) cmdStatus(args []string) int {
 
 	mirrorInfo := a.Storage.InspectMirror()
 	mirror := mirrorInfo.State
+	var recoveryReport *agyRecoveryReport
+	if *recoverIdleAgy {
+		rep := a.recoverIdleAgySessions(reg, *dryRun)
+		recoveryReport = &rep
+	}
 	procSummary, hasDetailedProcs := a.inspectAgyProcesses(reg)
 	running := procSummary.Running
 	if !hasDetailedProcs {
@@ -115,6 +128,9 @@ func (a *App) cmdStatus(args []string) int {
 		}
 		if len(procSummary.StalePIDs) > 0 {
 			payload["stale_agy_pids"] = procSummary.StalePIDs
+		}
+		if recoveryReport != nil {
+			payload["agy_recovery"] = recoveryReport
 		}
 		if len(staleDaemons) > 0 {
 			payload["stale_daemons"] = staleDaemons
@@ -216,6 +232,9 @@ func (a *App) cmdStatus(args []string) int {
 		fmt.Fprintln(a.Out, "agy:        not running")
 	default:
 		fmt.Fprintln(a.Out, "agy:        running state unknown on this platform")
+	}
+	if recoveryReport != nil {
+		a.printAgyRecoveryReport(*recoveryReport)
 	}
 	if a.Desktop != nil {
 		switch {

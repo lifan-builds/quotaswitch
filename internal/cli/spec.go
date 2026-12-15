@@ -83,7 +83,7 @@ var commandSpecs = []CommandSpec{
 		Group:    "Account management",
 		Synopsis: "switch, use [query]",
 		Summary:  "Switch the active agy account",
-		Usage:    []string{"quotaswitch switch [<query>|-] [--live] [--target <target>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop]"},
+		Usage:    []string{"quotaswitch switch [<query>|-] [--live] [--target <target>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--recover-idle-agy]"},
 		Description: "Switch the active agy and Antigravity Desktop credentials. Without a query, an interactive picker is\n" +
 			"shown. Queries accept a row number from \"quotaswitch list\", an alias, an exact\n" +
 			"email, an email substring, or an account ID prefix. --live opens a refreshing\n" +
@@ -95,6 +95,7 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--no-relaunch", Description: "Do not restart Antigravity Desktop language_server after switching"},
 			{Flag: "--no-auto-continue", Description: "Do not auto-continue stopped conversations after restarting Desktop"},
 			{Flag: "--close-desktop", Description: "Gracefully close Antigravity Desktop before switching"},
+			{Flag: "--recover-idle-agy", Description: "Opt-in: gracefully terminate confirmed-idle pre-switch Orca `agy acp` sessions"},
 			{Flag: "--live", Description: "Interactive live view; select and press Enter to switch"},
 		},
 		Examples: []string{
@@ -141,7 +142,7 @@ var commandSpecs = []CommandSpec{
 		Group:    "Account management",
 		Synopsis: "rotate",
 		Summary:  "Automatically switch to an account with available quota",
-		Usage:    []string{"quotaswitch rotate [--provider <agy|codex|all>] [--target <target>] [--group <auto|gemini|3p|any>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--force] [--watch] [--interval <duration>]"},
+		Usage:    []string{"quotaswitch rotate [--provider <agy|codex|all>] [--target <target>] [--group <auto|gemini|3p|any>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--recover-idle-agy] [--dry-run] [--force] [--watch] [--interval <duration>]"},
 		Description: "Check 5-hour and weekly quota across all stored accounts and automatically switch\n" +
 			"to the healthiest account with remaining quota when the active account or active model\n" +
 			"group is exhausted, then auto-continue stopped conversations in Antigravity and/or Codex Desktop.\n" +
@@ -161,6 +162,8 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--interval <duration>", Description: "Poll interval when --watch is enabled (default 1m0s)"},
 			{Flag: "--no-ignite", Description: "Disable automatic ignition of untouched 100% rolling windows in --watch"},
 			{Flag: "--ignite-interval <duration>", Description: "Interval between full-pool ignition checks in --watch (default 5m0s)"},
+			{Flag: "--recover-idle-agy", Description: "Opt-in: terminate confirmed-idle pre-switch Orca `agy acp` sessions (skips working/unknown/self)"},
+			{Flag: "--dry-run", Description: "With --recover-idle-agy, preview idle pre-switch `agy acp` targets without switching or terminating"},
 		},
 		Examples: []string{
 			"quotaswitch rotate",
@@ -239,14 +242,26 @@ var commandSpecs = []CommandSpec{
 	{
 		Name:     "status",
 		Group:    "Account management",
-		Synopsis: "status [--fix]",
-		Summary:  "Show credential storage health",
-		Usage:    []string{"quotaswitch status [--fix]"},
+		Synopsis: "status [--fix] [--recover-idle-agy] [--dry-run]",
+		Summary:  "Show credential storage health and optionally recover idle pre-switch agy sessions",
+		Usage:    []string{"quotaswitch status [--fix] [--recover-idle-agy [--dry-run]]"},
 		Description: "Show the live agy account, token expiry, registry paths, keyring/file/unified-slot\n" +
 			"mirror state, running `agy` / Orca `agy acp` processes that predate the last account\n" +
-			"switch, and stale background daemons. Pass --fix to repair keyring/file/slot drift.",
+			"switch, and stale background daemons. Pass --fix to repair keyring/file/slot drift.\n" +
+			"Pass --recover-idle-agy (or --recover-idle-agy --dry-run) to inspect pre-switch Orca\n" +
+			"`agy acp` sessions via `orca worktree ps` and gracefully terminate only confirmed-idle\n" +
+			"sessions (never touching working, active-child, unknown-state, self, or ancestor PIDs)\n" +
+			"so Orca transparently respawns a fresh `agy acp` on the next message.",
 		Options: []OptionSpec{
 			{Flag: "--fix", Description: "Self-heal keyring, file mirror, and agy unified-session slot drift"},
+			{Flag: "--recover-idle-agy", Description: "Opt-in: terminate confirmed-idle pre-switch Orca `agy acp` sessions"},
+			{Flag: "--dry-run", Description: "Preview --recover-idle-agy targets and skipped sessions without terminating"},
+		},
+		Examples: []string{
+			"quotaswitch status",
+			"quotaswitch status --fix",
+			"quotaswitch status --recover-idle-agy --dry-run",
+			"quotaswitch status --recover-idle-agy",
 		},
 	},
 	{
@@ -361,13 +376,14 @@ var commandSpecs = []CommandSpec{
 	{
 		Name:     "gateway",
 		Group:    "Account management",
-		Synopsis: "gateway <serve|enable|disable|status|models>",
+		Synopsis: "gateway <serve|enable|disable|status|restart|models>",
 		Summary:  "Run the local account pool for Codex and Antigravity",
 		Usage: []string{
 			"quotaswitch gateway serve [--listen <addr>] [--api-key <key>]",
 			"quotaswitch gateway enable [--client codex|antigravity] [--listen <addr>] [--default-model <id>] [--no-service]",
 			"quotaswitch gateway disable [--client codex|antigravity] [--keep-service]",
 			"quotaswitch gateway status",
+			"quotaswitch gateway restart [--if-loaded] [--dry-run]",
 			"quotaswitch gateway models",
 		},
 		Description: "Serve OpenAI-compatible Responses and Chat Completions endpoints that route GPT\n" +
@@ -451,6 +467,33 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--dry-run", Description: "Show what would be removed"},
 		},
 		Examples: []string{"quotaswitch clean --dry-run", "quotaswitch clean"},
+	},
+	{
+		Name:     "service",
+		Aliases:  []string{"daemon"},
+		Group:    "Other",
+		Synopsis: "service, daemon <status|restart>",
+		Summary:  "Inspect or kickstart background QuotaSwitch LaunchAgents",
+		Usage: []string{
+			"quotaswitch service status [--role <all|autoswitch|gateway>]",
+			"quotaswitch service restart [--role <all|autoswitch|gateway>] [--if-loaded] [--binary <path>] [--dry-run]",
+		},
+		Description: "Inspect or kickstart loaded macOS QuotaSwitch LaunchAgents (autoswitch and gateway),\n" +
+			"then verify the running PIDs match the updated binary mtime. Safe on non-macOS hosts\n" +
+			"and unloaded services when --if-loaded is passed (used automatically by `make install`).\n" +
+			"Never touches Orca `agy acp` sessions or Antigravity Desktop.",
+		Options: []OptionSpec{
+			{Flag: "--role <name>", Description: "Service role to target: all, autoswitch, or gateway (default \"all\")"},
+			{Flag: "--if-loaded", Description: "Exit 0 if no LaunchAgents are loaded or on non-macOS hosts"},
+			{Flag: "--binary <path>", Description: "Only restart LaunchAgents running this binary path"},
+			{Flag: "--dry-run", Description: "Preview loaded LaunchAgents that would be kickstarted"},
+		},
+		Examples: []string{
+			"quotaswitch service status",
+			"quotaswitch service restart",
+			"quotaswitch service restart --if-loaded",
+			"quotaswitch service restart --dry-run",
+		},
 	},
 	{
 		Name:     "config",

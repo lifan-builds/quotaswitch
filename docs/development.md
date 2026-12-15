@@ -18,7 +18,8 @@ make build
 ## Install from source
 
 ```shell
-make install          # installs ~/.local/bin/quotaswitch
+make install          # atomically installs $(PREFIX)/bin/quotaswitch (/opt/homebrew/bin or ~/.local/bin)
+                      # and kickstarts + verifies any loaded QuotaSwitch LaunchAgents on macOS
 # or
 make build            # builds ./bin/quotaswitch
 ```

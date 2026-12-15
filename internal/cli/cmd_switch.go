@@ -31,6 +31,7 @@ func (a *App) cmdSwitch(args []string) int {
 	fs.BoolVar(&opts.NoRelaunch, "no-relaunch", false, "do not restart Antigravity desktop language_server after switching")
 	fs.BoolVar(&opts.NoAutoContinue, "no-auto-continue", false, "do not auto-continue quota-stopped conversations after relaunching Desktop")
 	fs.BoolVar(&opts.CloseDesktop, "close-desktop", false, "gracefully close Antigravity desktop before switching")
+	recoverIdleAgy := fs.Bool("recover-idle-agy", false, "gracefully terminate confirmed-idle pre-switch Orca agy acp sessions")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
@@ -93,6 +94,12 @@ func (a *App) cmdSwitch(args []string) int {
 		return code
 	}
 
+	var recoveryReport *agyRecoveryReport
+	if *recoverIdleAgy && res.CLISwitched {
+		rep := a.recoverIdleAgySessions(reg, false)
+		recoveryReport = &rep
+	}
+
 	if a.JSON {
 		for _, warning := range res.Warnings {
 			a.warn("%s", warning)
@@ -109,6 +116,9 @@ func (a *App) cmdSwitch(args []string) int {
 		}
 		if len(res.AutoContinued) > 0 {
 			outMap["auto_continued"] = res.AutoContinued
+		}
+		if recoveryReport != nil {
+			outMap["agy_recovery"] = recoveryReport
 		}
 		return a.okJSON(outMap)
 	}
@@ -129,7 +139,9 @@ func (a *App) cmdSwitch(args []string) int {
 	for _, warning := range res.Warnings {
 		fmt.Fprintf(a.Err, "warning: %s\n", warning)
 	}
-	if res.CLISwitched {
+	if recoveryReport != nil {
+		a.printAgyRecoveryReport(*recoveryReport)
+	} else if res.CLISwitched {
 		fmt.Fprintln(a.Out, "Restart agy for the new account to take effect (running sessions keep the old credential).")
 	}
 	return 0

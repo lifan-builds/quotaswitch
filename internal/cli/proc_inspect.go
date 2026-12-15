@@ -71,7 +71,7 @@ func staleAgyWarningText(proc agyProcessSummary) string {
 		return ""
 	}
 	if proc.StaleACP > 0 {
-		return fmt.Sprintf("%d running agy session(s) (%d `agy acp`) predate the last account switch and keep the old account in memory; reload idle Orca sessions or start a new chat after active turns finish", proc.Stale, proc.StaleACP)
+		return fmt.Sprintf("%d running agy session(s) (%d `agy acp`) predate the last account switch and keep the old account in memory; reload idle Orca sessions (or run `quotaswitch status --recover-idle-agy`) after active turns finish", proc.Stale, proc.StaleACP)
 	}
 	return fmt.Sprintf("%d running agy process(es) predate the last account switch and keep the old account in memory; restart idle agy sessions", proc.Stale)
 }
@@ -389,15 +389,15 @@ func discoverLaunchAgentLabels() map[string]string {
 
 func daemonRestartHint(role string, launchLabels map[string]string) string {
 	if runtime.GOOS == "darwin" {
-		if label := launchLabels[role]; label != "" {
-			return fmt.Sprintf("launchctl kickstart -k gui/%d/%s", os.Getuid(), label)
+		if launchLabels[role] != "" {
+			return "quotaswitch service restart"
 		}
 	}
 	switch role {
 	case "gateway":
 		return "quotaswitch gateway restart"
 	case "autoswitch":
-		return "restart your quotaswitch rotate --watch service"
+		return "quotaswitch service restart"
 	default:
 		return ""
 	}

@@ -47,11 +47,14 @@ func (a *App) cmdGateway(args []string) int {
 	case "status":
 		a.Command = "gateway.status"
 		return a.cmdGatewayStatus(rest)
+	case "restart":
+		a.Command = "gateway.restart"
+		return a.cmdGatewayRestart(rest)
 	case "models":
 		a.Command = "gateway.models"
 		return a.cmdGatewayModels(rest)
 	default:
-		return a.usageFor("gateway", "unknown gateway subcommand %q (expected serve, enable, disable, status, or models)", sub)
+		return a.usageFor("gateway", "unknown gateway subcommand %q (expected serve, enable, disable, status, restart, or models)", sub)
 	}
 }
 
@@ -566,6 +569,30 @@ func gatewayStatusFor(listen, settingsPath string) gatewayStatus {
 		}
 	}
 	return status
+}
+
+func (a *App) cmdGatewayRestart(args []string) int {
+	fs := a.newFlagSet("gateway")
+	ifLoaded := fs.Bool("if-loaded", false, "")
+	binaryFilter := fs.String("binary", "", "")
+	dryRun := fs.Bool("dry-run", false, "")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		return a.usageFor("gateway", "gateway restart takes no positional arguments")
+	}
+	forwarded := []string{"--role=gateway"}
+	if *ifLoaded {
+		forwarded = append(forwarded, "--if-loaded")
+	}
+	if strings.TrimSpace(*binaryFilter) != "" {
+		forwarded = append(forwarded, "--binary="+strings.TrimSpace(*binaryFilter))
+	}
+	if *dryRun {
+		forwarded = append(forwarded, "--dry-run")
+	}
+	return a.runServiceRestartWithCommand("gateway", forwarded)
 }
 
 func (a *App) cmdGatewayModels(args []string) int {

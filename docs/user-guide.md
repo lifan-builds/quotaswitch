@@ -114,6 +114,7 @@ While the Desktop gateway is enabled, automatic Antigravity rotation preserves y
 
 ```bash
 quotaswitch gateway status    # settings, LaunchAgent, health, pooled account counts
+quotaswitch gateway restart   # kickstart loaded gateway LaunchAgent and verify binary mtime
 quotaswitch gateway models    # model IDs and which pool serves each
 quotaswitch gateway disable   # remove settings keys and LaunchAgent
 ```
@@ -185,6 +186,38 @@ Read `quotaswitch codex summary --json` before dispatch. Under `data.oauth`, `he
    - Limitations: `Orca.app` has no global pre-launch hook when callers invoke bare `orca orchestration worker-start` directly; fleet coordinators (such as `bot:Lead` and Domain Leads) route eligible worker starts through `quotaswitch prepare-session launch` (or `prepare-session --auto` / `--agent devin`). Devin CLI exposes subscription quota through its interactive `/usage` slash command rather than a standalone `devin usage --json` subcommand, so live uncached Devin probes take ~3–4s on Unix PTYs and are cached for 60s (`ErrPTYUnsupported` on Windows).
 
 Use one shared QuotaSwitch home on the host. All launchers must follow the lease protocol. The OS lock serializes decisions and the lease covers the gap before launch confirmation. Keep cross-account launches serialized. An independent manual login can invalidate a lease. Existing sessions have no private credential namespace.
+
+### Recover idle pre-switch Orca `agy acp` sessions (opt-in)
+
+An already-running `agy acp` process keeps the credential it loaded at startup in memory until that process exits. `quotaswitch status` warns whenever running `agy acp` processes predate the last account switch (`stale_agy` / `stale_agy_pids`).
+
+To recycle **only confirmed-idle** pre-switch Orca `agy acp` processes without restarting Orca or disturbing active work:
+
+```shell
+# Preview which pre-switch agy acp PIDs are confirmed idle vs skipped (zero mutations)
+quotaswitch status --recover-idle-agy --dry-run
+
+# Gracefully terminate confirmed-idle pre-switch Orca agy acp sessions (SIGTERM)
+quotaswitch status --recover-idle-agy
+
+# Or combine with switch / rotate
+quotaswitch rotate --recover-idle-agy
+```
+
+Safety guarantees (strictly opt-in, OFF by default):
+- Queries `orca worktree ps --environment local --json` and maps each `agy acp` session directory hash (`sha256(orcaSessionId)[:32]`) to its live Orca session record.
+- Only signals processes whose Orca session is confirmed `done` or `idle` with no active tool call and no live/working child subagents or background commands, and re-verifies PID start time + Orca idle state right before sending `SIGTERM`.
+- Always skips `working` sessions, unknown/unlisted sessions, non-Orca `agy` CLI processes, and the caller's own PID / ancestor PID chain (failing closed if `orca` is unavailable). Orca transparently respawns a fresh `agy acp` using the active account on the next message.
+
+### Refresh background LaunchAgents after upgrades
+
+On macOS, `make install` performs an atomic binary swap in `$(PREFIX)/bin` and automatically runs `quotaswitch service restart --if-loaded --binary $(PREFIX)/bin/quotaswitch` so loaded `com.lfan.quotaswitch-autoswitch` and `com.lfan.quotaswitch-gateway` LaunchAgents are kickstarted onto the new binary and verified against its mtime without touching Orca `agy acp` or Antigravity Desktop:
+
+```shell
+quotaswitch service status               # inspect loaded LaunchAgents and stale daemon warnings
+quotaswitch service restart --dry-run    # preview loaded LaunchAgents that would be kickstarted
+quotaswitch service restart              # kickstart loaded LaunchAgents and verify new PIDs
+```
 
 ### Read local health transitions
 

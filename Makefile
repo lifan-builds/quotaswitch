@@ -38,8 +38,15 @@ hooks:
 
 install:
 	mkdir -p $(PREFIX)/bin
-	go build -trimpath -ldflags "$(LDFLAGS)" -o $(PREFIX)/bin/quotaswitch ./cmd/quotaswitch
-	ln -sf quotaswitch $(PREFIX)/bin/agy-auth
+	@tmp="$$(mktemp "$(PREFIX)/bin/.quotaswitch.install.XXXXXX")" && \
+		tmp_link="$$(mktemp -u "$(PREFIX)/bin/.agy-auth.install.XXXXXX")" && \
+		trap 'rm -f "$$tmp" "$$tmp_link"' EXIT && \
+		go build -trimpath -ldflags "$(LDFLAGS)" -o "$$tmp" ./cmd/quotaswitch && \
+		chmod 0755 "$$tmp" && \
+		mv -f "$$tmp" "$(PREFIX)/bin/quotaswitch" && \
+		ln -s quotaswitch "$$tmp_link" && \
+		mv -f "$$tmp_link" "$(PREFIX)/bin/agy-auth"
+	@QUOTASWITCH_NO_UPDATE_CHECK=1 "$(PREFIX)/bin/quotaswitch" service restart --if-loaded --binary "$(PREFIX)/bin/quotaswitch"
 
 release:
 	@echo "git tag v$(VERSION) && git push origin v$(VERSION)"

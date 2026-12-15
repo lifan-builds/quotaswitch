@@ -53,6 +53,8 @@ type App struct {
 	SpawnBackgroundUpdate func(executable string, args []string, env []string) error
 	InspectAgyProcesses   func(switchedAt time.Time) agyProcessSummary
 	InspectDaemons        func(fallbackExe string) []staleDaemonInfo
+	ServiceOps            *serviceOps
+	AgyRecoveryOps        *agyRecoveryOps
 	Now                   func() time.Time
 	TTY                   bool
 	OutTTY                bool
@@ -189,6 +191,8 @@ func (a *App) Run(args []string) int {
 		return a.cmdHealth(rest)
 	case "gateway":
 		return a.cmdGateway(rest)
+	case "service", "daemon":
+		return a.cmdService(rest)
 	default:
 		return a.usageTop("unknown command %q", command)
 	}

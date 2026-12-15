@@ -33,11 +33,19 @@ func (a *App) cmdRotate(args []string) int {
 	interval := fs.Duration("interval", 60*time.Second, "poll interval when --watch is enabled")
 	noIgnite := fs.Bool("no-ignite", false, "disable automatic ignition of untouched 100% rolling quota windows during --watch")
 	igniteInterval := fs.Duration("ignite-interval", defaultIgniteInterval, "how often --watch checks all pools for untouched 100% windows to ignite")
+	recoverIdleAgy := fs.Bool("recover-idle-agy", false, "gracefully terminate confirmed-idle pre-switch Orca agy acp sessions")
+	dryRun := fs.Bool("dry-run", false, "preview --recover-idle-agy without rotating or terminating any process")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
 		return a.usageFor("rotate", "rotate does not accept arguments")
+	}
+	if *dryRun && !*recoverIdleAgy {
+		return a.usageFor("rotate", "--dry-run requires --recover-idle-agy")
+	}
+	if *dryRun && *watch {
+		return a.usageFor("rotate", "--dry-run cannot be combined with --watch")
 	}
 
 	prov := strings.ToLower(strings.TrimSpace(*provider))
@@ -59,12 +67,29 @@ func (a *App) cmdRotate(args []string) int {
 		return a.usageFor("rotate", "group must be 'auto', 'gemini', '3p', or 'any'")
 	}
 
+	if *dryRun {
+		reg, err := a.Store.Load()
+		if err != nil {
+			return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
+		}
+		rep := a.recoverIdleAgySessions(reg, true)
+		if a.JSON {
+			return a.okJSON(map[string]any{
+				"rotated":      false,
+				"dry_run":      true,
+				"agy_recovery": rep,
+			})
+		}
+		a.printAgyRecoveryReport(rep)
+		return 0
+	}
+
 	runCycle := func() int {
 		switch prov {
 		case "codex":
 			return a.rotateCodexOnce(*relaunch, *closeDesktop, *force, *noAutoContinue)
 		case "all":
-			agyCode := a.rotateOnceWithGroup(tgt, grp, *relaunch, *noRelaunch, *closeDesktop, *force, *noAutoContinue)
+			agyCode := a.rotateOnceWithGroupAndRecovery(tgt, grp, *relaunch, *noRelaunch, *closeDesktop, *force, *noAutoContinue, *recoverIdleAgy)
 			codexCode := 0
 			if a.CodexStore != nil && a.CodexStore.Exists() {
 				codexCode = a.rotateCodexOnce(*relaunch, *closeDesktop, *force, *noAutoContinue)
@@ -74,7 +99,7 @@ func (a *App) cmdRotate(args []string) int {
 			}
 			return codexCode
 		default:
-			return a.rotateOnceWithGroup(tgt, grp, *relaunch, *noRelaunch, *closeDesktop, *force, *noAutoContinue)
+			return a.rotateOnceWithGroupAndRecovery(tgt, grp, *relaunch, *noRelaunch, *closeDesktop, *force, *noAutoContinue, *recoverIdleAgy)
 		}
 	}
 
@@ -195,6 +220,10 @@ func (a *App) rotateOnce(tgt string, relaunch, noRelaunch, closeDesktop, force, 
 }
 
 func (a *App) rotateOnceWithGroup(tgt, groupPolicy string, relaunch, noRelaunch, closeDesktop, force, noAutoContinue bool) int {
+	return a.rotateOnceWithGroupAndRecovery(tgt, groupPolicy, relaunch, noRelaunch, closeDesktop, force, noAutoContinue, false)
+}
+
+func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, noRelaunch, closeDesktop, force, noAutoContinue, recoverIdleAgy bool) int {
 	storeDir := ""
 	if a.Store != nil {
 		storeDir = a.Store.Dir
@@ -325,6 +354,11 @@ func (a *App) rotateOnceWithGroup(tgt, groupPolicy string, relaunch, noRelaunch,
 		if tgt != "cli" {
 			switchedModel, autoContinued = reconcileActiveAccountModelAndContinue(storeDir, deskDir, a.AntigravityDataDir, activeRow, a.now(), noAutoContinue)
 		}
+		var recoveryReport *agyRecoveryReport
+		if recoverIdleAgy && tgt != "desktop" {
+			rep := a.recoverIdleAgySessions(reg, false)
+			recoveryReport = &rep
+		}
 		claudePct, hasClaude, argonPct, hasArgon := priorityGroupQuotas(activeRow)
 		if a.JSON {
 			payload := map[string]any{
@@ -344,6 +378,9 @@ func (a *App) rotateOnceWithGroup(tgt, groupPolicy string, relaunch, noRelaunch,
 			if len(autoContinued) > 0 {
 				payload["auto_continued"] = autoContinued
 			}
+			if recoveryReport != nil {
+				payload["agy_recovery"] = recoveryReport
+			}
 			return a.okJSON(payload)
 		}
 		if switchedModel != "" {
@@ -357,6 +394,9 @@ func (a *App) rotateOnceWithGroup(tgt, groupPolicy string, relaunch, noRelaunch,
 			fmt.Fprintf(a.Out, "Active account %s is healthy (Claude: %d%%, Gemini 4 Argon: %d%%, %d%% quota remaining). No rotation needed. Use --force to switch anyway.\n", activeRow.displayName(), claudePct, argonPct, rem)
 		} else {
 			fmt.Fprintf(a.Out, "Active account %s is healthy (%d%% quota remaining). No rotation needed. Use --force to switch anyway.\n", activeRow.displayName(), rem)
+		}
+		if recoveryReport != nil && recoveryReport.InspectedStale > 0 {
+			a.printAgyRecoveryReport(*recoveryReport)
 		}
 		return 0
 	}
@@ -534,6 +574,12 @@ func (a *App) rotateOnceWithGroup(tgt, groupPolicy string, relaunch, noRelaunch,
 		reason = "active account error: " + activeRow.UsageError
 	}
 
+	var recoveryReport *agyRecoveryReport
+	if recoverIdleAgy && res.CLISwitched {
+		rep := a.recoverIdleAgySessions(reg, false)
+		recoveryReport = &rep
+	}
+
 	if a.JSON {
 		for _, warning := range res.Warnings {
 			a.warn("%s", warning)
@@ -560,6 +606,9 @@ func (a *App) rotateOnceWithGroup(tgt, groupPolicy string, relaunch, noRelaunch,
 		if len(res.AutoContinued) > 0 {
 			outMap["auto_continued"] = res.AutoContinued
 		}
+		if recoveryReport != nil {
+			outMap["agy_recovery"] = recoveryReport
+		}
 		return a.okJSON(outMap)
 	}
 
@@ -582,7 +631,9 @@ func (a *App) rotateOnceWithGroup(tgt, groupPolicy string, relaunch, noRelaunch,
 	for _, warning := range res.Warnings {
 		fmt.Fprintf(a.Err, "warning: %s\n", warning)
 	}
-	if res.CLISwitched {
+	if recoveryReport != nil {
+		a.printAgyRecoveryReport(*recoveryReport)
+	} else if res.CLISwitched {
 		fmt.Fprintln(a.Out, "Restart agy for the new account to take effect (running sessions keep the old credential).")
 	}
 	return 0

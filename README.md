@@ -105,18 +105,19 @@ After switching, restart `agy`; a running session keeps the old credential in me
 | `quotaswitch list [--provider agy\|codex\|all] [--active] [--no-sync] [--no-usage] [--live]` | List accounts, plan, and quota across Antigravity and/or Codex |
 | `quotaswitch add [--alias <alias>] [--target all\|cli\|desktop]` | Save the account signed in to agy or Desktop |
 | `quotaswitch login [--alias <alias>] [--no-browser] [--via-agy]` | Add an account through Google OAuth |
-| `quotaswitch switch [<query>\|-] [--live] [--target all\|cli\|desktop] [--relaunch] [--no-relaunch] [--no-auto-continue]` | Switch interactively, by query, or to the previous account |
-| `quotaswitch rotate [--provider agy\|codex\|all] [--target all\|cli\|desktop] [--relaunch] [--no-relaunch] [--no-auto-continue] [--force] [--watch] [--interval <dur>]` | Automatically switch model/account on quota exhaustion for Antigravity, Codex, or both |
+| `quotaswitch switch [<query>\|-] [--live] [--target all\|cli\|desktop] [--relaunch] [--no-relaunch] [--no-auto-continue] [--recover-idle-agy]` | Switch interactively, by query, or to the previous account |
+| `quotaswitch rotate [--provider agy\|codex\|all] [--target all\|cli\|desktop] [--relaunch] [--no-relaunch] [--no-auto-continue] [--recover-idle-agy] [--dry-run] [--force] [--watch] [--interval <dur>]` | Automatically switch model/account on quota exhaustion for Antigravity, Codex, or both |
 | `quotaswitch codex <list\|usage\|credits\|billing\|summary\|exec\|switch\|rotate\|reset\|add\|login\|warmup\|status> [options]` | Manage OpenAI Codex accounts, 5H/weekly + manual reset credits, bounded `exec` delegation, switching, PKCE login, and session continuation |
 | `quotaswitch devin <status\|usage> [--no-usage]` | Inspect separately metered Devin CLI authentication, plan, remaining included subscription usage, and reset timing |
 | `quotaswitch prepare-session [--auto \| --agent <id> \| --model <id> \| launch -- <orca...>]` | Select or launch a subscription-backed Antigravity, pooled Codex OAuth, or native Devin session for Orca / ACP |
-| `quotaswitch gateway <serve\|enable\|disable\|status\|models>` | Use pooled subscriptions in Codex Desktop and CLI, or pooled GPT, Gemini, and Claude models in Antigravity |
+| `quotaswitch gateway <serve\|enable\|disable\|status\|restart\|models>` | Use pooled subscriptions in Codex Desktop and CLI, or pooled GPT, Gemini, and Claude models in Antigravity |
+| `quotaswitch service <status\|restart> [--role all\|autoswitch\|gateway] [--if-loaded] [--dry-run]` | Inspect or kickstart background QuotaSwitch LaunchAgents and verify post-restart PIDs match binary mtime (`daemon` alias supported) |
 | `quotaswitch remove [<query>...] [--all] [--logout] [--yes] [--live]` | Remove stored accounts |
 | `quotaswitch alias set <query> <alias>` | Set an alias |
 | `quotaswitch alias clear <query>` | Clear an alias |
 | `quotaswitch alias list` | List aliases |
 | `quotaswitch current` | Print the live agy account |
-| `quotaswitch status` | Show storage paths and credential health |
+| `quotaswitch status [--fix] [--recover-idle-agy [--dry-run]]` | Show storage paths, credential/daemon health, and optionally recycle confirmed-idle pre-switch Orca `agy acp` sessions |
 | `quotaswitch dash [--watch]` | One-screen view of Antigravity quota, Codex seat headroom, API credit burn-rate & expiry forecasts, active routing tiers, and gateway health |
 | `quotaswitch usage [<query>] [--all]` | Show or compare quota groups |
 | `quotaswitch config live [--interval <seconds>]` | Show or set the live refresh interval |
