@@ -239,47 +239,54 @@ func TestCacheRetainsStaleOnTransientFailureAndExpiresFreshness(t *testing.T) {
 	}
 }
 
+func TestDevinPTYHelper(t *testing.T) {
+	if os.Getenv("QUOTASWITCH_DEVIN_PTY_HELPER") != "1" {
+		return
+	}
+	var args []string
+	for i, a := range os.Args {
+		if a == "--" {
+			args = os.Args[i+1:]
+			break
+		}
+	}
+	if len(args) >= 2 && args[0] == "auth" && args[1] == "status" {
+		_, _ = os.Stdout.WriteString("Logged in (via Devin).\n\nUser:\n  Name:              pty_user\n  Email:             pty@example.com\n\nAccount:\n  Tier:              Devin Max\n  Plan:              Max\n  Enterprise:        no\n")
+		os.Exit(0)
+	}
+	_, _ = os.Stdout.WriteString("\x1b[6nDevin CLI v3000.17.16\r\n❭ Ask Devin to build features\r\nMax · 95% remaining (resets in 6d 2h)\r\n")
+	var acc strings.Builder
+	buf := make([]byte, 64)
+	for {
+		n, err := os.Stdin.Read(buf)
+		if n > 0 {
+			chunk := string(buf[:n])
+			if strings.ContainsRune(chunk, '\x04') {
+				os.Exit(0)
+			}
+			acc.WriteString(chunk)
+			if strings.Contains(acc.String(), "/usage") && (strings.ContainsRune(acc.String(), '\r') || strings.ContainsRune(acc.String(), '\n')) {
+				_, _ = os.Stdout.WriteString("\r\n│ /usage\r\nUsage\r\nWeekly ■■■■■■■■■■■■■■■■■■■□ 5% used · resets in 6d 2h\r\nNo usage yet in this session.\r\n")
+				acc.Reset()
+			}
+		}
+		if err != nil {
+			os.Exit(0)
+		}
+	}
+}
+
 func TestDefaultRunnerPTYProbeUnix(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix PTY test")
 	}
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	fakeBin := filepath.Join(dir, "devin")
-	script := `#!/bin/sh
-if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
-  cat <<'EOF'
-Logged in (via Devin).
-
-User:
-  Name:              pty_user
-  Email:             pty@example.com
-
-Account:
-  Tier:              Devin Max
-  Plan:              Max
-  Enterprise:        no
-EOF
-  exit 0
-fi
-
-printf "\033[6n"
-printf "Devin CLI v3000.17.16\r\n"
-printf "❭ Ask Devin to build features\r\n"
-printf "Max · 95%% remaining (resets in 6d 2h)\r\n"
-buf=""
-while IFS= read -r -n 1 ch; do
-  if [ "$ch" = "$(printf '\004')" ]; then
-    exit 0
-  fi
-  buf="${buf}${ch}"
-  case "$buf" in
-    *"/usage"*)
-      printf "\r\n│ /usage\r\nUsage\r\nWeekly ■■■■■■■■■■■■■■■■■■■□ 5%% used · resets in 6d 2h\r\nNo usage yet in this session.\r\n"
-      buf=""
-      ;;
-  esac
-done
-`
+	script := "#!/bin/sh\nQUOTASWITCH_DEVIN_PTY_HELPER=1 exec \"" + testExe + "\" -test.run=^TestDevinPTYHelper$ -- \"$@\"\n"
 	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
