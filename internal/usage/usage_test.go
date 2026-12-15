@@ -624,3 +624,114 @@ func TestSnapshotPreservesPerGroupSummariesAndBestHeadroom(t *testing.T) {
 		t.Fatalf("Free BestPrimaryHeadroom() = %d, %v; want 0, true (must ignore Free Claude 100%%)", pct, ok)
 	}
 }
+
+func TestClientFallsBackToAICodeForUnifiedTokens(t *testing.T) {
+	ccpa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_, _ = w.Write([]byte(`{
+				"allowedTiers": [{"id": "standard-tier", "name": "Antigravity"}],
+				"ineligibleTiers": [{"reasonCode": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT", "tierId": "free-tier"}]
+			}`))
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			_, _ = w.Write([]byte(`{
+				"groups": [{
+					"displayName": "All Models",
+					"buckets": [{"bucketId": "gemini-4-neon-high", "displayName": "Gemini 4 Neon (High)", "remainingFraction": 1.0}]
+				}]
+			}`))
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuota"):
+			_, _ = w.Write([]byte(`{"buckets": []}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ccpa.Close()
+
+	aicode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("AICode method = %s, want GET", r.Method)
+		}
+		if !strings.HasPrefix(r.Header.Get("User-Agent"), "antigravity/cli/") {
+			t.Errorf("unexpected User-Agent: %q", r.Header.Get("User-Agent"))
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":fetchLicenses"):
+			_, _ = w.Write([]byte(`{
+				"licenses": [{"userTier": "g1-ultra-tier", "tierDisplayName": "Google AI Ultra"}]
+			}`))
+		case strings.HasSuffix(r.URL.Path, ":fetchQuotaStatus"):
+			_, _ = w.Write([]byte(`{
+				"buckets": [
+					{"remainingFraction": 1.0, "resetTime": "2026-12-15T06:30:00Z", "model": {"modelId": "claude-opus-5-5"}}
+				],
+				"quotaSummary": {
+					"description": "Within each group, models share a weekly limit and a 5-hour limit.",
+					"groups": [
+						{
+							"displayName": "Gemini Models",
+							"buckets": [
+								{"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "refreshWindowLabel": "5h", "remainingFraction": 0.80, "resetTime": "2026-12-15T04:49:09Z"},
+								{"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "refreshWindowLabel": "weekly", "remainingFraction": 0.86, "resetTime": "2026-12-19T21:51:20Z"}
+							]
+						},
+						{
+							"displayName": "Claude and GPT models",
+							"buckets": [
+								{"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "refreshWindowLabel": "5h", "remainingFraction": 1.0, "disabled": true},
+								{"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "refreshWindowLabel": "weekly", "resetTime": "2026-12-16T04:12:52Z"}
+							]
+						}
+					]
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer aicode.Close()
+
+	now := time.Date(2026, 12, 15, 1, 20, 0, 0, time.UTC)
+	client := &Client{
+		Endpoint:       ccpa.URL + "/v1internal",
+		AICodeEndpoint: aicode.URL + "/v1alpha",
+		UserAgent:      DefaultUserAgent("0.5.7"),
+		HTTPClient:     ccpa.Client(),
+		Now:            func() time.Time { return now },
+	}
+	tok := usageTestToken(now.Add(time.Hour))
+	tok.Unified = true
+
+	snap, err := client.Fetch(context.Background(), "acct_unified", tok)
+	if err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+	if snap.Plan != "Ultra" {
+		t.Fatalf("snap.Plan = %q, want Ultra", snap.Plan)
+	}
+	if len(snap.Groups) != 2 {
+		t.Fatalf("len(snap.Groups) = %d, want 2", len(snap.Groups))
+	}
+	if snap.Groups[0].Name != "Gemini Models" || snap.Groups[0].FiveHour == nil || snap.Groups[0].FiveHour.RemainingPercent != 80 || snap.Groups[0].FiveHour.ResetsAt == nil || snap.Groups[0].Weekly == nil || snap.Groups[0].Weekly.RemainingPercent != 86 || snap.Groups[0].Weekly.ResetsAt == nil {
+		t.Fatalf("unexpected Gemini group: %+v", snap.Groups[0])
+	}
+	if snap.Groups[1].Name != "Claude and GPT models" || snap.Groups[1].FiveHour == nil || snap.Groups[1].FiveHour.RemainingPercent != 100 || snap.Groups[1].FiveHour.ResetsAt != nil || snap.Groups[1].Weekly == nil || snap.Groups[1].Weekly.RemainingPercent != 0 || snap.Groups[1].Weekly.ResetsAt == nil {
+		t.Fatalf("unexpected Claude/GPT group (must preserve proto3-omitted 0%% weekly + reset): %+v", snap.Groups[1])
+	}
+
+	groups, err := client.FetchGroups(context.Background(), tok)
+	if err != nil {
+		t.Fatalf("FetchGroups() error = %v", err)
+	}
+	if len(groups.Groups) != 2 || groups.Groups[1].Buckets[1].RemainingPercent != 0 || groups.Groups[1].Buckets[1].ResetTime == "" {
+		t.Fatalf("unexpected FetchGroups() result: %+v", groups)
+	}
+
+	full, err := client.FetchFull(context.Background(), "acct_unified", tok)
+	if err != nil {
+		t.Fatalf("FetchFull() error = %v", err)
+	}
+	if full.Snapshot.Plan != "Ultra" || len(full.Snapshot.Groups) != 2 || len(full.Groups.Groups) != 2 || len(full.Detail.Buckets) != 1 {
+		t.Fatalf("unexpected FetchFull() result: snap=%+v groups=%+v detail=%+v", full.Snapshot, full.Groups, full.Detail)
+	}
+}

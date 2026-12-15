@@ -43,11 +43,6 @@ func registrySwitchTimestamp(reg *registry.Registry) time.Time {
 	if !reg.SwitchedAt.IsZero() {
 		return reg.SwitchedAt
 	}
-	if reg.Active != "" && reg.Previous != "" {
-		if acct := reg.FindByID(reg.Active); acct != nil && !acct.LastUsedAt.IsZero() {
-			return acct.LastUsedAt
-		}
-	}
 	return time.Time{}
 }
 

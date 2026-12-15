@@ -29,7 +29,7 @@ type tableRow struct {
 	Spacer    bool
 }
 
-func accountTableLayout(rows []accountRow) ([]tableColumn, bool, bool) {
+func accountTableLayout(rows []accountRow, compactReset bool) ([]tableColumn, bool, bool) {
 	base := []tableColumn{
 		{Header: "#", Min: 2, Max: 2, Priority: 0, Right: true, Required: true},
 		{Header: "", Min: 1, Max: 1, Priority: 0, Required: true},
@@ -67,12 +67,25 @@ func accountTableLayout(rows []accountRow) ([]tableColumn, bool, bool) {
 	if multiGroup {
 		groupPriority = 2
 	}
-	columns = append(columns,
-		tableColumn{Header: "GROUP", Min: 10, Max: 24, Priority: groupPriority},
-		tableColumn{Header: "5H RESET", Min: 16, Max: 16, Priority: nextPriority + 1},
-		tableColumn{Header: "WEEKLY RESET", Min: 16, Max: 16, Priority: nextPriority + 2},
-	)
+	columns = append(columns, tableColumn{Header: "GROUP", Min: 10, Max: 24, Priority: groupPriority})
+	if compactReset {
+		columns = append(columns, tableColumn{Header: "RESET", Min: 5, Max: 24, Priority: nextPriority + 1})
+	} else {
+		columns = append(columns,
+			tableColumn{Header: "5H RESET", Min: 16, Max: 16, Priority: nextPriority + 1},
+			tableColumn{Header: "WEEKLY RESET", Min: 16, Max: 16, Priority: nextPriority + 2},
+		)
+	}
 	return columns, true, withResets
+}
+
+func tableHasSelectedColumn(columns []tableColumn, selected []int, header string) bool {
+	for _, idx := range selected {
+		if idx >= 0 && idx < len(columns) && columns[idx].Header == header {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) tableWidth() int {

@@ -118,6 +118,85 @@ func TestUpsertDoesNotActivateWhenRequested(t *testing.T) {
 	}
 }
 
+func TestUpsertSyncPreservesSwitchedAtAndLastUsedAt(t *testing.T) {
+	store := NewStore(t.TempDir())
+	expiry := time.Now().Add(time.Hour)
+	first, err := store.Upsert(testToken(t, "a@example.com", "subject-a", "refresh-a1", expiry), "acct-a", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Upsert(testToken(t, "b@example.com", "subject-b", "refresh-b1", expiry), "acct-b", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pin an earlier switch and last-used timestamp to verify passive/same-account sync leaves them untouched.
+	earlier := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+	reg, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Active = first.Account.ID
+	reg.Previous = second.Account.ID
+	reg.SwitchedAt = earlier
+	for i := range reg.Accounts {
+		if reg.Accounts[i].ID == first.Account.ID {
+			reg.Accounts[i].LastUsedAt = earlier
+		}
+	}
+	if err := store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Passive sync (activate=false) with rotated refresh token preserves SwitchedAt and LastUsedAt.
+	if _, err := store.Upsert(testToken(t, "a@example.com", "subject-a", "refresh-a2", expiry), "", false); err != nil {
+		t.Fatal(err)
+	}
+	afterSync, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterSync.SwitchedAt.Equal(earlier) {
+		t.Fatalf("passive sync bumped SwitchedAt: got %v, want %v", afterSync.SwitchedAt, earlier)
+	}
+	if got := afterSync.FindByID(first.Account.ID).LastUsedAt; !got.Equal(earlier) {
+		t.Fatalf("passive sync bumped LastUsedAt: got %v, want %v", got, earlier)
+	}
+	if afterSync.Active != first.Account.ID || afterSync.Previous != second.Account.ID {
+		t.Fatalf("passive sync changed active/previous: active=%q previous=%q", afterSync.Active, afterSync.Previous)
+	}
+
+	// 2. Re-upserting the already-active account (activate=true, same ID) also preserves SwitchedAt and LastUsedAt.
+	if _, err := store.Upsert(testToken(t, "a@example.com", "subject-a", "refresh-a3", expiry), "", true); err != nil {
+		t.Fatal(err)
+	}
+	afterSameActive, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterSameActive.SwitchedAt.Equal(earlier) {
+		t.Fatalf("same-account activate bumped SwitchedAt: got %v, want %v", afterSameActive.SwitchedAt, earlier)
+	}
+	if got := afterSameActive.FindByID(first.Account.ID).LastUsedAt; !got.Equal(earlier) {
+		t.Fatalf("same-account activate bumped LastUsedAt: got %v, want %v", got, earlier)
+	}
+
+	// 3. Activating a different account DOES advance SwitchedAt and LastUsedAt.
+	if _, err := store.Upsert(testToken(t, "b@example.com", "subject-b", "refresh-b1", expiry), "", true); err != nil {
+		t.Fatal(err)
+	}
+	afterSwitch, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterSwitch.SwitchedAt.After(earlier) {
+		t.Fatalf("actual switch did not advance SwitchedAt: got %v, earlier %v", afterSwitch.SwitchedAt, earlier)
+	}
+	if afterSwitch.Active != second.Account.ID || afterSwitch.Previous != first.Account.ID {
+		t.Fatalf("unexpected active/previous after switch: active=%q previous=%q", afterSwitch.Active, afterSwitch.Previous)
+	}
+}
+
 func TestResolveQueries(t *testing.T) {
 	store := NewStore(t.TempDir())
 	expiry := time.Now().Add(time.Hour)

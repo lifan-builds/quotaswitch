@@ -25,11 +25,12 @@ import (
 )
 
 const (
-	DefaultEndpoint    = "https://daily-cloudcode-pa.googleapis.com/v1internal"
-	FallbackProjectID  = "default-cli-project"
-	DefaultTTL         = 60 * time.Second
-	defaultHTTPTimeout = 15 * time.Second
-	maxResponseBytes   = 1 << 20
+	DefaultEndpoint       = "https://daily-cloudcode-pa.googleapis.com/v1internal"
+	DefaultAICodeEndpoint = "https://aicode.googleapis.com/v1alpha"
+	FallbackProjectID     = "default-cli-project"
+	DefaultTTL            = 60 * time.Second
+	defaultHTTPTimeout    = 15 * time.Second
+	maxResponseBytes      = 1 << 20
 )
 
 var (
@@ -196,12 +197,13 @@ type cachedAccessToken struct {
 }
 
 type Client struct {
-	Endpoint     string
-	ProjectID    string
-	UserAgent    string
-	HTTPClient   *http.Client
-	Now          func() time.Time
-	RefreshToken func(ctx context.Context, refreshToken string) (string, time.Time, error)
+	Endpoint       string
+	AICodeEndpoint string
+	ProjectID      string
+	UserAgent      string
+	HTTPClient     *http.Client
+	Now            func() time.Time
+	RefreshToken   func(ctx context.Context, refreshToken string) (string, time.Time, error)
 
 	tokenMu    sync.Mutex
 	tokenCache map[string]cachedAccessToken
@@ -209,11 +211,12 @@ type Client struct {
 
 func NewClient(version string) *Client {
 	return &Client{
-		Endpoint:   DefaultEndpoint,
-		ProjectID:  DefaultProjectID(),
-		UserAgent:  DefaultUserAgent(version),
-		HTTPClient: &http.Client{Timeout: defaultHTTPTimeout},
-		Now:        time.Now,
+		Endpoint:       DefaultEndpoint,
+		AICodeEndpoint: DefaultAICodeEndpoint,
+		ProjectID:      DefaultProjectID(),
+		UserAgent:      DefaultUserAgent(version),
+		HTTPClient:     &http.Client{Timeout: defaultHTTPTimeout},
+		Now:            time.Now,
 	}
 }
 
@@ -258,6 +261,11 @@ func (c *Client) Fetch(ctx context.Context, _ string, token *agy.TokenFile) (Sna
 		project, assist, err = c.loadCodeAssist(ctx, accessToken)
 	}
 	if err != nil {
+		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
+			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, ""); ok {
+				return aiFull.Snapshot, nil
+			}
+		}
 		return Snapshot{}, err
 	}
 
@@ -265,18 +273,38 @@ func (c *Client) Fetch(ctx context.Context, _ string, token *agy.TokenFile) (Sna
 	var summary quotaSummaryResponse
 	status, err := c.post(ctx, "retrieveUserQuotaSummary", quotaSummaryRequest{Project: project}, accessToken, &summary)
 	if err != nil {
+		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
+			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, snapshot.Plan); ok {
+				return aiFull.Snapshot, nil
+			}
+		}
 		return snapshot, err
 	}
 	if status < http.StatusOK || status > 299 {
+		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
+			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, snapshot.Plan); ok {
+				return aiFull.Snapshot, nil
+			}
+		}
 		return snapshot, statusError(status)
 	}
 	applySummary(&snapshot, summary)
+	if snapshotNeedsAICodeFallback(snapshot) && c.aicodeEndpoint() != "" {
+		if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, snapshot.Plan); ok {
+			return aiFull.Snapshot, nil
+		}
+	}
 	return snapshot, nil
 }
 
 func (c *Client) FetchFull(ctx context.Context, _ string, token *agy.TokenFile) (Full, error) {
 	accessToken, err := c.accessToken(ctx, token)
 	if err != nil {
+		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
+			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, ""); ok {
+				return aiFull, nil
+			}
+		}
 		return Full{}, err
 	}
 	project, assist, err := c.loadCodeAssist(ctx, accessToken)
@@ -288,6 +316,11 @@ func (c *Client) FetchFull(ctx context.Context, _ string, token *agy.TokenFile) 
 		}
 	}
 	if err != nil {
+		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
+			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, ""); ok {
+				return aiFull, nil
+			}
+		}
 		return Full{}, err
 	}
 
@@ -339,6 +372,22 @@ func (c *Client) FetchFull(ctx context.Context, _ string, token *agy.TokenFile) 
 		}
 	default:
 		full.Detail = detailFromQuota(assist, quota, now)
+	}
+	if (snapshotNeedsAICodeFallback(full.Snapshot) || !groupsHasWindowedBuckets(full.Groups)) && c.aicodeEndpoint() != "" {
+		if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, full.Snapshot.Plan); ok {
+			if !snapshotNeedsAICodeFallback(aiFull.Snapshot) || full.Snapshot.Plan == "" {
+				full.Snapshot = aiFull.Snapshot
+			}
+			if groupsHasWindowedBuckets(aiFull.Groups) {
+				full.Groups = aiFull.Groups
+			}
+			if len(aiFull.Detail.Buckets) > 0 && len(full.Detail.Buckets) == 0 {
+				full.Detail = aiFull.Detail
+			} else if full.Detail.Plan == "" && aiFull.Detail.Plan != "" {
+				full.Detail.Plan = aiFull.Detail.Plan
+			}
+			full.Err = nil
+		}
 	}
 	return full, nil
 }
@@ -532,6 +581,247 @@ func (c *Client) post(ctx context.Context, method string, body any, accessToken 
 		return response.StatusCode, ErrInvalidResponse
 	}
 	return response.StatusCode, nil
+}
+
+func (c *Client) aicodeEndpoint() string {
+	if ep := strings.TrimRight(strings.TrimSpace(c.AICodeEndpoint), "/"); ep != "" {
+		return ep
+	}
+	ep := strings.TrimRight(strings.TrimSpace(c.Endpoint), "/")
+	if ep == "" || ep == DefaultEndpoint {
+		return DefaultAICodeEndpoint
+	}
+	return ""
+}
+
+func (c *Client) getAICode(ctx context.Context, method, accessToken string, out any) (int, error) {
+	endpoint := c.aicodeEndpoint()
+	if endpoint == "" {
+		return 0, ErrUnavailable
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+":"+method, nil)
+	if err != nil {
+		return 0, ErrNetwork
+	}
+	request.Header.Set("Authorization", "Bearer "+accessToken)
+	request.Header.Set("Accept", "application/json")
+	if c.UserAgent != "" {
+		request.Header.Set("User-Agent", c.UserAgent)
+	}
+
+	client := c.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, transportError(err)
+	}
+	defer response.Body.Close()
+	bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes))
+	if err != nil {
+		return response.StatusCode, ErrNetwork
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode > 299 {
+		return response.StatusCode, nil
+	}
+	if err := json.Unmarshal(bodyBytes, out); err != nil {
+		return response.StatusCode, ErrInvalidResponse
+	}
+	return response.StatusCode, nil
+}
+
+type aiCodeLicensesResponse struct {
+	Licenses []struct {
+		UserTier        string `json:"userTier"`
+		TierDisplayName string `json:"tierDisplayName"`
+	} `json:"licenses"`
+}
+
+type aiCodeQuotaStatusResponse struct {
+	Buckets []struct {
+		RemainingFraction *float64 `json:"remainingFraction"`
+		ResetTime         string   `json:"resetTime"`
+		Model             struct {
+			ModelID string `json:"modelId"`
+		} `json:"model"`
+	} `json:"buckets"`
+	QuotaSummary *struct {
+		Description string `json:"description"`
+		Groups      []struct {
+			DisplayName string `json:"displayName"`
+			Description string `json:"description"`
+			Buckets     []struct {
+				BucketID           string   `json:"bucketId"`
+				DisplayName        string   `json:"displayName"`
+				Description        string   `json:"description"`
+				Window             string   `json:"window"`
+				RefreshWindowLabel string   `json:"refreshWindowLabel"`
+				RemainingFraction  *float64 `json:"remainingFraction"`
+				ResetTime          string   `json:"resetTime"`
+				Disabled           bool     `json:"disabled"`
+			} `json:"buckets"`
+		} `json:"groups"`
+	} `json:"quotaSummary"`
+}
+
+func snapshotNeedsAICodeFallback(s Snapshot) bool {
+	return s.FiveHour == nil && s.Weekly == nil && len(s.Groups) == 0
+}
+
+func groupsHasWindowedBuckets(g Groups) bool {
+	for _, group := range g.Groups {
+		for _, bucket := range group.Buckets {
+			if bucketWindow(bucket.Window, bucket.ID) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func planLabelFromLicenses(resp aiCodeLicensesResponse) string {
+	for _, lic := range resp.Licenses {
+		if label := tierLabel(lic.UserTier); label != "" {
+			return label
+		}
+		if name := strings.TrimSpace(lic.TierDisplayName); name != "" {
+			return name
+		}
+		if id := strings.TrimSpace(lic.UserTier); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func quotaSummaryFromAICode(resp aiCodeQuotaStatusResponse) quotaSummaryResponse {
+	if resp.QuotaSummary == nil {
+		return quotaSummaryResponse{}
+	}
+	out := quotaSummaryResponse{
+		Description: resp.QuotaSummary.Description,
+	}
+	for _, g := range resp.QuotaSummary.Groups {
+		group := struct {
+			DisplayName string `json:"displayName"`
+			Description string `json:"description"`
+			Buckets     []struct {
+				BucketID          string   `json:"bucketId"`
+				DisplayName       string   `json:"displayName"`
+				Description       string   `json:"description"`
+				Window            string   `json:"window"`
+				RemainingFraction *float64 `json:"remainingFraction"`
+				ResetTime         string   `json:"resetTime"`
+			} `json:"buckets"`
+		}{
+			DisplayName: g.DisplayName,
+			Description: g.Description,
+		}
+		for _, b := range g.Buckets {
+			win := strings.TrimSpace(b.Window)
+			if win == "" {
+				win = strings.TrimSpace(b.RefreshWindowLabel)
+			}
+			frac := b.RemainingFraction
+			// Proto3 JSON omits remainingFraction when its value is 0 (exhausted).
+			if frac == nil && bucketWindow(win, b.BucketID) != "" {
+				zero := 0.0
+				frac = &zero
+			}
+			group.Buckets = append(group.Buckets, struct {
+				BucketID          string   `json:"bucketId"`
+				DisplayName       string   `json:"displayName"`
+				Description       string   `json:"description"`
+				Window            string   `json:"window"`
+				RemainingFraction *float64 `json:"remainingFraction"`
+				ResetTime         string   `json:"resetTime"`
+			}{
+				BucketID:          b.BucketID,
+				DisplayName:       b.DisplayName,
+				Description:       b.Description,
+				Window:            win,
+				RemainingFraction: frac,
+				ResetTime:         b.ResetTime,
+			})
+		}
+		out.Groups = append(out.Groups, group)
+	}
+	return out
+}
+
+func detailFromAICode(plan string, resp aiCodeQuotaStatusResponse, now time.Time) Detail {
+	detail := Detail{Plan: plan, Buckets: []Model{}, UpdatedAt: now}
+	for _, b := range resp.Buckets {
+		if strings.TrimSpace(b.Model.ModelID) == "" {
+			continue
+		}
+		frac := 0.0
+		if b.RemainingFraction != nil {
+			frac = *b.RemainingFraction
+		}
+		model := Model{
+			ModelID:          b.Model.ModelID,
+			RemainingPercent: percent(frac),
+		}
+		if reset, ok := parseReset(b.ResetTime); ok {
+			model.ResetsAt = &reset
+		}
+		detail.Buckets = append(detail.Buckets, model)
+	}
+	sort.Slice(detail.Buckets, func(i, j int) bool {
+		return detail.Buckets[i].ModelID < detail.Buckets[j].ModelID
+	})
+	return detail
+}
+
+func (c *Client) fetchAICodeFull(ctx context.Context, accessToken, fallbackPlan string) (Full, bool) {
+	if c.aicodeEndpoint() == "" || strings.TrimSpace(accessToken) == "" {
+		return Full{}, false
+	}
+	var (
+		wg          sync.WaitGroup
+		licResp     aiCodeLicensesResponse
+		licStatus   int
+		licErr      error
+		quotaResp   aiCodeQuotaStatusResponse
+		quotaStatus int
+		quotaErr    error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		licStatus, licErr = c.getAICode(ctx, "fetchLicenses", accessToken, &licResp)
+	}()
+	go func() {
+		defer wg.Done()
+		quotaStatus, quotaErr = c.getAICode(ctx, "fetchQuotaStatus", accessToken, &quotaResp)
+	}()
+	wg.Wait()
+
+	plan := fallbackPlan
+	if licErr == nil && licStatus >= http.StatusOK && licStatus <= 299 {
+		if parsed := planLabelFromLicenses(licResp); parsed != "" {
+			plan = parsed
+		}
+	}
+	if quotaErr != nil || quotaStatus < http.StatusOK || quotaStatus > 299 {
+		return Full{}, false
+	}
+	now := c.now().UTC()
+	summary := quotaSummaryFromAICode(quotaResp)
+	snap := Snapshot{Plan: plan, UpdatedAt: now}
+	applySummary(&snap, summary)
+	groups := groupsFromSummary(summary, now)
+	detail := detailFromAICode(plan, quotaResp, now)
+	if snapshotNeedsAICodeFallback(snap) && !groupsHasWindowedBuckets(groups) && plan == "" {
+		return Full{}, false
+	}
+	return Full{
+		Snapshot: snap,
+		Detail:   detail,
+		Groups:   groups,
+	}, true
 }
 
 func (c *Client) refresh(ctx context.Context, token *agy.TokenFile) (string, time.Time, error) {

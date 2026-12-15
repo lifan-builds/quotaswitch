@@ -509,3 +509,320 @@ func TestPrepareSessionArgonAndProPlanSupport(t *testing.T) {
 		t.Fatalf("expected Pro plan primary selection for gemini-4-argon, got target=%v decision=%+v", target, d)
 	}
 }
+
+func TestDashAndListGroupResetsWhenGeminiHasCapacityAndClaudeEmpty(t *testing.T) {
+	env := newTestEnv(t, false)
+	seedApp, _, _ := env.app("")
+
+	tok1 := makeCLIToken(t, "clfgame1@example.com", "sub-clf", "ref-clf")
+	uRes, err := seedApp.Store.Upsert(tok1, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(env.tokenPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env.tokenPath, tok1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gemFiveReset := testNow.Add(3*time.Hour + 20*time.Minute)
+	gemWeekReset := testNow.Add(4*24*time.Hour + 20*time.Hour)
+	claudeWeekReset := testNow.Add(27 * time.Hour) // 1d 3h
+
+	snap := usage.Snapshot{
+		Plan:     "Ultra",
+		FiveHour: &usage.Window{RemainingPercent: 80, ResetsAt: &gemFiveReset, Group: "Gemini Models"},
+		Weekly:   &usage.Window{RemainingPercent: 0, ResetsAt: &claudeWeekReset, Group: "Claude and GPT models"},
+		Groups: []usage.GroupSummary{
+			{
+				Name:     "Gemini Models",
+				FiveHour: &usage.Window{RemainingPercent: 80, ResetsAt: &gemFiveReset, Group: "Gemini Models"},
+				Weekly:   &usage.Window{RemainingPercent: 86, ResetsAt: &gemWeekReset, Group: "Gemini Models"},
+			},
+			{
+				Name:     "Claude and GPT models",
+				FiveHour: &usage.Window{RemainingPercent: 100, Group: "Claude and GPT models"}, // no 5h reset when weekly is 0%
+				Weekly:   &usage.Window{RemainingPercent: 0, ResetsAt: &claudeWeekReset, Group: "Claude and GPT models"},
+			},
+		},
+		UpdatedAt: testNow,
+	}
+	prov := &mapSnapshotUsageProvider{
+		byID: map[string]usage.Snapshot{uRes.Account.ID: snap},
+	}
+
+	// 1. `dash` table output shows both Gemini (80% / 86% / in 3h 20m) and Claude/GPT (100% / 0% / in 1d 3h).
+	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), filepath.Join(env.dir, "codex-home"))
+	dashApp, dashOut, dashErr := env.app("")
+	dashApp.Usage = prov
+	dashApp.CodexStore = codexStore
+	dashApp.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
+	dashApp.GatewayListenAddr = closedGatewayAddr(t)
+	dashApp.Width = 100
+	if code := dashApp.Run([]string{"dash"}); code != 0 {
+		t.Fatalf("dash exit=%d err=%s", code, dashErr)
+	}
+	var dashGemOK, dashClaudeOK bool
+	for _, line := range strings.Split(dashOut.String(), "\n") {
+		if strings.Contains(line, "Gemini") && strings.Contains(line, "80%") && strings.Contains(line, "86%") && strings.Contains(line, "in 3h 20m") {
+			dashGemOK = true
+		}
+		if strings.Contains(line, "Claude/GPT") && strings.Contains(line, "100%") && strings.Contains(line, "0%") && strings.Contains(line, "in 1d 3h") {
+			dashClaudeOK = true
+		}
+	}
+	if !dashGemOK || !dashClaudeOK {
+		t.Fatalf("dash missing per-group quota/reset (gemini=%v claude=%v):\n%s", dashGemOK, dashClaudeOK, dashOut.String())
+	}
+
+	// 2. `dash --json` preserves per-group remaining quota and reset timestamps.
+	dashJSONApp, dashJSONOut, dashJSONErr := env.app("")
+	dashJSONApp.Usage = prov
+	dashJSONApp.CodexStore = codexStore
+	dashJSONApp.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
+	dashJSONApp.GatewayListenAddr = closedGatewayAddr(t)
+	if code := dashJSONApp.Run([]string{"dash", "--json"}); code != 0 {
+		t.Fatalf("dash --json exit=%d err=%s", code, dashJSONErr)
+	}
+	var dashEnv struct {
+		Data dashReport `json:"data"`
+	}
+	if err := json.Unmarshal(dashJSONOut.Bytes(), &dashEnv); err != nil {
+		t.Fatalf("decode dash --json: %v\n%s", err, dashJSONOut.String())
+	}
+	if len(dashEnv.Data.Antigravity) != 1 || dashEnv.Data.Antigravity[0].Usage == nil || len(dashEnv.Data.Antigravity[0].Usage.Groups) != 2 {
+		t.Fatalf("unexpected dash --json antigravity groups: %s", dashJSONOut.String())
+	}
+	dg := dashEnv.Data.Antigravity[0].Usage.Groups
+	if dg[0].FiveHour == nil || dg[0].FiveHour.RemainingPercent != 80 || dg[0].FiveHour.ResetsAt == nil || dg[0].Weekly == nil || dg[0].Weekly.RemainingPercent != 86 || dg[0].Weekly.ResetsAt == nil {
+		t.Fatalf("unexpected dash --json Gemini group: %+v", dg[0])
+	}
+	if dg[1].FiveHour == nil || dg[1].FiveHour.RemainingPercent != 100 || dg[1].Weekly == nil || dg[1].Weekly.RemainingPercent != 0 || dg[1].Weekly.ResetsAt == nil {
+		t.Fatalf("unexpected dash --json Claude/GPT group: %+v", dg[1])
+	}
+
+	// 3. `list --no-sync` at 80 columns collapses to RESET (never showing a lone 5H RESET column with '-' for Claude/GPT).
+	list80App, list80Out, list80Err := env.app("")
+	list80App.Usage = prov
+	list80App.Width = 80
+	if code := list80App.Run([]string{"list", "--no-sync"}); code != 0 {
+		t.Fatalf("list(80) exit=%d err=%s", code, list80Err)
+	}
+	list80Text := list80Out.String()
+	if strings.Contains(list80Text, "5H RESET") {
+		t.Fatalf("list(80) should collapse to RESET instead of showing lone 5H RESET:\n%s", list80Text)
+	}
+	var list80GemOK, list80ClaudeOK bool
+	for _, line := range strings.Split(list80Text, "\n") {
+		if strings.Contains(line, "Gemini Models") && strings.Contains(line, "80%") && strings.Contains(line, "86%") && strings.Contains(line, "in 3h 20m") {
+			list80GemOK = true
+		}
+		if strings.Contains(line, "Claude and GPT models") && strings.Contains(line, "100%") && strings.Contains(line, "0%") && strings.Contains(line, "in 1d 3h") {
+			list80ClaudeOK = true
+		}
+	}
+	if !list80GemOK || !list80ClaudeOK {
+		t.Fatalf("list(80) missing per-group quota/reset (gemini=%v claude=%v):\n%s", list80GemOK, list80ClaudeOK, list80Text)
+	}
+
+	// 4. `list --no-sync` at 120 columns shows BOTH 5H RESET and WEEKLY RESET with Claude/GPT weekly reset visible.
+	list120App, list120Out, list120Err := env.app("")
+	list120App.Usage = prov
+	list120App.Width = 120
+	if code := list120App.Run([]string{"list", "--no-sync"}); code != 0 {
+		t.Fatalf("list(120) exit=%d err=%s", code, list120Err)
+	}
+	list120Text := list120Out.String()
+	wantGemFive := gemFiveReset.Local().Format("2006-01-02 15:04")
+	wantGemWeek := gemWeekReset.Local().Format("2006-01-02 15:04")
+	wantClaudeWeek := claudeWeekReset.Local().Format("2006-01-02 15:04")
+	var list120GemOK, list120ClaudeOK bool
+	for _, line := range strings.Split(list120Text, "\n") {
+		if strings.Contains(line, "Gemini Models") && strings.Contains(line, "80%") && strings.Contains(line, "86%") && strings.Contains(line, wantGemFive) && strings.Contains(line, wantGemWeek) {
+			list120GemOK = true
+		}
+		if strings.Contains(line, "Claude and GPT models") && strings.Contains(line, "100%") && strings.Contains(line, "0%") && strings.Contains(line, wantClaudeWeek) {
+			list120ClaudeOK = true
+		}
+	}
+	if !strings.Contains(list120Text, "5H RESET") || !strings.Contains(list120Text, "WEEKLY RESET") || !list120GemOK || !list120ClaudeOK {
+		t.Fatalf("list(120) missing both reset columns/values (gemini=%v claude=%v):\n%s", list120GemOK, list120ClaudeOK, list120Text)
+	}
+
+	// 5. `list --no-sync --json` preserves per-group remaining quota and reset timestamps.
+	listJSONApp, listJSONOut, listJSONErr := env.app("")
+	listJSONApp.Usage = prov
+	if code := listJSONApp.Run([]string{"list", "--no-sync", "--json"}); code != 0 {
+		t.Fatalf("list --json exit=%d err=%s", code, listJSONErr)
+	}
+	var listEnv struct {
+		Data struct {
+			Accounts []accountRow `json:"accounts"`
+			Current  *accountRow  `json:"current"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(listJSONOut.Bytes(), &listEnv); err != nil {
+		t.Fatalf("decode list --json: %v\n%s", err, listJSONOut.String())
+	}
+	if len(listEnv.Data.Accounts) != 1 || listEnv.Data.Accounts[0].Usage == nil || len(listEnv.Data.Accounts[0].Usage.Groups) != 2 {
+		t.Fatalf("unexpected list --json accounts: %s", listJSONOut.String())
+	}
+	if listEnv.Data.Current == nil || listEnv.Data.Current.Usage == nil || len(listEnv.Data.Current.Usage.Groups) != 2 {
+		t.Fatalf("unexpected list --json current: %s", listJSONOut.String())
+	}
+	lg := listEnv.Data.Accounts[0].Usage.Groups
+	if lg[0].FiveHour.RemainingPercent != 80 || lg[0].FiveHour.ResetsAt == nil || lg[1].Weekly.RemainingPercent != 0 || lg[1].Weekly.ResetsAt == nil {
+		t.Fatalf("unexpected list --json group resets: %+v", lg)
+	}
+}
+
+func TestListSyncActiveUnifiedAccountPreservesPlanUsageAndSwitchedAt(t *testing.T) {
+	env := newTestEnv(t, false)
+	seedApp, _, _ := env.app("")
+	configureSlottedStorage(env, seedApp)
+
+	legacyTok := makeCLITokenUnified(t, "clfgame1@example.com", "sub-clf", "ref-legacy", false)
+	unifiedTok := makeCLITokenUnified(t, "clfgame1@example.com", "sub-clf", "ref-unified", true)
+	otherTok := makeCLITokenUnified(t, "spare@example.com", "sub-spare", "ref-spare", false)
+
+	res1, err := seedApp.Store.Upsert(legacyTok, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := seedApp.Store.Upsert(otherTok, "spare", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a pre-SwitchedAt registry (SwitchedAt zero, Previous set, older LastUsedAt)
+	// while live storage has the unified slot active for the same account!
+	earlier := testNow.Add(-6 * time.Hour)
+	reg, err := seedApp.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Active = res1.Account.ID
+	reg.Previous = res2.Account.ID
+	reg.SwitchedAt = time.Time{}
+	for i := range reg.Accounts {
+		if reg.Accounts[i].ID == res1.Account.ID {
+			reg.Accounts[i].LastUsedAt = earlier
+		}
+	}
+	if err := seedApp.Store.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+
+	uPath := env.tokenPath + "-unified"
+	flagPath := filepath.Join(env.dir, "gemini", "antigravity-unified-session")
+	if err := os.MkdirAll(filepath.Dir(env.tokenPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(flagPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uPath, unifiedTok, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flagPath, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mock CCPA (rejects unified client TOS) + AICode (returns Ultra + per-group quotas).
+	ccpa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			_, _ = w.Write([]byte(`{"ineligibleTiers":[{"reasonCode":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}`))
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			_, _ = w.Write([]byte(`{"groups":[{"displayName":"All Models","buckets":[{"bucketId":"gemini-4-neon-high","remainingFraction":1.0}]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ccpa.Close()
+
+	gemFiveReset := testNow.Add(3*time.Hour + 20*time.Minute).UTC().Format(time.RFC3339)
+	gemWeekReset := testNow.Add(4*24*time.Hour + 20*time.Hour).UTC().Format(time.RFC3339)
+	claudeWeekReset := testNow.Add(27 * time.Hour).UTC().Format(time.RFC3339)
+	aicode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ":fetchLicenses"):
+			_, _ = w.Write([]byte(`{"licenses":[{"userTier":"g1-ultra-tier","tierDisplayName":"Google AI Ultra"}]}`))
+		case strings.HasSuffix(r.URL.Path, ":fetchQuotaStatus"):
+			_, _ = w.Write([]byte(`{"quotaSummary":{"groups":[` +
+				`{"displayName":"Gemini Models","buckets":[` +
+				`{"bucketId":"gemini-5h","refreshWindowLabel":"5h","remainingFraction":0.80,"resetTime":"` + gemFiveReset + `"},` +
+				`{"bucketId":"gemini-weekly","refreshWindowLabel":"weekly","remainingFraction":0.86,"resetTime":"` + gemWeekReset + `"}` +
+				`]},` +
+				`{"displayName":"Claude and GPT models","buckets":[` +
+				`{"bucketId":"3p-5h","refreshWindowLabel":"5h","remainingFraction":1.0,"disabled":true},` +
+				`{"bucketId":"3p-weekly","refreshWindowLabel":"weekly","resetTime":"` + claudeWeekReset + `"}` +
+				`]}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer aicode.Close()
+
+	usageClient := &usage.Client{
+		Endpoint:       ccpa.URL + "/v1internal",
+		AICodeEndpoint: aicode.URL + "/v1alpha",
+		UserAgent:      usage.DefaultUserAgent("0.5.7"),
+		HTTPClient:     ccpa.Client(),
+		Now:            func() time.Time { return testNow },
+	}
+	inspectProcs := func(switchedAt time.Time) agyProcessSummary {
+		// Simulate 6 running `agy acp` sessions started 30m before testNow.
+		procStart := testNow.Add(-30 * time.Minute)
+		summary := agyProcessSummary{Running: 6, RunningACP: 6, RunningOrca: 6}
+		if !switchedAt.IsZero() && procStart.Add(2*time.Second).Before(switchedAt) {
+			summary.Stale = 6
+			summary.StaleACP = 6
+		}
+		return summary
+	}
+
+	// Run `quotaswitch list` (default sync ENABLED) twice in a row!
+	for run := 1; run <= 2; run++ {
+		app, out, errOut := env.app("")
+		configureSlottedStorage(env, app)
+		app.Usage = usageClient
+		app.InspectAgyProcesses = inspectProcs
+		app.Width = 80
+		if code := app.Run([]string{"list"}); code != 0 {
+			t.Fatalf("run %d: list exit=%d err=%s", run, code, errOut)
+		}
+		text := out.String()
+		if strings.Contains(text, "predate the last account switch") {
+			t.Fatalf("run %d: spurious stale-process warning after list sync:\n%s", run, text)
+		}
+		for _, want := range []string{"Ultra", "Gemini Models", "80%", "86%", "in 3h 20m", "Claude and GPT models", "100%", "0%", "in 1d 3h"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("run %d: list output missing %q:\n%s", run, want, text)
+			}
+		}
+
+		reloaded, err := seedApp.Store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reloaded.SwitchedAt.IsZero() {
+			t.Fatalf("run %d: list sync falsely set SwitchedAt=%v", run, reloaded.SwitchedAt)
+		}
+		if got := reloaded.FindByID(res1.Account.ID).LastUsedAt; !got.Equal(earlier) {
+			t.Fatalf("run %d: list sync falsely bumped LastUsedAt=%v, want %v", run, got, earlier)
+		}
+	}
+
+	// Verify `status` also reports zero stale processes.
+	stApp, stOut, stErr := env.app("")
+	configureSlottedStorage(env, stApp)
+	stApp.InspectAgyProcesses = inspectProcs
+	if code := stApp.Run([]string{"status"}); code != 0 {
+		t.Fatalf("status exit=%d err=%s", code, stErr)
+	}
+	if strings.Contains(stOut.String(), "predate") {
+		t.Fatalf("spurious stale-process warning in status after list sync:\n%s", stOut.String())
+	}
+}

@@ -844,15 +844,28 @@ func (a *App) liveFrameLines(state *liveState, mode liveMode) []string {
 	} else {
 		start, end := state.viewport(a.tableHeight())
 		selected := state.selectedIndex()
-		columns, withUsage, withResets := accountTableLayout(state.rows)
-		allRows := make([]tableRow, len(state.rows))
-		for i, row := range state.rows {
-			var checked *bool
-			if mode == liveModeRemove {
-				value := state.checked[row.ID]
-				checked = &value
+		buildLive := func(compactReset bool) ([]tableColumn, []tableRow, bool) {
+			columns, withUsage, withResets := accountTableLayout(state.rows, compactReset)
+			allRows := make([]tableRow, len(state.rows))
+			for i, row := range state.rows {
+				var checked *bool
+				if mode == liveModeRemove {
+					value := state.checked[row.ID]
+					checked = &value
+				}
+				allRows[i] = a.accountTableRow(row, now, checked, false, withUsage, withResets, compactReset)
 			}
-			allRows[i] = a.accountTableRow(row, now, checked, false, withUsage, withResets)
+			return columns, allRows, withUsage
+		}
+		columns, allRows, withUsage := buildLive(false)
+		if withUsage {
+			fitWidth := width - 2
+			if fitWidth < 1 {
+				fitWidth = 1
+			}
+			if _, selected := fitTableColumns(fitWidth, columns, allRows); !tableHasSelectedColumn(columns, selected, "WEEKLY RESET") {
+				columns, allRows, _ = buildLive(true)
+			}
 		}
 		visible := append([]tableRow(nil), allRows[start:end]...)
 		for i := range visible {

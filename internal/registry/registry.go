@@ -78,7 +78,7 @@ type Registry struct {
 	Version    int       `json:"version"`
 	Active     string    `json:"active,omitempty"`
 	Previous   string    `json:"previous,omitempty"`
-	SwitchedAt time.Time `json:"switched_at,omitempty"`
+	SwitchedAt time.Time `json:"switched_at,omitzero"`
 	Config     *Config   `json:"config,omitempty"`
 	Accounts   []Account `json:"accounts"`
 }
@@ -532,7 +532,9 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 	if fingerprint != "" {
 		account.Fingerprint = fingerprint
 	}
-	account.LastUsedAt = now
+	if created || account.LastUsedAt.IsZero() || (activate && previousActive != account.ID) {
+		account.LastUsedAt = now
+	}
 	if account.AddedAt.IsZero() {
 		account.AddedAt = now
 	}

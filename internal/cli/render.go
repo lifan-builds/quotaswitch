@@ -144,30 +144,47 @@ func (a *App) renderAccountRows(rows []accountRow, now time.Time) {
 
 func (a *App) renderAccountTable(rows []accountRow, now time.Time, highlight int, newline string) {
 	width := a.tableWidth()
-	columns, withUsage, withResets := accountTableLayout(rows)
 	displayRows := groupDisplayRows(rows)
-	tableRows := make([]tableRow, 0, len(displayRows))
-	for _, display := range displayRows {
-		if display.Header != "" {
-			header := display.Header
-			if visibleWidth(header) > width {
-				header = truncatePlain(header, width)
+	build := func(compactReset bool) ([]tableColumn, []tableRow, bool) {
+		columns, withUsage, withResets := accountTableLayout(rows, compactReset)
+		tableRows := make([]tableRow, 0, len(displayRows))
+		for _, display := range displayRows {
+			if display.Header != "" {
+				header := display.Header
+				if visibleWidth(header) > width {
+					header = truncatePlain(header, width)
+				}
+				tableRows = append(tableRows, tableRow{Group: a.dim(header)})
+				continue
 			}
-			tableRows = append(tableRows, tableRow{Group: a.dim(header)})
-			continue
+			if withUsage && display.Row.Usage != nil && len(display.Row.Usage.Groups) > 1 {
+				tableRows = append(tableRows, a.accountGroupTableRows(*display.Row, now, display.Indent, withResets, compactReset, display.Index == highlight)...)
+				continue
+			}
+			row := a.accountTableRow(*display.Row, now, nil, display.Indent, withUsage, withResets, compactReset)
+			row.Highlight = display.Index == highlight
+			tableRows = append(tableRows, row)
 		}
-		if withUsage && display.Row.Usage != nil && len(display.Row.Usage.Groups) > 1 {
-			tableRows = append(tableRows, a.accountGroupTableRows(*display.Row, now, display.Indent, withResets, display.Index == highlight)...)
-			continue
+		return columns, tableRows, withUsage
+	}
+
+	columns, tableRows, withUsage := build(false)
+	if withUsage {
+		fitWidth := width
+		if highlight >= 0 {
+			fitWidth -= 2
+			if fitWidth < 1 {
+				fitWidth = 1
+			}
 		}
-		tableRow := a.accountTableRow(*display.Row, now, nil, display.Indent, withUsage, withResets)
-		tableRow.Highlight = display.Index == highlight
-		tableRows = append(tableRows, tableRow)
+		if _, selected := fitTableColumns(fitWidth, columns, tableRows); !tableHasSelectedColumn(columns, selected, "WEEKLY RESET") {
+			columns, tableRows, _ = build(true)
+		}
 	}
 	a.renderTable(a.Out, width, columns, tableRows, newline)
 }
 
-func (a *App) accountTableRow(row accountRow, _ time.Time, checked *bool, indent, withUsage, withResets bool) tableRow {
+func (a *App) accountTableRow(row accountRow, now time.Time, checked *bool, indent, withUsage, withResets, compactReset bool) tableRow {
 	number := "-"
 	if row.Number > 0 {
 		number = fmt.Sprintf("%02d", row.Number)
@@ -200,19 +217,27 @@ func (a *App) accountTableRow(row accountRow, _ time.Time, checked *bool, indent
 		if withResets {
 			cells = append(cells, a.resetCreditsCell(row))
 		}
-		cells = append(cells,
-			a.limitGroupCell(row),
-			a.resetCell(row, false),
-			a.resetCell(row, true),
-		)
+		cells = append(cells, a.limitGroupCell(row))
+		if compactReset {
+			var five, weekly *usage.Window
+			if row.Usage != nil {
+				five, weekly = row.Usage.FiveHour, row.Usage.Weekly
+			}
+			cells = append(cells, bindingWindowReset(five, weekly, now))
+		} else {
+			cells = append(cells,
+				a.resetCell(row, false),
+				a.resetCell(row, true),
+			)
+		}
 	}
 	return tableRow{Cells: cells}
 }
 
-func (a *App) accountGroupTableRows(row accountRow, now time.Time, indent, withResets, highlighted bool) []tableRow {
+func (a *App) accountGroupTableRows(row accountRow, now time.Time, indent, withResets, compactReset, highlighted bool) []tableRow {
 	groups := row.Usage.Groups
 	out := make([]tableRow, 0, len(groups))
-	base := a.accountTableRow(row, now, nil, indent, false, false)
+	base := a.accountTableRow(row, now, nil, indent, false, false, false)
 	for i, g := range groups {
 		var cells []string
 		if i == 0 {
@@ -236,14 +261,31 @@ func (a *App) accountGroupTableRows(row accountRow, now time.Time, indent, withR
 		if groupName == "" {
 			groupName = "-"
 		}
-		cells = append(cells,
-			groupName,
-			windowResetCell(g.FiveHour),
-			windowResetCell(g.Weekly),
-		)
+		cells = append(cells, groupName)
+		if compactReset {
+			cells = append(cells, bindingWindowReset(g.FiveHour, g.Weekly, now))
+		} else {
+			cells = append(cells,
+				windowResetCell(g.FiveHour),
+				windowResetCell(g.Weekly),
+			)
+		}
 		out = append(out, tableRow{Cells: cells, Highlight: i == 0 && highlighted})
 	}
 	return out
+}
+
+func bindingWindowReset(five, weekly *usage.Window, now time.Time) string {
+	var binding *usage.Window
+	for _, w := range []*usage.Window{five, weekly} {
+		if w != nil && w.ResetsAt != nil && (binding == nil || w.RemainingPercent < binding.RemainingPercent) {
+			binding = w
+		}
+	}
+	if binding == nil {
+		return "-"
+	}
+	return humanUntil(*binding.ResetsAt, now)
 }
 
 func (a *App) windowUsageCell(w *usage.Window, stale bool) string {

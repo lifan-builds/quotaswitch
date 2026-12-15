@@ -409,7 +409,7 @@ func (a *App) renderDashSeats(buf *bytes.Buffer, width int, rows []accountRow, n
 	if !withGroups {
 		table := make([]tableRow, len(rows))
 		for i, row := range rows {
-			base := a.accountTableRow(row, now, nil, false, false, false)
+			base := a.accountTableRow(row, now, nil, false, false, false, false)
 			cells := append(base.Cells, a.planCell(row), a.usageCell(row, false), a.usageCell(row, true))
 			if withResets {
 				cells = append(cells, a.resetCreditsCell(row))
@@ -423,7 +423,7 @@ func (a *App) renderDashSeats(buf *bytes.Buffer, width int, rows []accountRow, n
 
 	table := make([]tableRow, 0, len(rows)*2)
 	for _, row := range rows {
-		base := a.accountTableRow(row, now, nil, false, false, false)
+		base := a.accountTableRow(row, now, nil, false, false, false, false)
 		if row.Usage == nil || len(row.Usage.Groups) == 0 {
 			cells := append(base.Cells, a.planCell(row), "-", a.usageCell(row, false), a.usageCell(row, true))
 			if withResets {
@@ -464,16 +464,7 @@ func (a *App) dashGroupResetCell(g usage.GroupSummary, usageError string, now ti
 	if usageError != "" {
 		return a.red(usageError)
 	}
-	var binding *usage.Window
-	for _, w := range []*usage.Window{g.FiveHour, g.Weekly} {
-		if w != nil && w.ResetsAt != nil && (binding == nil || w.RemainingPercent < binding.RemainingPercent) {
-			binding = w
-		}
-	}
-	if binding == nil {
-		return "-"
-	}
-	return humanUntil(*binding.ResetsAt, now)
+	return bindingWindowReset(g.FiveHour, g.Weekly, now)
 }
 
 func (a *App) dashResetExpiryWarning(rows []accountRow, now time.Time) string {
@@ -548,16 +539,7 @@ func (a *App) dashResetCell(row accountRow, now time.Time) string {
 	if row.Usage == nil {
 		return "-"
 	}
-	var binding *usage.Window
-	for _, w := range []*usage.Window{row.Usage.FiveHour, row.Usage.Weekly} {
-		if w != nil && w.ResetsAt != nil && (binding == nil || w.RemainingPercent < binding.RemainingPercent) {
-			binding = w
-		}
-	}
-	if binding == nil {
-		return "-"
-	}
-	return humanUntil(*binding.ResetsAt, now)
+	return bindingWindowReset(row.Usage.FiveHour, row.Usage.Weekly, now)
 }
 
 func creditExpiryUntil(g gateway.AccountCreditStatus, now time.Time) (time.Duration, bool) {

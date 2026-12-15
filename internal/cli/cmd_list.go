@@ -94,7 +94,7 @@ func (a *App) cmdList(args []string) int {
 	if current != nil {
 		matched, _ = reg.Match(currentRaw)
 		if matched != nil && !*noSync {
-			if matched.Fingerprint != current.Fingerprint() || matched.Email != current.Email() {
+			if matched.Fingerprint != current.Fingerprint() || (current.Email() != "" && matched.Email != current.Email()) {
 				if _, err := a.Store.Upsert(currentRaw, "", false); err != nil {
 					a.warn("could not refresh the stored snapshot of the live account: %v", err)
 				} else if reloaded, err := a.Store.Load(); err != nil {
