@@ -108,6 +108,8 @@ After switching, restart `agy`; a running session keeps the old credential in me
 | `quotaswitch switch [<query>\|-] [--live] [--target all\|cli\|desktop] [--relaunch] [--no-relaunch] [--no-auto-continue]` | Switch interactively, by query, or to the previous account |
 | `quotaswitch rotate [--provider agy\|codex\|all] [--target all\|cli\|desktop] [--relaunch] [--no-relaunch] [--no-auto-continue] [--force] [--watch] [--interval <dur>]` | Automatically switch model/account on quota exhaustion for Antigravity, Codex, or both |
 | `quotaswitch codex <list\|usage\|credits\|billing\|summary\|exec\|switch\|rotate\|reset\|add\|login\|warmup\|status> [options]` | Manage OpenAI Codex accounts, 5H/weekly + manual reset credits, bounded `exec` delegation, switching, PKCE login, and session continuation |
+| `quotaswitch devin <status\|usage> [--no-usage]` | Inspect separately metered Devin CLI authentication, plan, remaining included subscription usage, and reset timing |
+| `quotaswitch prepare-session [--auto \| --agent <id> \| --model <id> \| launch -- <orca...>]` | Select or launch a subscription-backed Antigravity, pooled Codex OAuth, or native Devin session for Orca / ACP |
 | `quotaswitch gateway <serve\|enable\|disable\|status\|models>` | Use pooled subscriptions in Codex Desktop and CLI, or pooled GPT, Gemini, and Claude models in Antigravity |
 | `quotaswitch remove [<query>...] [--all] [--logout] [--yes] [--live]` | Remove stored accounts |
 | `quotaswitch alias set <query> <alias>` | Set an alias |

@@ -150,13 +150,39 @@ Read `quotaswitch codex summary --json` before dispatch. Under `data.oauth`, `he
 | 0.5 to below 0.75 | Keep the previous limit |
 | At least 0.75 | Allow up to three |
 
-### Prepare a new ACP process
+### Prepare or launch a new Orca / ACP session
 
-Run `quotaswitch prepare-session --model gemini-4-neon --session job-42 --readonly --json` to preview. Neon and Carbon use `gemini`, Claude and GPT use `3p`. Both windows must be present and fresh within two minutes. The lower percentage controls selection. Switch from Ultra below 10% to Free at 20% or more. Return to Ultra at 25%. The command checks the shared CLI identity and never restarts Desktop.
+`quotaswitch prepare-session` handles both explicit model/agent pins and subscription-only Orca worker routing:
 
-1. Omit `--readonly` immediately before launching a new process. Queue on a nonzero exit, including missing quota, a changed identity, a busy lease, or a running agy process that would require a cross-account switch.
-2. On success start the child and verify its identity against `data.account_alias`. Within 60 seconds run `quotaswitch prepare-session confirm <lease_id> --session job-42 --json` with the returned `data.lease_id`.
-3. If launch fails, run `quotaswitch prepare-session rollback <lease_id> --session job-42 --json` within the same lease. A changed login, running process, expired lease or different session prevents restoring the previous account.
+1. **Explicit Antigravity ACP model pin (`--model <id>`):**
+   Run `quotaswitch prepare-session --model gemini-4-neon --session job-42 --readonly --json` to preview. Neon and Carbon use `gemini`, Claude and ACP GPT use `3p`. Both windows must be present and fresh within two minutes. The lower percentage controls selection. Switch from Ultra below 10% to Free at 20% or more. Return to Ultra at 25%. Explicit model pins never fall back across providers or rewrite `--model`. The command checks the shared CLI identity and never restarts Desktop:
+   - Omit `--readonly` immediately before launching a new process. Queue on a nonzero exit, including missing quota, a changed identity, a busy lease, or a running `agy` process that would require a cross-account switch.
+   - On success start the child and verify its identity against `data.account_alias`. Within 60 seconds run `quotaswitch prepare-session confirm <lease_id> --session job-42 --json` with the returned `data.lease_id`.
+   - If launch fails, run `quotaswitch prepare-session rollback <lease_id> --session job-42 --json` within the same lease. A changed login, running process, expired lease, or different session prevents restoring the previous account.
+
+2. **Explicit Devin Max selection (`--agent devin`):**
+   Run `quotaswitch prepare-session --agent devin --session job-42 --readonly --json` (or `quotaswitch devin usage --json` / `quotaswitch dash --json`) to inspect local Devin CLI subscription status. QuotaSwitch uses supported Devin CLI interfaces only (`devin auth status --process-model in-process` and the CLI `/usage` command in an isolated ephemeral session—zero LLM prompts, zero persisted sessions, zero raw credential reads, and never counted as Codex OAuth). It distinguishes `missing`, `logged_out`, `unavailable`, `stale`, and `exhausted` states from `usable` subscription quota, and never infers quota from authentication or `devin models list`. Because Orca registers `devin` without `--model` or `--effort` support, `prepare-session` rejects `--model` and `--effort` with `--agent devin` and emits `orca_args: ["--agent", "devin"]`. Unknown, stale, or 0% quota blocks launch so automatic workers never trigger prepaid on-demand overage spend.
+
+3. **Automatic subscription fallback & single-execution Orca launch (`--auto` / `prepare-session launch`):**
+   For unpinned Orca launches, QuotaSwitch evaluates subscription pools in order—**Antigravity Gemini (`--agent antigravity --model gemini-4-neon --effort high`) -> pooled Codex OAuth (`--agent codex --model gpt-6.3-astra --effort high`) -> native Devin (`--agent devin`)**—without touching OpenAI API credit grants or Devin paid overage:
+
+   ```shell
+   # Preview automatic pool selection for coding vs creative/research/coordination work
+   quotaswitch prepare-session --auto --work coding --readonly --json
+   quotaswitch prepare-session --auto --work creative --readonly --json
+
+   # Route and execute an Orca worker launch once (acquires & confirms/rolls back any agy lease)
+   quotaswitch prepare-session launch --auto --work coding --session item-123-t1 --json -- \
+     orchestration worker-start --environment local --worktree new-child --name task-1 --spec-file ./spec.md --json
+
+   # Explicit native Devin worker launch via Orca CLI (no --model flag)
+   quotaswitch prepare-session launch --agent devin --session item-123-devin --json -- \
+     orchestration worker-start --environment local --worktree current --spec-file ./spec.md --json
+   ```
+
+   - `--work creative|research|coordination` skips pooled GPT (`ineligible_for_<work>`) and falls back directly from Gemini to native Devin when Gemini is unavailable.
+   - All fallback checks happen strictly pre-launch. Once `orca` is invoked, QuotaSwitch never retries on another pool, and `--session <id>` records a 7-day single-execution hash in `launches.json` (`0600`) so duplicate calls cannot spawn a second worker for the same job.
+   - Limitations: `Orca.app` has no global pre-launch hook when callers invoke bare `orca orchestration worker-start` directly; fleet coordinators (such as `bot:Lead` and Domain Leads) route eligible worker starts through `quotaswitch prepare-session launch` (or `prepare-session --auto` / `--agent devin`). Devin CLI exposes subscription quota through its interactive `/usage` slash command rather than a standalone `devin usage --json` subcommand, so live uncached Devin probes take ~3–4s on Unix PTYs and are cached for 60s (`ErrPTYUnsupported` on Windows).
 
 Use one shared QuotaSwitch home on the host. All launchers must follow the lease protocol. The OS lock serializes decisions and the lease covers the gap before launch confirmation. Keep cross-account launches serialized. An independent manual login can invalidate a lease. Existing sessions have no private credential namespace.
 

@@ -21,6 +21,7 @@ const usageGroupWorkers = 8
 
 func (a *App) cmdUsage(args []string) int {
 	fs := a.newFlagSet("usage")
+	provider := fs.String("provider", "agy", "provider to inspect: agy, codex, devin, or all")
 	all := fs.Bool("all", false, "show every stored account")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
@@ -30,6 +31,35 @@ func (a *App) cmdUsage(args []string) int {
 	}
 	if *all && fs.NArg() > 0 {
 		return a.usageFor("usage", "usage --all does not take a query")
+	}
+	switch strings.ToLower(strings.TrimSpace(*provider)) {
+	case "agy":
+	case "codex":
+		var fwd []string
+		if *all {
+			fwd = append(fwd, "--all")
+		}
+		if fs.NArg() == 1 {
+			fwd = append(fwd, fs.Arg(0))
+		}
+		return a.cmdCodexUsage(fwd)
+	case "devin":
+		if fs.NArg() > 0 {
+			return a.usageFor("usage", "usage --provider=devin takes no account query")
+		}
+		st := a.fetchDevinStatus(true)
+		if a.JSON {
+			return a.okJSON(st)
+		}
+		a.renderDevinUsageText(st)
+		return 0
+	case "all":
+		if fs.NArg() > 0 {
+			return a.usageFor("usage", "usage --provider=all takes no account query")
+		}
+		return a.cmdUsageAllProviders()
+	default:
+		return a.usageFor("usage", "provider must be 'agy', 'codex', 'devin', or 'all'")
 	}
 	if *all {
 		return a.cmdUsageAll()
@@ -383,4 +413,39 @@ func usageLabel(account *registry.Account, tokenFile *agy.TokenFile) string {
 		}
 	}
 	return "the live account"
+}
+
+func (a *App) cmdUsageAllProviders() int {
+	now := a.now()
+	agyRows, _ := a.agyAccountRows(true)
+	var codexRows []accountRow
+	if a.CodexStore != nil && a.CodexStore.Exists() {
+		if data, err := a.CodexStore.Load(); err == nil {
+			_, _ = a.CodexStore.SyncActiveFromLiveAuth(data, now)
+			codexRows = a.buildCodexAccountRows(a.CodexStore, data, now, true)
+		}
+	}
+	devinStatus := a.fetchDevinStatus(true)
+	if a.JSON {
+		return a.okJSON(map[string]any{
+			"agy":   agyRows,
+			"codex": codexRows,
+			"devin": devinStatus,
+		})
+	}
+	fmt.Fprintln(a.Out, "=== Antigravity (agy) ===")
+	if len(agyRows) == 0 {
+		fmt.Fprintln(a.Out, "No Antigravity accounts stored.")
+	} else {
+		a.renderAccountRows(agyRows, now)
+	}
+	fmt.Fprintln(a.Out, "\n=== OpenAI Codex (codex) ===")
+	if len(codexRows) == 0 {
+		fmt.Fprintln(a.Out, "No Codex accounts stored.")
+	} else {
+		a.renderAccountRows(codexRows, now)
+	}
+	fmt.Fprintln(a.Out, "\n=== Devin (devin) ===")
+	a.renderDevinUsageText(devinStatus)
+	return 0
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/agy"
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 	"github.com/lifan-builds/quotaswitch/internal/desktop"
+	"github.com/lifan-builds/quotaswitch/internal/devin"
 	"github.com/lifan-builds/quotaswitch/internal/gateway"
 	"github.com/lifan-builds/quotaswitch/internal/registry"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
@@ -36,6 +37,8 @@ type App struct {
 	CodexStore            *codex.Store
 	CodexUsage            *codex.UsageClient
 	CodexOps              *codex.ProcessOps
+	Devin                 devin.Provider
+	OrcaExec              func(args []string) (stdout, stderr string, exitCode int, err error)
 	AntigravityDataDir    string
 	GatewaySettingsPath   string
 	GatewayListenAddr     string
@@ -79,6 +82,7 @@ func New() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	devinClient := devin.NewClient(nil)
 	return &App{
 		In:                  os.Stdin,
 		Out:                 os.Stdout,
@@ -89,6 +93,7 @@ func New() (*App, error) {
 		CodexStore:          codexStore,
 		CodexUsage:          codex.NewUsageClient(),
 		CodexOps:            codex.DefaultProcessOps(),
+		Devin:               devin.NewCache(devinClient, devin.DefaultCacheTTL),
 		AntigravityDataDir:  defaultAntigravityDataDir(),
 		GatewaySettingsPath: gateway.DefaultAntigravitySettingsPath(),
 		Usage:               usage.NewCache(usageClient),
@@ -173,6 +178,8 @@ func (a *App) Run(args []string) int {
 		return a.cmdUsage(rest)
 	case "codex":
 		return a.cmdCodex(rest)
+	case "devin":
+		return a.cmdDevin(rest)
 	case "health":
 		return a.cmdHealth(rest)
 	case "gateway":

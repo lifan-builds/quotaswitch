@@ -28,14 +28,14 @@ var commandSpecs = []CommandSpec{
 		Group:    "Account management",
 		Synopsis: "list, ls",
 		Summary:  "List stored accounts and the live agy account",
-		Usage:    []string{"quotaswitch list [--provider <agy|codex|all>] [--active] [--no-sync] [--no-usage] [--live]"},
+		Usage:    []string{"quotaswitch list [--provider <agy|codex|devin|all>] [--active] [--no-sync] [--no-usage] [--live]"},
 		Description: "List stored accounts. The live agy credential is marked with *.\n" +
 			"The active account snapshot is refreshed automatically when agy has rotated\n" +
 			"its tokens; pass --no-sync to keep this command read-only. Plan and shared\n" +
 			"5-hour/weekly quota are fetched when available; --no-usage skips that lookup.\n" +
 			"--live opens a refreshing interactive view.",
 		Options: []OptionSpec{
-			{Flag: "--provider <name>", Description: "Provider to list: agy, codex, or all (default \"agy\")"},
+			{Flag: "--provider <name>", Description: "Provider to list: agy, codex, devin, or all (default \"agy\")"},
 			{Flag: "--active", Description: "Only show the active account"},
 			{Flag: "--no-sync", Description: "Do not update the stored snapshot of the live account"},
 			{Flag: "--no-usage", Description: "Do not fetch plan and quota data"},
@@ -110,16 +110,30 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
-		Name:        "prepare-session",
-		Group:       "Account management",
-		Synopsis:    "prepare-session",
-		Summary:     "Select a quota bucket for a new Antigravity CLI session",
-		Usage:       []string{"quotaswitch prepare-session --model <id> [--session <id>] [--readonly] [--json]", "quotaswitch prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]"},
-		Description: "Check fresh Gemini or 3P quota before starting a new agy process.\nConfirm the 60-second lease after verifying the launch identity, or roll it back on failure.",
+		Name:     "prepare-session",
+		Group:    "Account management",
+		Synopsis: "prepare-session",
+		Summary:  "Select or launch a subscription-backed Antigravity, Codex, or Devin session",
+		Usage: []string{
+			"quotaswitch prepare-session --model <id> [--session <id>] [--readonly] [--json]",
+			"quotaswitch prepare-session --agent <antigravity|codex|devin> [--model <id>] [--effort <level>] [--session <id>] [--readonly] [--json]",
+			"quotaswitch prepare-session --auto [--work <coding|creative|research|coordination>] [--session <id>] [--readonly] [--json]",
+			"quotaswitch prepare-session launch [--auto | --agent <id> | --model <id>] [--effort <level>] [--work <kind>] [--session <id>] [--json] -- <orca command...>",
+			"quotaswitch prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]",
+		},
+		Description: "Check fresh subscription quota before starting a new Antigravity, pooled Codex OAuth, or native Devin\n" +
+			"session. Explicit --model pins stay on their exact Gemini, 3P, or Codex bucket; --agent devin checks\n" +
+			"Devin Max subscription usage without --model/--effort; --auto falls back across Gemini, pooled GPT,\n" +
+			"and native Devin when earlier pools are unavailable for the requested work without paid overage.\n" +
+			"`prepare-session launch -- <orca command...>` runs the selected Orca launch once and manages leases.",
 		Options: []OptionSpec{
-			{Flag: "--model <id>", Description: "Gemini, Claude or GPT model ID"},
-			{Flag: "--session <id>", Description: "Bind the launch lease to a session"},
-			{Flag: "--readonly", Description: "Preview the selection without switching or reserving a seat"},
+			{Flag: "--model <id>", Description: "Explicit model pin (Gemini, Claude, or GPT; omitted for Devin)"},
+			{Flag: "--agent <id>", Description: "Explicit Orca agent: antigravity, codex, or devin"},
+			{Flag: "--effort <level>", Description: "Reasoning effort for Antigravity or Codex launches"},
+			{Flag: "--auto", Description: "Automatic subscription fallback: Gemini -> pooled GPT -> native Devin"},
+			{Flag: "--work <kind>", Description: "Work eligibility for --auto: coding (default), creative, research, or coordination"},
+			{Flag: "--session <id>", Description: "Bind the launch lease and single-execution guard to a session"},
+			{Flag: "--readonly", Description: "Preview the selection without switching, reserving a seat, or launching"},
 		},
 	},
 	{
@@ -233,31 +247,35 @@ var commandSpecs = []CommandSpec{
 		Name:     "dash",
 		Group:    "Account management",
 		Synopsis: "dash [--watch]",
-		Summary:  "Show Antigravity, Codex, API credit burn-rate/expiry, routing, and gateway status",
+		Summary:  "Show Antigravity, Codex, Devin, API credit burn-rate/expiry, routing, and gateway status",
 		Usage:    []string{"quotaswitch dash [--watch]"},
 		Description: "Show one compact table per pool: Antigravity accounts with 5-hour/weekly quota,\n" +
-			"Codex OAuth seat headroom, API credit grants ordered by expiry with live $/d burn\n" +
-			"rate and days-until-expiry depletion forecasts, active primary/background routing\n" +
-			"targets, and the local gateway on 127.0.0.1:18455. --watch repaints in place every\n" +
-			"live refresh interval (`quotaswitch config live`); with --json it emits one document per refresh.",
+			"Codex OAuth seat headroom, separately metered Devin subscription usage, API credit\n" +
+			"grants ordered by expiry with live $/d burn rate and days-until-expiry depletion\n" +
+			"forecasts, active primary/background routing targets, and the local gateway on\n" +
+			"127.0.0.1:18455. --watch repaints in place every live refresh interval\n" +
+			"(`quotaswitch config live`); with --json it emits one document per refresh.",
 		Options:  []OptionSpec{{Flag: "--watch", Description: "Refresh continuously until interrupted"}},
 		Examples: []string{"quotaswitch dash", "quotaswitch dash --watch", "quotaswitch --json dash"},
 	},
 	{
 		Name:     "usage",
 		Group:    "Account management",
-		Synopsis: "usage [query] [--all]",
-		Summary:  "Show Antigravity quota groups",
+		Synopsis: "usage [query] [--all] [--provider <agy|codex|devin|all>]",
+		Summary:  "Show Antigravity, Codex, or Devin quota usage",
 		Usage: []string{
-			"quotaswitch usage [<query>]",
-			"quotaswitch usage --all",
+			"quotaswitch usage [<query>] [--provider <agy|codex|devin|all>]",
+			"quotaswitch usage --all [--provider <agy|codex|all>]",
 		},
 		Description: "Show the same quota groups as `agy /usage`: Gemini Models, Claude and GPT\n" +
 			"models, and any tier-specific group such as Ultra. Each group shows its 5-hour\n" +
-			"and weekly remaining percentage plus reset times. --all compares every stored\n" +
-			"account; a query selects one account.",
-		Options:  []OptionSpec{{Flag: "--all", Description: "Show every stored account"}},
-		Examples: []string{"quotaswitch usage", "quotaswitch usage work", "quotaswitch usage --all", "quotaswitch usage --json"},
+			"and weekly remaining percentage plus reset times. Pass --provider=devin to inspect\n" +
+			"Devin Max subscription usage, or --provider=all to compare every provider.",
+		Options: []OptionSpec{
+			{Flag: "--provider <name>", Description: "Provider to inspect: agy, codex, devin, or all (default \"agy\")"},
+			{Flag: "--all", Description: "Show every stored account"},
+		},
+		Examples: []string{"quotaswitch usage", "quotaswitch usage work", "quotaswitch usage --all", "quotaswitch usage --provider=devin", "quotaswitch usage --json"},
 	},
 	{
 		Name:     "codex",
@@ -300,6 +318,29 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch codex switch 2 --relaunch",
 			"quotaswitch codex rotate --relaunch",
 			"quotaswitch rotate --provider=all --watch --interval=30s --relaunch",
+		},
+	},
+	{
+		Name:     "devin",
+		Group:    "Account management",
+		Synopsis: "devin <status|usage>",
+		Summary:  "Inspect separately metered Devin CLI authentication and subscription usage",
+		Usage: []string{
+			"quotaswitch devin status [--no-usage] [--json]",
+			"quotaswitch devin usage [--json]",
+		},
+		Description: "Inspect local Devin CLI presence, login state, plan tier, remaining included\n" +
+			"subscription quota, and reset timing using supported Devin CLI interfaces only.\n" +
+			"Devin is metered separately from Antigravity and Codex OAuth, never reads or pools\n" +
+			"raw credentials, and marks missing, logged_out, unavailable, stale, and exhausted\n" +
+			"states distinct from usable quota.",
+		Options: []OptionSpec{
+			{Flag: "--no-usage", Description: "Check CLI presence and authentication without fetching quota"},
+		},
+		Examples: []string{
+			"quotaswitch devin status",
+			"quotaswitch devin usage",
+			"quotaswitch --json devin usage",
 		},
 	},
 	{

@@ -1528,10 +1528,14 @@ func (a *App) cmdListAllProviders(activeOnly, noSync, noUsage bool) int {
 				agyRows = filtered
 			}
 		}
-		return a.okJSON(map[string]any{
+		payload := map[string]any{
 			"agy":   agyRows,
 			"codex": codexRows,
-		})
+		}
+		if a.Devin != nil {
+			payload["devin"] = a.fetchDevinStatus(!noUsage)
+		}
+		return a.okJSON(payload)
 	}
 
 	fmt.Fprintln(a.Out, "=== Antigravity (agy) ===")
@@ -1548,11 +1552,22 @@ func (a *App) cmdListAllProviders(activeOnly, noSync, noUsage bool) int {
 	_ = a.cmdList(append([]string{"--provider=agy"}, agyArgs...))
 
 	fmt.Fprintln(a.Out, "\n=== OpenAI Codex (codex) ===")
+	code := 0
 	if a.CodexStore == nil || !a.CodexStore.Exists() {
 		fmt.Fprintln(a.Out, "No Codex accounts stored.")
-		return 0
+	} else {
+		code = a.cmdCodexList(agyArgs)
 	}
-	return a.cmdCodexList(agyArgs)
+	if a.Devin != nil {
+		fmt.Fprintln(a.Out, "\n=== Devin (devin) ===")
+		st := a.fetchDevinStatus(!noUsage)
+		if noUsage {
+			a.renderDevinStatusText(st, false)
+		} else {
+			a.renderDevinUsageText(st)
+		}
+	}
+	return code
 }
 
 func (a *App) agyAccountRows(fetchUsage bool) ([]accountRow, error) {
