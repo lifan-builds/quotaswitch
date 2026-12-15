@@ -266,17 +266,7 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 				snap, uErr := p.AgyUsage.Fetch(ctx, acct.ID, tf)
 				p.observeSeat(alias, BackendAgy, uErr, failure.State != "")
 				if uErr == nil {
-					pct := 100
-					has := false
-					if snap.FiveHour != nil {
-						pct = snap.FiveHour.RemainingPercent
-						has = true
-					}
-					if snap.Weekly != nil && (!has || snap.Weekly.RemainingPercent < pct) {
-						pct = snap.Weekly.RemainingPercent
-						has = true
-					}
-					if has {
+					if pct, has := snap.BestPrimaryHeadroom(); has {
 						p.UpdateSeatHeadroom(BackendAgy, acct.ID, pct)
 					}
 				}

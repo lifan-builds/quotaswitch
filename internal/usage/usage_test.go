@@ -556,3 +556,71 @@ func TestWallClockStripsMonotonic(t *testing.T) {
 		t.Fatalf("tokenCache expiry retained monotonic clock: %q", got)
 	}
 }
+
+func TestSnapshotPreservesPerGroupSummariesAndBestHeadroom(t *testing.T) {
+	f99, f91, f100, f0, f89 := 0.99, 0.91, 1.0, 0.0, 0.89
+	ultraSnap := Snapshot{Plan: "Ultra"}
+	var ultraSummary quotaSummaryResponse
+	_ = json.Unmarshal([]byte(`{
+		"groups": [
+			{
+				"displayName": "Gemini Models",
+				"buckets": [
+					{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.99, "resetTime": "2026-12-15T04:30:00Z"},
+					{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.91, "resetTime": "2026-12-20T04:30:00Z"}
+				]
+			},
+			{
+				"displayName": "Claude and GPT models",
+				"buckets": [
+					{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "2026-12-15T04:30:00Z"},
+					{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.0, "resetTime": "2026-12-19T04:30:00Z"}
+				]
+			}
+		]
+	}`), &ultraSummary)
+	_ = f99
+	_ = f91
+	_ = f100
+	_ = f0
+	_ = f89
+	applySummary(&ultraSnap, ultraSummary)
+
+	if len(ultraSnap.Groups) != 2 {
+		t.Fatalf("groups = %d, want 2", len(ultraSnap.Groups))
+	}
+	if ultraSnap.Groups[0].Name != "Gemini Models" || ultraSnap.Groups[0].FiveHour.RemainingPercent != 99 || ultraSnap.Groups[0].Weekly.RemainingPercent != 91 {
+		t.Fatalf("unexpected Gemini group summary: %+v", ultraSnap.Groups[0])
+	}
+	if ultraSnap.Groups[1].Name != "Claude and GPT models" || ultraSnap.Groups[1].FiveHour.RemainingPercent != 100 || ultraSnap.Groups[1].Weekly.RemainingPercent != 0 {
+		t.Fatalf("unexpected Claude group summary: %+v", ultraSnap.Groups[1])
+	}
+	if pct, ok := ultraSnap.BestPrimaryHeadroom(); !ok || pct != 91 {
+		t.Fatalf("Ultra BestPrimaryHeadroom() = %d, %v; want 91, true", pct, ok)
+	}
+
+	freeSnap := Snapshot{Plan: "Free"}
+	var freeSummary quotaSummaryResponse
+	_ = json.Unmarshal([]byte(`{
+		"groups": [
+			{
+				"displayName": "Gemini Models",
+				"buckets": [
+					{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.0},
+					{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.89}
+				]
+			},
+			{
+				"displayName": "Claude and GPT models",
+				"buckets": [
+					{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+					{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0}
+				]
+			}
+		]
+	}`), &freeSummary)
+	applySummary(&freeSnap, freeSummary)
+	if pct, ok := freeSnap.BestPrimaryHeadroom(); !ok || pct != 0 {
+		t.Fatalf("Free BestPrimaryHeadroom() = %d, %v; want 0, true (must ignore Free Claude 100%%)", pct, ok)
+	}
+}

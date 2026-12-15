@@ -24,6 +24,9 @@ type TokenFile struct {
 	// IDTokenEmail is written by the Antigravity desktop language server
 	// instead of id_token after an in-app sign-in or token refresh.
 	IDTokenEmail string `json:"id_token_email,omitempty"`
+	// Unified marks credentials stored in agy 1.5.30+'s unified session slot
+	// (keyring user "antigravity-unified" / file "antigravity-oauth-token-unified").
+	Unified bool `json:"unified,omitempty"`
 }
 
 type Token struct {
@@ -123,6 +126,21 @@ func (t *TokenFile) Fingerprint() string {
 	}
 	sum := sha256.Sum256([]byte(secret))
 	return hex.EncodeToString(sum[:])[:16]
+}
+
+// SameAccount reports whether t and other authenticate the same Google account.
+func (t *TokenFile) SameAccount(other *TokenFile) bool {
+	if t == nil || other == nil {
+		return false
+	}
+	if s1, s2 := strings.TrimSpace(t.Subject()), strings.TrimSpace(other.Subject()); s1 != "" && s2 != "" {
+		return s1 == s2
+	}
+	if e1, e2 := strings.TrimSpace(t.Email()), strings.TrimSpace(other.Email()); e1 != "" && e2 != "" {
+		return strings.EqualFold(e1, e2)
+	}
+	fp1, fp2 := t.Fingerprint(), other.Fingerprint()
+	return fp1 != "" && fp1 == fp2
 }
 
 func ParseIDToken(idToken string) (Claims, error) {

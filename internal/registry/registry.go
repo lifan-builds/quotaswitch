@@ -75,11 +75,12 @@ type Config struct {
 }
 
 type Registry struct {
-	Version  int       `json:"version"`
-	Active   string    `json:"active,omitempty"`
-	Previous string    `json:"previous,omitempty"`
-	Config   *Config   `json:"config,omitempty"`
-	Accounts []Account `json:"accounts"`
+	Version    int       `json:"version"`
+	Active     string    `json:"active,omitempty"`
+	Previous   string    `json:"previous,omitempty"`
+	SwitchedAt time.Time `json:"switched_at,omitempty"`
+	Config     *Config   `json:"config,omitempty"`
+	Accounts   []Account `json:"accounts"`
 }
 
 func (r *Registry) LiveIntervalSeconds() int {
@@ -492,12 +493,16 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 		index = len(reg.Accounts) - 1
 	} else if tf.IDToken == "" {
 		// Desktop-written tokens carry only id_token_email; keep the stored id_token
-		// so the account subject survives.
+		// so the account subject survives while preserving any unknown JSON fields.
 		if existingRaw, err := s.LoadToken(reg.Accounts[index].ID); err == nil {
 			if existingTF, err := agy.ParseTokenFile(existingRaw); err == nil && existingTF.IDToken != "" {
 				tf.IDToken = existingTF.IDToken
-				if mergedRaw, err := json.Marshal(tf); err == nil {
-					raw = mergedRaw
+				var doc map[string]any
+				if err := json.Unmarshal(raw, &doc); err == nil {
+					doc["id_token"] = existingTF.IDToken
+					if mergedRaw, err := json.Marshal(doc); err == nil {
+						raw = mergedRaw
+					}
 				}
 			}
 		}
@@ -534,6 +539,7 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 	if activate || reg.Active == "" {
 		if previousActive != "" && previousActive != account.ID {
 			reg.Previous = previousActive
+			reg.SwitchedAt = now
 		}
 		if reg.Previous == account.ID {
 			reg.Previous = ""

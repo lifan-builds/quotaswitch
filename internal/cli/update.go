@@ -168,6 +168,10 @@ func (a *App) maybeNotifyUpdate() {
 	if a.JSON || cache.Skipped == status.Latest {
 		return
 	}
+	if a.lastNotifiedUpdate == status.Latest {
+		return
+	}
+	a.lastNotifiedUpdate = status.Latest
 	fmt.Fprintf(a.Err, "\nupdate available: %s -> %s\n  %s\n", status.Current, status.Latest, updateInstructionsForMethod(a.installMethod()))
 }
 

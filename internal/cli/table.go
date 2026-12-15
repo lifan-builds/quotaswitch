@@ -37,12 +37,16 @@ func accountTableLayout(rows []accountRow) ([]tableColumn, bool, bool) {
 	}
 	withUsage := false
 	withResets := false
+	multiGroup := false
 	for _, row := range rows {
 		if row.Plan != "" || row.Usage != nil {
 			withUsage = true
 		}
 		if row.ResetCredits != nil {
 			withResets = true
+		}
+		if row.Usage != nil && len(row.Usage.Groups) > 1 {
+			multiGroup = true
 		}
 	}
 	if !withUsage {
@@ -59,8 +63,12 @@ func accountTableLayout(rows []accountRow) ([]tableColumn, bool, bool) {
 		columns = append(columns, tableColumn{Header: "RESETS", Min: 6, Max: 11, Priority: nextPriority, Right: true})
 		nextPriority++
 	}
+	groupPriority := nextPriority
+	if multiGroup {
+		groupPriority = 2
+	}
 	columns = append(columns,
-		tableColumn{Header: "GROUP", Min: 12, Max: 24, Priority: nextPriority},
+		tableColumn{Header: "GROUP", Min: 10, Max: 24, Priority: groupPriority},
 		tableColumn{Header: "5H RESET", Min: 16, Max: 16, Priority: nextPriority + 1},
 		tableColumn{Header: "WEEKLY RESET", Min: 16, Max: 16, Priority: nextPriority + 2},
 	)

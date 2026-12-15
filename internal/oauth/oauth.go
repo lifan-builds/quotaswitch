@@ -21,27 +21,33 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/agy"
 )
 
-// Antigravity CLI's OAuth client is embedded in the installed agy binary. This
-// repository does not embed the client ID or secret; they are discovered from
-// agy at login time and can be overridden with environment variables.
+// Antigravity CLI's OAuth clients are embedded in the installed agy binary.
+// This repository does not embed client IDs or secrets; they are discovered
+// from agy at runtime by SHA-256 hash and can be overridden with env vars.
 const (
-	antigravityClientIDHash     = "bf00c418024ba6bf606ccdc37120976e41bc429dd1d46ecf16a729aa532626ea"
-	antigravityClientSecretHash = "1d2f041093fd95aa8995a038c711d50a7960da09a505381c09a745d6ad0ecc60"
-	clientIDSuffix              = ".apps.googleusercontent.com"
-	clientSecretPrefix          = "GOCSPX-"
-	discoveryCarry              = 128
-	minClientIDLength           = 40
-	minClientSecretLength       = 20
+	antigravityClientIDHash            = "bf00c418024ba6bf606ccdc37120976e41bc429dd1d46ecf16a729aa532626ea"
+	antigravityClientSecretHash        = "1d2f041093fd95aa8995a038c711d50a7960da09a505381c09a745d6ad0ecc60"
+	antigravityUnifiedClientIDHash     = "69dee430c4e956f6b672b99a846566d6a86814999fc3b3b050697c0d65ea80c3"
+	antigravityUnifiedClientSecretHash = "a2ddedc84850a9c48b7e01d61700848083bf0e10fb8d6c99c496803e8b48ced0"
+	clientIDSuffix                     = ".apps.googleusercontent.com"
+	clientSecretPrefix                 = "GOCSPX-"
+	discoveryCarry                     = 128
+	minClientIDLength                  = 40
+	minClientSecretLength              = 20
 )
 
 var (
-	ClientID     = firstEnv("QUOTASWITCH_CLIENT_ID", "AGY_AUTH_CLIENT_ID")
-	ClientSecret = firstEnv("QUOTASWITCH_CLIENT_SECRET", "AGY_AUTH_CLIENT_SECRET")
+	clientMu            sync.Mutex
+	ClientID            = firstEnv("QUOTASWITCH_CLIENT_ID", "AGY_AUTH_CLIENT_ID")
+	ClientSecret        = firstEnv("QUOTASWITCH_CLIENT_SECRET", "AGY_AUTH_CLIENT_SECRET")
+	UnifiedClientID     = firstEnv("QUOTASWITCH_UNIFIED_CLIENT_ID")
+	UnifiedClientSecret = firstEnv("QUOTASWITCH_UNIFIED_CLIENT_SECRET")
 )
 
 func firstEnv(keys ...string) string {
@@ -188,14 +194,93 @@ func Refresh(ctx context.Context, refreshToken string) (*TokenResponse, error) {
 	if strings.TrimSpace(refreshToken) == "" {
 		return nil, errors.New("refresh token is empty")
 	}
-	if ClientID == "" || ClientSecret == "" {
-		if err := EnsureClient(""); err != nil {
-			return nil, err
+	if err := EnsureClient(""); err != nil {
+		return nil, err
+	}
+	clientMu.Lock()
+	cid, csec := ClientID, ClientSecret
+	clientMu.Unlock()
+	return RefreshWithClient(ctx, refreshToken, cid, csec)
+}
+
+// RefreshUnified exchanges a refresh token issued to agy 1.5.30+'s unified
+// OAuth client.
+func RefreshUnified(ctx context.Context, refreshToken string) (*TokenResponse, error) {
+	if strings.TrimSpace(refreshToken) == "" {
+		return nil, errors.New("refresh token is empty")
+	}
+	if err := EnsureUnifiedClient(""); err != nil {
+		return nil, err
+	}
+	clientMu.Lock()
+	cid, csec := UnifiedClientID, UnifiedClientSecret
+	clientMu.Unlock()
+	return RefreshWithClient(ctx, refreshToken, cid, csec)
+}
+
+// RefreshForToken refreshes either a unified (agy 1.5.30+) or legacy OAuth
+// refresh token, falling back to the alternate Antigravity client when Google
+// reports unauthorized_client or when only one client is configured.
+func RefreshForToken(ctx context.Context, refreshToken string, unified bool) (*TokenResponse, error) {
+	if strings.TrimSpace(refreshToken) == "" {
+		return nil, errors.New("refresh token is empty")
+	}
+	if unified {
+		resp, err := RefreshUnified(ctx, refreshToken)
+		if err == nil || errors.Is(err, ErrServiceUnavailable) {
+			return resp, err
+		}
+		if fbResp, fbErr := Refresh(ctx, refreshToken); fbErr == nil {
+			return fbResp, nil
+		}
+		return nil, err
+	}
+	resp, err := Refresh(ctx, refreshToken)
+	if err != nil && isUnauthorizedClientError(err) {
+		if fbResp, fbErr := RefreshUnified(ctx, refreshToken); fbErr == nil {
+			return fbResp, nil
 		}
 	}
+	return resp, err
+}
+
+func isUnauthorizedClientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var oauthErr *OAuthError
+	if errors.As(err, &oauthErr) && strings.EqualFold(oauthErr.Code, "unauthorized_client") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "unauthorized_client")
+}
+
+type OAuthError struct {
+	Action      string
+	StatusCode  int
+	Code        string
+	Description string
+}
+
+func (e *OAuthError) Error() string {
+	desc := e.Description
+	if e.Code != "" && desc != "" && !strings.Contains(strings.ToLower(desc), strings.ToLower(e.Code)) {
+		desc = e.Code + ": " + desc
+	} else if desc == "" {
+		desc = e.Code
+	}
+	return fmt.Sprintf("%s failed (HTTP %d): %s", e.Action, e.StatusCode, desc)
+}
+
+// RefreshWithClient exchanges a stored refresh token using an explicit OAuth
+// client pair.
+func RefreshWithClient(ctx context.Context, refreshToken, clientID, clientSecret string) (*TokenResponse, error) {
+	if strings.TrimSpace(refreshToken) == "" {
+		return nil, errors.New("refresh token is empty")
+	}
 	form := url.Values{}
-	form.Set("client_id", ClientID)
-	form.Set("client_secret", ClientSecret)
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
 	form.Set("refresh_token", refreshToken)
 	form.Set("grant_type", "refresh_token")
 
@@ -244,7 +329,12 @@ func requestToken(ctx context.Context, form url.Values, action string) (*TokenRe
 		if description == "" {
 			description = http.StatusText(response.StatusCode)
 		}
-		return nil, fmt.Errorf("%s failed (HTTP %d): %s", action, response.StatusCode, description)
+		return nil, &OAuthError{
+			Action:      action,
+			StatusCode:  response.StatusCode,
+			Code:        tokenResponse.Error,
+			Description: description,
+		}
 	}
 	if tokenResponse.AccessToken == "" {
 		return nil, fmt.Errorf("%s response did not contain an access token", action)
@@ -292,9 +382,46 @@ func randomURLSafe(size int) (string, error) {
 // the installed agy binary. agy must already be installed to use this tool, so
 // reading its embedded OAuth client avoids shipping the credential pair here.
 func EnsureClient(agyPath string) error {
+	clientMu.Lock()
+	defer clientMu.Unlock()
 	if ClientID != "" && ClientSecret != "" {
 		return nil
 	}
+	id, secret, err := discoverClientFromBinaries(agyPath, antigravityClientIDHash, antigravityClientSecretHash)
+	if err != nil {
+		return err
+	}
+	if ClientID == "" {
+		ClientID = id
+	}
+	if ClientSecret == "" {
+		ClientSecret = secret
+	}
+	return nil
+}
+
+// EnsureUnifiedClient fills in UnifiedClientID and UnifiedClientSecret from the
+// environment or from an installed agy 1.5.30+ / Antigravity language_server binary.
+func EnsureUnifiedClient(agyPath string) error {
+	clientMu.Lock()
+	defer clientMu.Unlock()
+	if UnifiedClientID != "" && UnifiedClientSecret != "" {
+		return nil
+	}
+	id, secret, err := discoverClientFromBinaries(agyPath, antigravityUnifiedClientIDHash, antigravityUnifiedClientSecretHash)
+	if err != nil {
+		return err
+	}
+	if UnifiedClientID == "" {
+		UnifiedClientID = id
+	}
+	if UnifiedClientSecret == "" {
+		UnifiedClientSecret = secret
+	}
+	return nil
+}
+
+func discoverClientFromBinaries(agyPath, idHash, secretHash string) (string, string, error) {
 	var candidates []string
 	if agyPath != "" {
 		candidates = []string{agyPath}
@@ -310,7 +437,7 @@ func EnsureClient(agyPath string) error {
 		info, err := os.Stat(candidate)
 		if err != nil || info.IsDir() {
 			if agyPath != "" && err != nil {
-				return fmt.Errorf("open agy binary: %w", err)
+				return "", "", fmt.Errorf("open agy binary: %w", err)
 			}
 			continue
 		}
@@ -319,23 +446,17 @@ func EnsureClient(agyPath string) error {
 			lastErr = fmt.Errorf("open agy binary: %w", err)
 			continue
 		}
-		discoveredID, discoveredSecret, err := discoverClient(file, antigravityClientIDHash, antigravityClientSecretHash)
+		discoveredID, discoveredSecret, err := discoverClient(file, idHash, secretHash)
 		_ = file.Close()
 		if err == nil {
-			if ClientID == "" {
-				ClientID = discoveredID
-			}
-			if ClientSecret == "" {
-				ClientSecret = discoveredSecret
-			}
-			return nil
+			return discoveredID, discoveredSecret, nil
 		}
 		lastErr = fmt.Errorf("discover the Antigravity OAuth client from %s: %w", candidate, err)
 	}
 	if lastErr != nil {
-		return lastErr
+		return "", "", lastErr
 	}
-	return errors.New("agy executable not found; set AGY_AUTH_CLIENT_ID and AGY_AUTH_CLIENT_SECRET, or use --via-agy")
+	return "", "", errors.New("agy executable not found; set AGY_AUTH_CLIENT_ID and AGY_AUTH_CLIENT_SECRET, or use --via-agy")
 }
 
 func discoverClient(reader io.Reader, wantedIDHash, wantedSecretHash string) (string, string, error) {

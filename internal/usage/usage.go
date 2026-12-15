@@ -70,12 +70,67 @@ func (s Snapshot) LimitGroup() string {
 	}
 }
 
+type GroupSummary struct {
+	Name        string  `json:"name"`
+	Description string  `json:"description,omitempty"`
+	FiveHour    *Window `json:"five_hour,omitempty"`
+	Weekly      *Window `json:"weekly,omitempty"`
+}
+
+func (g GroupSummary) MinRemainingPercent() (int, bool) {
+	pct := 100
+	has := false
+	if g.FiveHour != nil {
+		pct = g.FiveHour.RemainingPercent
+		has = true
+	}
+	if g.Weekly != nil && (!has || g.Weekly.RemainingPercent < pct) {
+		pct = g.Weekly.RemainingPercent
+		has = true
+	}
+	return pct, has
+}
+
 type Snapshot struct {
-	Plan      string    `json:"-"`
-	FiveHour  *Window   `json:"five_hour,omitempty"`
-	Weekly    *Window   `json:"weekly,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Stale     bool      `json:"stale,omitempty"`
+	Plan      string         `json:"-"`
+	FiveHour  *Window        `json:"five_hour,omitempty"`
+	Weekly    *Window        `json:"weekly,omitempty"`
+	Groups    []GroupSummary `json:"groups,omitempty"`
+	UpdatedAt time.Time      `json:"updated_at"`
+	Stale     bool           `json:"stale,omitempty"`
+}
+
+// BestPrimaryHeadroom returns the best remaining quota percentage across usable
+// model groups so an account with 0% Claude weekly and 88% Gemini weekly still
+// reports 88% Gemini headroom instead of 0%.
+func (s Snapshot) BestPrimaryHeadroom() (int, bool) {
+	if len(s.Groups) > 0 {
+		freePlan := strings.EqualFold(strings.TrimSpace(s.Plan), "Free")
+		best := -1
+		for _, g := range s.Groups {
+			lower := strings.ToLower(strings.TrimSpace(g.Name))
+			if freePlan && (strings.Contains(lower, "claude") || strings.Contains(lower, "gpt")) {
+				continue
+			}
+			if pct, ok := g.MinRemainingPercent(); ok && pct > best {
+				best = pct
+			}
+		}
+		if best >= 0 {
+			return best, true
+		}
+	}
+	pct := 100
+	has := false
+	if s.FiveHour != nil {
+		pct = s.FiveHour.RemainingPercent
+		has = true
+	}
+	if s.Weekly != nil && (!has || s.Weekly.RemainingPercent < pct) {
+		pct = s.Weekly.RemainingPercent
+		has = true
+	}
+	return pct, has
 }
 
 type Provider interface {
@@ -147,9 +202,6 @@ type Client struct {
 	HTTPClient   *http.Client
 	Now          func() time.Time
 	RefreshToken func(ctx context.Context, refreshToken string) (string, time.Time, error)
-
-	ensureOnce sync.Once
-	ensureErr  error
 
 	tokenMu    sync.Mutex
 	tokenCache map[string]cachedAccessToken
@@ -495,13 +547,7 @@ func (c *Client) refresh(ctx context.Context, token *agy.TokenFile) (string, tim
 		return accessToken, expiry, nil
 	}
 
-	c.ensureOnce.Do(func() {
-		c.ensureErr = oauth.EnsureClient("")
-	})
-	if c.ensureErr != nil {
-		return "", time.Time{}, fmt.Errorf("%w: %v", ErrRefresh, c.ensureErr)
-	}
-	response, err := oauth.Refresh(ctx, refreshToken)
+	response, err := oauth.RefreshForToken(ctx, refreshToken, token.Unified)
 	if errors.Is(err, oauth.ErrServiceUnavailable) {
 		return "", time.Time{}, ErrNetwork
 	}
@@ -808,6 +854,7 @@ type quotaSummaryResponse struct {
 
 func applySummary(snapshot *Snapshot, summary quotaSummaryResponse) {
 	for _, group := range summary.Groups {
+		var gFive, gWeek *Window
 		for _, bucket := range group.Buckets {
 			if bucket.RemainingFraction == nil {
 				continue
@@ -823,9 +870,19 @@ func applySummary(snapshot *Snapshot, summary quotaSummaryResponse) {
 			switch window {
 			case "5h":
 				snapshot.FiveHour = lowerWindow(snapshot.FiveHour, candidate)
+				gFive = lowerWindow(gFive, candidate)
 			case "weekly":
 				snapshot.Weekly = lowerWindow(snapshot.Weekly, candidate)
+				gWeek = lowerWindow(gWeek, candidate)
 			}
+		}
+		if strings.TrimSpace(group.DisplayName) != "" && (gFive != nil || gWeek != nil) {
+			snapshot.Groups = append(snapshot.Groups, GroupSummary{
+				Name:        group.DisplayName,
+				Description: group.Description,
+				FiveHour:    gFive,
+				Weekly:      gWeek,
+			})
 		}
 	}
 }

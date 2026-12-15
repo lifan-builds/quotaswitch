@@ -331,3 +331,69 @@ func TestEnsureClientFallsBackWhenAgyIsBrokenOrWrapper(t *testing.T) {
 		t.Fatalf("expected ClientID and ClientSecret populated, got %q / %q", ClientID, ClientSecret)
 	}
 }
+
+func TestRefreshForTokenUnifiedAndFallback(t *testing.T) {
+	oldID, oldSecret := ClientID, ClientSecret
+	oldUID, oldUSecret := UnifiedClientID, UnifiedClientSecret
+	ClientID, ClientSecret = "legacy-client", "legacy-secret"
+	UnifiedClientID, UnifiedClientSecret = "unified-client", "unified-secret"
+	t.Cleanup(func() {
+		ClientID, ClientSecret = oldID, oldSecret
+		UnifiedClientID, UnifiedClientSecret = oldUID, oldUSecret
+	})
+
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		cid := r.PostForm.Get("client_id")
+		rt := r.PostForm.Get("refresh_token")
+		calls = append(calls, cid+":"+rt)
+		w.Header().Set("Content-Type", "application/json")
+		if rt == "unified-only-rt" && cid != "unified-client" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":             "unauthorized_client",
+				"error_description": "Unauthorized",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "tok-for-" + cid,
+			"expires_in":   3600,
+			"token_type":   "Bearer",
+		})
+	}))
+	defer server.Close()
+
+	oldEndpoint, oldHTTP := TokenEndpoint, HTTPClient
+	TokenEndpoint = server.URL
+	HTTPClient = server.Client()
+	t.Cleanup(func() {
+		TokenEndpoint = oldEndpoint
+		HTTPClient = oldHTTP
+	})
+
+	// 1. Unified=true uses unified client directly.
+	resp, err := RefreshForToken(context.Background(), "unified-only-rt", true)
+	if err != nil {
+		t.Fatalf("RefreshForToken(unified=true) failed: %v", err)
+	}
+	if resp.AccessToken != "tok-for-unified-client" {
+		t.Fatalf("access token = %q", resp.AccessToken)
+	}
+
+	// 2. Unified=false tries legacy first, then falls back to unified on unauthorized_client.
+	calls = nil
+	resp, err = RefreshForToken(context.Background(), "unified-only-rt", false)
+	if err != nil {
+		t.Fatalf("RefreshForToken(unified=false fallback) failed: %v", err)
+	}
+	if resp.AccessToken != "tok-for-unified-client" {
+		t.Fatalf("fallback access token = %q", resp.AccessToken)
+	}
+	if len(calls) != 2 || calls[0] != "legacy-client:unified-only-rt" || calls[1] != "unified-client:unified-only-rt" {
+		t.Fatalf("unexpected call sequence: %v", calls)
+	}
+}

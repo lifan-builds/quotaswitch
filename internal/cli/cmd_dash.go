@@ -23,14 +23,15 @@ const (
 )
 
 type dashReport struct {
-	Antigravity  []accountRow                  `json:"antigravity"`
-	CodexSeats   []accountRow                  `json:"codex_seats"`
-	Codex        codexSummary                  `json:"codex"`
-	Devin        *devin.Status                 `json:"devin,omitempty"`
-	CreditGrants []gateway.AccountCreditStatus `json:"credit_grants"`
-	Routing      gateway.RoutingSummary        `json:"routing"`
-	Gateway      gatewayStatus                 `json:"gateway"`
-	UpdatedAt    time.Time                     `json:"updated_at"`
+	Antigravity       []accountRow                  `json:"antigravity"`
+	AntigravityAlerts []string                      `json:"antigravity_alerts,omitempty"`
+	CodexSeats        []accountRow                  `json:"codex_seats"`
+	Codex             codexSummary                  `json:"codex"`
+	Devin             *devin.Status                 `json:"devin,omitempty"`
+	CreditGrants      []gateway.AccountCreditStatus `json:"credit_grants"`
+	Routing           gateway.RoutingSummary        `json:"routing"`
+	Gateway           gatewayStatus                 `json:"gateway"`
+	UpdatedAt         time.Time                     `json:"updated_at"`
 }
 
 func (a *App) cmdDash(args []string) int {
@@ -170,7 +171,7 @@ func (a *App) collectDash() (dashReport, error) {
 	pool := gateway.NewPool(store, a.Store, a.Storage, nil)
 	pool.Now = a.now
 	for _, row := range report.Antigravity {
-		if pct, ok := minRowRemainingPct(row); ok {
+		if pct, ok := agyRowHeadroomPct(row); ok {
 			pool.UpdateSeatHeadroom(gateway.BackendAgy, row.ID, pct)
 		}
 	}
@@ -181,7 +182,42 @@ func (a *App) collectDash() (dashReport, error) {
 	}
 	report.Routing = pool.RoutingSummary(a.gatewayCodexHome(), nil)
 	mergeLiveRoutingStats(&report.Routing, report.Gateway.Health)
+	report.AntigravityAlerts = a.collectDashAntigravityAlerts()
 	return report, nil
+}
+
+func agyRowHeadroomPct(row accountRow) (int, bool) {
+	if row.Usage == nil {
+		return 0, false
+	}
+	snap := *row.Usage
+	if snap.Plan == "" {
+		snap.Plan = row.Plan
+	}
+	return snap.BestPrimaryHeadroom()
+}
+
+func (a *App) collectDashAntigravityAlerts() []string {
+	var alerts []string
+	if a.Storage != nil {
+		mirror := a.Storage.InspectMirror()
+		if mirror.SplitBrain {
+			alerts = append(alerts, "WARNING: "+mirror.State+" (run `quotaswitch status --fix`)")
+		}
+	}
+	if a.Store != nil {
+		if reg, err := a.Store.Load(); err == nil {
+			if proc, ok := a.inspectAgyProcesses(reg); ok {
+				if warn := staleAgyWarningText(proc); warn != "" {
+					alerts = append(alerts, "WARNING: "+warn)
+				}
+			}
+		}
+	}
+	for _, d := range a.inspectStaleDaemons() {
+		alerts = append(alerts, "WARNING: "+staleDaemonWarningText(d))
+	}
+	return alerts
 }
 
 func minRowRemainingPct(row accountRow) (int, bool) {
@@ -241,6 +277,9 @@ func (a *App) dashLines(r dashReport) []string {
 	fmt.Fprintln(&buf, a.bold("quotaswitch dash")+"  "+a.dim(now.Local().Format("2006-01-02 15:04:05")))
 
 	section("Antigravity", fmt.Sprintf("%d account(s)%s", len(r.Antigravity), activeSuffix(r.Antigravity)))
+	for _, alert := range r.AntigravityAlerts {
+		fmt.Fprintln(&buf, a.bold(a.yellow(alert)))
+	}
 	if len(r.Antigravity) > 0 {
 		a.renderDashSeats(&buf, width, r.Antigravity, now)
 	}
@@ -340,10 +379,13 @@ func activeSuffix(rows []accountRow) string {
 
 func (a *App) renderDashSeats(buf *bytes.Buffer, width int, rows []accountRow, now time.Time) {
 	withResets := false
+	withGroups := false
 	for _, row := range rows {
 		if row.ResetCredits != nil {
 			withResets = true
-			break
+		}
+		if row.Usage != nil && len(row.Usage.Groups) > 0 {
+			withGroups = true
 		}
 	}
 	columns := []tableColumn{
@@ -351,24 +393,87 @@ func (a *App) renderDashSeats(buf *bytes.Buffer, width int, rows []accountRow, n
 		{Header: "", Min: 1, Max: 1, Required: true},
 		{Header: "ACCOUNT", Min: 12, Max: 48, Required: true, Flex: true},
 		{Header: "PLAN", Min: 4, Max: 12, Priority: 3},
-		{Header: "5H", Min: 4, Max: 5, Right: true, Required: true},
-		{Header: "WEEKLY", Min: 6, Max: 6, Right: true, Required: true},
 	}
+	if withGroups {
+		columns = append(columns, tableColumn{Header: "GROUP", Min: 6, Max: 18, Required: true})
+	}
+	columns = append(columns,
+		tableColumn{Header: "5H", Min: 4, Max: 5, Right: true, Required: true},
+		tableColumn{Header: "WEEKLY", Min: 6, Max: 6, Right: true, Required: true},
+	)
 	if withResets {
 		columns = append(columns, tableColumn{Header: "RESETS", Min: 6, Max: 11, Right: true, Priority: 1})
 	}
 	columns = append(columns, tableColumn{Header: "RESET", Min: 5, Max: 24, Priority: 2})
-	table := make([]tableRow, len(rows))
-	for i, row := range rows {
-		base := a.accountTableRow(row, now, nil, false, false, false)
-		cells := append(base.Cells, a.planCell(row), a.usageCell(row, false), a.usageCell(row, true))
-		if withResets {
-			cells = append(cells, a.resetCreditsCell(row))
+
+	if !withGroups {
+		table := make([]tableRow, len(rows))
+		for i, row := range rows {
+			base := a.accountTableRow(row, now, nil, false, false, false)
+			cells := append(base.Cells, a.planCell(row), a.usageCell(row, false), a.usageCell(row, true))
+			if withResets {
+				cells = append(cells, a.resetCreditsCell(row))
+			}
+			cells = append(cells, a.dashResetCell(row, now))
+			table[i] = tableRow{Cells: cells}
 		}
-		cells = append(cells, a.dashResetCell(row, now))
-		table[i] = tableRow{Cells: cells}
+		a.renderTable(buf, width, columns, table, "\n")
+		return
+	}
+
+	table := make([]tableRow, 0, len(rows)*2)
+	for _, row := range rows {
+		base := a.accountTableRow(row, now, nil, false, false, false)
+		if row.Usage == nil || len(row.Usage.Groups) == 0 {
+			cells := append(base.Cells, a.planCell(row), "-", a.usageCell(row, false), a.usageCell(row, true))
+			if withResets {
+				cells = append(cells, a.resetCreditsCell(row))
+			}
+			cells = append(cells, a.dashResetCell(row, now))
+			table = append(table, tableRow{Cells: cells})
+			continue
+		}
+		for gi, g := range row.Usage.Groups {
+			var cells []string
+			if gi == 0 {
+				cells = append(cells, base.Cells...)
+				cells = append(cells, a.planCell(row))
+			} else {
+				cells = append(cells, "", " ", "", "")
+			}
+			cells = append(cells,
+				shortQuotaGroupName(g.Name),
+				a.windowUsageCell(g.FiveHour, row.Usage.Stale),
+				a.windowUsageCell(g.Weekly, row.Usage.Stale),
+			)
+			if withResets {
+				if gi == 0 {
+					cells = append(cells, a.resetCreditsCell(row))
+				} else {
+					cells = append(cells, "")
+				}
+			}
+			cells = append(cells, a.dashGroupResetCell(g, row.UsageError, now))
+			table = append(table, tableRow{Cells: cells})
+		}
 	}
 	a.renderTable(buf, width, columns, table, "\n")
+}
+
+func (a *App) dashGroupResetCell(g usage.GroupSummary, usageError string, now time.Time) string {
+	if usageError != "" {
+		return a.red(usageError)
+	}
+	var binding *usage.Window
+	for _, w := range []*usage.Window{g.FiveHour, g.Weekly} {
+		if w != nil && w.ResetsAt != nil && (binding == nil || w.RemainingPercent < binding.RemainingPercent) {
+			binding = w
+		}
+	}
+	if binding == nil {
+		return "-"
+	}
+	return humanUntil(*binding.ResetsAt, now)
 }
 
 func (a *App) dashResetExpiryWarning(rows []accountRow, now time.Time) string {

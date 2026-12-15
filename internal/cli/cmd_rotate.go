@@ -23,6 +23,7 @@ func (a *App) cmdRotate(args []string) int {
 	fs := a.newFlagSet("rotate")
 	provider := fs.String("provider", "agy", "provider to rotate: agy, codex, or all")
 	target := fs.String("target", "all", "switch target: all, cli, or desktop")
+	group := fs.String("group", "auto", "Antigravity quota group to monitor: auto, gemini, 3p, or any")
 	relaunch := fs.Bool("relaunch", false, "relaunch desktop app after switching")
 	noRelaunch := fs.Bool("no-relaunch", false, "do not restart Antigravity desktop language_server after switching")
 	noAutoContinue := fs.Bool("no-auto-continue", false, "do not auto-continue quota-stopped conversations after relaunching Desktop")
@@ -53,12 +54,17 @@ func (a *App) cmdRotate(args []string) int {
 		return a.usageFor("rotate", "target must be 'all', 'cli', or 'desktop'")
 	}
 
+	grp, grpOK := normalizeRotateGroup(*group)
+	if !grpOK {
+		return a.usageFor("rotate", "group must be 'auto', 'gemini', '3p', or 'any'")
+	}
+
 	runCycle := func() int {
 		switch prov {
 		case "codex":
 			return a.rotateCodexOnce(*relaunch, *closeDesktop, *force, *noAutoContinue)
 		case "all":
-			agyCode := a.rotateOnce(tgt, *relaunch, *noRelaunch, *closeDesktop, *force, *noAutoContinue)
+			agyCode := a.rotateOnceWithGroup(tgt, grp, *relaunch, *noRelaunch, *closeDesktop, *force, *noAutoContinue)
 			codexCode := 0
 			if a.CodexStore != nil && a.CodexStore.Exists() {
 				codexCode = a.rotateCodexOnce(*relaunch, *closeDesktop, *force, *noAutoContinue)
@@ -68,7 +74,7 @@ func (a *App) cmdRotate(args []string) int {
 			}
 			return codexCode
 		default:
-			return a.rotateOnce(tgt, *relaunch, *noRelaunch, *closeDesktop, *force, *noAutoContinue)
+			return a.rotateOnceWithGroup(tgt, grp, *relaunch, *noRelaunch, *closeDesktop, *force, *noAutoContinue)
 		}
 	}
 
@@ -169,7 +175,26 @@ func (a *App) gatewayManagesAntigravity() bool {
 	return err == nil && cfg.Gateway != nil && cfg.Gateway.Enabled && strings.TrimSpace(cfg.Gateway.URL) != ""
 }
 
+func normalizeRotateGroup(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "auto", true
+	case "gemini":
+		return "gemini", true
+	case "3p", "claude":
+		return "3p", true
+	case "any":
+		return "any", true
+	default:
+		return "", false
+	}
+}
+
 func (a *App) rotateOnce(tgt string, relaunch, noRelaunch, closeDesktop, force, noAutoContinue bool) int {
+	return a.rotateOnceWithGroup(tgt, "auto", relaunch, noRelaunch, closeDesktop, force, noAutoContinue)
+}
+
+func (a *App) rotateOnceWithGroup(tgt, groupPolicy string, relaunch, noRelaunch, closeDesktop, force, noAutoContinue bool) int {
 	storeDir := ""
 	if a.Store != nil {
 		storeDir = a.Store.Dir
@@ -193,6 +218,16 @@ func (a *App) rotateOnce(tgt string, relaunch, noRelaunch, closeDesktop, force, 
 	}
 	if len(reg.Accounts) == 0 {
 		return a.failCode("account_not_found", "Run `quotaswitch add` or `quotaswitch login` first.", "no stored accounts")
+	}
+
+	if tgt != "desktop" {
+		if healed, _, healErr := a.healStorageMirror(reg); healErr != nil {
+			a.warn("could not heal credential mirror: %v", healErr)
+		} else if healed {
+			if reloaded, lErr := a.Store.Load(); lErr == nil {
+				reg = reloaded
+			}
+		}
 	}
 
 	var currentRaw []byte
@@ -254,16 +289,21 @@ func (a *App) rotateOnce(tgt string, relaunch, noRelaunch, closeDesktop, force, 
 		a.enrichUsageFull(rows)
 	}
 
-	_, activeGroup := detectActiveModelSpecAndGroup(deskDir, a.AntigravityDataDir)
-	geminiGroupDrained := !force && activeGroup == "gemini" && activeRow != nil && activeRow.ID != "" && quotaDataFresh(activeRow) && !quotaExhausted(activeRow) && activeModelGroupExhausted(activeRow, activeGroup)
+	activeGroup := a.effectiveRotateGroup(groupPolicy, tgt, reg, deskDir)
+	geminiGroupDrained := !force && activeGroup == "gemini" && activeRow != nil && activeRow.ID != "" && quotaDataFresh(activeRow) && !quotaExhausted(activeRow) && activeModelGroupExhausted(activeRow, "gemini")
+	thirdPartyGroupDrained := !force && activeGroup == "3p" && activeRow != nil && activeRow.ID != "" && quotaDataFresh(activeRow) && !quotaExhausted(activeRow) && activeModelGroupExhausted(activeRow, "3p")
 
-	if !force && activeRow != nil && activeRow.ID != "" && quotaDataFresh(activeRow) && !quotaExhausted(activeRow) && !geminiGroupDrained {
+	if !force && activeRow != nil && activeRow.ID != "" && quotaDataFresh(activeRow) && !quotaExhausted(activeRow) && !geminiGroupDrained && !thirdPartyGroupDrained {
 		if gatewayManaged && autoFallback {
 			_ = gateway.DisableAntigravitySettings(a.gatewaySettingsPath(""))
 			setGatewayAutoFallback(storeDir, false)
 			gatewayManaged = false
-			targetModel := targetModelForAccountRowWithCurrent(activeRow, storeDir, deskDir, a.AntigravityDataDir)
-			resumed, relaunched := a.restartAntigravityLanguageServer(noRelaunch, noAutoContinue, targetModel)
+			var resumed []string
+			var relaunched bool
+			if tgt != "cli" {
+				targetModel := targetModelForAccountRowWithCurrent(activeRow, storeDir, deskDir, a.AntigravityDataDir)
+				resumed, relaunched = a.restartAntigravityLanguageServer(noRelaunch, noAutoContinue, targetModel)
+			}
 			if a.JSON {
 				return a.okJSON(map[string]any{
 					"rotated":            true,
@@ -280,7 +320,11 @@ func (a *App) rotateOnce(tgt string, relaunch, noRelaunch, closeDesktop, force, 
 			reg.Active = matched.ID
 			_ = a.Store.Save(reg)
 		}
-		switchedModel, autoContinued := reconcileActiveAccountModelAndContinue(storeDir, deskDir, a.AntigravityDataDir, activeRow, a.now(), noAutoContinue)
+		var switchedModel string
+		var autoContinued []string
+		if tgt != "cli" {
+			switchedModel, autoContinued = reconcileActiveAccountModelAndContinue(storeDir, deskDir, a.AntigravityDataDir, activeRow, a.now(), noAutoContinue)
+		}
 		claudePct, hasClaude, argonPct, hasArgon := priorityGroupQuotas(activeRow)
 		if a.JSON {
 			payload := map[string]any{
@@ -360,33 +404,43 @@ func (a *App) rotateOnce(tgt string, relaunch, noRelaunch, closeDesktop, force, 
 			hasGeminiCandidate = cHasA && cArgon >= minCandidateQuotaPercent
 		}
 		if !hasGeminiCandidate {
-			claudePct, hasClaude, argonPct, hasArgon := priorityGroupQuotas(activeRow)
-			target := preferredClaudeModelSpec(storeDir, deskDir)
-			_, resumed, _ := switchModelAndContinueInCurrentHub(deskDir, a.AntigravityDataDir, target, a.now(), noAutoContinue)
-			if a.JSON {
-				payload := map[string]any{
-					"rotated":        false,
-					"reason":         "active_healthy",
-					"account":        activeAccount,
-					"model_switched": target.DisplayName(),
+			if groupPolicy == "gemini" || tgt == "cli" {
+				candidateRow = nil
+			} else {
+				claudePct, hasClaude, argonPct, hasArgon := priorityGroupQuotas(activeRow)
+				target := preferredClaudeModelSpec(storeDir, deskDir)
+				_, resumed, _ := switchModelAndContinueInCurrentHub(deskDir, a.AntigravityDataDir, target, a.now(), noAutoContinue)
+				if a.JSON {
+					payload := map[string]any{
+						"rotated":        false,
+						"reason":         "active_healthy",
+						"account":        activeAccount,
+						"model_switched": target.DisplayName(),
+					}
+					if hasClaude {
+						payload["claude_remaining_percent"] = claudePct
+					}
+					if hasArgon {
+						payload["argon_remaining_percent"] = argonPct
+					}
+					if len(resumed) > 0 {
+						payload["auto_continued"] = resumed
+					}
+					return a.okJSON(payload)
 				}
-				if hasClaude {
-					payload["claude_remaining_percent"] = claudePct
-				}
-				if hasArgon {
-					payload["argon_remaining_percent"] = argonPct
-				}
+				fmt.Fprintf(a.Out, "Switched model to %s on %s.\n", target.DisplayName(), activeRow.displayName())
 				if len(resumed) > 0 {
-					payload["auto_continued"] = resumed
+					fmt.Fprintf(a.Out, "Auto-continued %d stopped conversation(s).\n", len(resumed))
 				}
-				return a.okJSON(payload)
+				fmt.Fprintf(a.Out, "Active account %s is healthy (Claude: %d%%, Gemini 4 Argon: %d%%, %d%% quota remaining). No rotation needed. Use --force to switch anyway.\n", activeRow.displayName(), claudePct, argonPct, quotaRemaining(activeRow))
+				return 0
 			}
-			fmt.Fprintf(a.Out, "Switched model to %s on %s.\n", target.DisplayName(), activeRow.displayName())
-			if len(resumed) > 0 {
-				fmt.Fprintf(a.Out, "Auto-continued %d stopped conversation(s).\n", len(resumed))
-			}
-			fmt.Fprintf(a.Out, "Active account %s is healthy (Claude: %d%%, Gemini 4 Argon: %d%%, %d%% quota remaining). No rotation needed. Use --force to switch anyway.\n", activeRow.displayName(), claudePct, argonPct, quotaRemaining(activeRow))
-			return 0
+		}
+	}
+	if thirdPartyGroupDrained && candidateRow != nil {
+		cClaude, cHasC, _, _ := priorityGroupQuotas(candidateRow)
+		if !cHasC || cClaude < minCandidateQuotaPercent {
+			candidateRow = nil
 		}
 	}
 	if candidateRow == nil && activeUnactivated {
@@ -448,7 +502,7 @@ func (a *App) rotateOnce(tgt string, relaunch, noRelaunch, closeDesktop, force, 
 	}
 
 	var targetModel hubModelSpec
-	if !gatewayManaged {
+	if !gatewayManaged && tgt != "cli" {
 		targetModel = targetModelForAccountRowWithCurrent(candidateRow, storeDir, deskDir, a.AntigravityDataDir)
 	}
 
@@ -470,6 +524,8 @@ func (a *App) rotateOnce(tgt string, relaunch, noRelaunch, closeDesktop, force, 
 		reason = "forced"
 	} else if geminiGroupDrained {
 		reason = "active Gemini 4 quota exhausted"
+	} else if thirdPartyGroupDrained {
+		reason = "active Claude/GPT quota exhausted"
 	} else if activeRow == nil || activeRow.ID == "" {
 		reason = "no active account"
 	} else if activeUnactivated {
@@ -541,15 +597,45 @@ func isTransientUsageError(code string) bool {
 	}
 }
 
+func (a *App) effectiveRotateGroup(groupPolicy, tgt string, reg *registry.Registry, deskDir string) string {
+	switch groupPolicy {
+	case "gemini":
+		return "gemini"
+	case "3p":
+		return "3p"
+	case "any":
+		return ""
+	}
+	var activeGroup string
+	if tgt != "cli" {
+		_, activeGroup = detectActiveModelSpecAndGroup(deskDir, a.AntigravityDataDir)
+	}
+	desktopRunning := false
+	if a.Desktop != nil && tgt != "cli" {
+		desktopRunning, _, _ = a.Desktop.IsRunning()
+	}
+	if !desktopRunning {
+		if proc, ok := a.inspectAgyProcesses(reg); ok && proc.RunningACP > 0 && (activeGroup == "" || activeGroup == "argon") {
+			return "gemini"
+		}
+	}
+	return activeGroup
+}
+
 func activeModelGroupExhausted(row *accountRow, activeGroup string) bool {
 	if quotaExhausted(row) {
 		return true
 	}
-	if activeGroup == "gemini" {
+	switch activeGroup {
+	case "gemini":
 		_, _, argonPct, hasArgon := priorityGroupQuotas(row)
 		return hasArgon && argonPct <= 0
+	case "3p":
+		claudePct, hasClaude, _, _ := priorityGroupQuotas(row)
+		return !hasClaude || claudePct <= 0
+	default:
+		return false
 	}
-	return false
 }
 
 func selectRotateCandidate(rows []accountRow, activeID string) *accountRow {
@@ -680,8 +766,10 @@ func earliestPriorityReset(rows []accountRow) (string, time.Time) {
 			continue
 		}
 		for _, group := range row.groups.Groups {
-			name := strings.ToLower(strings.TrimSpace(group.Name))
-			if !strings.Contains(name, "claude") && !strings.Contains(name, "argon") {
+			if shouldIgnoreClaudeQuota(row) && isClaudeGroup(group) {
+				continue
+			}
+			if !isClaudeGroup(group) && !isArgonGroup(group) && !isGeminiModelsGroup(group) {
 				continue
 			}
 			var unblock time.Time

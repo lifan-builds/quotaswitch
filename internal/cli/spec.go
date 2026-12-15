@@ -141,15 +141,17 @@ var commandSpecs = []CommandSpec{
 		Group:    "Account management",
 		Synopsis: "rotate",
 		Summary:  "Automatically switch to an account with available quota",
-		Usage:    []string{"quotaswitch rotate [--provider <agy|codex|all>] [--target <target>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--force] [--watch] [--interval <duration>]"},
-		Description: "Check 5-hour quota across all stored accounts and automatically switch to\n" +
-			"the healthiest account with remaining quota when the active account or active model\n" +
+		Usage:    []string{"quotaswitch rotate [--provider <agy|codex|all>] [--target <target>] [--group <auto|gemini|3p|any>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--force] [--watch] [--interval <duration>]"},
+		Description: "Check 5-hour and weekly quota across all stored accounts and automatically switch\n" +
+			"to the healthiest account with remaining quota when the active account or active model\n" +
 			"group is exhausted, then auto-continue stopped conversations in Antigravity and/or Codex Desktop.\n" +
+			"Use --group=gemini or --group=3p to monitor a specific Antigravity model pool (e.g. for Orca `agy acp`).\n" +
 			"Use --provider=all with --watch to monitor both Antigravity and Codex in one daemon.\n" +
 			"Use --force to switch even if the active account is not exhausted.",
 		Options: []OptionSpec{
 			{Flag: "--provider <name>", Description: "Provider to rotate: agy, codex, or all (default \"agy\")"},
 			{Flag: "--target <target>", Description: "Switch target: all, cli, or desktop (default \"all\")"},
+			{Flag: "--group <name>", Description: "Antigravity quota group to monitor: auto, gemini, 3p, or any (default \"auto\")"},
 			{Flag: "--relaunch", Description: "Relaunch Antigravity Desktop after switching"},
 			{Flag: "--no-relaunch", Description: "Do not restart Antigravity Desktop language_server after switching"},
 			{Flag: "--no-auto-continue", Description: "Do not auto-continue stopped conversations after restarting Desktop"},
@@ -237,11 +239,15 @@ var commandSpecs = []CommandSpec{
 	{
 		Name:     "status",
 		Group:    "Account management",
-		Synopsis: "status",
+		Synopsis: "status [--fix]",
 		Summary:  "Show credential storage health",
-		Usage:    []string{"quotaswitch status"},
-		Description: "Show the live agy account, token expiry, registry paths, keyring/file mirror\n" +
-			"state, and whether agy is currently running.",
+		Usage:    []string{"quotaswitch status [--fix]"},
+		Description: "Show the live agy account, token expiry, registry paths, keyring/file/unified-slot\n" +
+			"mirror state, running `agy` / Orca `agy acp` processes that predate the last account\n" +
+			"switch, and stale background daemons. Pass --fix to repair keyring/file/slot drift.",
+		Options: []OptionSpec{
+			{Flag: "--fix", Description: "Self-heal keyring, file mirror, and agy unified-session slot drift"},
+		},
 	},
 	{
 		Name:     "dash",

@@ -185,7 +185,10 @@ func (a *App) loginViaAgy(alias, agyPath string) int {
 	fmt.Fprintln(a.promptWriter(), "Starting agy in an isolated login directory. Your current account will not be changed unless sign-in succeeds.")
 	runErr := command.Run()
 
-	raw, err := os.ReadFile(tokenPath)
+	raw, err := os.ReadFile(tokenPath + "-unified")
+	if errors.Is(err, os.ErrNotExist) {
+		raw, err = os.ReadFile(tokenPath)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return a.failCode("credential_not_found", "Your previous active account was not changed. Run `quotaswitch list` to verify it.", "agy did not leave a credential in the isolated login directory")
 	}

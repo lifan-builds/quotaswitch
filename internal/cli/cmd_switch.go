@@ -189,6 +189,15 @@ func (a *App) switchAccount(reg *registry.Registry, account *registry.Account, o
 	var written []string
 	cliSwitched := false
 
+	var beforeLiveID string
+	if a.Storage != nil {
+		if beforeRead, bErr := a.Storage.Read(); bErr == nil {
+			if beforeMatch, _ := reg.Match(beforeRead.Raw); beforeMatch != nil {
+				beforeLiveID = beforeMatch.ID
+			}
+		}
+	}
+
 	if tgt == "all" || tgt == "cli" {
 		raw, err := a.Store.LoadToken(account.ID)
 		if err != nil {
@@ -340,8 +349,13 @@ func (a *App) switchAccount(reg *registry.Registry, account *registry.Account, o
 			reg.Accounts[i].LastUsedAt = now.UTC()
 		}
 	}
-	if reg.Active != "" && reg.Active != account.ID {
-		reg.Previous = reg.Active
+	if (reg.Active != "" && reg.Active != account.ID) || (beforeLiveID != "" && beforeLiveID != account.ID) {
+		if reg.Active != "" && reg.Active != account.ID {
+			reg.Previous = reg.Active
+		} else {
+			reg.Previous = beforeLiveID
+		}
+		reg.SwitchedAt = now.UTC()
 	}
 	if reg.Previous == account.ID {
 		reg.Previous = ""

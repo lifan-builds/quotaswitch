@@ -51,6 +51,8 @@ type App struct {
 	UpdateReleaseURL      string
 	ExecutablePath        func() (string, error)
 	SpawnBackgroundUpdate func(executable string, args []string, env []string) error
+	InspectAgyProcesses   func(switchedAt time.Time) agyProcessSummary
+	InspectDaemons        func(fallbackExe string) []staleDaemonInfo
 	Now                   func() time.Time
 	TTY                   bool
 	OutTTY                bool
@@ -63,6 +65,7 @@ type App struct {
 	StdoutFile            *os.File
 	StderrFile            *os.File
 	reader                *bufio.Reader
+	lastNotifiedUpdate    string
 }
 
 func New() (*App, error) {
@@ -102,6 +105,8 @@ func New() (*App, error) {
 		UsageIgniter:        usageClient,
 		UpdateURL:           defaultUpdateURL,
 		UpdateReleaseURL:    defaultUpdateReleaseURL,
+		InspectAgyProcesses: inspectHostAgyProcesses,
+		InspectDaemons:      inspectHostDaemons,
 		Now:                 time.Now,
 		TTY:                 term.IsTerminal(int(os.Stdin.Fd())),
 		OutTTY:              term.IsTerminal(int(os.Stdout.Fd())),

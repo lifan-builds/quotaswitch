@@ -13,6 +13,7 @@ import (
 
 func (a *App) cmdStatus(args []string) int {
 	fs := a.newFlagSet("status")
+	fix := fs.Bool("fix", false, "self-heal keyring, file mirror, and unified-session slot drift")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
@@ -25,13 +26,30 @@ func (a *App) cmdStatus(args []string) int {
 		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
 	}
 
+	mirrorHealed := false
+	mirrorHealFrom := ""
+	if *fix {
+		healed, before, healErr := a.healStorageMirror(reg)
+		if healErr != nil {
+			a.warn("could not heal credential mirror: %v", healErr)
+		} else if healed {
+			mirrorHealed = true
+			mirrorHealFrom = before
+			if reloaded, lErr := a.Store.Load(); lErr == nil {
+				reg = reloaded
+			}
+		}
+	}
+
 	var currentRaw []byte
 	var current *agy.TokenFile
 	var currentSource agy.Source
+	var currentUnified bool
 	read, readErr := a.Storage.Read()
 	if readErr == nil {
 		currentRaw = read.Raw
 		currentSource = read.Source
+		currentUnified = read.Unified
 		current, _ = agy.ParseTokenFile(currentRaw)
 	} else if !errors.Is(readErr, agy.ErrNoCredentials) {
 		a.warn("%v", readErr)
@@ -46,9 +64,16 @@ func (a *App) cmdStatus(args []string) int {
 		}
 	}
 
-	keyringRaw, fileRaw, keyringErr, fileErr := a.Storage.ReadBoth()
-	mirror := mirrorState(keyringRaw, fileRaw, keyringErr, fileErr)
-	running := runningAgyCount()
+	mirrorInfo := a.Storage.InspectMirror()
+	mirror := mirrorInfo.State
+	procSummary, hasDetailedProcs := a.inspectAgyProcesses(reg)
+	running := procSummary.Running
+	if !hasDetailedProcs {
+		running = runningAgyCount()
+		procSummary.Running = running
+	}
+	staleDaemons := a.inspectStaleDaemons()
+
 	var desktopRunning bool
 	var desktopPid int
 	if a.Desktop != nil {
@@ -69,16 +94,30 @@ func (a *App) cmdStatus(args []string) int {
 
 	if a.JSON {
 		payload := map[string]any{
-			"registry":          a.Store.Dir,
-			"registry_file":     a.Store.Registry,
-			"accounts_dir":      a.Store.AccountsDir,
-			"token_file":        a.Storage.FilePath,
-			"keyring_service":   a.Storage.Service,
-			"keyring_user":      a.Storage.User,
-			"keyring_available": a.Storage.KeyringAvailable(),
-			"mirror":            mirror,
-			"running_agy":       running,
-			"stored_accounts":   len(reg.Accounts),
+			"registry":           a.Store.Dir,
+			"registry_file":      a.Store.Registry,
+			"accounts_dir":       a.Store.AccountsDir,
+			"token_file":         a.Storage.FilePath,
+			"keyring_service":    a.Storage.Service,
+			"keyring_user":       a.Storage.User,
+			"keyring_available":  a.Storage.KeyringAvailable(),
+			"active_slot":        mirrorInfo.ActiveSlot,
+			"unified_session":    mirrorInfo.UnifiedActive,
+			"mirror":             mirror,
+			"mirror_in_sync":     mirrorInfo.InSync,
+			"mirror_needs_heal":  mirrorInfo.NeedsHeal,
+			"mirror_split_brain": mirrorInfo.SplitBrain,
+			"mirror_healed":      mirrorHealed,
+			"running_agy":        running,
+			"running_agy_acp":    procSummary.RunningACP,
+			"stale_agy":          procSummary.Stale,
+			"stored_accounts":    len(reg.Accounts),
+		}
+		if len(procSummary.StalePIDs) > 0 {
+			payload["stale_agy_pids"] = procSummary.StalePIDs
+		}
+		if len(staleDaemons) > 0 {
+			payload["stale_daemons"] = staleDaemons
 		}
 		if a.Desktop != nil {
 			payload["desktop_config"] = a.Desktop.ConfigDir
@@ -91,6 +130,8 @@ func (a *App) cmdStatus(args []string) int {
 			row := map[string]any{
 				"email":       current.Email(),
 				"source":      string(currentSource),
+				"slot":        mirrorInfo.ActiveSlot,
+				"unified":     currentUnified || current.Unified,
 				"auth_method": current.AuthMethod,
 				"has_refresh": current.HasRefreshToken(),
 				"stored":      matched != nil,
@@ -112,13 +153,20 @@ func (a *App) cmdStatus(args []string) int {
 		return a.okJSON(payload)
 	}
 
+	if mirrorHealed {
+		fmt.Fprintf(a.Out, "Healed credential mirror (was: %s).\n\n", mirrorHealFrom)
+	}
 	fmt.Fprintf(a.Out, "Registry:   %s\n", a.Store.Dir)
 	fmt.Fprintf(a.Out, "Token file: %s\n", a.Storage.FilePath)
 	keyringState := a.green("available")
 	if !a.Storage.KeyringAvailable() {
 		keyringState = a.yellow("unavailable")
 	}
-	fmt.Fprintf(a.Out, "Keyring:    %s / %s (%s)\n", a.Storage.Service, a.Storage.User, keyringState)
+	keyringUserLabel := a.Storage.User
+	if mirrorInfo.UnifiedActive && a.Storage.UnifiedUser != "" {
+		keyringUserLabel = a.Storage.UnifiedUser + " (unified slot)"
+	}
+	fmt.Fprintf(a.Out, "Keyring:    %s / %s (%s)\n", a.Storage.Service, keyringUserLabel, keyringState)
 	fmt.Fprintln(a.Out)
 
 	if current == nil {
@@ -128,7 +176,11 @@ func (a *App) cmdStatus(args []string) int {
 		if name == "" {
 			name = "(unknown account)"
 		}
-		fmt.Fprintf(a.Out, "Current:    %s (%s)\n", name, currentSource)
+		sourceDesc := string(currentSource)
+		if currentUnified {
+			sourceDesc += ", unified slot"
+		}
+		fmt.Fprintf(a.Out, "Current:    %s (%s)\n", name, sourceDesc)
 		fmt.Fprintf(a.Out, "Method:     %s\n", valueOr(current.AuthMethod, "-"))
 		if expiryText != "" {
 			fmt.Fprintf(a.Out, "Expires:    %s\n", expiryText)
@@ -140,10 +192,26 @@ func (a *App) cmdStatus(args []string) int {
 			fmt.Fprintf(a.Out, "Stored as:  %s\n", a.yellow("not stored (run \"quotaswitch add\")"))
 		}
 	}
-	fmt.Fprintf(a.Out, "Mirror:     %s\n", mirror)
+
+	mirrorText := mirror
+	if mirrorInfo.SplitBrain {
+		mirrorText = a.red(mirror) + " — run `quotaswitch status --fix`"
+	} else if mirrorInfo.NeedsHeal {
+		mirrorText = a.yellow(mirror) + " — run `quotaswitch status --fix`"
+	}
+	fmt.Fprintf(a.Out, "Mirror:     %s\n", mirrorText)
+
 	switch {
 	case running > 0:
-		fmt.Fprintf(a.Out, "agy:        %d process(es) running; restart after switching\n", running)
+		if procSummary.Stale > 0 {
+			fmt.Fprintf(a.Out, "agy:        %d process(es) running (%d `agy acp`); %s\n",
+				running, procSummary.RunningACP, a.yellow(fmt.Sprintf("%d predate last account switch", procSummary.Stale)))
+			fmt.Fprintf(a.Out, "            %s\n", staleAgyWarningText(procSummary))
+		} else if procSummary.RunningACP > 0 {
+			fmt.Fprintf(a.Out, "agy:        %d process(es) running (%d `agy acp`, all launched after last switch)\n", running, procSummary.RunningACP)
+		} else {
+			fmt.Fprintf(a.Out, "agy:        %d process(es) running; restart after switching\n", running)
+		}
 	case running == 0:
 		fmt.Fprintln(a.Out, "agy:        not running")
 	default:
@@ -156,6 +224,9 @@ func (a *App) cmdStatus(args []string) int {
 		default:
 			fmt.Fprintln(a.Out, "Desktop:    not running")
 		}
+	}
+	for _, d := range staleDaemons {
+		fmt.Fprintf(a.Out, "Daemon:     %s\n", a.yellow(staleDaemonWarningText(d)))
 	}
 	fmt.Fprintf(a.Out, "Accounts:   %d stored\n", len(reg.Accounts))
 	return 0

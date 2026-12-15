@@ -156,6 +156,10 @@ func (a *App) renderAccountTable(rows []accountRow, now time.Time, highlight int
 			tableRows = append(tableRows, tableRow{Group: a.dim(header)})
 			continue
 		}
+		if withUsage && display.Row.Usage != nil && len(display.Row.Usage.Groups) > 1 {
+			tableRows = append(tableRows, a.accountGroupTableRows(*display.Row, now, display.Indent, withResets, display.Index == highlight)...)
+			continue
+		}
 		tableRow := a.accountTableRow(*display.Row, now, nil, display.Indent, withUsage, withResets)
 		tableRow.Highlight = display.Index == highlight
 		tableRows = append(tableRows, tableRow)
@@ -203,6 +207,74 @@ func (a *App) accountTableRow(row accountRow, _ time.Time, checked *bool, indent
 		)
 	}
 	return tableRow{Cells: cells}
+}
+
+func (a *App) accountGroupTableRows(row accountRow, now time.Time, indent, withResets, highlighted bool) []tableRow {
+	groups := row.Usage.Groups
+	out := make([]tableRow, 0, len(groups))
+	base := a.accountTableRow(row, now, nil, indent, false, false)
+	for i, g := range groups {
+		var cells []string
+		if i == 0 {
+			cells = append(cells, base.Cells...)
+			cells = append(cells, a.planCell(row))
+		} else {
+			cells = append(cells, "", " ", "", "")
+		}
+		cells = append(cells,
+			a.windowUsageCell(g.FiveHour, row.Usage.Stale),
+			a.windowUsageCell(g.Weekly, row.Usage.Stale),
+		)
+		if withResets {
+			if i == 0 {
+				cells = append(cells, a.resetCreditsCell(row))
+			} else {
+				cells = append(cells, "")
+			}
+		}
+		groupName := g.Name
+		if groupName == "" {
+			groupName = "-"
+		}
+		cells = append(cells,
+			groupName,
+			windowResetCell(g.FiveHour),
+			windowResetCell(g.Weekly),
+		)
+		out = append(out, tableRow{Cells: cells, Highlight: i == 0 && highlighted})
+	}
+	return out
+}
+
+func (a *App) windowUsageCell(w *usage.Window, stale bool) string {
+	if w == nil {
+		return "-"
+	}
+	return a.quotaPercent(w.RemainingPercent, stale)
+}
+
+func windowResetCell(w *usage.Window) string {
+	if w == nil || w.ResetsAt == nil {
+		return "-"
+	}
+	return w.ResetsAt.Local().Format("2006-01-02 15:04")
+}
+
+func shortQuotaGroupName(name string) string {
+	trimmed := strings.TrimSpace(name)
+	lower := strings.ToLower(trimmed)
+	switch {
+	case lower == "gemini models":
+		return "Gemini"
+	case strings.Contains(lower, "claude") && strings.Contains(lower, "gpt"):
+		return "Claude/GPT"
+	case lower == "claude family":
+		return "Claude/GPT"
+	case trimmed == "":
+		return "-"
+	default:
+		return trimmed
+	}
 }
 
 func (a *App) resetCreditsCell(row accountRow) string {

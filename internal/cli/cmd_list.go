@@ -222,6 +222,16 @@ func (a *App) cmdList(args []string) int {
 		fmt.Fprintln(a.Out, a.yellow("The live agy account is not in the registry. Run \"quotaswitch add\" to store it."))
 		fmt.Fprintln(a.Out)
 	}
+	if a.Storage != nil {
+		if mirror := a.Storage.InspectMirror(); mirror.SplitBrain {
+			fmt.Fprintln(a.Out, a.yellow("WARNING: "+mirror.State+" (run \"quotaswitch status --fix\")."))
+			fmt.Fprintln(a.Out)
+		}
+	}
+	if proc, ok := a.inspectAgyProcesses(reg); ok && proc.Stale > 0 {
+		fmt.Fprintln(a.Out, a.yellow("WARNING: "+staleAgyWarningText(proc)))
+		fmt.Fprintln(a.Out)
+	}
 	a.renderAccountRows(displayRows, now)
 	return 0
 }

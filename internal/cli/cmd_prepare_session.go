@@ -26,6 +26,7 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/filelock"
 	"github.com/lifan-builds/quotaswitch/internal/gateway"
 	"github.com/lifan-builds/quotaswitch/internal/registry"
+	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
 const (
@@ -98,8 +99,10 @@ func sessionBucket(model string) string {
 	switch {
 	case strings.HasPrefix(model, "gpt-"), strings.HasPrefix(model, "claude-"):
 		return "3p"
-	case strings.HasPrefix(model, "gemini-") && classifyModelGroupLabel(model) == "gemini":
-		return "gemini"
+	case strings.HasPrefix(model, "gemini-"):
+		if g := classifyModelGroupLabel(model); g == "gemini" || g == "argon" {
+			return "gemini"
+		}
 	}
 	return ""
 }
@@ -164,32 +167,49 @@ func sessionQuota(row *accountRow, bucket string, now time.Time) (sessionDecisio
 	}
 	var bindingReset *time.Time
 	var bindingPct int
-	for _, g := range row.groups.Groups {
-		if (bucket == "3p" && !isClaudeGroup(g)) || (bucket == "gemini" && !isGeminiModelsGroup(g)) {
-			continue
+	collectGroup := func(match func(gName usage.Group) bool) bool {
+		for _, g := range row.groups.Groups {
+			if !match(g) {
+				continue
+			}
+			five, week := groupBucket(g, "5h"), groupBucket(g, "weekly")
+			if five == nil || week == nil {
+				return false
+			}
+			if d.Five == nil || five.RemainingPercent < *d.Five {
+				v := five.RemainingPercent
+				d.Five = &v
+			}
+			if d.Weekly == nil || week.RemainingPercent < *d.Weekly {
+				v := week.RemainingPercent
+				d.Weekly = &v
+			}
+			for _, b := range []*struct {
+				pct   int
+				reset string
+			}{
+				{five.RemainingPercent, five.ResetTime},
+				{week.RemainingPercent, week.ResetTime},
+			} {
+				if rst := parseBucketResetTime(b.reset); rst != nil && (bindingReset == nil || b.pct < bindingPct) {
+					bindingPct = b.pct
+					bindingReset = rst
+				}
+			}
 		}
-		five, week := groupBucket(g, "5h"), groupBucket(g, "weekly")
-		if five == nil || week == nil {
+		return true
+	}
+	if bucket == "3p" {
+		if !collectGroup(isClaudeGroup) {
 			return d, false
 		}
-		if d.Five == nil || five.RemainingPercent < *d.Five {
-			v := five.RemainingPercent
-			d.Five = &v
+	} else if bucket == "gemini" {
+		if !collectGroup(isGeminiModelsGroup) {
+			return d, false
 		}
-		if d.Weekly == nil || week.RemainingPercent < *d.Weekly {
-			v := week.RemainingPercent
-			d.Weekly = &v
-		}
-		for _, b := range []*struct {
-			pct   int
-			reset string
-		}{
-			{five.RemainingPercent, five.ResetTime},
-			{week.RemainingPercent, week.ResetTime},
-		} {
-			if rst := parseBucketResetTime(b.reset); rst != nil && (bindingReset == nil || b.pct < bindingPct) {
-				bindingPct = b.pct
-				bindingReset = rst
+		if d.Five == nil || d.Weekly == nil {
+			if !collectGroup(isArgonGroup) {
+				return d, false
 			}
 		}
 	}
@@ -212,6 +232,15 @@ func parseBucketResetTime(raw string) *time.Time {
 	return nil
 }
 
+func isPaidAgySessionPlan(plan string) bool {
+	switch strings.ToLower(strings.TrimSpace(plan)) {
+	case "ultra", "pro", "standard":
+		return true
+	default:
+		return false
+	}
+}
+
 func chooseSession(rows []accountRow, active, bucket string, now time.Time) (*accountRow, sessionDecision) {
 	var ultra, free, current *accountRow
 	var primary, fallback, live sessionDecision
@@ -230,18 +259,18 @@ func chooseSession(rows []accountRow, active, bucket string, now time.Time) (*ac
 			continue
 		}
 		pct := min(*d.Five, *d.Weekly)
-		switch row.Plan {
-		case "Ultra":
+		switch {
+		case isPaidAgySessionPlan(row.Plan):
 			if pct > bestUltra || (pct == bestUltra && row.ID == active) {
 				ultra, primary, bestUltra = row, d, pct
 			}
-		case "Free":
+		case row.Plan == "Free":
 			if pct > bestFree || (pct == bestFree && row.ID == active) {
 				free, fallback, bestFree = row, d, pct
 			}
 		}
 	}
-	if current == nil || ultra == nil || (current.Plan != "Ultra" && current.Plan != "Free") {
+	if current == nil || ultra == nil || (!isPaidAgySessionPlan(current.Plan) && current.Plan != "Free") {
 		return nil, unknown
 	}
 	if current.Plan == "Free" && bestUltra < 25 {
@@ -485,6 +514,13 @@ func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session st
 	reg, err := a.Store.Load()
 	if err != nil {
 		return sessionDecision{}, a.failCode("registry_error", "", "could not load accounts"), false
+	}
+	if !readonly && a.Storage != nil && a.Storage.InspectMirror().NeedsHeal {
+		if healed, _, _ := a.healStorageMirror(reg); healed {
+			if reloaded, lErr := a.Store.Load(); lErr == nil {
+				reg = reloaded
+			}
+		}
 	}
 	active := a.sessionIdentity(reg)
 	if active == "" || (reg.Active != "" && reg.Active != active) {
