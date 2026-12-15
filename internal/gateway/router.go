@@ -29,7 +29,7 @@ const (
 
 	DefaultAPIKeyPrimaryModel    = "gpt-5.4"
 	DefaultAPIKeyBackgroundModel = "gpt-5.4-mini"
-	DefaultAgyPrimaryModel       = "gemini-4-carbon-high"
+	DefaultAgyPrimaryModel       = "gemini-4-neon-high"
 	DefaultAgyFlashModel         = "gemini-3.8-flash-low"
 )
 
@@ -55,7 +55,7 @@ func ClassifyRequest(model, tierHeader, taskHeader string) (RouteDecision, error
 
 	switch strings.ToLower(strings.TrimSpace(tierHeader)) {
 	case "", "auto":
-	case "primary", "interactive", "foreground", "pro", "opus", "carbon":
+	case "primary", "interactive", "foreground", "pro", "opus", "neon", "carbon":
 		d.Tier = TierPrimary
 		d.Explicit = true
 	case "background", "subagent", "batch", "cheap", "economy", "flash", "mini", "fast", "autopilot", "promo":

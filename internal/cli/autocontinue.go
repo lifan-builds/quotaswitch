@@ -353,11 +353,11 @@ func classifyModelEnumSpec(enumVal string) (hubModelSpec, string) {
 	case strings.Contains(upper, "CLAUDE") || strings.Contains(upper, "GPT") || strings.Contains(upper, "OPENAI") || strings.Contains(upper, "OPUS") || strings.Contains(upper, "SONNET"):
 		return defaultClaudeModelSpec(), "claude"
 	case strings.Contains(upper, "GEMINI"):
-		return hubModelSpec{BaseModel: "Gemini 4 Carbon", Effort: "high"}, "gemini"
+		return hubModelSpec{BaseModel: "Gemini 4 Neon", Effort: "high"}, "gemini"
 	}
 	if idx := strings.Index(upper, "PLACEHOLDER_M"); idx >= 0 {
 		if n, err := strconv.Atoi(upper[idx+len("PLACEHOLDER_M"):]); err == nil && n >= 408 {
-			return hubModelSpec{BaseModel: "Gemini 4 Carbon", Effort: "high"}, "gemini"
+			return hubModelSpec{BaseModel: "Gemini 4 Neon", Effort: "high"}, "gemini"
 		}
 	}
 	return hubModelSpec{}, ""

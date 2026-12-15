@@ -319,6 +319,9 @@ func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
 	if len(d.CreditGrants) != 1 || d.CreditGrants[0].ForecastStatus != "at_risk" || d.CreditGrants[0].ProjectedUnspentUSD != 30 {
 		t.Fatalf("unexpected credit grant forecast: %+v", d.CreditGrants)
 	}
+	if d.Routing.Primary.Model != "gemini-4-neon-high" {
+		t.Fatalf("unexpected primary routing model: %+v", d.Routing.Primary)
+	}
 	if d.Routing.AutopilotState != "draining_expiring_credits" || d.Routing.Background.Account != "promo-org" || d.Routing.Background.Mode != "promo_credits_first" {
 		t.Fatalf("unexpected routing summary: %+v", d.Routing)
 	}
@@ -342,7 +345,7 @@ func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
 		"FORECAST",
 		"$4.00/d",
 		"2.0d · -$30",
-		"Routing  primary -> primary-agy (gemini-4-carbon-high) · bg -> promo-org (credits gpt-5.4-mini)",
+		"Routing  primary -> primary-agy (gemini-4-neon-high) · bg -> promo-org (credits gpt-5.4-mini)",
 		"Traffic  primary=7 · background=19 (promo=17, fallback=2)",
 	} {
 		if !strings.Contains(firstFrame, want) {

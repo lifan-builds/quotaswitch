@@ -904,3 +904,22 @@ func TestRotateGemini4CarbonPreservesModelAcrossUltraAndFree(t *testing.T) {
 		t.Fatalf("expected waterfall to Claude Opus 5.5 High (M402), got %s", string(pbRaw))
 	}
 }
+
+func TestClassifyModelEnumSpecDefaultsGenericGeminiToNeonAndPreservesExplicitCarbon(t *testing.T) {
+	for _, tc := range []struct {
+		enumVal   string
+		wantBase  string
+		wantGroup string
+	}{
+		{enumVal: "MODEL_GEMINI_4_GENERIC", wantBase: "Gemini 4 Neon", wantGroup: "gemini"},
+		{enumVal: "MODEL_PLACEHOLDER_M430", wantBase: "Gemini 4 Neon", wantGroup: "gemini"},
+		{enumVal: "MODEL_GEMINI_4_NEON_HIGH", wantBase: "Gemini 4 Neon", wantGroup: "gemini"},
+		{enumVal: "MODEL_PLACEHOLDER_M427", wantBase: "Gemini 4 Carbon", wantGroup: "gemini"},
+		{enumVal: "MODEL_GEMINI_4_CARBON_HIGH", wantBase: "Gemini 4 Carbon", wantGroup: "gemini"},
+	} {
+		spec, group := classifyModelEnumSpec(tc.enumVal)
+		if spec.BaseModel != tc.wantBase || spec.Effort != "high" || group != tc.wantGroup {
+			t.Errorf("classifyModelEnumSpec(%q) = (%+v, %q), want ({BaseModel:%q Effort:high}, %q)", tc.enumVal, spec, group, tc.wantBase, tc.wantGroup)
+		}
+	}
+}

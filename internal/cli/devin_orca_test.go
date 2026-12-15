@@ -377,15 +377,18 @@ func TestPrepareSessionAutoWaterfallAndExplicitModelPins(t *testing.T) {
 		app.GatewayListenAddr = gwAddr
 		app.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 95)}
 
-		code := app.cmdPrepareSession([]string{"--auto", "--session", "s1", "--readonly"}, func() int { return 0 })
-		var resp struct {
-			Data sessionDecision `json:"data"`
-		}
-		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || code != 0 {
-			t.Fatalf("auto gemini failed: code=%d err=%v out=%s", code, err, out)
-		}
-		if resp.Data.Agent != "antigravity" || resp.Data.Model != "gemini-4-neon" || resp.Data.Bucket != "gemini" {
-			t.Fatalf("expected antigravity gemini-4-neon, got %+v", resp.Data)
+		for _, work := range []string{"coding", "creative"} {
+			out.Reset()
+			code := app.cmdPrepareSession([]string{"--auto", "--work", work, "--session", "s1-" + work, "--readonly"}, func() int { return 0 })
+			var resp struct {
+				Data sessionDecision `json:"data"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil || code != 0 {
+				t.Fatalf("auto gemini (%s) failed: code=%d err=%v out=%s", work, code, err, out)
+			}
+			if resp.Data.Agent != "antigravity" || resp.Data.Model != "gemini-4-neon" || resp.Data.Effort != "high" || resp.Data.Bucket != "gemini" {
+				t.Fatalf("work=%s expected antigravity gemini-4-neon high, got %+v", work, resp.Data)
+			}
 		}
 	})
 

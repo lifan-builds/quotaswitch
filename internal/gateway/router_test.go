@@ -35,7 +35,9 @@ func TestClassifyRequestAndRouterProfiles(t *testing.T) {
 		{name: "default interactive", model: "gpt-6.2-sol", wantTier: TierPrimary},
 		{name: "explicit tier background", model: "gpt-6.2-sol", tierHdr: "background", wantTier: TierBackground, wantExpl: true},
 		{name: "explicit tier subagent", model: "claude-opus-5-5-high", tierHdr: "subagent", wantTier: TierBackground, wantExpl: true},
-		{name: "explicit tier batch", model: "gemini-4-carbon-high", tierHdr: "batch", wantTier: TierBackground, wantExpl: true},
+		{name: "explicit tier neon", model: "quotaswitch/auto", tierHdr: "neon", wantTier: TierPrimary, wantExpl: true, wantProf: true},
+		{name: "explicit tier batch", model: "gemini-4-neon-high", tierHdr: "batch", wantTier: TierBackground, wantExpl: true},
+		{name: "explicit tier batch carbon", model: "gemini-4-carbon-high", tierHdr: "batch", wantTier: TierBackground, wantExpl: true},
 		{name: "explicit tier cheap", model: "gpt-5.4", tierHdr: "cheap", wantTier: TierBackground, wantExpl: true},
 		{name: "explicit tier primary overrides task", model: "quotaswitch/background", tierHdr: "primary", taskHdr: "subagent", wantTier: TierPrimary, wantExpl: true, wantProf: true},
 		{name: "task subagent", model: "gpt-6.2-sol", taskHdr: "subagent", wantTier: TierBackground, wantExpl: true},
@@ -428,6 +430,100 @@ func TestCrossProviderFallbackWhenCodexHasOnlyExhaustedPromoCredits(t *testing.T
 	}
 	if srv.Stats.PromoFallbackRequests.Load() != 1 {
 		t.Fatalf("PromoFallbackRequests = %d, want 1", srv.Stats.PromoFallbackRequests.Load())
+	}
+}
+
+func TestDefaultAgyPrimaryModelRoutesToNeonHighAndPreservesExplicitCarbonOverride(t *testing.T) {
+	if DefaultAgyPrimaryModel != "gemini-4-neon-high" {
+		t.Fatalf("DefaultAgyPrimaryModel = %q, want gemini-4-neon-high", DefaultAgyPrimaryModel)
+	}
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+
+	agyStore := registry.NewStore(filepath.Join(dir, "agy-store"))
+	agyID := addTestAgyRegistryAccount(t, agyStore, "agy-primary", "primary@agy.test", "agy-tok-primary", true)
+
+	var mu sync.Mutex
+	var seenModels []string
+	agyUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "loadCodeAssist"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"cloudaicompanionProject":"proj-neon"}`))
+		case strings.Contains(r.URL.Path, "streamGenerateContent"):
+			raw, _ := ioReadAll(r)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			if m, ok := body["model"].(string); ok {
+				mu.Lock()
+				seenModels = append(seenModels, m)
+				mu.Unlock()
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintln(w, `data: {"traceId":"tr-neon","response":{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"neon-ok"}]}}]}}`)
+			_, _ = fmt.Fprintln(w)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer agyUpstream.Close()
+
+	agyUsage := usage.NewClient("test")
+	agyUsage.Endpoint = agyUpstream.URL + "/v1internal"
+	agyUsage.HTTPClient = agyUpstream.Client()
+
+	pool := NewPool(nil, agyStore, nil, agyUsage)
+	pool.Now = func() time.Time { return now }
+	pool.UpdateSeatHeadroom(BackendAgy, agyID, 100)
+
+	rt := pool.RoutingSummary(filepath.Join(dir, "codex"), nil)
+	if rt.Primary.Provider != BackendAgy || rt.Primary.Model != "gemini-4-neon-high" {
+		t.Fatalf("RoutingSummary.Primary = %+v, want provider=%q model=%q", rt.Primary, BackendAgy, "gemini-4-neon-high")
+	}
+
+	srv := NewServer(pool, filepath.Join(dir, "codex"), "router-secret")
+	srv.AgyEndpoint = agyUpstream.URL
+	srv.HTTPClient = agyUpstream.Client()
+
+	doReq := func(model string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, model)))
+		req.Header.Set("Authorization", "Bearer router-secret")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Default primary profiles resolve to gemini-4-neon-high (never gemini-4-carbon-high).
+	for _, profile := range []string{ModelProfilePrimary, ModelProfileAuto} {
+		rec := doReq(profile)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", profile, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get(HeaderModel); got != "gemini-4-neon-high" {
+			t.Fatalf("%s X-Quotaswitch-Model = %q, want gemini-4-neon-high", profile, got)
+		}
+	}
+
+	// Explicit caller override for gemini-4-carbon-high continues to pass through cleanly.
+	carbonRec := doReq("gemini-4-carbon-high")
+	if carbonRec.Code != http.StatusOK {
+		t.Fatalf("explicit carbon status=%d body=%s", carbonRec.Code, carbonRec.Body.String())
+	}
+	if got := carbonRec.Header().Get(HeaderModel); got != "gemini-4-carbon-high" {
+		t.Fatalf("explicit carbon X-Quotaswitch-Model = %q, want gemini-4-carbon-high", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantUpstream := []string{"gemini-4-neon-high", "gemini-4-neon-high", "gemini-4-carbon-high"}
+	if len(seenModels) != len(wantUpstream) {
+		t.Fatalf("upstream models = %v, want %v", seenModels, wantUpstream)
+	}
+	for i := range wantUpstream {
+		if seenModels[i] != wantUpstream[i] {
+			t.Fatalf("upstream models[%d] = %q, want %q (all=%v)", i, seenModels[i], wantUpstream[i], seenModels)
+		}
 	}
 }
 
