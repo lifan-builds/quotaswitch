@@ -161,23 +161,28 @@ Read `quotaswitch codex summary --json` before dispatch. Under `data.oauth`, `he
    - On success start the child and verify its identity against `data.account_alias`. Within 60 seconds run `quotaswitch prepare-session confirm <lease_id> --session job-42 --json` with the returned `data.lease_id`.
    - If launch fails, run `quotaswitch prepare-session rollback <lease_id> --session job-42 --json` within the same lease. A changed login, running process, expired lease, or different session prevents restoring the previous account.
 
-2. **Explicit Devin Max selection (`--agent devin`):**
-   Run `quotaswitch prepare-session --agent devin --session job-42 --readonly --json` (or `quotaswitch devin usage --json` / `quotaswitch dash --json`) to inspect local Devin CLI subscription status. QuotaSwitch uses supported Devin CLI interfaces only (`devin auth status --process-model in-process` and the CLI `/usage` command in an isolated ephemeral session—zero LLM prompts, zero persisted sessions, zero raw credential reads, and never counted as Codex OAuth). It distinguishes `missing`, `logged_out`, `unavailable`, `stale`, and `exhausted` states from `usable` subscription quota, and never infers quota from authentication or `devin models list`. Because Orca registers `devin` without `--model` or `--effort` support, `prepare-session` rejects `--model` and `--effort` with `--agent devin` and emits `orca_args: ["--agent", "devin"]`. Unknown, stale, or 0% quota blocks launch so automatic workers never trigger prepaid on-demand overage spend.
+2. **Explicit Devin Max selection (`--agent devin [--model <uid|alias>]`):**
+   Run `quotaswitch prepare-session --agent devin --model claude-opus-5-5-high --session job-42 --readonly --json` (or `quotaswitch devin usage --json` / `quotaswitch dash --json`) to inspect local Devin CLI subscription status. QuotaSwitch uses supported Devin CLI interfaces only (`devin auth status --process-model in-process` and the CLI `/usage` command in an isolated ephemeral session—zero LLM prompts, zero persisted sessions, zero raw credential reads, and never counted as Codex OAuth). It distinguishes `missing`, `logged_out`, `unavailable`, `stale`, and `exhausted` states from `usable` subscription quota, and never infers quota from authentication or `devin models list`.
+   - Because Orca rejects `--model` and `--effort` on `--agent devin` (`Agent devin does not support launch-time model selection. Omit --model to run the model from its own config.`), QuotaSwitch keeps `orca_args: ["--agent", "devin"]` and—when `--model` (or `--work hard`) is requested without `--readonly`—atomically updates only `agent.model` in `~/.config/devin/config.json` (`0600`, preserving all hooks/settings/unknown fields, with compare-and-swap rollback if `prepare-session launch` fails) and passes `DEVIN_MODEL` in the child environment. Friendly aliases `opus-5.5-high` and `opus55-high` resolve to `claude-opus-5-5-high`. Reasoning effort is encoded in the Devin model UID, so `--effort` is rejected for Devin.
+   - Unknown, stale, or 0% quota blocks launch before touching config so automatic workers never trigger prepaid on-demand overage spend.
 
 3. **Automatic subscription fallback & single-execution Orca launch (`--auto` / `prepare-session launch`):**
-   For unpinned Orca launches, QuotaSwitch evaluates subscription pools in order—**Antigravity Gemini (`--agent antigravity --model gemini-4-neon --effort high`) -> pooled Codex OAuth (`--agent codex --model gpt-6.3-astra --effort high`) -> native Devin (`--agent devin`)**—without touching OpenAI API credit grants or Devin paid overage:
+   For unpinned Orca launches, QuotaSwitch evaluates subscription pools without touching OpenAI API credit grants or Devin paid overage:
+   - **`--work hard`:** **Devin Max `claude-opus-5-5-high`** (when usable and weekly headroom is strictly above the 5% reserve) -> **Antigravity Gemini (`--agent antigravity --model gemini-4-neon --effort high`)** -> **pooled Codex OAuth (`--agent codex --model gpt-6.3-astra --effort high`)**.
+   - **`--work coding` (default) / `creative` / `research` / `coordination`:** **Antigravity Gemini (`gemini-4-neon` `high`)** -> **pooled Codex OAuth (`gpt-6.3-astra` `high`, coding only)** -> **native Devin (`--agent devin`)**.
 
    ```shell
-   # Preview automatic pool selection for coding vs creative/research/coordination work
+   # Preview automatic pool selection for hard vs coding vs creative work
+   quotaswitch prepare-session --auto --work hard --readonly --json
    quotaswitch prepare-session --auto --work coding --readonly --json
    quotaswitch prepare-session --auto --work creative --readonly --json
 
-   # Route and execute an Orca worker launch once (acquires & confirms/rolls back any agy lease)
-   quotaswitch prepare-session launch --auto --work coding --session item-123-t1 --json -- \
-     orchestration worker-start --environment local --worktree new-child --name task-1 --spec-file ./spec.md --json
+   # Route and execute a hard-task Orca worker (prefers Devin claude-opus-5-5-high, falls back cleanly)
+   quotaswitch prepare-session launch --auto --work hard --session item-123-hard --json -- \
+     orchestration worker-start --environment local --worktree new-child --name task-hard --spec-file ./spec.md --json
 
-   # Explicit native Devin worker launch via Orca CLI (no --model flag)
-   quotaswitch prepare-session launch --agent devin --session item-123-devin --json -- \
+   # Explicit Devin Claude Opus 5.5 High launch via Orca CLI (configures agent.model atomically, omits --model from orca argv)
+   quotaswitch prepare-session launch --agent devin --model claude-opus-5-5-high --session item-123-devin --json -- \
      orchestration worker-start --environment local --worktree current --spec-file ./spec.md --json
    ```
 

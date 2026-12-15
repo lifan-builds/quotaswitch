@@ -103,15 +103,16 @@ func (e *testEnv) app(input string) (*App, *bytes.Buffer, *bytes.Buffer) {
 		},
 	}
 	return &App{
-		In:      strings.NewReader(input),
-		Out:     out,
-		Err:     errOut,
-		Store:   store,
-		Storage: &agy.Storage{Service: "test", User: "test", FilePath: e.tokenPath, NoKeyring: true, Backup: store.Backups},
-		Desktop: deskMgr,
-		Now:     func() time.Time { return testNow },
-		TTY:     false,
-		OutTTY:  false,
+		In:              strings.NewReader(input),
+		Out:             out,
+		Err:             errOut,
+		Store:           store,
+		Storage:         &agy.Storage{Service: "test", User: "test", FilePath: e.tokenPath, NoKeyring: true, Backup: store.Backups},
+		Desktop:         deskMgr,
+		DevinConfigPath: filepath.Join(e.dir, "devin", "config.json"),
+		Now:             func() time.Time { return testNow },
+		TTY:             false,
+		OutTTY:          false,
 	}, out, errOut
 }
 

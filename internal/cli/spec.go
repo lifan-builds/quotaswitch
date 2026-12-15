@@ -117,24 +117,26 @@ var commandSpecs = []CommandSpec{
 		Summary:  "Select or launch a subscription-backed Antigravity, Codex, or Devin session",
 		Usage: []string{
 			"quotaswitch prepare-session --model <id> [--session <id>] [--readonly] [--json]",
-			"quotaswitch prepare-session --agent <antigravity|codex|devin> [--model <id>] [--effort <level>] [--session <id>] [--readonly] [--json]",
-			"quotaswitch prepare-session --auto [--work <coding|creative|research|coordination>] [--session <id>] [--readonly] [--json]",
+			"quotaswitch prepare-session --agent <antigravity|codex|devin> [--model <id>] [--effort <level>] [--work <kind>] [--session <id>] [--readonly] [--json]",
+			"quotaswitch prepare-session --auto [--work <coding|creative|research|coordination|hard>] [--session <id>] [--readonly] [--json]",
 			"quotaswitch prepare-session launch [--auto | --agent <id> | --model <id>] [--effort <level>] [--work <kind>] [--session <id>] [--json] -- <orca command...>",
 			"quotaswitch prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]",
 		},
 		Description: "Check fresh subscription quota before starting a new Antigravity, pooled Codex OAuth, or native Devin\n" +
-			"session. Explicit --model pins stay on their exact Gemini, 3P, or Codex bucket; --agent devin checks\n" +
-			"Devin Max subscription usage without --model/--effort; --auto falls back across Gemini, pooled GPT,\n" +
-			"and native Devin when earlier pools are unavailable for the requested work without paid overage.\n" +
+			"session. Explicit --model pins stay on their exact Gemini, 3P, Codex, or Devin bucket. For --agent devin,\n" +
+			"--model accepts canonical Devin UIDs and aliases (e.g. claude-opus-5-5-high, opus-5.5-high, opus55-high)\n" +
+			"and atomically configures ~/.config/devin/config.json (agent.model) because Orca rejects --model for devin.\n" +
+			"--auto falls back across subscription pools without paid overage; --work hard prefers Devin Max\n" +
+			"(claude-opus-5-5-high) while weekly headroom is above reserve, falling back to Gemini -> pooled Codex OAuth.\n" +
 			"`prepare-session launch -- <orca command...>` runs the selected Orca launch once and manages leases.",
 		Options: []OptionSpec{
-			{Flag: "--model <id>", Description: "Explicit model pin (Gemini, Claude, or GPT; omitted for Devin)"},
+			{Flag: "--model <id>", Description: "Explicit model pin (Gemini, Claude, GPT, or Devin UID/alias such as claude-opus-5-5-high)"},
 			{Flag: "--agent <id>", Description: "Explicit Orca agent: antigravity, codex, or devin"},
-			{Flag: "--effort <level>", Description: "Reasoning effort for Antigravity or Codex launches"},
-			{Flag: "--auto", Description: "Automatic subscription fallback: Gemini -> pooled GPT -> native Devin"},
-			{Flag: "--work <kind>", Description: "Work eligibility for --auto: coding (default), creative, research, or coordination"},
+			{Flag: "--effort <level>", Description: "Reasoning effort for Antigravity or Codex launches (encoded in --model for Devin)"},
+			{Flag: "--auto", Description: "Automatic subscription fallback (coding/etc: Gemini -> Codex -> Devin; hard: Devin opus55-high -> Gemini -> Codex)"},
+			{Flag: "--work <kind>", Description: "Work routing for --auto: coding (default), creative, research, coordination, or hard"},
 			{Flag: "--session <id>", Description: "Bind the launch lease and single-execution guard to a session"},
-			{Flag: "--readonly", Description: "Preview the selection without switching, reserving a seat, or launching"},
+			{Flag: "--readonly", Description: "Preview the selection without switching, mutating Devin config, reserving a seat, or launching"},
 		},
 	},
 	{
@@ -344,23 +346,27 @@ var commandSpecs = []CommandSpec{
 	{
 		Name:     "devin",
 		Group:    "Account management",
-		Synopsis: "devin <status|usage>",
-		Summary:  "Inspect separately metered Devin CLI authentication and subscription usage",
+		Synopsis: "devin <status|usage|model>",
+		Summary:  "Inspect separately metered Devin CLI usage and configure default model",
 		Usage: []string{
 			"quotaswitch devin status [--no-usage] [--json]",
 			"quotaswitch devin usage [--json]",
+			"quotaswitch devin model [<uid|alias> | --clear] [--json]",
 		},
 		Description: "Inspect local Devin CLI presence, login state, plan tier, remaining included\n" +
 			"subscription quota, and reset timing using supported Devin CLI interfaces only.\n" +
-			"Devin is metered separately from Antigravity and Codex OAuth, never reads or pools\n" +
-			"raw credentials, and marks missing, logged_out, unavailable, stale, and exhausted\n" +
-			"states distinct from usable quota.",
+			"`devin model` reads or atomically updates `agent.model` in ~/.config/devin/config.json\n" +
+			"(preserving all hooks, org settings, and 0600 permissions) so Orca `--agent devin`\n" +
+			"sessions launch with models such as claude-opus-5-5-high. Devin is metered separately\n" +
+			"from Antigravity and Codex OAuth and never reads or pools raw credentials.",
 		Options: []OptionSpec{
 			{Flag: "--no-usage", Description: "Check CLI presence and authentication without fetching quota"},
+			{Flag: "--clear", Description: "With `devin model`, clear `agent.model` to restore Devin's built-in default"},
 		},
 		Examples: []string{
 			"quotaswitch devin status",
 			"quotaswitch devin usage",
+			"quotaswitch devin model claude-opus-5-5-high",
 			"quotaswitch --json devin usage",
 		},
 	},

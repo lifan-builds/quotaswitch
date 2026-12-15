@@ -72,6 +72,7 @@ type Status struct {
 	Email            string        `json:"email,omitempty"`
 	Tier             string        `json:"tier,omitempty"`
 	Plan             string        `json:"plan,omitempty"`
+	Model            string        `json:"model,omitempty"`
 	Enterprise       bool          `json:"enterprise,omitempty"`
 	Daily            *usage.Window `json:"daily,omitempty"`
 	Weekly           *usage.Window `json:"weekly,omitempty"`

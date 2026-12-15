@@ -303,8 +303,8 @@ func TestPrepareSessionExplicitDevinAndNoSpendGuards(t *testing.T) {
 		return code, resp.Data, errOut.String()
 	}
 
-	// Orca lists devin without --model or --effort support: both must fail with exit 2.
-	for _, bad := range [][]string{{"--model", "swe-2"}, {"--effort", "high"}} {
+	// Devin encodes effort in --model (e.g. claude-opus-5-5-high); --effort and invalid --model must fail with exit 2.
+	for _, bad := range [][]string{{"--effort", "high"}, {"--model", "claude-opus-5-5-high", "--effort", "high"}, {"--model", "bad model!"}} {
 		app, _, _ := env.app("")
 		app.JSON = true
 		app.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 90)}
@@ -591,5 +591,303 @@ func TestPrepareSessionLaunchOrcaRoutingAndNoDuplicateExecution(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(env.storeDir, "session.json")); !os.IsNotExist(err) {
 		t.Fatalf("expected lease to be rolled back and removed after pre-process failure")
+	}
+}
+
+func TestPrepareSessionDevinModelAliasesAndConfigSafety(t *testing.T) {
+	env, provider := sessionFixture(t)
+	cfgPath := filepath.Join(env.dir, "devin", "config.json")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seedCfg := `{"version":1,"devin":{"org_id":"org-test"},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/bin/true"}]}]}}`
+	if err := os.WriteFile(cfgPath, []byte(seedCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. --readonly normalizes alias and previews without mutating Devin config.json.
+	appRO, outRO, _ := env.app("")
+	appRO.JSON = true
+	appRO.UsageFull = provider
+	appRO.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 92)}
+	if code := appRO.cmdPrepareSession([]string{"--agent", "devin", "--model", "opus-5.5-high", "--readonly"}, func() int { return 0 }); code != 0 {
+		t.Fatalf("readonly devin model failed: code=%d out=%s", code, outRO.String())
+	}
+	var respRO struct {
+		Data sessionDecision `json:"data"`
+	}
+	if err := json.Unmarshal(outRO.Bytes(), &respRO); err != nil {
+		t.Fatal(err)
+	}
+	if respRO.Data.Model != devin.DefaultHardModel || respRO.Data.ModelConfigApplied == nil || *respRO.Data.ModelConfigApplied {
+		t.Fatalf("unexpected readonly devin model decision: %+v", respRO.Data)
+	}
+	if !reflect.DeepEqual(respRO.Data.OrcaArgs, []string{"--agent", "devin"}) {
+		t.Fatalf("devin orca_args must omit --model for Orca compatibility: %+v", respRO.Data.OrcaArgs)
+	}
+	if cur, err := devin.ReadConfiguredModel(cfgPath); err != nil || cur != "" {
+		t.Fatalf("readonly mutated Devin config: model=%q err=%v", cur, err)
+	}
+
+	// 2. Exhausted/overage Devin refuses launch and NEVER mutates config.json.
+	exhausted := usableDevinMaxStatus(testNow, 0)
+	exhausted.State = devin.StateExhausted
+	exhausted.Usable = false
+	exhausted.OverageBlocked = true
+	appEx, outEx, _ := env.app("")
+	appEx.JSON = true
+	appEx.Devin = &stubDevinProvider{status: exhausted}
+	if code := appEx.cmdPrepareSession([]string{"--agent", "devin", "--model", "opus55-high"}, func() int { return 0 }); code != 1 {
+		t.Fatalf("exhausted devin should exit 1, got %d: %s", code, outEx.String())
+	}
+	if cur, err := devin.ReadConfiguredModel(cfgPath); err != nil || cur != "" {
+		t.Fatalf("exhausted devin mutated config: model=%q err=%v", cur, err)
+	}
+
+	// 3. Usable Devin atomically writes agent.model while preserving hooks/org_id and 0600 permissions.
+	appLive, outLive, _ := env.app("")
+	appLive.JSON = true
+	appLive.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 92)}
+	if code := appLive.cmdPrepareSession([]string{"--agent", "devin", "--model", "opus55-high"}, func() int { return 0 }); code != 0 {
+		t.Fatalf("live devin model failed: code=%d out=%s", code, outLive.String())
+	}
+	var respLive struct {
+		Data sessionDecision `json:"data"`
+	}
+	if err := json.Unmarshal(outLive.Bytes(), &respLive); err != nil {
+		t.Fatal(err)
+	}
+	if respLive.Data.Model != devin.DefaultHardModel || respLive.Data.ModelConfigApplied == nil || !*respLive.Data.ModelConfigApplied {
+		t.Fatalf("expected applied model config, got %+v", respLive.Data)
+	}
+	if cur, err := devin.ReadConfiguredModel(cfgPath); err != nil || cur != devin.DefaultHardModel {
+		t.Fatalf("expected configured model %q, got %q (%v)", devin.DefaultHardModel, cur, err)
+	}
+	rawCfg, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(rawCfg), "org-test") || !strings.Contains(string(rawCfg), "/bin/true") {
+		t.Fatalf("config update dropped existing hooks/org_id:\n%s", rawCfg)
+	}
+
+	// 4. `quotaswitch devin status` and `quotaswitch devin model` inspect/update/clear cleanly.
+	appStatus, outStatus, errStatus := env.app("")
+	appStatus.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 92)}
+	if code := appStatus.Run([]string{"devin", "status"}); code != 0 {
+		t.Fatalf("devin status failed: %d %s", code, errStatus.String())
+	}
+	if !strings.Contains(outStatus.String(), "Model:         "+devin.DefaultHardModel) {
+		t.Fatalf("devin status missing configured model:\n%s", outStatus.String())
+	}
+
+	appClr, outClr, errClr := env.app("")
+	if code := appClr.Run([]string{"--json", "devin", "model", "--clear"}); code != 0 {
+		t.Fatalf("devin model --clear failed: %d %s", code, errClr.String())
+	}
+	if !strings.Contains(outClr.String(), `"default": true`) {
+		t.Fatalf("unexpected devin model --clear output: %s", outClr.String())
+	}
+	if cur, err := devin.ReadConfiguredModel(cfgPath); err != nil || cur != "" {
+		t.Fatalf("devin model --clear left model %q (%v)", cur, err)
+	}
+}
+
+func TestPrepareSessionWorkHardRoutingAndFallback(t *testing.T) {
+	// 1. Healthy Devin Max -> --work hard selects Devin claude-opus-5-5-high FIRST even when Gemini & Codex are healthy.
+	t.Run("prefers Devin claude-opus-5-5-high first when weekly headroom is healthy", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		codexStore, codexUsage, gwAddr, cleanup := setupCodexPoolFixture(t, env, 90, 50)
+		defer cleanup()
+
+		app, out, _ := env.app("")
+		app.JSON = true
+		app.UsageFull = provider
+		app.CodexStore = codexStore
+		app.CodexUsage = codexUsage
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.GatewayListenAddr = gwAddr
+		app.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 88)}
+
+		code := app.cmdPrepareSession([]string{"--auto", "--work", "hard", "--session", "hard-1"}, func() int { return 0 })
+		var resp struct {
+			Data sessionDecision `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || code != 0 {
+			t.Fatalf("auto hard failed: code=%d err=%v out=%s", code, err, out.String())
+		}
+		if resp.Data.Decision != "primary_devin" || resp.Data.Agent != "devin" || resp.Data.Model != devin.DefaultHardModel || resp.Data.Work != "hard" {
+			t.Fatalf("expected primary_devin claude-opus-5-5-high, got %+v", resp.Data)
+		}
+		if !reflect.DeepEqual(resp.Data.OrcaArgs, []string{"--agent", "devin"}) {
+			t.Fatalf("unexpected hard devin orca_args: %+v", resp.Data.OrcaArgs)
+		}
+		if cur, err := devin.ReadConfiguredModel(app.DevinConfigPath); err != nil || cur != devin.DefaultHardModel {
+			t.Fatalf("expected Devin config updated to %q, got %q (%v)", devin.DefaultHardModel, cur, err)
+		}
+	})
+
+	// 2. Devin weekly headroom at/below 5% reserve -> --work hard falls back to Antigravity gemini-4-neon high without touching Devin config.
+	t.Run("falls back to Antigravity gemini-4-neon when Devin headroom is at or below reserve", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		codexStore, codexUsage, gwAddr, cleanup := setupCodexPoolFixture(t, env, 90, 50)
+		defer cleanup()
+
+		app, out, _ := env.app("")
+		app.JSON = true
+		app.UsageFull = provider
+		app.CodexStore = codexStore
+		app.CodexUsage = codexUsage
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.GatewayListenAddr = gwAddr
+		app.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 5)}
+
+		code := app.cmdPrepareSession([]string{"--auto", "--work", "hard", "--session", "hard-2", "--readonly"}, func() int { return 0 })
+		var resp struct {
+			Data sessionDecision `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || code != 0 {
+			t.Fatalf("hard fallback_gemini failed: code=%d err=%v out=%s", code, err, out.String())
+		}
+		if resp.Data.Decision != "fallback_gemini" || resp.Data.Agent != "antigravity" || resp.Data.Model != defaultOrcaGeminiModel || resp.Data.Effort != defaultOrcaEffort {
+			t.Fatalf("expected fallback_gemini gemini-4-neon high, got %+v", resp.Data)
+		}
+		if len(resp.Data.Fallback) != 2 || resp.Data.Fallback[0].Reason != "devin_low_headroom" || !resp.Data.Fallback[1].Available {
+			t.Fatalf("unexpected fallback trace: %+v", resp.Data.Fallback)
+		}
+		if cur, err := devin.ReadConfiguredModel(app.DevinConfigPath); err != nil || cur != "" {
+			t.Fatalf("low-headroom fallback should not mutate Devin config: %q (%v)", cur, err)
+		}
+	})
+
+	// 3. Devin exhausted + Gemini exhausted -> --work hard falls back to pooled Codex OAuth gpt-6.3-astra high.
+	t.Run("falls back to pooled Codex OAuth when Devin and Gemini are exhausted", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		for k, full := range provider.byID {
+			full.Groups = sessionGroups(0, 100) // Gemini exhausted
+			provider.byID[k] = full
+		}
+		codexStore, codexUsage, gwAddr, cleanup := setupCodexPoolFixture(t, env, 72, 50)
+		defer cleanup()
+
+		exhaustedDevin := usableDevinMaxStatus(testNow, 0)
+		exhaustedDevin.State = devin.StateExhausted
+		exhaustedDevin.Usable = false
+		exhaustedDevin.OverageBlocked = true
+
+		app, out, _ := env.app("")
+		app.JSON = true
+		app.UsageFull = provider
+		app.CodexStore = codexStore
+		app.CodexUsage = codexUsage
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.GatewayListenAddr = gwAddr
+		app.Devin = &stubDevinProvider{status: exhaustedDevin}
+
+		code := app.cmdPrepareSession([]string{"--auto", "--work", "hard", "--session", "hard-3"}, func() int { return 0 })
+		var resp struct {
+			Data sessionDecision `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || code != 0 {
+			t.Fatalf("hard fallback_codex failed: code=%d err=%v out=%s", code, err, out.String())
+		}
+		if resp.Data.Decision != "fallback_codex" || resp.Data.Agent != "codex" || resp.Data.Model != defaultOrcaCodexModel || resp.Data.Effort != defaultOrcaEffort {
+			t.Fatalf("expected fallback_codex gpt-6.3-astra high, got %+v", resp.Data)
+		}
+		if len(resp.Data.Fallback) != 3 || resp.Data.Fallback[0].Reason != "devin_exhausted" || resp.Data.Fallback[1].Available || !resp.Data.Fallback[2].Available {
+			t.Fatalf("unexpected fallback trace: %+v", resp.Data.Fallback)
+		}
+	})
+
+	// 4. All three subscription pools exhausted (even with $50 API credits) -> pauses without paid spend.
+	t.Run("pauses when Devin, Gemini, and Codex OAuth are all unavailable", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		for k, full := range provider.byID {
+			full.Groups = sessionGroups(0, 0)
+			provider.byID[k] = full
+		}
+		codexStore, codexUsage, gwAddr, cleanup := setupCodexPoolFixture(t, env, 0, 50.0)
+		defer cleanup()
+
+		app, out, _ := env.app("")
+		app.JSON = true
+		app.UsageFull = provider
+		app.CodexStore = codexStore
+		app.CodexUsage = codexUsage
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.GatewayListenAddr = gwAddr
+		app.Devin = &stubDevinProvider{status: devin.Status{State: devin.StateUnavailable, Installed: true, Authenticated: true, Plan: "Max", OverageBlocked: true, UsageError: "overage_only", UpdatedAt: testNow}}
+
+		code := app.cmdPrepareSession([]string{"--auto", "--work", "hard", "--session", "hard-4"}, func() int { return 0 })
+		var resp struct {
+			Data sessionDecision `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || code != 1 || resp.Data.Decision != "pause" {
+			t.Fatalf("expected pause when all subscription pools exhausted, got code=%d resp=%+v", code, resp.Data)
+		}
+	})
+}
+
+func TestPrepareSessionLaunchDevinModelStrippingAndRollback(t *testing.T) {
+	env, provider := sessionFixture(t)
+	cfgPath := filepath.Join(env.dir, "devin", "config.json")
+	if _, err := devin.SetConfiguredModel(cfgPath, "swe-2-high"); err != nil {
+		t.Fatal(err)
+	}
+
+	var invocations [][]string
+	orcaExit := 0
+	orcaStdout := `{"ok":true,"result":{"dispatchId":"ctx_devin_1","agent":"devin"}}`
+
+	newApp := func() (*App, *strings.Builder) {
+		app, _, _ := env.app("")
+		app.JSON = true
+		app.UsageFull = provider
+		app.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 95)}
+		app.OrcaExec = func(args []string) (string, string, int, error) {
+			invocations = append(invocations, append([]string{}, args...))
+			return orcaStdout, "", orcaExit, nil
+		}
+		buf := &strings.Builder{}
+		app.Out = buf
+		return app, buf
+	}
+
+	// 1. Launch with --work hard updates Devin config to claude-opus-5-5-high and omits --model from Orca argv.
+	app1, out1 := newApp()
+	code := app1.Run([]string{
+		"--json", "prepare-session", "launch", "--auto", "--work", "hard", "--session", "hard-launch-1", "--",
+		"orchestration", "worker-start", "--environment", "local", "--worktree", "current", "--spec", "Hard task", "--json",
+	})
+	if code != 0 || len(invocations) != 1 {
+		t.Fatalf("hard launch failed: code=%d invocations=%d out=%s", code, len(invocations), out1.String())
+	}
+	wantArgs := []string{"orchestration", "worker-start", "--environment", "local", "--worktree", "current", "--spec", "Hard task", "--json", "--agent", "devin"}
+	if !reflect.DeepEqual(invocations[0], wantArgs) {
+		t.Fatalf("unexpected Orca argv:\n got: %v\nwant: %v", invocations[0], wantArgs)
+	}
+	if cur, err := devin.ReadConfiguredModel(cfgPath); err != nil || cur != devin.DefaultHardModel {
+		t.Fatalf("expected Devin config persisted to %q after success, got %q (%v)", devin.DefaultHardModel, cur, err)
+	}
+
+	// 2. Passing --agent devin --model opus55-high after `--` strips --model for Orca and rolls back config on Orca failure.
+	if _, err := devin.SetConfiguredModel(cfgPath, "swe-2-high"); err != nil {
+		t.Fatal(err)
+	}
+	invocations = nil
+	orcaExit = 1
+	orcaStdout = `{"ok":false,"error":{"code":"launch_failed"}}`
+
+	app2, out2 := newApp()
+	code2 := app2.Run([]string{
+		"--json", "prepare-session", "launch", "--session", "hard-launch-fail", "--",
+		"orchestration", "worker-start", "--agent", "devin", "--model", "opus55-high", "--spec", "Fail test", "--json",
+	})
+	if code2 != 1 || len(invocations) != 1 {
+		t.Fatalf("expected failed launch with single invocation: code=%d invocations=%d out=%s", code2, len(invocations), out2.String())
+	}
+	wantFailArgs := []string{"orchestration", "worker-start", "--spec", "Fail test", "--json", "--agent", "devin"}
+	if !reflect.DeepEqual(invocations[0], wantFailArgs) {
+		t.Fatalf("expected --model stripped from Orca argv:\n got: %v\nwant: %v", invocations[0], wantFailArgs)
+	}
+	if cur, err := devin.ReadConfiguredModel(cfgPath); err != nil || cur != "swe-2-high" {
+		t.Fatalf("expected Devin config rolled back to swe-2-high on Orca failure, got %q (%v)", cur, err)
 	}
 }

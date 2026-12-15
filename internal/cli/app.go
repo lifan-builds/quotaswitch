@@ -38,6 +38,7 @@ type App struct {
 	CodexUsage            *codex.UsageClient
 	CodexOps              *codex.ProcessOps
 	Devin                 devin.Provider
+	DevinConfigPath       string
 	OrcaExec              func(args []string) (stdout, stderr string, exitCode int, err error)
 	AntigravityDataDir    string
 	GatewaySettingsPath   string
@@ -99,6 +100,7 @@ func New() (*App, error) {
 		CodexUsage:          codex.NewUsageClient(),
 		CodexOps:            codex.DefaultProcessOps(),
 		Devin:               devin.NewCache(devinClient, devin.DefaultCacheTTL),
+		DevinConfigPath:     devin.DefaultConfigPath(),
 		AntigravityDataDir:  defaultAntigravityDataDir(),
 		GatewaySettingsPath: gateway.DefaultAntigravitySettingsPath(),
 		Usage:               usage.NewCache(usageClient),

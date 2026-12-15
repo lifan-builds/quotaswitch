@@ -30,8 +30,11 @@ func (a *App) cmdDevin(args []string) int {
 	case "usage":
 		a.Command = "devin.usage"
 		return a.cmdDevinUsage(rest)
+	case "model":
+		a.Command = "devin.model"
+		return a.cmdDevinModel(rest)
 	default:
-		return a.usageFor("devin", "unknown devin subcommand %q (expected status or usage)", sub)
+		return a.usageFor("devin", "unknown devin subcommand %q (expected status, usage, or model)", sub)
 	}
 }
 
@@ -56,7 +59,82 @@ func (a *App) fetchDevinStatus(includeUsage bool) devin.Status {
 	if includeUsage && (st.State == devin.StateUsable || st.State == devin.StateExhausted) {
 		st = st.WithFreshness(a.now().UTC(), devin.MaxSessionAge)
 	}
+	if st.Model == "" {
+		if cfgModel, err := devin.ReadConfiguredModel(a.devinConfigPath()); err == nil && cfgModel != "" {
+			st.Model = cfgModel
+		}
+	}
 	return st
+}
+
+func (a *App) devinConfigPath() string {
+	if strings.TrimSpace(a.DevinConfigPath) != "" {
+		return a.DevinConfigPath
+	}
+	return devin.DefaultConfigPath()
+}
+
+type devinModelDoc struct {
+	Model   string `json:"model,omitempty"`
+	Default bool   `json:"default,omitempty"`
+	Changed bool   `json:"changed,omitempty"`
+}
+
+func (a *App) cmdDevinModel(args []string) int {
+	fs := a.newFlagSet("devin")
+	clearFlag := fs.Bool("clear", false, "clear the configured Devin default model")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	if *clearFlag && fs.NArg() > 0 {
+		return a.usageFor("devin", "devin model --clear takes no model argument")
+	}
+	if fs.NArg() > 1 {
+		return a.usageFor("devin", "devin model accepts at most one model UID or alias")
+	}
+	cfgPath := a.devinConfigPath()
+	if *clearFlag {
+		upd, err := devin.SetConfiguredModel(cfgPath, "")
+		if err != nil {
+			return a.failCode("devin_config_error", "Check ~/.config/devin/config.json permissions and JSON syntax.", "could not clear Devin model: %v", err)
+		}
+		doc := devinModelDoc{Default: true, Changed: upd.Changed}
+		if a.JSON {
+			return a.okJSON(doc)
+		}
+		fmt.Fprintln(a.Out, "Devin model: default (cleared)")
+		return 0
+	}
+	if fs.NArg() == 1 {
+		normalized, err := devin.NormalizeModel(fs.Arg(0))
+		if err != nil || normalized == "" {
+			return a.usageFor("devin", "invalid Devin model %q: %v", fs.Arg(0), err)
+		}
+		upd, err := devin.SetConfiguredModel(cfgPath, normalized)
+		if err != nil {
+			return a.failCode("devin_config_error", "Check ~/.config/devin/config.json permissions and JSON syntax.", "could not update Devin model: %v", err)
+		}
+		doc := devinModelDoc{Model: upd.Current, Changed: upd.Changed}
+		if a.JSON {
+			return a.okJSON(doc)
+		}
+		fmt.Fprintf(a.Out, "Devin model: %s\n", upd.Current)
+		return 0
+	}
+	current, err := devin.ReadConfiguredModel(cfgPath)
+	if err != nil {
+		return a.failCode("devin_config_error", "Check ~/.config/devin/config.json permissions and JSON syntax.", "could not read Devin model: %v", err)
+	}
+	doc := devinModelDoc{Model: current, Default: current == ""}
+	if a.JSON {
+		return a.okJSON(doc)
+	}
+	if current == "" {
+		fmt.Fprintln(a.Out, "Devin model: default (unset)")
+	} else {
+		fmt.Fprintf(a.Out, "Devin model: %s\n", current)
+	}
+	return 0
 }
 
 func (a *App) cmdDevinStatus(args []string) int {
@@ -98,6 +176,9 @@ func (a *App) renderDevinStatusText(st devin.Status, withUsage bool) {
 	fmt.Fprintf(a.Out, "Authenticated: %s\n", map[bool]string{true: "yes", false: "no"}[st.Authenticated])
 	fmt.Fprintf(a.Out, "Account:       %s\n", devinAccountLabel(st))
 	fmt.Fprintf(a.Out, "Plan:          %s\n", devinPlanLabel(st))
+	if st.Model != "" {
+		fmt.Fprintf(a.Out, "Model:         %s\n", st.Model)
+	}
 	fmt.Fprintf(a.Out, "State:         %s\n", a.devinStateCell(st))
 	if withUsage {
 		if st.RemainingPercent != nil {

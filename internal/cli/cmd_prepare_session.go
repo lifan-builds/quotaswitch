@@ -30,11 +30,13 @@ import (
 )
 
 const (
-	defaultOrcaGeminiModel = "gemini-4-neon"
-	defaultOrcaCodexModel  = "gpt-6.3-astra"
-	defaultOrcaEffort      = "high"
-	codexSessionReservePct = 1
-	launchLedgerRetention  = 7 * 24 * time.Hour
+	defaultOrcaGeminiModel    = "gemini-4-neon"
+	defaultOrcaCodexModel     = "gpt-6.3-astra"
+	defaultOrcaDevinHardModel = devin.DefaultHardModel
+	defaultOrcaEffort         = "high"
+	codexSessionReservePct    = 1
+	devinHardReservePct       = 5
+	launchLedgerRetention     = 7 * 24 * time.Hour
 )
 
 type sessionPoolAttempt struct {
@@ -46,25 +48,26 @@ type sessionPoolAttempt struct {
 }
 
 type sessionDecision struct {
-	Alias        string               `json:"account_alias"`
-	Bucket       string               `json:"bucket"`
-	Five         *int                 `json:"five_hour_pct"`
-	Daily        *int                 `json:"daily_pct,omitempty"`
-	Weekly       *int                 `json:"weekly_pct"`
-	At           *time.Time           `json:"snapshot_at"`
-	ResetAt      *time.Time           `json:"reset_at,omitempty"`
-	Decision     string               `json:"decision"`
-	Lease        string               `json:"lease_id"`
-	Provider     string               `json:"provider,omitempty"`
-	Agent        string               `json:"agent,omitempty"`
-	Model        string               `json:"model,omitempty"`
-	Effort       string               `json:"effort,omitempty"`
-	Work         string               `json:"work,omitempty"`
-	OrcaArgs     []string             `json:"orca_args,omitempty"`
-	Fallback     []sessionPoolAttempt `json:"fallback,omitempty"`
-	OrcaExitCode *int                 `json:"orca_exit_code,omitempty"`
-	OrcaResult   any                  `json:"orca_result,omitempty"`
-	OrcaError    string               `json:"orca_error,omitempty"`
+	Alias              string               `json:"account_alias"`
+	Bucket             string               `json:"bucket"`
+	Five               *int                 `json:"five_hour_pct"`
+	Daily              *int                 `json:"daily_pct,omitempty"`
+	Weekly             *int                 `json:"weekly_pct"`
+	At                 *time.Time           `json:"snapshot_at"`
+	ResetAt            *time.Time           `json:"reset_at,omitempty"`
+	Decision           string               `json:"decision"`
+	Lease              string               `json:"lease_id"`
+	Provider           string               `json:"provider,omitempty"`
+	Agent              string               `json:"agent,omitempty"`
+	Model              string               `json:"model,omitempty"`
+	ModelConfigApplied *bool                `json:"model_config_applied,omitempty"`
+	Effort             string               `json:"effort,omitempty"`
+	Work               string               `json:"work,omitempty"`
+	OrcaArgs           []string             `json:"orca_args,omitempty"`
+	Fallback           []sessionPoolAttempt `json:"fallback,omitempty"`
+	OrcaExitCode       *int                 `json:"orca_exit_code,omitempty"`
+	OrcaResult         any                  `json:"orca_result,omitempty"`
+	OrcaError          string               `json:"orca_error,omitempty"`
 }
 
 type sessionLease struct {
@@ -113,7 +116,7 @@ func normalizeWorkKind(work string) (string, bool) {
 		return "coding", true
 	}
 	switch w {
-	case "coding", "creative", "research", "coordination":
+	case "coding", "creative", "research", "coordination", "hard":
 		return w, true
 	default:
 		return "", false
@@ -141,7 +144,10 @@ func orcaArgsForSelection(agent, model, effort string) []string {
 		return nil
 	}
 	if agent == "devin" {
-		// Orca lists devin without --model or --effort support.
+		// Orca rejects --model and --effort for devin ("Agent devin does not
+		// support launch-time model selection. Omit --model to run the model
+		// from its own config."). QuotaSwitch applies requested Devin models
+		// atomically via ~/.config/devin/config.json (agent.model) + DEVIN_MODEL.
 		return []string{"--agent", "devin"}
 	}
 	args := []string{"--agent", agent}
@@ -367,7 +373,7 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 	}
 	work, ok := normalizeWorkKind(*workFlag)
 	if !ok {
-		return a.usageFor("prepare-session", "work must be coding, creative, research, or coordination")
+		return a.usageFor("prepare-session", "work must be coding, creative, research, coordination, or hard")
 	}
 	trimmedModel := strings.TrimSpace(*model)
 	trimmedEffort := strings.ToLower(strings.TrimSpace(*effortFlag))
@@ -375,25 +381,37 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 	if *autoFlag && (agent != "" || trimmedModel != "") {
 		return a.usageFor("prepare-session", "cannot combine --auto with an explicit --agent or --model pin")
 	}
-	if agent == "devin" && (trimmedModel != "" || trimmedEffort != "") {
-		return a.usageFor("prepare-session", "devin does not support --model or --effort in Orca")
+	if agent == "devin" && trimmedEffort != "" {
+		return a.usageFor("prepare-session", "devin encodes reasoning effort in --model (e.g. %s); omit --effort", defaultOrcaDevinHardModel)
 	}
 	if trimmedEffort != "" && trimmedModel == "" && agent == "" && !*autoFlag {
 		return a.usageFor("prepare-session", "--effort requires --model, --agent, or --auto")
 	}
 
-	// 1. Automatic subscription fallback: Antigravity Gemini -> pooled GPT -> native Devin.
+	// 1. Automatic subscription fallback:
+	//    - --work hard: Devin Max (claude-opus-5-5-high) -> Antigravity Gemini -> pooled GPT.
+	//    - other work: Antigravity Gemini -> pooled GPT (coding) -> native Devin.
 	if *autoFlag || (*workFlag != "" && agent == "" && trimmedModel == "") {
-		d, ok := a.prepareAutoSession(work, *session, *readonly, running)
+		d, _, ok := a.prepareAutoSession(work, *session, *readonly, running)
 		if !ok {
 			return a.sessionResult(d, 1)
 		}
 		return a.sessionResult(d, 0)
 	}
 
-	// 2. Explicit Devin selection.
+	// 2. Explicit Devin selection (with optional --model uid/alias or --work hard default).
 	if agent == "devin" {
-		d, ok := a.chooseDevinSession("devin")
+		chosenModel, err := devin.NormalizeModel(trimmedModel)
+		if err != nil {
+			return a.usageFor("prepare-session", "invalid devin model %q: %v", trimmedModel, err)
+		}
+		if chosenModel == "" && strings.TrimSpace(*workFlag) != "" && work == "hard" {
+			chosenModel = defaultOrcaDevinHardModel
+		}
+		d, _, ok := a.chooseDevinSession("devin", chosenModel, 0, *readonly)
+		if strings.TrimSpace(*workFlag) != "" {
+			d.Work = work
+		}
 		if !ok {
 			return a.sessionResult(d, 1)
 		}
@@ -586,13 +604,16 @@ func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session st
 	return d, 0, true
 }
 
-func (a *App) chooseDevinSession(successDecision string) (sessionDecision, bool) {
+func (a *App) chooseDevinSession(successDecision, requestedModel string, minRemainingPct int, readonly bool) (sessionDecision, devin.ModelConfigUpdate, bool) {
 	st := a.fetchDevinStatus(true)
 	d := sessionDecision{
 		Alias:    st.SafeAlias(),
 		Bucket:   "devin",
 		Provider: "devin",
 		Agent:    "devin",
+	}
+	if requestedModel != "" {
+		d.Model = requestedModel
 	}
 	if !st.UpdatedAt.IsZero() {
 		at := st.UpdatedAt.UTC()
@@ -613,27 +634,51 @@ func (a *App) chooseDevinSession(successDecision string) (sessionDecision, bool)
 	switch st.State {
 	case devin.StateMissing:
 		d.Decision = "devin_missing"
-		return d, false
+		return d, devin.ModelConfigUpdate{}, false
 	case devin.StateLoggedOut:
 		d.Decision = "devin_logged_out"
-		return d, false
+		return d, devin.ModelConfigUpdate{}, false
 	case devin.StateStale:
 		d.Decision = "devin_stale"
-		return d, false
+		return d, devin.ModelConfigUpdate{}, false
 	case devin.StateExhausted:
 		d.Decision = "devin_exhausted"
-		return d, false
+		return d, devin.ModelConfigUpdate{}, false
 	case devin.StateUsable:
+		if st.OverageBlocked {
+			d.Decision = "devin_exhausted"
+			return d, devin.ModelConfigUpdate{}, false
+		}
 		if !st.Usable || st.RemainingPercent == nil || *st.RemainingPercent <= 0 {
 			d.Decision = "devin_unavailable"
-			return d, false
+			return d, devin.ModelConfigUpdate{}, false
+		}
+		if minRemainingPct > 0 && (*st.RemainingPercent <= minRemainingPct || (st.Weekly != nil && st.Weekly.RemainingPercent <= minRemainingPct)) {
+			d.Decision = "devin_low_headroom"
+			return d, devin.ModelConfigUpdate{}, false
+		}
+		var upd devin.ModelConfigUpdate
+		if requestedModel != "" {
+			if readonly {
+				applied := false
+				d.ModelConfigApplied = &applied
+			} else {
+				var err error
+				upd, err = devin.SetConfiguredModel(a.devinConfigPath(), requestedModel)
+				if err != nil {
+					d.Decision = "devin_config_error"
+					return d, devin.ModelConfigUpdate{}, false
+				}
+				applied := true
+				d.ModelConfigApplied = &applied
+			}
 		}
 		d.Decision = successDecision
-		d.OrcaArgs = orcaArgsForSelection("devin", "", "")
-		return d, true
+		d.OrcaArgs = orcaArgsForSelection("devin", requestedModel, "")
+		return d, upd, true
 	default:
 		d.Decision = "devin_unavailable"
-		return d, false
+		return d, devin.ModelConfigUpdate{}, false
 	}
 }
 
@@ -788,8 +833,64 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 	return d, true
 }
 
-func (a *App) prepareAutoSession(work, session string, readonly bool, running func() int) (sessionDecision, bool) {
+func (a *App) prepareAutoSession(work, session string, readonly bool, running func() int) (sessionDecision, devin.ModelConfigUpdate, bool) {
 	trace := make([]sessionPoolAttempt, 0, 3)
+
+	if work == "hard" {
+		// Hard-task routing: prefer Devin Max (claude-opus-5-5-high) while
+		// weekly subscription headroom is healthy above reserve (zero paid
+		// overage), falling back to Antigravity Gemini -> pooled Codex OAuth.
+		devinDecision, devinUpd, devinOK := a.chooseDevinSession("primary_devin", defaultOrcaDevinHardModel, devinHardReservePct, readonly)
+		if devinOK {
+			trace = append(trace, sessionPoolAttempt{Pool: "devin", Agent: "devin", Eligible: true, Available: true})
+			devinDecision.Work = work
+			devinDecision.Fallback = trace
+			return devinDecision, devinUpd, true
+		}
+		trace = append(trace, sessionPoolAttempt{
+			Pool:      "devin",
+			Agent:     "devin",
+			Eligible:  true,
+			Available: false,
+			Reason:    devinDecision.Decision,
+		})
+
+		agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, defaultOrcaEffort, session, readonly, running)
+		if code == 0 && ok {
+			trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: true})
+			agyDecision.Decision = "fallback_gemini"
+			agyDecision.Work = work
+			agyDecision.Fallback = trace
+			return agyDecision, devin.ModelConfigUpdate{}, true
+		}
+		agyReason := agyDecision.Decision
+		if agyReason == "" {
+			agyReason = "unavailable"
+		}
+		trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: false, Reason: agyReason})
+
+		codexDecision, codexOK := a.chooseCodexSession(defaultOrcaCodexModel, defaultOrcaEffort, "fallback_codex")
+		if codexOK {
+			trace = append(trace, sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Available: true})
+			codexDecision.Work = work
+			codexDecision.Fallback = trace
+			return codexDecision, devin.ModelConfigUpdate{}, true
+		}
+		trace = append(trace, sessionPoolAttempt{
+			Pool:      "codex_oauth",
+			Agent:     "codex",
+			Eligible:  true,
+			Available: false,
+			Reason:    codexDecision.Decision,
+		})
+
+		return sessionDecision{
+			Bucket:   "auto",
+			Decision: "pause",
+			Work:     work,
+			Fallback: trace,
+		}, devin.ModelConfigUpdate{}, false
+	}
 
 	// Step 1: Antigravity Gemini (`gemini` bucket).
 	agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, defaultOrcaEffort, session, readonly, running)
@@ -797,7 +898,7 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 		trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: true})
 		agyDecision.Work = work
 		agyDecision.Fallback = trace
-		return agyDecision, true
+		return agyDecision, devin.ModelConfigUpdate{}, true
 	}
 	agyReason := agyDecision.Decision
 	if agyReason == "" {
@@ -820,7 +921,7 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 			trace = append(trace, sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Available: true})
 			codexDecision.Work = work
 			codexDecision.Fallback = trace
-			return codexDecision, true
+			return codexDecision, devin.ModelConfigUpdate{}, true
 		}
 		trace = append(trace, sessionPoolAttempt{
 			Pool:      "codex_oauth",
@@ -831,13 +932,13 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 		})
 	}
 
-	// Step 3: Native Devin (`devin` subscription pool, no --model or --effort).
-	devinDecision, devinOK := a.chooseDevinSession("fallback_devin")
+	// Step 3: Native Devin (`devin` subscription pool, preserving configured model).
+	devinDecision, devinUpd, devinOK := a.chooseDevinSession("fallback_devin", "", 0, readonly)
 	if devinOK {
 		trace = append(trace, sessionPoolAttempt{Pool: "devin", Agent: "devin", Eligible: true, Available: true})
 		devinDecision.Work = work
 		devinDecision.Fallback = trace
-		return devinDecision, true
+		return devinDecision, devinUpd, true
 	}
 	trace = append(trace, sessionPoolAttempt{
 		Pool:      "devin",
@@ -852,7 +953,7 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 		Decision: "pause",
 		Work:     work,
 		Fallback: trace,
-	}, false
+	}, devin.ModelConfigUpdate{}, false
 }
 
 type parsedOrcaLaunchArgs struct {
@@ -948,7 +1049,29 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 	if !ok {
 		return a.usageFor("prepare-session", "conflicting --agent values between prepare-session and Orca arguments")
 	}
-	mergedModel, ok := mergeOpt("--model", modelFlag, inspected.model)
+	agent, ok := normalizeOrcaAgent(mergedAgentRaw)
+	if !ok {
+		return a.usageFor("prepare-session", "agent must be antigravity, codex, or devin")
+	}
+
+	modelA, modelB := modelFlag, inspected.model
+	if agent == "devin" {
+		if strings.TrimSpace(modelA) != "" {
+			normA, err := devin.NormalizeModel(modelA)
+			if err != nil {
+				return a.usageFor("prepare-session", "invalid devin model %q: %v", modelA, err)
+			}
+			modelA = normA
+		}
+		if strings.TrimSpace(modelB) != "" {
+			normB, err := devin.NormalizeModel(modelB)
+			if err != nil {
+				return a.usageFor("prepare-session", "invalid devin model %q: %v", modelB, err)
+			}
+			modelB = normB
+		}
+	}
+	mergedModel, ok := mergeOpt("--model", modelA, modelB)
 	if !ok {
 		return a.usageFor("prepare-session", "conflicting --model values between prepare-session and Orca arguments")
 	}
@@ -958,19 +1081,15 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 	}
 	mergedEffort = strings.ToLower(mergedEffort)
 
-	agent, ok := normalizeOrcaAgent(mergedAgentRaw)
-	if !ok {
-		return a.usageFor("prepare-session", "agent must be antigravity, codex, or devin")
-	}
 	work, ok := normalizeWorkKind(workFlag)
 	if !ok {
-		return a.usageFor("prepare-session", "work must be coding, creative, research, or coordination")
+		return a.usageFor("prepare-session", "work must be coding, creative, research, coordination, or hard")
 	}
 	if autoFlag && (agent != "" || mergedModel != "") {
 		return a.usageFor("prepare-session", "cannot combine --auto with an explicit --agent or --model pin")
 	}
-	if agent == "devin" && (mergedModel != "" || mergedEffort != "") {
-		return a.usageFor("prepare-session", "devin does not support --model or --effort in Orca")
+	if agent == "devin" && mergedEffort != "" {
+		return a.usageFor("prepare-session", "devin encodes reasoning effort in --model (e.g. %s); omit --effort", defaultOrcaDevinHardModel)
 	}
 
 	// Prevent duplicate job execution for the same session ID before mutating
@@ -986,11 +1105,19 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 	}
 
 	var decision sessionDecision
+	var devinUpd devin.ModelConfigUpdate
 	var ready bool
 
 	switch {
 	case agent == "devin":
-		decision, ready = a.chooseDevinSession("devin")
+		chosenModel := mergedModel
+		if chosenModel == "" && strings.TrimSpace(workFlag) != "" && work == "hard" {
+			chosenModel = defaultOrcaDevinHardModel
+		}
+		decision, devinUpd, ready = a.chooseDevinSession("devin", chosenModel, 0, false)
+		if strings.TrimSpace(workFlag) != "" {
+			decision.Work = work
+		}
 	case agent == "codex":
 		chosenModel := mergedModel
 		if chosenModel == "" {
@@ -1020,8 +1147,8 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 		}
 	default:
 		// Eligible new Orca launch with no explicit agent or model pin: run
-		// automatic subscription fallback (Gemini -> pooled GPT -> native Devin).
-		decision, ready = a.prepareAutoSession(work, session, false, running)
+		// automatic subscription fallback.
+		decision, devinUpd, ready = a.prepareAutoSession(work, session, false, running)
 	}
 
 	if !ready {
@@ -1039,20 +1166,26 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 			if decision.Lease != "" {
 				_, _, _ = a.completeAgyLease("rollback", decision.Lease, session, running)
 			}
+			_ = devin.RestoreConfiguredModel(devinUpd)
 			return fatal
 		}
 		if !reserved {
 			if decision.Lease != "" {
 				_, _, _ = a.completeAgyLease("rollback", decision.Lease, session, running)
 			}
+			_ = devin.RestoreConfiguredModel(devinUpd)
 			return a.sessionResult(sessionDecision{Bucket: decision.Bucket, Decision: "duplicate_session"}, 1)
 		}
 	}
 
 	finalOrcaArgs := append(append([]string{}, inspected.stripped...), decision.OrcaArgs...)
+	var extraEnv []string
+	if decision.Agent == "devin" && decision.Model != "" {
+		extraEnv = append(extraEnv, devin.EnvModel+"="+decision.Model)
+	}
 	// Execute Orca at most once; never fall back to a second pool after Orca is
 	// invoked so ambiguous or partial launches cannot cause duplicate job execution.
-	stdout, stderr, exitCode, execErr := a.runOrcaCLI(finalOrcaArgs)
+	stdout, stderr, exitCode, execErr := a.runOrcaCLIWithEnv(finalOrcaArgs, extraEnv)
 	if execErr != nil && exitCode == 0 {
 		exitCode = 1
 	}
@@ -1078,6 +1211,9 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 		if _, leaseCode, _ := a.completeAgyLease(leaseAction, decision.Lease, session, running); leaseCode == 0 {
 			decision.Lease = ""
 		}
+	}
+	if exitCode != 0 && devinUpd.Changed {
+		_ = devin.RestoreConfiguredModel(devinUpd)
 	}
 
 	decision.OrcaExitCode = &exitCode
@@ -1224,11 +1360,18 @@ func resolveOrcaBinary() string {
 }
 
 func (a *App) runOrcaCLI(args []string) (string, string, int, error) {
+	return a.runOrcaCLIWithEnv(args, nil)
+}
+
+func (a *App) runOrcaCLIWithEnv(args, extraEnv []string) (string, string, int, error) {
 	if a.OrcaExec != nil {
 		return a.OrcaExec(args)
 	}
 	bin := resolveOrcaBinary()
 	cmd := exec.Command(bin, args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
