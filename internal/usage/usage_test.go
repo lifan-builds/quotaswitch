@@ -625,19 +625,20 @@ func TestSnapshotPreservesPerGroupSummariesAndBestHeadroom(t *testing.T) {
 	}
 }
 
-func TestClientFallsBackToAICodeForUnifiedTokens(t *testing.T) {
+func TestClientPrefersAICodeForUnifiedTokens(t *testing.T) {
 	ccpa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected Cloud Code request %s", r.URL.Path)
 		switch {
 		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
 			_, _ = w.Write([]byte(`{
-				"allowedTiers": [{"id": "standard-tier", "name": "Antigravity"}],
-				"ineligibleTiers": [{"reasonCode": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT", "tierId": "free-tier"}]
+				"paidTier": {"id":"free-tier"}
 			}`))
 		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
 			_, _ = w.Write([]byte(`{
 				"groups": [{
-					"displayName": "All Models",
-					"buckets": [{"bucketId": "gemini-4-neon-high", "displayName": "Gemini 4 Neon (High)", "remainingFraction": 1.0}]
+					"displayName": "Gemini Models",
+					"description": "Models within this group: Gemini Flash, Gemini Pro",
+					"buckets": [{"bucketId": "gemini-weekly", "window":"weekly", "remainingFraction": 1}]
 				}]
 			}`))
 		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuota"):
@@ -663,13 +664,15 @@ func TestClientFallsBackToAICodeForUnifiedTokens(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, ":fetchQuotaStatus"):
 			_, _ = w.Write([]byte(`{
 				"buckets": [
-					{"remainingFraction": 1.0, "resetTime": "2026-12-15T06:30:00Z", "model": {"modelId": "claude-opus-5-5"}}
+					{"remainingFraction": 1, "model": {"modelId": "gemini-3.8-flash"}},
+					{"remainingFraction": 0.8, "resetTime": "2026-12-15T04:49:09Z", "model": {"modelId": "gemini-4-neon-high"}}
 				],
 				"quotaSummary": {
 					"description": "Within each group, models share a weekly limit and a 5-hour limit.",
 					"groups": [
 						{
 							"displayName": "Gemini Models",
+							"description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
 							"buckets": [
 								{"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "refreshWindowLabel": "5h", "remainingFraction": 0.80, "resetTime": "2026-12-15T04:49:09Z"},
 								{"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "refreshWindowLabel": "weekly", "remainingFraction": 0.86, "resetTime": "2026-12-19T21:51:20Z"}
@@ -723,7 +726,7 @@ func TestClientFallsBackToAICodeForUnifiedTokens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchGroups() error = %v", err)
 	}
-	if len(groups.Groups) != 2 || groups.Groups[1].Buckets[1].RemainingPercent != 0 || groups.Groups[1].Buckets[1].ResetTime == "" {
+	if groups.Plan != "Ultra" || len(groups.Groups) != 2 || groups.Groups[1].Buckets[1].RemainingPercent != 0 || groups.Groups[1].Buckets[1].ResetTime == "" {
 		t.Fatalf("unexpected FetchGroups() result: %+v", groups)
 	}
 
@@ -731,7 +734,97 @@ func TestClientFallsBackToAICodeForUnifiedTokens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchFull() error = %v", err)
 	}
-	if full.Snapshot.Plan != "Ultra" || len(full.Snapshot.Groups) != 2 || len(full.Groups.Groups) != 2 || len(full.Detail.Buckets) != 1 {
+	if full.Snapshot.Plan != "Ultra" || full.Detail.Plan != "Ultra" || len(full.Snapshot.Groups) != 2 || len(full.Groups.Groups) != 2 {
 		t.Fatalf("unexpected FetchFull() result: snap=%+v groups=%+v detail=%+v", full.Snapshot, full.Groups, full.Detail)
+	}
+	if lowest := full.Detail.Lowest(); lowest == nil || lowest.ModelID != "gemini-4-neon-high" || lowest.RemainingPercent != 80 {
+		t.Fatalf("unexpected detail: %+v", full.Detail)
+	}
+}
+
+func TestAICodeQuotaKeepsFullGemini4WindowWhenLicenseFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1alpha:fetchLicenses":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/v1alpha:fetchQuotaStatus":
+			_, _ = w.Write([]byte(`{
+				"buckets":[{"model":{"modelId":"gemini-4-neon"},"remainingFraction":1}],
+				"quotaSummary":{"groups":[{"displayName":"Gemini Models",
+					"buckets":[{"bucketId":"gemini-weekly","remainingFraction":1}]}]}
+			}`))
+		case "/v1internal:loadCodeAssist":
+			_, _ = w.Write([]byte(`{"paidTier":{"id":"g1-ultra-tier"}}`))
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	c := &Client{Endpoint: server.URL + "/v1internal", AICodeEndpoint: server.URL + "/v1alpha", HTTPClient: server.Client()}
+	snap, err := c.Fetch(context.Background(), "", usageTestToken(time.Now().Add(time.Hour)))
+	if err != nil || snap.Plan != "Ultra" || snap.Weekly == nil || snap.Weekly.RemainingPercent != 100 {
+		t.Fatalf("Fetch = %+v, %v", snap, err)
+	}
+}
+
+func TestClientFallsBackToCloudCode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"error", http.StatusServiceUnavailable, ""},
+		{"empty with license", http.StatusOK, `{"quotaSummary":{"groups":[]}}`},
+		{"legacy catalog", http.StatusOK, `{
+			"buckets":[{"model":{"modelId":"gemini-3.8-flash"},"remainingFraction":1}],
+			"quotaSummary":{"groups":[{"displayName":"Gemini Models",
+				"description":"Models within this group: Gemini Flash, Gemini Pro",
+				"buckets":[{"bucketId":"gemini-weekly","refreshWindowLabel":"weekly","remainingFraction":1}]}]}
+		}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("X-Aicode-Account-Track"); got != "consumer" {
+					t.Errorf("%s account track = %q", r.URL.Path, got)
+				}
+				switch r.URL.Path {
+				case "/v1alpha:fetchLicenses":
+					_, _ = w.Write([]byte(`{"licenses":[{"userTier":"free-tier"}]}`))
+				case "/v1alpha:fetchQuotaStatus":
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				case "/v1internal:loadCodeAssist":
+					_, _ = w.Write([]byte(`{}`))
+				case "/v1internal:retrieveUserQuotaSummary":
+					_, _ = w.Write([]byte(`{"groups":[{"displayName":"Gemini Models",
+						"description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
+						"buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.115255944,"resetTime":"2026-12-19T22:13:16Z"}]}]}`))
+				case "/v1internal:retrieveUserQuota":
+					_, _ = w.Write([]byte(`{"buckets":[{"modelId":"gemini-4-neon-high","remainingFraction":0.115255944}]}`))
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			c := &Client{Endpoint: server.URL + "/v1internal", AICodeEndpoint: server.URL + "/v1alpha", HTTPClient: server.Client(), Now: func() time.Time { return usageTestNow }}
+			tok := usageTestToken(usageTestNow.Add(time.Hour))
+			tok.Unified = true
+			ctx := context.Background()
+			snap, err := c.Fetch(ctx, "", tok)
+			if err != nil || snap.Plan != "Free" || snap.Weekly == nil || snap.Weekly.RemainingPercent != 12 {
+				t.Fatalf("Fetch = %+v, %v", snap, err)
+			}
+			groups, err := c.FetchGroups(ctx, tok)
+			if err != nil || groups.Plan != "Free" || len(groups.Groups) != 1 || len(groups.Groups[0].Buckets) != 1 {
+				t.Fatalf("FetchGroups = %+v, %v", groups, err)
+			}
+			if got := groups.Groups[0].Buckets[0]; got.RemainingFraction != 0.115255944 || got.ResetTime != "2026-12-19T22:13:16Z" {
+				t.Fatalf("unexpected Cloud Code bucket: %+v", got)
+			}
+			full, err := c.FetchFull(ctx, "", tok)
+			if err != nil || full.Err != nil || full.Snapshot.Weekly == nil || full.Snapshot.Weekly.RemainingPercent != 12 || full.Detail.Plan != "Free" || len(full.Detail.Buckets) != 1 || full.Detail.Buckets[0].RemainingPercent != 12 {
+				t.Fatalf("FetchFull = %+v, %v", full, err)
+			}
+		})
 	}
 }

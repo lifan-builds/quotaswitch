@@ -4,6 +4,7 @@
 package usage
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -247,153 +248,87 @@ func DefaultUserAgent(version string) string {
 }
 
 func (c *Client) Fetch(ctx context.Context, _ string, token *agy.TokenFile) (Snapshot, error) {
-	accessToken, err := c.accessToken(ctx, token)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	project, assist, err := c.loadCodeAssist(ctx, accessToken)
-	if errors.Is(err, ErrAuth) && token != nil && token.HasRefreshToken() {
-		c.evictCachedAccessToken(token)
-		accessToken, err = c.accessToken(ctx, token)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		project, assist, err = c.loadCodeAssist(ctx, accessToken)
-	}
-	if err != nil {
-		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
-			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, ""); ok {
-				return aiFull.Snapshot, nil
-			}
-		}
-		return Snapshot{}, err
-	}
-
-	snapshot := Snapshot{Plan: planLabel(assist), UpdatedAt: c.now().UTC()}
-	var summary quotaSummaryResponse
-	status, err := c.post(ctx, "retrieveUserQuotaSummary", quotaSummaryRequest{Project: project}, accessToken, &summary)
-	if err != nil {
-		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
-			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, snapshot.Plan); ok {
-				return aiFull.Snapshot, nil
-			}
-		}
-		return snapshot, err
-	}
-	if status < http.StatusOK || status > 299 {
-		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
-			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, snapshot.Plan); ok {
-				return aiFull.Snapshot, nil
-			}
-		}
-		return snapshot, statusError(status)
-	}
-	applySummary(&snapshot, summary)
-	if snapshotNeedsAICodeFallback(snapshot) && c.aicodeEndpoint() != "" {
-		if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, snapshot.Plan); ok {
-			return aiFull.Snapshot, nil
-		}
-	}
-	return snapshot, nil
+	full, err := c.fetch(ctx, token, false)
+	return full.Snapshot, err
 }
 
 func (c *Client) FetchFull(ctx context.Context, _ string, token *agy.TokenFile) (Full, error) {
-	accessToken, err := c.accessToken(ctx, token)
-	if err != nil {
-		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
-			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, ""); ok {
-				return aiFull, nil
-			}
+	return c.fetch(ctx, token, true)
+}
+
+func (c *Client) fetch(ctx context.Context, token *agy.TokenFile, withDetail bool) (Full, error) {
+	for attempt := 0; ; attempt++ {
+		accessToken, err := c.accessToken(ctx, token)
+		if err != nil {
+			return Full{}, err
 		}
-		return Full{}, err
+		full, err := c.fetchQuota(ctx, accessToken, withDetail)
+		if attempt == 0 && (errors.Is(err, ErrAuth) || errors.Is(full.Err, ErrAuth)) && token.HasRefreshToken() {
+			c.evictCachedAccessToken(token)
+			continue
+		}
+		return full, err
 	}
+}
+
+func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail bool) (Full, error) {
+	plan, ai := c.fetchAICode(ctx, accessToken)
+	if ai.QuotaSummary != nil {
+		now := c.now().UTC()
+		summary := quotaSummaryFromAICode(ai)
+		snap := Snapshot{UpdatedAt: now}
+		applySummary(&snap, summary)
+		if snap.FiveHour != nil || snap.Weekly != nil {
+			if plan == "" {
+				_, assist, _ := c.loadCodeAssist(ctx, accessToken)
+				plan = planLabel(assist)
+			}
+			snap.Plan = plan
+			full := Full{Snapshot: snap, Groups: groupsFromSummary(summary, plan, now)}
+			if withDetail {
+				full.Detail = detailFromAICode(plan, ai, now)
+			}
+			return full, nil
+		}
+	}
+
 	project, assist, err := c.loadCodeAssist(ctx, accessToken)
-	if errors.Is(err, ErrAuth) && token != nil && token.HasRefreshToken() {
-		c.evictCachedAccessToken(token)
-		if refreshed, rErr := c.accessToken(ctx, token); rErr == nil {
-			accessToken = refreshed
-			project, assist, err = c.loadCodeAssist(ctx, accessToken)
-		}
-	}
 	if err != nil {
-		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
-			if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, ""); ok {
-				return aiFull, nil
-			}
-		}
 		return Full{}, err
 	}
-
+	plan = cmp.Or(plan, planLabel(assist))
 	now := c.now().UTC()
-	full := Full{
-		Snapshot: Snapshot{Plan: planLabel(assist), UpdatedAt: now},
-		Detail:   Detail{Plan: planLabel(assist), Buckets: []Model{}, UpdatedAt: now},
-		Groups:   Groups{Groups: []Group{}, UpdatedAt: now},
+	full := Full{Snapshot: Snapshot{Plan: plan, UpdatedAt: now}}
+	var wg sync.WaitGroup
+	var quota quotaResponse
+	var quotaErr error
+	if withDetail {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			quotaErr = c.post(ctx, "retrieveUserQuota", quotaRequest{Project: project}, accessToken, &quota)
+		}()
 	}
-
-	var (
-		wg            sync.WaitGroup
-		summary       quotaSummaryResponse
-		summaryStatus int
-		summaryErr    error
-		quota         quotaResponse
-		quotaStatus   int
-		quotaErr      error
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		summaryStatus, summaryErr = c.post(ctx, "retrieveUserQuotaSummary", quotaSummaryRequest{Project: project}, accessToken, &summary)
-	}()
-	go func() {
-		defer wg.Done()
-		quotaStatus, quotaErr = c.post(ctx, "retrieveUserQuota", quotaRequest{Project: project}, accessToken, &quota)
-	}()
+	var summary quotaSummaryResponse
+	full.Err = c.post(ctx, "retrieveUserQuotaSummary", quotaSummaryRequest{Project: project}, accessToken, &summary)
 	wg.Wait()
-
-	switch {
-	case summaryErr != nil:
-		full.Err = summaryErr
-	case summaryStatus < http.StatusOK || summaryStatus > 299:
-		full.Err = statusError(summaryStatus)
-	default:
+	if full.Err == nil {
 		applySummary(&full.Snapshot, summary)
-		full.Groups = groupsFromSummary(summary, now)
+		full.Groups = groupsFromSummary(summary, plan, now)
 	}
-
-	switch {
-	case quotaErr != nil:
-		if full.Err == nil {
-			full.Err = quotaErr
-		}
-	case quotaStatus < http.StatusOK || quotaStatus > 299:
-		if full.Err == nil {
-			full.Err = statusError(quotaStatus)
-		}
-	default:
-		full.Detail = detailFromQuota(assist, quota, now)
+	if !withDetail {
+		return full, full.Err
 	}
-	if (snapshotNeedsAICodeFallback(full.Snapshot) || !groupsHasWindowedBuckets(full.Groups)) && c.aicodeEndpoint() != "" {
-		if aiFull, ok := c.fetchAICodeFull(ctx, accessToken, full.Snapshot.Plan); ok {
-			if !snapshotNeedsAICodeFallback(aiFull.Snapshot) || full.Snapshot.Plan == "" {
-				full.Snapshot = aiFull.Snapshot
-			}
-			if groupsHasWindowedBuckets(aiFull.Groups) {
-				full.Groups = aiFull.Groups
-			}
-			if len(aiFull.Detail.Buckets) > 0 && len(full.Detail.Buckets) == 0 {
-				full.Detail = aiFull.Detail
-			} else if full.Detail.Plan == "" && aiFull.Detail.Plan != "" {
-				full.Detail.Plan = aiFull.Detail.Plan
-			}
-			full.Err = nil
-		}
+	if quotaErr == nil {
+		full.Detail = detailFromQuota(plan, quota, now)
+	} else if full.Err == nil {
+		full.Err = quotaErr
 	}
 	return full, nil
 }
 
-func detailFromQuota(assist codeAssistResponse, quota quotaResponse, now time.Time) Detail {
-	detail := Detail{Plan: planLabel(assist), Buckets: []Model{}, UpdatedAt: now}
+func detailFromQuota(plan string, quota quotaResponse, now time.Time) Detail {
+	detail := Detail{Plan: plan, Buckets: []Model{}, UpdatedAt: now}
 	for _, bucket := range quota.Buckets {
 		if strings.TrimSpace(bucket.ModelID) == "" || bucket.RemainingFraction == nil {
 			continue
@@ -518,7 +453,7 @@ func (c *Client) loadCodeAssist(ctx context.Context, accessToken string) (string
 		project = FallbackProjectID
 	}
 	var assist codeAssistResponse
-	status, err := c.post(ctx, "loadCodeAssist", codeAssistRequest{
+	err := c.post(ctx, "loadCodeAssist", codeAssistRequest{
 		CloudAICompanionProject: project,
 		Metadata: codeAssistMetadata{
 			IDEType:     "IDE_UNSPECIFIED",
@@ -530,9 +465,6 @@ func (c *Client) loadCodeAssist(ctx context.Context, accessToken string) (string
 	if err != nil {
 		return project, codeAssistResponse{}, err
 	}
-	if status < http.StatusOK || status > 299 {
-		return project, codeAssistResponse{}, statusError(status)
-	}
 	if project == FallbackProjectID {
 		if resolved := strings.TrimSpace(assist.CloudAICompanionProject); resolved != "" {
 			project = resolved
@@ -541,10 +473,10 @@ func (c *Client) loadCodeAssist(ctx context.Context, accessToken string) (string
 	return project, assist, nil
 }
 
-func (c *Client) post(ctx context.Context, method string, body any, accessToken string, out any) (int, error) {
+func (c *Client) post(ctx context.Context, method string, body any, accessToken string, out any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return 0, ErrInvalidResponse
+		return ErrInvalidResponse
 	}
 	endpoint := strings.TrimRight(c.Endpoint, "/")
 	if endpoint == "" {
@@ -552,35 +484,10 @@ func (c *Client) post(ctx context.Context, method string, body any, accessToken 
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+":"+method, strings.NewReader(string(raw)))
 	if err != nil {
-		return 0, ErrNetwork
+		return ErrNetwork
 	}
-	request.Header.Set("Authorization", "Bearer "+accessToken)
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Accept", "application/json")
-	if c.UserAgent != "" {
-		request.Header.Set("User-Agent", c.UserAgent)
-	}
-
-	client := c.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: defaultHTTPTimeout}
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return 0, transportError(err)
-	}
-	defer response.Body.Close()
-	bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes))
-	if err != nil {
-		return response.StatusCode, ErrNetwork
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode > 299 {
-		return response.StatusCode, nil
-	}
-	if err := json.Unmarshal(bodyBytes, out); err != nil {
-		return response.StatusCode, ErrInvalidResponse
-	}
-	return response.StatusCode, nil
+	return c.do(request, accessToken, out)
 }
 
 func (c *Client) aicodeEndpoint() string {
@@ -594,16 +501,22 @@ func (c *Client) aicodeEndpoint() string {
 	return ""
 }
 
-func (c *Client) getAICode(ctx context.Context, method, accessToken string, out any) (int, error) {
+func (c *Client) getAICode(ctx context.Context, method, accessToken string, out any) error {
 	endpoint := c.aicodeEndpoint()
 	if endpoint == "" {
-		return 0, ErrUnavailable
+		return ErrUnavailable
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+":"+method, nil)
 	if err != nil {
-		return 0, ErrNetwork
+		return ErrNetwork
 	}
+	return c.do(request, accessToken, out)
+}
+
+func (c *Client) do(request *http.Request, accessToken string, out any) error {
 	request.Header.Set("Authorization", "Bearer "+accessToken)
+	// Unified consumer accounts otherwise get an unwindowed "All Models" response.
+	request.Header.Set("X-Aicode-Account-Track", "consumer")
 	request.Header.Set("Accept", "application/json")
 	if c.UserAgent != "" {
 		request.Header.Set("User-Agent", c.UserAgent)
@@ -615,20 +528,20 @@ func (c *Client) getAICode(ctx context.Context, method, accessToken string, out 
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return 0, transportError(err)
+		return transportError(err)
 	}
 	defer response.Body.Close()
 	bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes))
 	if err != nil {
-		return response.StatusCode, ErrNetwork
+		return ErrNetwork
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode > 299 {
-		return response.StatusCode, nil
+		return statusError(response.StatusCode)
 	}
 	if err := json.Unmarshal(bodyBytes, out); err != nil {
-		return response.StatusCode, ErrInvalidResponse
+		return ErrInvalidResponse
 	}
-	return response.StatusCode, nil
+	return nil
 }
 
 type aiCodeLicensesResponse struct {
@@ -663,21 +576,6 @@ type aiCodeQuotaStatusResponse struct {
 			} `json:"buckets"`
 		} `json:"groups"`
 	} `json:"quotaSummary"`
-}
-
-func snapshotNeedsAICodeFallback(s Snapshot) bool {
-	return s.FiveHour == nil && s.Weekly == nil && len(s.Groups) == 0
-}
-
-func groupsHasWindowedBuckets(g Groups) bool {
-	for _, group := range g.Groups {
-		for _, bucket := range group.Buckets {
-			if bucketWindow(bucket.Window, bucket.ID) != "" {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func planLabelFromLicenses(resp aiCodeLicensesResponse) string {
@@ -775,53 +673,41 @@ func detailFromAICode(plan string, resp aiCodeQuotaStatusResponse, now time.Time
 	return detail
 }
 
-func (c *Client) fetchAICodeFull(ctx context.Context, accessToken, fallbackPlan string) (Full, bool) {
-	if c.aicodeEndpoint() == "" || strings.TrimSpace(accessToken) == "" {
-		return Full{}, false
+func (c *Client) fetchAICode(ctx context.Context, accessToken string) (string, aiCodeQuotaStatusResponse) {
+	if c.aicodeEndpoint() == "" {
+		return "", aiCodeQuotaStatusResponse{}
 	}
-	var (
-		wg          sync.WaitGroup
-		licResp     aiCodeLicensesResponse
-		licStatus   int
-		licErr      error
-		quotaResp   aiCodeQuotaStatusResponse
-		quotaStatus int
-		quotaErr    error
-	)
-	wg.Add(2)
+	var licenses aiCodeLicensesResponse
+	var plan string
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		licStatus, licErr = c.getAICode(ctx, "fetchLicenses", accessToken, &licResp)
+		if c.getAICode(ctx, "fetchLicenses", accessToken, &licenses) == nil {
+			plan = planLabelFromLicenses(licenses)
+		}
 	}()
-	go func() {
-		defer wg.Done()
-		quotaStatus, quotaErr = c.getAICode(ctx, "fetchQuotaStatus", accessToken, &quotaResp)
-	}()
+	var quota aiCodeQuotaStatusResponse
+	err := c.getAICode(ctx, "fetchQuotaStatus", accessToken, &quota)
 	wg.Wait()
-
-	plan := fallbackPlan
-	if licErr == nil && licStatus >= http.StatusOK && licStatus <= 299 {
-		if parsed := planLabelFromLicenses(licResp); parsed != "" {
-			plan = parsed
+	if err != nil || quota.QuotaSummary == nil {
+		return plan, aiCodeQuotaStatusResponse{}
+	}
+	// The Gemini 3 Flash/Pro pool has its own windows, unrelated to Gemini 4.
+	// Check the model IDs, since a genuine Gemini 4 window can also be full.
+	legacyGemini := false
+	for _, b := range quota.Buckets {
+		if strings.HasPrefix(b.Model.ModelID, "gemini-4-") {
+			return plan, quota
+		}
+		if strings.HasPrefix(b.Model.ModelID, "gemini-3.") {
+			legacyGemini = true
 		}
 	}
-	if quotaErr != nil || quotaStatus < http.StatusOK || quotaStatus > 299 {
-		return Full{}, false
+	if legacyGemini {
+		return plan, aiCodeQuotaStatusResponse{}
 	}
-	now := c.now().UTC()
-	summary := quotaSummaryFromAICode(quotaResp)
-	snap := Snapshot{Plan: plan, UpdatedAt: now}
-	applySummary(&snap, summary)
-	groups := groupsFromSummary(summary, now)
-	detail := detailFromAICode(plan, quotaResp, now)
-	if snapshotNeedsAICodeFallback(snap) && !groupsHasWindowedBuckets(groups) && plan == "" {
-		return Full{}, false
-	}
-	return Full{
-		Snapshot: snap,
-		Detail:   detail,
-		Groups:   groups,
-	}, true
+	return plan, quota
 }
 
 func (c *Client) refresh(ctx context.Context, token *agy.TokenFile) (string, time.Time, error) {

@@ -85,6 +85,7 @@ func (a *App) cmdUsage(args []string) int {
 		return a.okJSON(map[string]any{
 			"account":     account,
 			"email":       tokenFile.Email(),
+			"plan":        groups.Plan,
 			"description": groups.Description,
 			"updated_at":  groups.UpdatedAt,
 			"groups":      groups.Groups,
@@ -193,6 +194,7 @@ func (a *App) cmdUsageAll() int {
 				"active": accounts[i].row.Active,
 			}
 			if accounts[i].err == nil {
+				item["plan"] = accounts[i].groups.Plan
 				item["description"] = accounts[i].groups.Description
 				item["updated_at"] = accounts[i].groups.UpdatedAt
 				item["groups"] = accounts[i].groups.Groups

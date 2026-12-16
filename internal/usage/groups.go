@@ -5,7 +5,6 @@ package usage
 
 import (
 	"context"
-	"net/http"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/agy"
@@ -32,6 +31,7 @@ type Group struct {
 }
 
 type Groups struct {
+	Plan        string    `json:"-"`
 	Description string    `json:"description,omitempty"`
 	Groups      []Group   `json:"groups"`
 	UpdatedAt   time.Time `json:"updated_at"`
@@ -43,66 +43,13 @@ type GroupsProvider interface {
 }
 
 func (c *Client) FetchGroups(ctx context.Context, token *agy.TokenFile) (Groups, error) {
-	accessToken, project, err := c.ResolveProject(ctx, token)
-	if err != nil {
-		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
-			if tok, tErr := c.accessToken(ctx, token); tErr == nil {
-				if aiGroups, ok := c.fetchAICodeGroups(ctx, tok); ok {
-					return aiGroups, nil
-				}
-			}
-		}
-		return Groups{}, err
-	}
-	var summary quotaSummaryResponse
-	status, err := c.post(ctx, "retrieveUserQuotaSummary", quotaSummaryRequest{Project: project}, accessToken, &summary)
-	if err == nil && status == http.StatusUnauthorized && token != nil && token.HasRefreshToken() {
-		c.evictCachedAccessToken(token)
-		if refreshed, rErr := c.accessToken(ctx, token); rErr == nil {
-			accessToken = refreshed
-			summary = quotaSummaryResponse{}
-			status, err = c.post(ctx, "retrieveUserQuotaSummary", quotaSummaryRequest{Project: project}, refreshed, &summary)
-		}
-	}
-	if err != nil {
-		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
-			if aiGroups, ok := c.fetchAICodeGroups(ctx, accessToken); ok {
-				return aiGroups, nil
-			}
-		}
-		return Groups{}, err
-	}
-	if status < http.StatusOK || status > 299 {
-		if token != nil && token.Unified && c.aicodeEndpoint() != "" {
-			if aiGroups, ok := c.fetchAICodeGroups(ctx, accessToken); ok {
-				return aiGroups, nil
-			}
-		}
-		return Groups{}, statusError(status)
-	}
-
-	groups := groupsFromSummary(summary, c.now().UTC())
-	if !groupsHasWindowedBuckets(groups) && c.aicodeEndpoint() != "" {
-		if aiGroups, ok := c.fetchAICodeGroups(ctx, accessToken); ok {
-			return aiGroups, nil
-		}
-	}
-	return groups, nil
+	full, err := c.fetch(ctx, token, false)
+	return full.Groups, err
 }
 
-func (c *Client) fetchAICodeGroups(ctx context.Context, accessToken string) (Groups, bool) {
-	var aiResp aiCodeQuotaStatusResponse
-	if aiStatus, aiErr := c.getAICode(ctx, "fetchQuotaStatus", accessToken, &aiResp); aiErr == nil && aiStatus >= http.StatusOK && aiStatus <= 299 {
-		aiGroups := groupsFromSummary(quotaSummaryFromAICode(aiResp), c.now().UTC())
-		if groupsHasWindowedBuckets(aiGroups) {
-			return aiGroups, true
-		}
-	}
-	return Groups{}, false
-}
-
-func groupsFromSummary(summary quotaSummaryResponse, now time.Time) Groups {
+func groupsFromSummary(summary quotaSummaryResponse, plan string, now time.Time) Groups {
 	groups := Groups{
+		Plan:        plan,
 		Description: summary.Description,
 		Groups:      []Group{},
 		UpdatedAt:   now,

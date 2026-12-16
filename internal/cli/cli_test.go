@@ -2539,6 +2539,7 @@ func (p *testGroupsProvider) callCount() int {
 
 func usageGroups() usage.Groups {
 	return usage.Groups{
+		Plan:        "Ultra",
 		Description: "Within each group, models share a weekly limit and a 5-hour limit.",
 		Groups: []usage.Group{
 			{
@@ -2605,6 +2606,7 @@ func TestUsageCommandAll(t *testing.T) {
 	var payload struct {
 		Accounts []struct {
 			Email      string        `json:"email"`
+			Plan       string        `json:"plan"`
 			Groups     []usage.Group `json:"groups"`
 			UsageError string        `json:"usage_error"`
 		} `json:"accounts"`
@@ -2616,7 +2618,7 @@ func TestUsageCommandAll(t *testing.T) {
 		t.Fatalf("accounts = %+v", payload.Accounts)
 	}
 	first := payload.Accounts[0]
-	if first.Email != "user@example.com" || len(first.Groups) != 2 || first.UsageError != "" {
+	if first.Email != "user@example.com" || first.Plan != "Ultra" || len(first.Groups) != 2 || first.UsageError != "" {
 		t.Errorf("first account = %+v", first)
 	}
 	if first.Groups[0].Name != "Gemini Models" || len(first.Groups[0].Buckets) != 2 || first.Groups[0].Buckets[0].RemainingPercent != 58 {
@@ -2712,13 +2714,14 @@ func TestUsageCommand(t *testing.T) {
 	envelope := decodeTestEnvelope(t, out)
 	var payload struct {
 		Email   string            `json:"email"`
+		Plan    string            `json:"plan"`
 		Groups  []usage.Group     `json:"groups"`
 		Account *registry.Account `json:"account"`
 	}
 	if err := json.Unmarshal(envelope.Data, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Email != "user@example.com" || len(payload.Groups) != 2 {
+	if payload.Email != "user@example.com" || payload.Plan != "Ultra" || len(payload.Groups) != 2 {
 		t.Errorf("payload = %+v", payload)
 	}
 	if payload.Account == nil || payload.Account.Alias != "personal" {
