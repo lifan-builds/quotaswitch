@@ -53,8 +53,6 @@ type App struct {
 	ExecutablePath        func() (string, error)
 	SpawnBackgroundUpdate func(executable string, args []string, env []string) error
 	InspectAgyProcesses   func(switchedAt time.Time) agyProcessSummary
-	InspectDaemons        func(fallbackExe string) []staleDaemonInfo
-	ServiceOps            *serviceOps
 	AgyRecoveryOps        *agyRecoveryOps
 	Now                   func() time.Time
 	TTY                   bool
@@ -110,7 +108,6 @@ func New() (*App, error) {
 		UpdateURL:           defaultUpdateURL,
 		UpdateReleaseURL:    defaultUpdateReleaseURL,
 		InspectAgyProcesses: inspectHostAgyProcesses,
-		InspectDaemons:      inspectHostDaemons,
 		Now:                 time.Now,
 		TTY:                 term.IsTerminal(int(os.Stdin.Fd())),
 		OutTTY:              term.IsTerminal(int(os.Stdout.Fd())),

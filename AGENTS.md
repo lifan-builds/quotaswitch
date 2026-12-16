@@ -18,4 +18,4 @@ Pull requests back to this repository are welcome.
 
 - **OpenAI single-use refresh tokens (`internal/codex`):** Call `SyncActiveFromLiveAuth` before rotating/refreshing; never refresh the active account while Codex is running.
 - **External protocol invariants:** Preserve unknown raw JSON fields in credential snapshots; keep `internal/oauth/oauth.go` to SHA-256 client hashes only (no raw secrets/tokens); keep `internal/usage` on `antigravity/cli/...` User-Agent (custom UAs drop Gemini quota groups).
-- **Verify:** `make verify` (fast gate; see `go run ./cmd/harness list`), `make verify-full` before releases (`-race` + npm smoke), `make hooks` for Conventional Commits. Live keyring test: `AGY_AUTH_KEYRING_TEST=1`.
+- **Verify:** `make verify` (fast gate; see `go run ./cmd/harness list`), `make verify-full` before releases (`-race` + npm smoke), `make hooks` for pre-commit verification. Live keyring test: `AGY_AUTH_KEYRING_TEST=1`.

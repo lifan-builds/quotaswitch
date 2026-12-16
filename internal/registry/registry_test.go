@@ -546,12 +546,14 @@ func TestRemoveAndPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	if runtime.GOOS != "windows" {
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Errorf("account permissions = %o", info.Mode().Perm())
+		for name, want := range map[string]os.FileMode{path: 0o600, store.Registry: 0o600, store.Dir: 0o700, store.AccountsDir: 0o700} {
+			info, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != want {
+				t.Errorf("%s permissions = %o, want %o", name, got, want)
+			}
 		}
 	}
 	reg, _ := store.Load()
@@ -769,5 +771,29 @@ func TestDesktopProfilePathAndClean(t *testing.T) {
 	}
 	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
 		t.Fatal("orphan desktop profile still exists after clean")
+	}
+}
+
+func TestDefaultStoreUsesQuotaSwitchDirectory(t *testing.T) {
+	home := t.TempDir()
+	for _, key := range []string{"APPDATA", "HOME", "XDG_CONFIG_HOME"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("QUOTASWITCH_HOME", "")
+	t.Setenv("AGY_AUTH_HOME", "")
+	base, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(base, "agy-auth")
+	if err := os.MkdirAll(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "registry.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := DefaultStore()
+	if err != nil || store.Dir != filepath.Join(base, "quotaswitch") {
+		t.Fatalf("store=%v err=%v", store, err)
 	}
 }

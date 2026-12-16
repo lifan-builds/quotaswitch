@@ -71,6 +71,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			continue
 		}
 		if cfg.native {
+			if capture, ok := w.(*statusCaptureWriter); ok {
+				capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
+			}
 			if status, err, skip := s.verifyNativeCodexQuota(ctx, cand); skip {
 				if requestCanceled(ctx, err) {
 					return true, 0, ctx.Err()
@@ -197,7 +200,7 @@ func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate
 	activeRunning := cand.Active && s.Pool.CodexRunning != nil && s.Pool.CodexRunning()
 	quota, reset, err := s.CodexUsage.FetchUsageWithAutoReset(ctx, s.Pool.CodexStore, cand.Account, activeRunning)
 	if reset.Redeemed() {
-		s.logf("reset_credit_redeemed account=%q credit_id=%q outcome=%q", cand.DisplayName, reset.CreditID, reset.Outcome)
+		s.logf("reset_credit_redeemed seat=%s outcome=%q", registry.SafeAlias(cand.Account.Name, cand.ID), reset.Outcome)
 	}
 	if err != nil {
 		s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, err, false)
@@ -366,6 +369,9 @@ func prepareResponsesBodies(rawMap map[string]json.RawMessage, origBody []byte, 
 }
 
 func writeCodexResponsesHeaders(w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string) {
+	if capture, ok := w.(*statusCaptureWriter); ok {
+		capture.committed = true
+	}
 	for k, vals := range resp.Header {
 		for _, v := range vals {
 			w.Header().Add(k, v)
@@ -660,7 +666,7 @@ func (s *Server) tryRedeemCodexReset(ctx context.Context, cand *CodexCandidate) 
 	if err != nil || !res.Redeemed() {
 		return false
 	}
-	s.logf("reset_credit_redeemed account=%q credit_id=%q outcome=%q", cand.DisplayName, res.CreditID, res.Outcome)
+	s.logf("reset_credit_redeemed seat=%s outcome=%q", registry.SafeAlias(cand.Account.Name, cand.ID), res.Outcome)
 	return true
 }
 

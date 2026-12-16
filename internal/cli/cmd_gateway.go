@@ -49,7 +49,7 @@ func (a *App) cmdGateway(args []string) int {
 		return a.cmdGatewayStatus(rest)
 	case "restart":
 		a.Command = "gateway.restart"
-		return a.cmdGatewayRestart(rest)
+		return a.runService("gateway", "restart", rest)
 	case "models":
 		a.Command = "gateway.models"
 		return a.cmdGatewayModels(rest)
@@ -88,6 +88,7 @@ func (a *App) cmdGatewayServe(args []string) int {
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
+	a.rotateServiceLogs("gateway")
 	srv := a.newGatewayServer(*apiKey)
 	if err := srv.Pool.EnableHealth(a.Store.Dir); err != nil {
 		return a.failCode("health_state", "", "could not load gateway health state")
@@ -95,6 +96,9 @@ func (a *App) cmdGatewayServe(args []string) int {
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return a.failCode("gateway_listen_failed", "Another gateway may already be running; check `quotaswitch gateway status`.", "could not listen on %s: %v", *listen, err)
+	}
+	if err := srv.EnableMetrics(a.Store.Dir); err != nil {
+		a.warn("could not load gateway metrics: %v", err)
 	}
 	httpSrv := &http.Server{Handler: srv, ReadHeaderTimeout: 30 * time.Second}
 	codexCount, agyCount := srv.Pool.Summary()
@@ -569,30 +573,6 @@ func gatewayStatusFor(listen, settingsPath string) gatewayStatus {
 		}
 	}
 	return status
-}
-
-func (a *App) cmdGatewayRestart(args []string) int {
-	fs := a.newFlagSet("gateway")
-	ifLoaded := fs.Bool("if-loaded", false, "")
-	binaryFilter := fs.String("binary", "", "")
-	dryRun := fs.Bool("dry-run", false, "")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() > 0 {
-		return a.usageFor("gateway", "gateway restart takes no positional arguments")
-	}
-	forwarded := []string{"--role=gateway"}
-	if *ifLoaded {
-		forwarded = append(forwarded, "--if-loaded")
-	}
-	if strings.TrimSpace(*binaryFilter) != "" {
-		forwarded = append(forwarded, "--binary="+strings.TrimSpace(*binaryFilter))
-	}
-	if *dryRun {
-		forwarded = append(forwarded, "--dry-run")
-	}
-	return a.runServiceRestartWithCommand("gateway", forwarded)
 }
 
 func (a *App) cmdGatewayModels(args []string) int {

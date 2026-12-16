@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	defaultOrcaGeminiModel    = "gemini-4-neon"
+	defaultOrcaGeminiModel    = gateway.DefaultAgyModel
 	defaultOrcaCodexModel     = "gpt-6.3-astra"
 	defaultOrcaDevinHardModel = devin.DefaultHardModel
 	defaultOrcaEffort         = "high"
@@ -535,12 +535,8 @@ func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session st
 	if err != nil {
 		return sessionDecision{}, a.failCode("registry_error", "", "could not load accounts"), false
 	}
-	if !readonly && a.Storage != nil && a.Storage.InspectMirror().NeedsHeal {
-		if healed, _, _ := a.healStorageMirror(reg); healed {
-			if reloaded, lErr := a.Store.Load(); lErr == nil {
-				reg = reloaded
-			}
-		}
+	if !readonly && a.Storage != nil {
+		_, _, _ = a.Storage.HealMirror()
 	}
 	active := a.sessionIdentity(reg)
 	if active == "" || (reg.Active != "" && reg.Active != active) {

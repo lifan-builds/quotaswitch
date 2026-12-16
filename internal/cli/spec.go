@@ -251,13 +251,13 @@ var commandSpecs = []CommandSpec{
 		Usage:    []string{"quotaswitch status [--fix] [--recover-idle-agy [--dry-run]]"},
 		Description: "Show the live agy account, token expiry, registry paths, keyring/file/unified-slot\n" +
 			"mirror state, running `agy` / Orca `agy acp` processes that predate the last account\n" +
-			"switch, and stale background daemons. Pass --fix to repair keyring/file/slot drift.\n" +
+			"switch. Pass --fix to repair the active keyring/file mirror.\n" +
 			"Pass --recover-idle-agy (or --recover-idle-agy --dry-run) to inspect pre-switch Orca\n" +
 			"`agy acp` sessions via `orca worktree ps` and gracefully terminate only confirmed-idle\n" +
 			"sessions (never touching working, active-child, unknown-state, self, or ancestor PIDs)\n" +
 			"so Orca transparently respawns a fresh `agy acp` on the next message.",
 		Options: []OptionSpec{
-			{Flag: "--fix", Description: "Self-heal keyring, file mirror, and agy unified-session slot drift"},
+			{Flag: "--fix", Description: "Repair the active keyring/file mirror"},
 			{Flag: "--recover-idle-agy", Description: "Opt-in: terminate confirmed-idle pre-switch Orca `agy acp` sessions"},
 			{Flag: "--dry-run", Description: "Preview --recover-idle-agy targets and skipped sessions without terminating"},
 		},
@@ -486,10 +486,7 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch service status [--role <all|autoswitch|gateway>]",
 			"quotaswitch service restart [--role <all|autoswitch|gateway>] [--if-loaded] [--binary <path>] [--dry-run]",
 		},
-		Description: "Inspect or kickstart loaded macOS QuotaSwitch LaunchAgents (autoswitch and gateway),\n" +
-			"then verify the running PIDs match the updated binary mtime. Safe on non-macOS hosts\n" +
-			"and unloaded services when --if-loaded is passed (used automatically by `make install`).\n" +
-			"Never touches Orca `agy acp` sessions or Antigravity Desktop.",
+		Description: "Inspect or restart loaded macOS LaunchAgents. Use --if-loaded to skip unloaded services and non-macOS hosts.",
 		Options: []OptionSpec{
 			{Flag: "--role <name>", Description: "Service role to target: all, autoswitch, or gateway (default \"all\")"},
 			{Flag: "--if-loaded", Description: "Exit 0 if no LaunchAgents are loaded or on non-macOS hosts"},

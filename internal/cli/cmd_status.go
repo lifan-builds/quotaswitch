@@ -13,7 +13,7 @@ import (
 
 func (a *App) cmdStatus(args []string) int {
 	fs := a.newFlagSet("status")
-	fix := fs.Bool("fix", false, "self-heal keyring, file mirror, and unified-session slot drift")
+	fix := fs.Bool("fix", false, "repair the active keyring/file mirror")
 	recoverIdleAgy := fs.Bool("recover-idle-agy", false, "gracefully terminate confirmed-idle pre-switch Orca agy acp sessions")
 	dryRun := fs.Bool("dry-run", false, "preview --recover-idle-agy without terminating any process")
 	if ok, code := a.parseFlags(fs, args); !ok {
@@ -37,15 +37,12 @@ func (a *App) cmdStatus(args []string) int {
 	mirrorHealed := false
 	mirrorHealFrom := ""
 	if *fix {
-		healed, before, healErr := a.healStorageMirror(reg)
+		healed, before, healErr := a.Storage.HealMirror()
 		if healErr != nil {
 			a.warn("could not heal credential mirror: %v", healErr)
 		} else if healed {
 			mirrorHealed = true
 			mirrorHealFrom = before
-			if reloaded, lErr := a.Store.Load(); lErr == nil {
-				reg = reloaded
-			}
 		}
 	}
 
@@ -79,13 +76,11 @@ func (a *App) cmdStatus(args []string) int {
 		rep := a.recoverIdleAgySessions(reg, *dryRun)
 		recoveryReport = &rep
 	}
-	procSummary, hasDetailedProcs := a.inspectAgyProcesses(reg)
-	running := procSummary.Running
-	if !hasDetailedProcs {
-		running = runningAgyCount()
-		procSummary.Running = running
+	procSummary, ok := a.inspectAgyProcesses(reg)
+	if !ok {
+		procSummary.Running = runningAgyCount()
 	}
-	staleDaemons := a.inspectStaleDaemons()
+	running := procSummary.Running
 
 	var desktopRunning bool
 	var desktopPid int
@@ -107,33 +102,29 @@ func (a *App) cmdStatus(args []string) int {
 
 	if a.JSON {
 		payload := map[string]any{
-			"registry":           a.Store.Dir,
-			"registry_file":      a.Store.Registry,
-			"accounts_dir":       a.Store.AccountsDir,
-			"token_file":         a.Storage.FilePath,
-			"keyring_service":    a.Storage.Service,
-			"keyring_user":       a.Storage.User,
-			"keyring_available":  a.Storage.KeyringAvailable(),
-			"active_slot":        mirrorInfo.ActiveSlot,
-			"unified_session":    mirrorInfo.UnifiedActive,
-			"mirror":             mirror,
-			"mirror_in_sync":     mirrorInfo.InSync,
-			"mirror_needs_heal":  mirrorInfo.NeedsHeal,
-			"mirror_split_brain": mirrorInfo.SplitBrain,
-			"mirror_healed":      mirrorHealed,
-			"running_agy":        running,
-			"running_agy_acp":    procSummary.RunningACP,
-			"stale_agy":          procSummary.Stale,
-			"stored_accounts":    len(reg.Accounts),
+			"registry":          a.Store.Dir,
+			"registry_file":     a.Store.Registry,
+			"accounts_dir":      a.Store.AccountsDir,
+			"token_file":        a.Storage.FilePath,
+			"keyring_service":   a.Storage.Service,
+			"keyring_user":      a.Storage.User,
+			"keyring_available": a.Storage.KeyringAvailable(),
+			"active_slot":       mirrorInfo.ActiveSlot,
+			"unified_session":   mirrorInfo.UnifiedActive,
+			"mirror":            mirror,
+			"mirror_in_sync":    mirrorInfo.InSync,
+			"mirror_needs_heal": mirrorInfo.NeedsHeal,
+			"mirror_healed":     mirrorHealed,
+			"running_agy":       running,
+			"running_agy_acp":   procSummary.RunningACP,
+			"stale_agy":         procSummary.Stale,
+			"stored_accounts":   len(reg.Accounts),
 		}
 		if len(procSummary.StalePIDs) > 0 {
 			payload["stale_agy_pids"] = procSummary.StalePIDs
 		}
 		if recoveryReport != nil {
 			payload["agy_recovery"] = recoveryReport
-		}
-		if len(staleDaemons) > 0 {
-			payload["stale_daemons"] = staleDaemons
 		}
 		if a.Desktop != nil {
 			payload["desktop_config"] = a.Desktop.ConfigDir
@@ -210,9 +201,7 @@ func (a *App) cmdStatus(args []string) int {
 	}
 
 	mirrorText := mirror
-	if mirrorInfo.SplitBrain {
-		mirrorText = a.red(mirror) + " — run `quotaswitch status --fix`"
-	} else if mirrorInfo.NeedsHeal {
+	if mirrorInfo.NeedsHeal {
 		mirrorText = a.yellow(mirror) + " — run `quotaswitch status --fix`"
 	}
 	fmt.Fprintf(a.Out, "Mirror:     %s\n", mirrorText)
@@ -243,9 +232,6 @@ func (a *App) cmdStatus(args []string) int {
 		default:
 			fmt.Fprintln(a.Out, "Desktop:    not running")
 		}
-	}
-	for _, d := range staleDaemons {
-		fmt.Fprintf(a.Out, "Daemon:     %s\n", a.yellow(staleDaemonWarningText(d)))
 	}
 	fmt.Fprintf(a.Out, "Accounts:   %d stored\n", len(reg.Accounts))
 	return 0

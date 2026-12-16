@@ -138,19 +138,6 @@ func (s *Storage) UnifiedFlagActive() bool {
 	return err == nil && !info.IsDir()
 }
 
-// UnifiedFlagModTime returns the modification time of the unified-session flag
-// file, or the zero time when absent.
-func (s *Storage) UnifiedFlagModTime() time.Time {
-	if s.UnifiedFlagPath == "" {
-		return time.Time{}
-	}
-	info, err := os.Stat(s.UnifiedFlagPath)
-	if err != nil || info.IsDir() {
-		return time.Time{}
-	}
-	return info.ModTime()
-}
-
 type Source string
 
 const (
@@ -165,34 +152,7 @@ type ReadResult struct {
 }
 
 func (s *Storage) Read() (ReadResult, error) {
-	if s.UnifiedFlagActive() {
-		res, err := s.readSlot(true)
-		if err == nil {
-			return res, nil
-		}
-		legacyRes, legacyErr := s.readSlot(false)
-		if legacyErr == nil {
-			return legacyRes, nil
-		}
-		if errors.Is(err, ErrNoCredentials) && errors.Is(legacyErr, ErrNoCredentials) {
-			return ReadResult{}, ErrNoCredentials
-		}
-		return ReadResult{}, err
-	}
-
-	res, err := s.readSlot(false)
-	if err == nil {
-		return res, nil
-	}
-	if errors.Is(err, ErrNoCredentials) && s.unifiedConfigured() {
-		if uRes, uErr := s.readSlot(true); uErr == nil {
-			return uRes, nil
-		}
-	}
-	return ReadResult{}, err
-}
-
-func (s *Storage) readSlot(unified bool) (ReadResult, error) {
+	unified := s.UnifiedFlagActive()
 	var keyringRaw, fileRaw []byte
 	var keyringErr, fileErr error
 	if unified {
@@ -241,153 +201,56 @@ func (s *Storage) ReadUnifiedBoth() (keyringRaw, fileRaw []byte, keyringErr, fil
 	return
 }
 
-// MirrorInspection describes synchronization across keyring, file mirror, and
-// agy 1.5.30+'s unified vs legacy credential slots.
+// MirrorInspection describes the keyring and file selected by agy's session flag.
 type MirrorInspection struct {
-	State         string
-	InSync        bool
-	NeedsHeal     bool
-	UnifiedActive bool
-	ActiveSlot    string
-	UnifiedEmail  string
-	LegacyEmail   string
-	UnifiedRaw    []byte
-	LegacyRaw     []byte
-	SplitBrain    bool
+	State                            string
+	InSync, NeedsHeal, UnifiedActive bool
+	ActiveSlot                       string
 }
 
-// InspectMirror checks both the active slot's keyring/file mirror and whether
-// unified vs legacy slots have drifted into split-brain state.
 func (s *Storage) InspectMirror() MirrorInspection {
-	lKeyRaw, lFileRaw, lKeyErr, lFileErr := s.ReadBoth()
-	lKeyTok, lKeyOK := parseValidToken(lKeyRaw, lKeyErr)
-	lFileTok, lFileOK := parseValidToken(lFileRaw, lFileErr)
-	var legacyTok *TokenFile
-	var legacyRaw []byte
-	switch {
-	case lKeyOK:
-		legacyTok, legacyRaw = lKeyTok, lKeyRaw
-	case lFileOK:
-		legacyTok, legacyRaw = lFileTok, lFileRaw
-	}
-
-	var uKeyTok, uFileTok, unifiedTok *TokenFile
-	var uKeyOK, uFileOK bool
-	var unifiedRaw []byte
-	unifiedActive := s.UnifiedFlagActive()
-	if s.unifiedConfigured() {
-		uKeyRaw, uFileRaw, uKeyErr, uFileErr := s.ReadUnifiedBoth()
-		uKeyTok, uKeyOK = parseValidToken(uKeyRaw, uKeyErr)
-		uFileTok, uFileOK = parseValidToken(uFileRaw, uFileErr)
-		switch {
-		case uKeyOK:
-			unifiedTok, unifiedRaw = uKeyTok, uKeyRaw
-		case uFileOK:
-			unifiedTok, unifiedRaw = uFileTok, uFileRaw
-		}
-	}
-
-	info := MirrorInspection{
-		UnifiedActive: unifiedActive,
-		ActiveSlot:    "legacy",
-		UnifiedRaw:    unifiedRaw,
-		LegacyRaw:     legacyRaw,
-	}
-	if unifiedTok != nil {
-		info.UnifiedEmail = unifiedTok.Email()
-	}
-	if legacyTok != nil {
-		info.LegacyEmail = legacyTok.Email()
-	}
-
-	if unifiedActive {
+	info := MirrorInspection{ActiveSlot: "legacy", UnifiedActive: s.UnifiedFlagActive()}
+	user, path := s.User, s.FilePath
+	if info.UnifiedActive {
 		info.ActiveSlot = "unified"
-		if !uKeyOK && !uFileOK {
-			info.SplitBrain = true
-			info.NeedsHeal = legacyTok != nil || s.UnifiedFlagPath != ""
-			if legacyTok != nil {
-				info.State = fmt.Sprintf("split-brain: unified-session flag is set without unified credentials (legacy has %s)", labelOrUnknown(info.LegacyEmail))
-			} else {
-				info.State = "unified-session flag is set without credentials"
-			}
-			return info
-		}
-		if legacyTok != nil && !unifiedTok.SameAccount(legacyTok) {
-			info.SplitBrain = true
-			info.NeedsHeal = true
-			info.State = fmt.Sprintf("split-brain: unified slot (%s) differs from legacy slot (%s)", labelOrUnknown(info.UnifiedEmail), labelOrUnknown(info.LegacyEmail))
-			return info
-		}
-		switch {
-		case uKeyOK && uFileOK:
-			if uKeyTok.Fingerprint() == uFileTok.Fingerprint() {
-				info.State = "in sync (unified)"
-				info.InSync = true
-				return info
-			}
-			info.State = "unified keyring and file contain different credentials (run status --fix or switch)"
-			info.NeedsHeal = true
-		case uKeyOK:
-			info.State = "keyring only (unified file mirror missing)"
-			info.NeedsHeal = s.unifiedFilePath() != ""
-		case uFileOK:
-			info.State = "file only (keyring unavailable or empty)"
-			info.NeedsHeal = s.KeyringAvailable()
-			info.InSync = !info.NeedsHeal
-		}
-		return info
+		user, path = s.unifiedUser(), s.unifiedFilePath()
 	}
-
-	// Legacy slot is active. Flag stale cross-account unified credentials too.
-	staleUnified := unifiedTok != nil && (legacyTok == nil || !legacyTok.SameAccount(unifiedTok))
+	keyRaw, _ := s.readKeyringFor(user)
+	fileRaw, _ := s.readFileAt(path)
+	key, keyErr := ParseTokenFile(keyRaw)
+	file, fileErr := ParseTokenFile(fileRaw)
 	switch {
-	case lKeyOK && lFileOK:
-		if lKeyTok.Fingerprint() == lFileTok.Fingerprint() {
-			if staleUnified {
-				info.State = fmt.Sprintf("in sync (stale unified slot for %s present)", labelOrUnknown(info.UnifiedEmail))
-				info.NeedsHeal = true
-				return info
-			}
-			info.State = "in sync"
-			info.InSync = true
-			return info
+	case keyErr == nil && fileErr == nil:
+		info.InSync = key.Fingerprint() == file.Fingerprint()
+		info.NeedsHeal = !info.InSync
+		info.State = "in sync"
+		if info.NeedsHeal {
+			info.State = "keyring and file contain different credentials"
 		}
-		info.State = "keyring and file contain different credentials (run switch again)"
-		info.NeedsHeal = true
-	case lKeyOK:
+	case keyErr == nil:
 		info.State = "keyring only (file mirror missing)"
-		info.NeedsHeal = s.FilePath != "" || staleUnified
-	case lFileOK:
+		info.NeedsHeal = path != ""
+	case fileErr == nil:
 		info.State = "file only (keyring unavailable or empty)"
-		info.NeedsHeal = s.KeyringAvailable() || staleUnified
+		info.NeedsHeal = s.KeyringAvailable()
 		info.InSync = !info.NeedsHeal
 	default:
-		if unifiedTok != nil {
-			info.State = fmt.Sprintf("unified credential (%s) present without unified-session flag", labelOrUnknown(info.UnifiedEmail))
-			info.NeedsHeal = true
-			return info
-		}
 		info.State = "no credentials"
 	}
 	return info
 }
 
-func parseValidToken(raw []byte, err error) (*TokenFile, bool) {
-	if err != nil || len(raw) == 0 {
-		return nil, false
+func (s *Storage) HealMirror() (bool, string, error) {
+	mirror := s.InspectMirror()
+	if !mirror.NeedsHeal {
+		return false, "", nil
 	}
-	tf, pErr := ParseTokenFile(raw)
-	if pErr != nil {
-		return nil, false
+	current, err := s.Read()
+	if err != nil {
+		return false, "", err
 	}
-	return tf, true
-}
-
-func labelOrUnknown(email string) string {
-	if email == "" {
-		return "unknown"
-	}
-	return email
+	err = s.Write(current.Raw).Error()
+	return err == nil, mirror.State, err
 }
 
 type WriteReport struct {

@@ -21,8 +21,7 @@ import (
 )
 
 const (
-	defaultExecModel           = "gpt-6.3-astra"
-	defaultBoundedCodeModel    = "gpt-6.3-astra"
+	defaultExecModel           = defaultOrcaCodexModel
 	defaultExecReasoningEffort = "high"
 	defaultAPIKeyExecModel     = "gpt-5.4"
 	maxCodexExecQuotaRetries   = 4
@@ -164,20 +163,26 @@ func (a *App) cmdCodexExec(args []string) int {
 			return "", "", 124, true
 		}
 		useAPIKey := !pooled && liveCodexUsesAPIKey(codexHome)
-		execModel := resolveCodexExecModel(reqModel, len(allowed) > 0, useAPIKey)
+		execModel := resolveCodexExecModel(reqModel, useAPIKey)
 		cmdArgs := buildCodexExecArgs(workDir, inGit, sandbox, execModel, useAPIKey, outMsgPath, schemaPath, config, prompt)
 		ctx, cancel := context.WithTimeout(context.Background(), remaining)
 		defer cancel()
 
 		cmd := exec.CommandContext(ctx, *codexBin, cmdArgs...)
 		cmd.Env = cleanGitEnv()
+		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 		cmd.WaitDelay = 2 * time.Second
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		runErr := cmd.Run()
+		raw, _ := os.ReadFile(outMsgPath)
+		finalMsg := strings.TrimSpace(string(raw))
+		if finalMsg == "" {
+			finalMsg = lastAgentMessage(stdout.Bytes())
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "", stderr.String(), 124, true
+			return finalMsg, stderr.String(), 124, true
 		}
 		exitCode := 0
 		if runErr != nil {
@@ -190,10 +195,6 @@ func (a *App) cmdCodexExec(args []string) int {
 					stderr.WriteString(runErr.Error())
 				}
 			}
-		}
-		finalMsg := ""
-		if raw, rErr := os.ReadFile(outMsgPath); rErr == nil {
-			finalMsg = strings.TrimSpace(string(raw))
 		}
 		if finalMsg == "" {
 			finalMsg = strings.TrimSpace(stdout.String())
@@ -220,20 +221,15 @@ func (a *App) cmdCodexExec(args []string) int {
 		_ = os.Remove(outMsgPath)
 	}
 
+	var applied []string
 	if workerRoot != "" {
-		if err := applyCodexChanges(gitRoot, workerRoot, baseTree, allowed, a.Err); err != nil {
-			return a.failCode("git_error", "", "could not apply Codex changes: %v", err)
-		}
-	}
-	if timedOut {
-		if trimmed := strings.TrimSpace(errText); trimmed != "" {
-			if len(trimmed) > 2000 {
-				trimmed = trimmed[len(trimmed)-2000:]
+		applied, err = applyCodexChanges(gitRoot, workerRoot, baseTree, allowed, a.Err)
+		if err != nil {
+			if !timedOut {
+				return a.failCode("git_error", "", "could not apply Codex changes: %v", err)
 			}
-			fmt.Fprintln(a.Err, trimmed)
+			fmt.Fprintf(a.Err, "error: could not apply Codex changes: %v\n", err)
 		}
-		fmt.Fprintf(a.Err, "error: quotaswitch codex exec timed out after %s\n", timeout.String())
-		return 124
 	}
 	if finalMsg != "" {
 		fmt.Fprintln(a.Out, finalMsg)
@@ -245,7 +241,36 @@ func (a *App) cmdCodexExec(args []string) int {
 		}
 		fmt.Fprintln(a.Err, trimmed)
 	}
+	if timedOut {
+		if workerRoot != "" {
+			fmt.Fprintf(a.Err, "quotaswitch: applied files: %q\n", applied)
+		}
+		fmt.Fprintf(a.Err, "error: quotaswitch codex exec timed out after %s\n", timeout.String())
+	}
 	return exitCode
+}
+
+func lastAgentMessage(stdout []byte) string {
+	for len(stdout) > 0 {
+		i := bytes.LastIndexByte(stdout, '\n')
+		var event struct {
+			Type, Text string
+			Item       struct{ Type, Text string }
+		}
+		if json.Unmarshal(stdout[i+1:], &event) == nil {
+			if event.Item.Type == "agent_message" && event.Item.Text != "" {
+				return event.Item.Text
+			}
+			if event.Type == "agent_message" && event.Text != "" {
+				return event.Text
+			}
+		}
+		if i < 0 {
+			break
+		}
+		stdout = stdout[:i]
+	}
+	return ""
 }
 
 func (a *App) activeCodexAccountID() string {
@@ -349,7 +374,7 @@ func liveCodexUsesAPIKey(codexHome string) bool {
 	return strings.TrimSpace(val) != ""
 }
 
-func resolveCodexExecModel(requested string, hasAllow, useAPIKey bool) string {
+func resolveCodexExecModel(requested string, useAPIKey bool) string {
 	eff := strings.TrimSpace(requested)
 	if useAPIKey {
 		if eff == "" || strings.HasPrefix(strings.ToLower(eff), "gpt-6") {
@@ -359,9 +384,6 @@ func resolveCodexExecModel(requested string, hasAllow, useAPIKey bool) string {
 	}
 	if eff != "" {
 		return eff
-	}
-	if hasAllow {
-		return defaultBoundedCodeModel
 	}
 	return defaultExecModel
 }
@@ -386,7 +408,7 @@ func buildCodexExecPrompt(goal string, allowed []string) string {
 func buildCodexExecArgs(workDir string, inGit bool, sandbox, model string, useAPIKey bool, outMsgPath, schemaPath string, config []string, prompt string) []string {
 	args := []string{
 		"exec",
-		"--ephemeral",
+		"--ephemeral", "--json",
 		"-C", workDir,
 		"-s", sandbox,
 		"-c", `service_tier="fast"`,
@@ -597,14 +619,14 @@ func prepareCodexWorkspace(gitRoot, workerRoot string) (string, error) {
 	return strings.TrimSpace(string(tree)), gitCommand(workerRoot, "reset", "--mixed", "-q").Run()
 }
 
-func applyCodexChanges(gitRoot, workerRoot, baseTree string, allowed []string, stderr io.Writer) error {
+func applyCodexChanges(gitRoot, workerRoot, baseTree string, allowed []string, stderr io.Writer) ([]string, error) {
 	// Compare the worker's final files against its inputs, regardless of staging.
 	if err := gitCommand(workerRoot, "read-tree", "--reset", baseTree).Run(); err != nil {
-		return err
+		return nil, err
 	}
 	paths, err := gitCommand(workerRoot, "ls-files", "-z", "--modified", "--others", "--exclude-standard").Output()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var selected bytes.Buffer
 	var discarded []string
@@ -623,22 +645,26 @@ func applyCodexChanges(gitRoot, workerRoot, baseTree string, allowed []string, s
 		fmt.Fprintf(stderr, "quotaswitch: reverted out-of-scope file(s): %s\n", strings.Join(discarded, ", "))
 	}
 	if selected.Len() == 0 {
-		return nil
+		return nil, nil
 	}
 	stage := gitCommand(workerRoot, "update-index", "--add", "--remove", "-z", "--stdin")
 	stage.Stdin = &selected
 	if err := stage.Run(); err != nil {
-		return err
+		return nil, err
 	}
 	patch, err := gitCommand(workerRoot, "diff", "--cached", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", baseTree).Output()
 	if err != nil || len(patch) == 0 {
-		return err
+		return nil, err
+	}
+	names, err := gitCommand(workerRoot, "diff", "--cached", "--name-only", "-z", "--no-renames", baseTree).Output()
+	if err != nil {
+		return nil, err
 	}
 	// Git rejects conflicting hunks without changing the shared index or files.
 	apply := gitCommand(gitRoot, "apply", "--whitespace=nowarn", "-")
 	apply.Stdin = bytes.NewReader(patch)
 	if out, err := apply.CombinedOutput(); err != nil {
-		return fmt.Errorf("git apply: %w: %s", err, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("git apply: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	return nil
+	return strings.Split(strings.TrimSuffix(string(names), "\x00"), "\x00"), nil
 }

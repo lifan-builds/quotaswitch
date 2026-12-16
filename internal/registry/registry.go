@@ -110,14 +110,7 @@ func DefaultStore() (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve config directory: %w", err)
 	}
-	primary := filepath.Join(base, "quotaswitch")
-	legacy := filepath.Join(base, "agy-auth")
-	if _, err := os.Stat(filepath.Join(primary, "registry.json")); err != nil {
-		if _, legErr := os.Stat(filepath.Join(legacy, "registry.json")); legErr == nil {
-			return NewStore(legacy), nil
-		}
-	}
-	return NewStore(primary), nil
+	return NewStore(filepath.Join(base, "quotaswitch")), nil
 }
 
 func NewStore(dir string) *Store {

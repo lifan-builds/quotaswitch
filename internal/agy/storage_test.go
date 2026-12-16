@@ -243,7 +243,7 @@ func makeUnifiedTokenFile(t *testing.T, email, subject, refresh, expiry string, 
 	return out
 }
 
-func TestSlottedStorageUnifiedAndLegacySplitBrain(t *testing.T) {
+func TestStorageFollowsSessionFlag(t *testing.T) {
 	dir := t.TempDir()
 	legacyPath := filepath.Join(dir, "antigravity-oauth-token")
 	unifiedPath := legacyPath + "-unified"
@@ -265,8 +265,6 @@ func TestSlottedStorageUnifiedAndLegacySplitBrain(t *testing.T) {
 	ultraLegacy := makeUnifiedTokenFile(t, "clfgame1@example.com", "sub-ultra", "refresh-ultra-l", expiry, false)
 	ultraUnified := makeUnifiedTokenFile(t, "clfgame1@example.com", "sub-ultra", "refresh-ultra-u", expiry, true)
 
-	// Reproduce Dec 14 split-brain: unified slot holds freeUnified + sentinel flag,
-	// while legacy file holds ultraLegacy.
 	if err := os.WriteFile(unifiedPath, freeUnified, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -290,13 +288,17 @@ func TestSlottedStorageUnifiedAndLegacySplitBrain(t *testing.T) {
 		t.Fatalf("Read() email = %v, err = %v", tf, err)
 	}
 
-	// InspectMirror must report split-brain between unified and legacy slots.
-	mirror := storage.InspectMirror()
-	if !mirror.SplitBrain || !mirror.NeedsHeal || !mirror.UnifiedActive {
-		t.Fatalf("expected SplitBrain + NeedsHeal, got %+v", mirror)
+	if mirror := storage.InspectMirror(); !mirror.InSync || mirror.NeedsHeal || !mirror.UnifiedActive {
+		t.Fatalf("expected only active slot inspected, got %+v", mirror)
 	}
-	if mirror.UnifiedEmail != "fantasychen2016@example.com" || mirror.LegacyEmail != "clfgame1@example.com" {
-		t.Fatalf("unexpected mirror emails: %+v", mirror)
+	if err := os.Remove(unifiedPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.Read(); !errors.Is(err, ErrNoCredentials) {
+		t.Fatalf("inactive slot was used, err=%v", err)
+	}
+	if err := os.WriteFile(unifiedPath, freeUnified, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	// Writing legacy token must clear the unified slot & flag and back up freeUnified.
@@ -316,7 +318,7 @@ func TestSlottedStorageUnifiedAndLegacySplitBrain(t *testing.T) {
 	if got, _ := ParseTokenFile(read.Raw); got.Email() != "clfgame1@example.com" {
 		t.Fatalf("Read after legacy write email = %q", got.Email())
 	}
-	if after := storage.InspectMirror(); !after.InSync || after.NeedsHeal || after.SplitBrain {
+	if after := storage.InspectMirror(); !after.InSync || after.NeedsHeal {
 		t.Fatalf("expected clean legacy mirror, got %+v", after)
 	}
 	managed, err := backups.Managed(backup.Active)
@@ -344,7 +346,7 @@ func TestSlottedStorageUnifiedAndLegacySplitBrain(t *testing.T) {
 	if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected stale cross-account legacy file removed, err = %v", err)
 	}
-	if after := storage.InspectMirror(); !after.InSync || after.NeedsHeal || after.SplitBrain || after.ActiveSlot != "unified" {
+	if after := storage.InspectMirror(); !after.InSync || after.NeedsHeal || after.ActiveSlot != "unified" {
 		t.Fatalf("expected clean unified mirror, got %+v", after)
 	}
 

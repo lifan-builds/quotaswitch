@@ -24,6 +24,7 @@ import (
 const (
 	defaultIgniteInterval = 5 * time.Minute
 	igniteCooldown        = 10 * time.Minute
+	forbiddenCooldown     = 5 * time.Hour
 	igniteTimeout         = 60 * time.Second
 )
 
@@ -182,20 +183,18 @@ func (a *App) igniteAgyPool(ctx context.Context, query string, force, dryRun boo
 		groups usage.Groups
 		err    error
 	}
-	jobs := make([]agyJob, len(accounts))
-	for i, acct := range accounts {
-		jobs[i].acct = acct
-		raw, loadErr := a.Store.LoadToken(acct.ID)
-		if loadErr != nil {
-			jobs[i].err = loadErr
+	jobs := make([]agyJob, 0, len(accounts))
+	for _, acct := range accounts {
+		if !force && now.Before(state[igniteStateKey("agy", acct.ID, "all")]) {
+			report.Skipped = append(report.Skipped, igniteItem{Provider: "agy", Account: acct.DisplayName(), Group: "all", Status: "cooldown"})
 			continue
 		}
-		tf, parseErr := agy.ParseTokenFile(raw)
-		if parseErr != nil {
-			jobs[i].err = parseErr
-			continue
+		raw, err := a.Store.LoadToken(acct.ID)
+		job := agyJob{acct: acct, err: err}
+		if err == nil {
+			job.token, job.err = agy.ParseTokenFile(raw)
 		}
-		jobs[i].token = tf
+		jobs = append(jobs, job)
 	}
 
 	workers := usageGroupWorkers
@@ -231,6 +230,8 @@ func (a *App) igniteAgyPool(ctx context.Context, query string, force, dryRun boo
 		label := job.acct.DisplayName()
 		if job.err != nil {
 			if errors.Is(job.err, usage.ErrForbidden) {
+				state[igniteStateKey("agy", job.acct.ID, "all")] = now.Add(forbiddenCooldown)
+				dirty = true
 				report.Skipped = append(report.Skipped, igniteItem{
 					Provider: "agy",
 					Account:  label,
@@ -267,17 +268,15 @@ func (a *App) igniteAgyPool(ctx context.Context, query string, force, dryRun boo
 				win = "forced"
 			}
 			key := igniteStateKey("agy", job.acct.ID, group.Name)
-			if !force {
-				if last, ok := state[key]; ok && now.Sub(last) < igniteCooldown {
-					report.Skipped = append(report.Skipped, igniteItem{
-						Provider: "agy",
-						Account:  label,
-						Group:    group.Name,
-						Window:   win,
-						Status:   "cooldown",
-					})
-					continue
-				}
+			if !force && now.Before(state[key]) {
+				report.Skipped = append(report.Skipped, igniteItem{
+					Provider: "agy",
+					Account:  label,
+					Group:    group.Name,
+					Window:   win,
+					Status:   "cooldown",
+				})
+				continue
 			}
 			if dryRun {
 				models := usage.IgniteModelsForGroup(group)
@@ -308,6 +307,16 @@ func (a *App) igniteAgyPool(ctx context.Context, query string, force, dryRun boo
 			}
 			modelUsed, iErr := a.UsageIgniter.IgniteGroup(ctx, job.token, group)
 			if iErr != nil {
+				if errors.Is(iErr, usage.ErrForbidden) {
+					var resets []time.Time
+					for _, bucket := range group.Buckets {
+						if at, ok := bucket.ResetAt(); ok {
+							resets = append(resets, at)
+						}
+					}
+					state[key] = forbiddenUntil(now, resets)
+					dirty = true
+				}
 				report.Errors = append(report.Errors, igniteItem{
 					Provider: "agy",
 					Account:  label,
@@ -318,7 +327,7 @@ func (a *App) igniteAgyPool(ctx context.Context, query string, force, dryRun boo
 				})
 				continue
 			}
-			state[key] = now.UTC()
+			state[key] = now.Add(igniteCooldown)
 			dirty = true
 			report.Ignited = append(report.Ignited, igniteItem{
 				Provider: "agy",
@@ -375,9 +384,13 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 		snap codex.QuotaSnapshot
 		err  error
 	}
-	jobs := make([]codexJob, len(targets))
-	for i, acct := range targets {
-		jobs[i].acct = acct
+	jobs := make([]codexJob, 0, len(targets))
+	for _, acct := range targets {
+		if !force && now.Before(state[igniteStateKey("codex", acct.ID, "codex")]) {
+			report.Skipped = append(report.Skipped, igniteItem{Provider: "codex", Account: acct.DisplayName(), Group: "Codex", Status: "cooldown"})
+			continue
+		}
+		jobs = append(jobs, codexJob{acct: acct})
 	}
 
 	workers := codexUsageWorkers
@@ -419,7 +432,12 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 			acct = fresh
 		}
 		label := acct.DisplayName()
+		key := igniteStateKey("codex", acct.ID, "codex")
 		if job.err != nil {
+			if errors.Is(job.err, usage.ErrForbidden) {
+				state[key] = now.Add(forbiddenCooldown)
+				dirty = true
+			}
 			report.Errors = append(report.Errors, igniteItem{
 				Provider: "codex",
 				Account:  label,
@@ -442,19 +460,6 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 		if !needs {
 			win = "forced"
 		}
-		key := igniteStateKey("codex", acct.ID, "codex")
-		if !force {
-			if last, ok := state[key]; ok && now.Sub(last) < igniteCooldown {
-				report.Skipped = append(report.Skipped, igniteItem{
-					Provider: "codex",
-					Account:  label,
-					Group:    "Codex",
-					Window:   win,
-					Status:   "cooldown",
-				})
-				continue
-			}
-		}
 		if dryRun {
 			report.Ignited = append(report.Ignited, igniteItem{
 				Provider: "codex",
@@ -467,6 +472,16 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 			continue
 		}
 		if wErr := a.CodexUsage.WarmupAccount(ctx, a.CodexStore, acct, acct.ID == activeID && codexRunning); wErr != nil {
+			if errors.Is(wErr, usage.ErrForbidden) {
+				var resets []time.Time
+				for _, window := range []*codex.Window{job.snap.FiveHour, job.snap.Weekly} {
+					if window != nil && window.ResetsAt != nil {
+						resets = append(resets, *window.ResetsAt)
+					}
+				}
+				state[key] = forbiddenUntil(now, resets)
+				dirty = true
+			}
 			report.Errors = append(report.Errors, igniteItem{
 				Provider: "codex",
 				Account:  label,
@@ -477,7 +492,7 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 			})
 			continue
 		}
-		state[key] = now.UTC()
+		state[key] = now.Add(igniteCooldown)
 		dirty = true
 		report.Ignited = append(report.Ignited, igniteItem{
 			Provider: "codex",
@@ -491,45 +506,46 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 	return dirty
 }
 
+func forbiddenUntil(now time.Time, resets []time.Time) time.Time {
+	var next time.Time
+	for _, at := range resets {
+		if at.After(now) && (next.IsZero() || at.Before(next)) {
+			next = at
+		}
+	}
+	if next.IsZero() {
+		return now.Add(forbiddenCooldown)
+	}
+	return next
+}
+
 func igniteStateKey(provider, accountID, group string) string {
 	return provider + ":" + accountID + ":" + strings.ToLower(strings.TrimSpace(group))
 }
 
+// Each entry is the next time this account and group can be ignited.
 func loadIgniteState(storeDir string) map[string]time.Time {
-	out := make(map[string]time.Time)
-	if storeDir == "" {
-		return out
-	}
-	raw, err := os.ReadFile(filepath.Join(storeDir, "ignite_state.json"))
-	if err != nil {
-		return out
-	}
-	var parsed map[string]string
-	if json.Unmarshal(raw, &parsed) != nil {
-		return out
-	}
-	for k, v := range parsed {
-		if ts, err := time.Parse(time.RFC3339, v); err == nil {
-			out[k] = ts.UTC()
+	state := make(map[string]time.Time)
+	if storeDir != "" {
+		raw, err := os.ReadFile(filepath.Join(storeDir, "ignite_state.json"))
+		if err == nil {
+			_ = json.Unmarshal(raw, &state)
 		}
 	}
-	return out
+	if state == nil {
+		return make(map[string]time.Time)
+	}
+	return state
 }
 
 func saveIgniteState(storeDir string, state map[string]time.Time, now time.Time) {
-	if storeDir == "" {
-		return
-	}
-	encoded := make(map[string]string, len(state))
-	cutoff := now.Add(-24 * time.Hour)
-	for k, ts := range state {
-		if ts.After(cutoff) {
-			encoded[k] = ts.UTC().Format(time.RFC3339)
+	for key, until := range state {
+		if !until.After(now) {
+			delete(state, key)
 		}
 	}
-	raw, err := json.MarshalIndent(encoded, "", "  ")
-	if err != nil {
-		return
+	raw, err := json.Marshal(state)
+	if err == nil {
+		_ = backup.WriteFileAtomic(filepath.Join(storeDir, "ignite_state.json"), raw, 0o600)
 	}
-	_ = backup.WriteFileAtomic(filepath.Join(storeDir, "ignite_state.json"), raw, 0o600)
 }

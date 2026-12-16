@@ -168,21 +168,3 @@ func walkFiles(root string) ([]string, error) {
 	sort.Strings(files)
 	return files, nil
 }
-
-// Rel returns the slash-separated path relative to root.
-func Rel(root, path string) (string, error) {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return "", err
-	}
-	return filepath.ToSlash(rel), nil
-}
-
-// Under reports whether rel is inside dir (or equals it).
-func Under(rel, dir string) bool {
-	return rel == dir || strings.HasPrefix(rel, dir+"/")
-}
-
-func IsTestFile(path string) bool {
-	return strings.HasSuffix(path, "_test.go")
-}

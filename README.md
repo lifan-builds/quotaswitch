@@ -49,7 +49,7 @@ go build -o quotaswitch ./cmd/quotaswitch
 
 ## Turn Unused Codex Quotas into a Bounded Execution Worker (2-Minute Setup)
 
-If you prefer **Gemini 4** (or another orchestrator) for architecture, design, and open-ended coding—because Codex tends to over-engineer defensive guards—you can still burn 100% of your ChatGPT/Codex subscription seats safely on execution work:
+Use `codex exec` to run tests, inspect logs or edit an explicit list of files.
 
 ```shell
 # 1. Install quotaswitch (Go 1.24+)
@@ -69,12 +69,9 @@ quotaswitch codex exec --json "Run the Go test suite and return failing test nam
 quotaswitch codex exec --allow internal/foo.go --json "Add ParseBar(s string) per the spec above"
 ```
 
-Drop this rule into your orchestrator's `~/.gemini/GEMINI.md` or `AGENTS.md`:
+On timeout, `codex exec` exits with code 124 and prints the last available assistant message. For Git edits, stderr lists the files applied to your checkout.
 
-```markdown
-- Delegate execution tasks (CLI/ops/build-test/batch runs) to ChatGPT OAuth seats via `quotaswitch codex exec --json "<goal>"` (`gpt-6.3-astra`, high reasoning, fast mode, read-only workspace, automatic seat rotation on quota limit).
-- Never delegate design, architecture, open-ended coding, audits, or diff review to GPT models. Delegate code edits only when strictly bounded to an explicit spec and file scope (`quotaswitch codex exec --allow <files> --json "<spec>"`, defaults to `gpt-6.3-astra` high).
-```
+To let QuotaSwitch choose a model, run `quotaswitch prepare-session --auto --work coding --session job-42 --readonly --json` to preview the selection. Coding tries Codex first. Use `--model` to pin a specific model.
 
 ## Quick start
 
@@ -111,13 +108,13 @@ After switching, restart `agy`; a running session keeps the old credential in me
 | `quotaswitch devin <status\|usage> [--no-usage]` | Inspect separately metered Devin CLI authentication, plan, remaining included subscription usage, and reset timing |
 | `quotaswitch prepare-session [--auto \| --agent <id> \| --model <id> \| launch -- <orca...>]` | Select or launch a subscription-backed Antigravity, pooled Codex OAuth, or native Devin session for Orca / ACP |
 | `quotaswitch gateway <serve\|enable\|disable\|status\|restart\|models>` | Use pooled subscriptions in Codex Desktop and CLI, or pooled GPT, Gemini, and Claude models in Antigravity |
-| `quotaswitch service <status\|restart> [--role all\|autoswitch\|gateway] [--if-loaded] [--dry-run]` | Inspect or kickstart background QuotaSwitch LaunchAgents and verify post-restart PIDs match binary mtime (`daemon` alias supported) |
+| `quotaswitch service <status\|restart> [--role all\|autoswitch\|gateway] [--if-loaded] [--dry-run]` | Inspect or kickstart background QuotaSwitch LaunchAgents (`daemon` alias supported) |
 | `quotaswitch remove [<query>...] [--all] [--logout] [--yes] [--live]` | Remove stored accounts |
 | `quotaswitch alias set <query> <alias>` | Set an alias |
 | `quotaswitch alias clear <query>` | Clear an alias |
 | `quotaswitch alias list` | List aliases |
 | `quotaswitch current` | Print the live agy account |
-| `quotaswitch status [--fix] [--recover-idle-agy [--dry-run]]` | Show storage paths, credential/daemon health, and optionally recycle confirmed-idle pre-switch Orca `agy acp` sessions |
+| `quotaswitch status [--fix] [--recover-idle-agy [--dry-run]]` | Show storage paths, credential mirror health, and optionally recycle confirmed-idle pre-switch Orca `agy acp` sessions |
 | `quotaswitch dash [--watch]` | One-screen view of Antigravity quota, Codex seat headroom, API credit burn-rate & expiry forecasts, active routing tiers, and gateway health |
 | `quotaswitch usage [<query>] [--all]` | Show or compare quota groups |
 | `quotaswitch config live [--interval <seconds>]` | Show or set the live refresh interval |

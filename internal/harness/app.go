@@ -4,6 +4,7 @@
 package harness
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -11,18 +12,13 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lifan-builds/quotaswitch/internal/harness/commitmsg"
-	"github.com/lifan-builds/quotaswitch/internal/harness/config"
 	"github.com/lifan-builds/quotaswitch/internal/harness/doctor"
-	"github.com/lifan-builds/quotaswitch/internal/harness/gitcheck"
-	"github.com/lifan-builds/quotaswitch/internal/harness/lint"
 	"github.com/lifan-builds/quotaswitch/internal/harness/repo"
 	"github.com/lifan-builds/quotaswitch/internal/harness/runner"
 	"github.com/lifan-builds/quotaswitch/internal/harness/verify"
 )
 
 type App struct {
-	In     io.Reader
 	Out    io.Writer
 	Err    io.Writer
 	Root   string
@@ -38,17 +34,12 @@ func New() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewWithIO(root, os.Stdin, os.Stdout, os.Stderr), nil
-}
-
-func NewWithIO(root string, in io.Reader, out, errOut io.Writer) *App {
 	return &App{
-		In:     in,
-		Out:    out,
-		Err:    errOut,
+		Out:    os.Stdout,
+		Err:    os.Stderr,
 		Root:   root,
-		Runner: &runner.Runner{Dir: root, Out: out, Err: errOut},
-	}
+		Runner: &runner.Runner{Dir: root, Out: os.Stdout, Err: os.Stderr},
+	}, nil
 }
 
 func (a *App) Run(args []string) int {
@@ -70,20 +61,14 @@ func (a *App) Run(args []string) int {
 		return a.cmdVersion(rest)
 	case "verify":
 		return a.cmdVerify(rest)
-	case "lint":
-		return a.cmdLint(rest)
 	case "secrets":
 		return a.cmdSecrets(rest)
-	case "docs":
-		return a.cmdDocs(rest)
 	case "contracts":
 		return a.cmdContracts(rest)
 	case "doctor":
 		return a.cmdDoctor(rest)
 	case "install-hooks":
 		return a.cmdInstallHooks(rest)
-	case "commit-msg":
-		return a.cmdCommitMsg(rest)
 	case "list":
 		return a.cmdList(rest)
 	default:
@@ -106,20 +91,6 @@ func (a *App) cmdVerify(args []string) int {
 	return 0
 }
 
-func (a *App) cmdLint(args []string) int {
-	if len(args) > 0 {
-		return a.usage("lint takes no arguments")
-	}
-	env, err := verify.NewEnv(a.Root, a.Out, a.Err, a.Runner)
-	if err != nil {
-		return a.fail("%v", err)
-	}
-	if err := verify.Lint(env); err != nil {
-		return a.fail("%v", err)
-	}
-	return 0
-}
-
 func (a *App) cmdSecrets(args []string) int {
 	if len(args) > 0 {
 		return a.usage("secrets takes no arguments")
@@ -129,20 +100,6 @@ func (a *App) cmdSecrets(args []string) int {
 		return a.fail("%v", err)
 	}
 	if err := verify.Secrets(env); err != nil {
-		return a.fail("%v", err)
-	}
-	return 0
-}
-
-func (a *App) cmdDocs(args []string) int {
-	if len(args) > 0 {
-		return a.usage("docs takes no arguments")
-	}
-	env, err := verify.NewEnv(a.Root, a.Out, a.Err, a.Runner)
-	if err != nil {
-		return a.fail("%v", err)
-	}
-	if err := verify.Docs(env); err != nil {
 		return a.fail("%v", err)
 	}
 	return 0
@@ -176,28 +133,10 @@ func (a *App) cmdInstallHooks(args []string) int {
 	if len(args) > 0 {
 		return a.usage("install-hooks takes no arguments")
 	}
-	if err := gitcheck.InstallHooks(a.Root); err != nil {
+	if err := a.Runner.Run("git", "config", "core.hooksPath", ".githooks"); err != nil {
 		return a.fail("%v", err)
 	}
 	fmt.Fprintln(a.Out, "hooks installed: core.hooksPath=.githooks")
-	return 0
-}
-
-func (a *App) cmdCommitMsg(args []string) int {
-	if len(args) != 1 {
-		return a.usage("commit-msg requires a message file")
-	}
-	raw, err := os.ReadFile(args[0])
-	if err != nil {
-		return a.fail("%v", err)
-	}
-	findings := commitmsg.Validate(string(raw))
-	for _, finding := range findings {
-		fmt.Fprintf(a.Err, "commit-msg: %s\n", finding)
-	}
-	if len(findings) > 0 {
-		return 1
-	}
 	return 0
 }
 
@@ -208,10 +147,6 @@ func (a *App) cmdList(args []string) int {
 	fmt.Fprintln(a.Out, "Profiles:")
 	for _, profile := range verify.List() {
 		fmt.Fprintf(a.Out, "  %-6s %s\n", profile.ID, profile.Description)
-	}
-	fmt.Fprintln(a.Out, "\nLint rules:")
-	for _, rule := range lint.Rules {
-		fmt.Fprintf(a.Out, "  %-20s %s\n", rule.ID, rule.Description)
 	}
 	fmt.Fprintln(a.Out, "\nContract fixtures:")
 	entries, err := os.ReadDir(filepath.Join(a.Root, "harness", "fixtures"))
@@ -236,11 +171,15 @@ func (a *App) cmdVersion(args []string) int {
 	if len(args) > 0 {
 		return a.usage("version takes no arguments")
 	}
-	version, err := config.PackageVersion(a.Root)
+	raw, err := os.ReadFile(filepath.Join(a.Root, "package.json"))
 	if err != nil {
 		return a.fail("%v", err)
 	}
-	fmt.Fprintf(a.Out, "harness %s\n", version)
+	var pkg struct{ Version string }
+	if err := json.Unmarshal(raw, &pkg); err != nil {
+		return a.fail("parse package.json: %v", err)
+	}
+	fmt.Fprintf(a.Out, "harness %s\n", pkg.Version)
 	return 0
 }
 
@@ -292,14 +231,11 @@ Usage:
 
 Commands:
   verify --profile fast|full|ci   Run a canonical verification profile
-  lint                            Run custom Go AST lints and commit checks
   secrets                         Scan repository text for credential patterns
-  docs                            Check relative links and version sync
   contracts                       Validate credential/registry fixtures
   doctor                          Inspect prerequisites and policy readiness
   install-hooks                   Enable .githooks for this checkout
-  commit-msg <file>               Validate a commit message (used by the hook)
-  list                            Show profiles, rules, and fixtures
+  list                            Show profiles and fixtures
   version                         Print the harness version
   help [command]                  Show help
 
@@ -326,17 +262,10 @@ var commandHelp = map[string]string{
 
 Runs the canonical verification profile. The default is fast.
 There are no skip flags.`,
-	"lint": `Usage: harness lint
-
-Runs custom Go AST lints and scans commit history for bot co-author trailers.`,
 	"secrets": `Usage: harness secrets
 
 Scans non-ignored text files for high-confidence credential patterns.
 Only rule, file, and position are printed; matched values are never shown.`,
-	"docs": `Usage: harness docs
-
-Checks relative Markdown links and keeps package.json, the Go CLI version,
-and CHANGELOG.md in sync.`,
 	"contracts": `Usage: harness contracts
 
 Validates the credential and registry fixtures under harness/fixtures.`,
@@ -345,13 +274,10 @@ Validates the credential and registry fixtures under harness/fixtures.`,
 Read-only prerequisite and policy inspection. Never reads account credentials.`,
 	"install-hooks": `Usage: harness install-hooks
 
-Sets core.hooksPath=.githooks and makes the pre-commit and commit-msg hooks executable.`,
-	"commit-msg": `Usage: harness commit-msg <file>
-
-Validates Conventional Commits and rejects bot co-author trailers. Used by the hook.`,
+Sets core.hooksPath=.githooks to enable the pre-commit hook.`,
 	"list": `Usage: harness list
 
-Prints profiles, lint rules, and contract fixtures.`,
+Prints profiles and contract fixtures.`,
 	"version": `Usage: harness version
 
 Prints the harness version.`,

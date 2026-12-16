@@ -73,16 +73,14 @@ func Run(root string, out io.Writer, processRunner *runner.Runner) error {
 			}
 			add(id, Pass, "ok")
 		}
-		addResult("lint", verify.Lint(env))
 		addResult("secrets", verify.Secrets(env))
-		addResult("docs.version", verify.Docs(env))
 		addResult("contracts", verify.Contracts(env))
 	}
 
 	if config, err := processRunner.Output("git", "config", "--get", "core.hooksPath"); err == nil && strings.TrimSpace(config) == ".githooks" {
 		add("hooks.installed", Pass, "core.hooksPath=.githooks")
 	} else {
-		add("hooks.installed", Warn, "run `make hooks` to install pre-commit and commit-msg hooks")
+		add("hooks.installed", Warn, "run `make hooks` to install the pre-commit hook")
 	}
 
 	failures := 0

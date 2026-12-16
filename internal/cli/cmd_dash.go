@@ -199,12 +199,6 @@ func agyRowHeadroomPct(row accountRow) (int, bool) {
 
 func (a *App) collectDashAntigravityAlerts() []string {
 	var alerts []string
-	if a.Storage != nil {
-		mirror := a.Storage.InspectMirror()
-		if mirror.SplitBrain {
-			alerts = append(alerts, "WARNING: "+mirror.State+" (run `quotaswitch status --fix`)")
-		}
-	}
 	if a.Store != nil {
 		if reg, err := a.Store.Load(); err == nil {
 			if proc, ok := a.inspectAgyProcesses(reg); ok {
@@ -213,9 +207,6 @@ func (a *App) collectDashAntigravityAlerts() []string {
 				}
 			}
 		}
-	}
-	for _, d := range a.inspectStaleDaemons() {
-		alerts = append(alerts, "WARNING: "+staleDaemonWarningText(d))
 	}
 	return alerts
 }

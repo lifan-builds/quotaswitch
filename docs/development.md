@@ -19,7 +19,7 @@ make build
 
 ```shell
 make install          # atomically installs $(PREFIX)/bin/quotaswitch (/opt/homebrew/bin or ~/.local/bin)
-                      # and kickstarts + verifies any loaded QuotaSwitch LaunchAgents on macOS
+                      # and restarts any loaded QuotaSwitch LaunchAgents on macOS
 # or
 make build            # builds ./bin/quotaswitch
 ```
@@ -47,10 +47,10 @@ The repository harness is the canonical gate:
 make verify       # fast: static checks, contracts, build, short tests
 make verify-full  # race tests + current-target npm packaging
 make verify-ci    # CI parity: fresh race tests + all-target npm packaging
-make hooks        # opt-in pre-commit and commit-msg hooks
+make hooks        # opt-in pre-commit hook
 ```
 
-`make verify` is enough for most changes. See [docs/harness.md](harness.md) for the rules, contracts, profiles, and commit policy, and [docs/internals.md](internals.md) for storage and protocol details.
+`make verify` is enough for most changes. See [docs/harness.md](harness.md) for the contracts and profiles, and [docs/internals.md](internals.md) for storage and protocol details.
 
 ## Packaging and release
 

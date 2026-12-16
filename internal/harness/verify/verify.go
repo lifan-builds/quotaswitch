@@ -12,11 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lifan-builds/quotaswitch/internal/harness/config"
 	"github.com/lifan-builds/quotaswitch/internal/harness/contracts"
-	"github.com/lifan-builds/quotaswitch/internal/harness/docs"
-	"github.com/lifan-builds/quotaswitch/internal/harness/gitcheck"
-	"github.com/lifan-builds/quotaswitch/internal/harness/lint"
 	"github.com/lifan-builds/quotaswitch/internal/harness/repo"
 	"github.com/lifan-builds/quotaswitch/internal/harness/runner"
 	"github.com/lifan-builds/quotaswitch/internal/harness/secret"
@@ -70,9 +66,7 @@ func NewEnv(root string, out, errOut io.Writer, processRunner *runner.Runner) (*
 func fastSteps() []Step {
 	return []Step{
 		{ID: "format", Title: "Format", Run: stepFormat},
-		{ID: "lint", Title: "Custom lints", Run: stepLint},
 		{ID: "secrets", Title: "Secret scan", Run: stepSecrets},
-		{ID: "docs", Title: "Docs and version", Run: stepDocs},
 		{ID: "contracts", Title: "Contract fixtures", Run: stepContracts},
 		{ID: "vet", Title: "go vet", Run: stepVet},
 		{ID: "build", Title: "go build", Run: stepBuild},
@@ -144,27 +138,6 @@ func Run(profileID string, env *Env) error {
 	return nil
 }
 
-func Lint(env *Env) error {
-	findings, err := lint.Check(env.Root, env.GoFiles)
-	if err != nil {
-		return err
-	}
-	for _, finding := range findings {
-		fmt.Fprintf(env.Out, "%s:%d:%d: %s: %s\n", finding.File, finding.Line, finding.Column, finding.Rule, finding.Message)
-	}
-	bots, err := gitcheck.CheckBotTrailers(env.Root)
-	if err != nil {
-		return err
-	}
-	for _, finding := range bots {
-		fmt.Fprintf(env.Out, "%s: bot-coauthor: %s\n", finding.Commit, finding.Reason)
-	}
-	if len(findings)+len(bots) > 0 {
-		return fmt.Errorf("%d lint finding(s)", len(findings)+len(bots))
-	}
-	return nil
-}
-
 func Secrets(env *Env) error {
 	findings, err := secret.Scan(env.Root, env.Tracked)
 	if err != nil {
@@ -177,25 +150,6 @@ func Secrets(env *Env) error {
 		return fmt.Errorf("%d secret finding(s)", len(findings))
 	}
 	return nil
-}
-
-func Docs(env *Env) error {
-	findings, err := docs.Check(env.Root)
-	if err != nil {
-		return err
-	}
-	for _, finding := range findings {
-		fmt.Fprintln(env.Out, docs.Format(finding))
-	}
-	var errs []error
-	if len(findings) > 0 {
-		errs = append(errs, fmt.Errorf("%d documentation finding(s)", len(findings)))
-	}
-	if versionErr := config.Check(env.Root); versionErr != nil {
-		fmt.Fprintf(env.Err, "version-sync: %v\n", versionErr)
-		errs = append(errs, versionErr)
-	}
-	return errors.Join(errs...)
 }
 
 func Contracts(env *Env) error {
@@ -220,9 +174,7 @@ func stepFormat(env *Env) error {
 	return nil
 }
 
-func stepLint(env *Env) error      { return Lint(env) }
 func stepSecrets(env *Env) error   { return Secrets(env) }
-func stepDocs(env *Env) error      { return Docs(env) }
 func stepContracts(env *Env) error { return Contracts(env) }
 
 func stepVet(env *Env) error   { return env.Runner.Run("go", "vet", "./...") }

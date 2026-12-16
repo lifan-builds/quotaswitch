@@ -17,7 +17,7 @@ The release workflow uses `permissions: id-token: write` and npm >= 11.5.1 (`npm
 
 ## Versioning
 
-`package.json`, `internal/cli/app.go` (`Version`), and `CHANGELOG.md` are kept in sync (`harness docs` enforces this). The npm build also injects `package.json`'s version into the Go binary via `-X github.com/lifan-builds/quotaswitch/internal/cli.Version`.
+`package.json`, `internal/cli/app.go` (`Version`), and `CHANGELOG.md` are kept in sync. The npm build also injects `package.json`'s version into the Go binary via `-X github.com/lifan-builds/quotaswitch/internal/cli.Version`.
 
 1. Update `"version"` in `package.json` and `var Version` in `internal/cli/app.go`.
 2. Add an entry to `CHANGELOG.md`.

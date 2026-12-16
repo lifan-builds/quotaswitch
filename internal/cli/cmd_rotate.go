@@ -143,6 +143,7 @@ func (a *App) runWatchLoop(interval time.Duration, title, message string, step f
 	if cache, ok := a.UsageFull.(*usage.FullCache); ok {
 		cache.SetTTL(poll / 2)
 	}
+	a.rotateServiceLogs("autoswitch")
 	a.Out = &timestampWriter{w: a.Out, now: a.now}
 	a.Err = &timestampWriter{w: a.Err, now: a.now}
 	lastCode := 0
@@ -250,12 +251,8 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 	}
 
 	if tgt != "desktop" {
-		if healed, _, healErr := a.healStorageMirror(reg); healErr != nil {
-			a.warn("could not heal credential mirror: %v", healErr)
-		} else if healed {
-			if reloaded, lErr := a.Store.Load(); lErr == nil {
-				reg = reloaded
-			}
+		if _, _, err := a.Storage.HealMirror(); err != nil {
+			a.warn("could not heal credential mirror: %v", err)
 		}
 	}
 

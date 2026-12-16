@@ -22,14 +22,14 @@ func TestLocalMetricsSnapshotAndAlerts(t *testing.T) {
 		if i >= 5 {
 			code = http.StatusTooManyRequests
 		}
-		m.Record("chat_completions", code, time.Duration(100+i*20)*time.Millisecond)
+		m.Record("chat_completions", code, time.Duration(100+i*20)*time.Millisecond, 10*time.Millisecond)
 	}
 
 	snap := m.Snapshot(&stats)
 	if snap.TotalRequests != 10 || snap.TotalFailed != 5 || snap.Total429 != 5 {
 		t.Fatalf("unexpected totals: %+v", snap)
 	}
-	if len(snap.Routes) != 1 || snap.Routes[0].P50Ms <= 0 || snap.Routes[0].P95Ms < snap.Routes[0].P50Ms {
+	if len(snap.Routes) != 1 || snap.Routes[0].P50Ms <= 0 || snap.Routes[0].P95Ms < snap.Routes[0].P50Ms || snap.Routes[0].TTFBP50Ms != 10 || snap.Routes[0].TTFBP95Ms != 10 {
 		t.Fatalf("unexpected route metrics: %+v", snap.Routes)
 	}
 	if len(snap.Alerts) < 2 {
@@ -42,7 +42,7 @@ func TestLocalMetricsSnapshotAndAlerts(t *testing.T) {
 
 func TestMetricsEndpointRequiresAuth(t *testing.T) {
 	srv := NewServer(nil, "", "secret-key")
-	srv.Metrics.Record("responses", http.StatusOK, 45*time.Millisecond)
+	srv.Metrics.Record("responses", http.StatusOK, 45*time.Millisecond, 5*time.Millisecond)
 
 	unauth := httptest.NewRecorder()
 	srv.ServeHTTP(unauth, httptest.NewRequest(http.MethodGet, "/v1/metrics", nil))
@@ -63,5 +63,18 @@ func TestMetricsEndpointRequiresAuth(t *testing.T) {
 	}
 	if snap.TotalRequests != 1 {
 		t.Fatalf("expected 1 total request, got %d", snap.TotalRequests)
+	}
+}
+
+func TestMetricsKeepOnlyRecentTimings(t *testing.T) {
+	var m LocalMetrics
+	m.Record("responses", 429, time.Minute, time.Second)
+	for range maxLatencySamples {
+		m.Record("responses", 200, 12*time.Millisecond, 3*time.Millisecond)
+	}
+	snap := m.Snapshot(nil)
+	b := m.routes["responses"]
+	if snap.TotalRequests != maxLatencySamples+1 || snap.Total429 != 1 || len(b.TTFB) != maxLatencySamples || len(b.Latencies) != maxLatencySamples || b.TTFB[0] != 3 || b.Latencies[0] != 12 {
+		t.Fatalf("metrics window: %+v", snap)
 	}
 }

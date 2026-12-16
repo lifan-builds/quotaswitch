@@ -114,12 +114,16 @@ While the Desktop gateway is enabled, automatic Antigravity rotation preserves y
 
 ```bash
 quotaswitch gateway status    # settings, LaunchAgent, health, pooled account counts
-quotaswitch gateway restart   # kickstart loaded gateway LaunchAgent and verify binary mtime
+quotaswitch gateway restart   # kickstart loaded gateway LaunchAgent
 quotaswitch gateway models    # model IDs and which pool serves each
 quotaswitch gateway disable   # remove settings keys and LaunchAgent
 ```
 
-Logs: `~/Library/Application Support/quotaswitch/gateway.err.log`.
+On macOS, gateway completions go to `~/Library/Application Support/quotaswitch/gateway.err.log`. Each native Codex request records its HTTP status, seat alias, time to first body byte, total duration and whether the gateway committed an upstream response. Gateway and autoswitch logs rotate at 8 MiB with one `.1` archive per file.
+
+Authenticated `GET /v1/metrics` returns per-route counts and timing percentiles. `ttfb_p50_ms` and `ttfb_p95_ms` measure first-byte latency. `p50_ms` and `p95_ms` cover the entire request. Counts and the last 256 timing samples per route persist in `gateway_metrics.json` across restarts.
+
+The watcher retries a forbidden ignite request at the next quota reset for that account and group, or after five hours if the reset is unknown. Use `ignite --force` to retry sooner.
 
 The standalone `agy` CLI 1.5.3 does not read Desktop's `~/.antigravity/settings.json`. Use its gateway environment overrides to discover and select pooled models (substitute your configured URL/key if changed):
 
@@ -217,12 +221,12 @@ Safety guarantees (strictly opt-in, OFF by default):
 
 ### Refresh background LaunchAgents after upgrades
 
-On macOS, `make install` performs an atomic binary swap in `$(PREFIX)/bin` and automatically runs `quotaswitch service restart --if-loaded --binary $(PREFIX)/bin/quotaswitch` so loaded `com.lfan.quotaswitch-autoswitch` and `com.lfan.quotaswitch-gateway` LaunchAgents are kickstarted onto the new binary and verified against its mtime without touching Orca `agy acp` or Antigravity Desktop:
+On macOS, `make install` performs an atomic binary swap in `$(PREFIX)/bin` and automatically runs `quotaswitch service restart --if-loaded --binary $(PREFIX)/bin/quotaswitch` so loaded `com.lfan.quotaswitch-autoswitch` and `com.lfan.quotaswitch-gateway` LaunchAgents are kickstarted onto the new binary:
 
 ```shell
-quotaswitch service status               # inspect loaded LaunchAgents and stale daemon warnings
+quotaswitch service status               # inspect loaded LaunchAgents
 quotaswitch service restart --dry-run    # preview loaded LaunchAgents that would be kickstarted
-quotaswitch service restart              # kickstart loaded LaunchAgents and verify new PIDs
+quotaswitch service restart              # kickstart loaded LaunchAgents
 ```
 
 ### Read local health transitions

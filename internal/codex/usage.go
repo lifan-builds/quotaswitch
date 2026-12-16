@@ -988,6 +988,9 @@ func (c *UsageClient) doWarmupRequest(ctx context.Context, endpoint string, acco
 	}
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		return resp.StatusCode, usage.ErrForbidden
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(bodyBytes))
 		if len(msg) > 200 {

@@ -20,16 +20,13 @@ import (
 )
 
 func TestResolveCodexExecModel(t *testing.T) {
-	if got := resolveCodexExecModel("", false, false); got != "gpt-6.3-astra" {
+	if got := resolveCodexExecModel("", false); got != "gpt-6.3-astra" {
 		t.Fatalf("read-only OAuth default = %q, want gpt-6.3-astra", got)
 	}
-	if got := resolveCodexExecModel("", true, false); got != "gpt-6.3-astra" {
-		t.Fatalf("--allow OAuth default = %q, want gpt-6.3-astra", got)
-	}
-	if got := resolveCodexExecModel("gpt-6.3-astra", true, true); got != "gpt-5.4" {
+	if got := resolveCodexExecModel("gpt-6.3-astra", true); got != "gpt-5.4" {
 		t.Fatalf("API-key fallback for gpt-6.3-astra = %q, want gpt-5.4", got)
 	}
-	if got := resolveCodexExecModel("gpt-5.4-mini", false, true); got != "gpt-5.4-mini" {
+	if got := resolveCodexExecModel("gpt-5.4-mini", true); got != "gpt-5.4-mini" {
 		t.Fatalf("explicit API-key model = %q, want gpt-5.4-mini", got)
 	}
 }
@@ -661,5 +658,49 @@ printf 'succeeded after reset\n'
 	}
 	if data.ActiveAccountID == nil || *data.ActiveAccountID != acct.ID {
 		t.Fatalf("expected active seat to stay on %s after in-place reset", acct.ID)
+	}
+}
+
+func TestCodexExecTimeoutPreservesMessageAndAppliedFiles(t *testing.T) {
+	for _, tc := range []struct{ mode, want string }{
+		{"flush", "flushed on interrupt"},
+		{"stream", "latest partial"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			repo, git := newCodexExecRepo(t)
+			git("commit", "--allow-empty", "-qm", "initial")
+			t.Setenv("FAKE_MODE", tc.mode)
+			fake := writeFakeCodexExec(t, `while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --json) stream=yes; shift ;;
+    *) shift ;;
+  esac
+done
+test "$stream" = yes
+trap 'if [ "$FAKE_MODE" = flush ]; then echo "flushed on interrupt" > "$out"; fi; exit 0' INT
+echo partial > "file one.txt"
+echo done > second.txt
+echo discard > ignored.go
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"earlier"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"latest partial"}}'
+echo '{"type":"item.completed","item":{"type":"command_execution","text":"private"}}'
+printf '{"type":'
+while :; do sleep 0.05; done
+`)
+			app, stdout, stderr := newTestEnv(t, false).app("")
+			rc := app.Run([]string{"codex", "exec", "-C", repo, "--timeout", "500ms", "--codex-bin", fake, "--allow", "*.txt", "edit"})
+			if rc != 124 || stdout.String() != tc.want+"\n" || !strings.Contains(stderr.String(), `applied files: ["file one.txt" "second.txt"]`) {
+				t.Fatalf("rc=%d stdout=%q stderr=%q", rc, stdout, stderr)
+			}
+			for path, want := range map[string]string{"file one.txt": "partial\n", "second.txt": "done\n"} {
+				if got, err := os.ReadFile(filepath.Join(repo, path)); err != nil || string(got) != want {
+					t.Errorf("read %s: %q %v", path, got, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(repo, "ignored.go")); !os.IsNotExist(err) {
+				t.Errorf("unexpected out-of-scope file: %v", err)
+			}
+		})
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/registry"
 )
 
 func TestCodexPoolSettings(t *testing.T) {
@@ -330,5 +331,70 @@ func TestNativeCodexModelsFallsBackWhenActiveSeatLoggedOut(t *testing.T) {
 	s.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "gpt-6.2-astra") {
 		t.Fatalf("expected /models fallback to still-logged-in seat, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestNativeCodexCompletionAndMetricsRestart(t *testing.T) {
+	s := nativeResetTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, availableWeeklyQuota)
+	})
+	dir := t.TempDir()
+	if err := s.EnableMetrics(dir); err != nil {
+		t.Fatal(err)
+	}
+	s.Stats.Record(TierPrimary, "oauth", false)
+	data, err := s.Pool.CodexStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data.Accounts[0].Name = "secret@example.com"
+	if err := s.Pool.CodexStore.Save(data); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	s.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	// Delay the tail after the first client-visible event.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"private\"}\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(60 * time.Millisecond)
+		io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+	}))
+	defer upstream.Close()
+	s.CodexResponsesURL = upstream.URL
+	rec := nativeResetTestRequest(s)
+	if rec.Code != 200 || !rec.Flushed || len(logs) != 1 {
+		t.Fatalf("status=%d flushed=%t logs=%v", rec.Code, rec.Flushed, logs)
+	}
+	alias := registry.SafeAlias(data.Accounts[0].Name, data.Accounts[0].ID)
+	var ttfb, dur int64
+	if _, err := fmt.Sscanf(logs[0], "native_codex status=200 seat="+alias+" ttfb_ms=%d dur_ms=%d committed=true", &ttfb, &dur); err != nil || dur-ttfb < 30 {
+		t.Fatalf("completion %v: %v", logs, err)
+	}
+	bad := httptest.NewRequest("GET", nativeCodexPath+"/models?secret=private", nil)
+	bad.RemoteAddr = "127.0.0.1:5000"
+	bad.Header.Set("Authorization", "Bearer bad-token")
+	s.ServeHTTP(httptest.NewRecorder(), bad)
+	if len(logs) != 2 || !strings.Contains(logs[1], "status=401 seat=-") || !strings.HasSuffix(logs[1], "committed=false") {
+		t.Fatalf("failure log: %v", logs)
+	}
+	path := filepath.Join(dir, "gateway_metrics.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"secret@example.com", "test-token", "bad-token", "private", "test-refresh"} {
+		if strings.Contains(strings.Join(logs, "\n")+string(raw), secret) {
+			t.Fatalf("sensitive data in logs or metrics")
+		}
+	}
+	next := NewServer(nil, "", "")
+	if err := next.EnableMetrics(dir); err != nil {
+		t.Fatal(err)
+	}
+	snap := next.Metrics.Snapshot(&next.Stats)
+	if snap.TotalRequests != 2 || snap.TotalFailed != 1 || snap.Routing["primary_requests"] != 1 || len(snap.Routes) != 1 || snap.Routes[0].Route != "native_codex" || snap.Routes[0].P95Ms != dur || snap.Routes[0].TTFBP95Ms >= dur {
+		t.Fatalf("snapshot: %+v", snap)
 	}
 }

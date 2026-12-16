@@ -65,25 +65,6 @@ func (a *App) effectiveAgyRecoveryOps() agyRecoveryOps {
 	}
 }
 
-func listHostAgyPsEntries() ([]parsedPsEntry, error) {
-	pids, ok := exactProcessPIDs("agy")
-	if !ok || len(pids) == 0 {
-		return nil, nil
-	}
-	raw, err := runPsLstart(pids)
-	if err != nil {
-		return nil, err
-	}
-	var out []parsedPsEntry
-	for _, line := range strings.Split(raw, "\n") {
-		if entry, ok := parsePsLstartEntry(line, time.Local); ok {
-			out = append(out, entry)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
-	return out, nil
-}
-
 func hostParentPIDMap() (map[int]int, error) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return map[int]int{}, nil
@@ -380,7 +361,7 @@ func (a *App) recoverIdleAgySessions(reg *registry.Registry, dryRun bool) agyRec
 	report := agyRecoveryReport{
 		DryRun: dryRun,
 	}
-	switchedAt := registrySwitchTimestamp(reg)
+	switchedAt := reg.SwitchedAt
 	if switchedAt.IsZero() {
 		report.OrcaAvailable = true
 		return report

@@ -119,10 +119,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) observeRoute(route string, w http.ResponseWriter, r *http.Request, fn func(http.ResponseWriter, *http.Request)) {
-	t0 := time.Now()
-	cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	cw := &statusCaptureWriter{ResponseWriter: w, started: time.Now()}
 	fn(cw, r)
-	s.Metrics.Record(route, cw.status, time.Since(t0))
+	s.finishRoute(route, cw)
 }
 
 func setQuotaswitchHeaders(w http.ResponseWriter, provider, account, accountID string) {

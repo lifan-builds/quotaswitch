@@ -37,7 +37,7 @@ Verify exit code `0`, valid JSON, and `"Based on QuotaSwitch"` attribution in `v
 
 - **CLI inventory & paths:** Run `paths --json`, `list --json`, and `codex list --json` in the isolated home and confirm all paths resolve inside `$QS_SCRATCH`.
 - **Isolated local gateway:** Start `gateway serve --listen 127.0.0.1:${QS_PORT} --api-key verify-secret` on an ephemeral port (never `18455`), wait for `GET /v1/models` with `Authorization: Bearer verify-secret` to return HTTP `200`, and verify unauthorized requests without the bearer key are rejected (`401`).
-- **Repo verification suite:** Run `make verify` (Go AST lints, secret scan, contract fixtures, docs links, version sync).
+- **Repo verification suite:** Run `make verify` (format, secret scan, contract fixtures, vet, build, tests).
 
 See [features/README.md](features/README.md) for per-feature user POV flows.
 

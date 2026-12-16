@@ -29,7 +29,8 @@ const (
 
 	DefaultAPIKeyPrimaryModel    = "gpt-5.4"
 	DefaultAPIKeyBackgroundModel = "gpt-5.4-mini"
-	DefaultAgyPrimaryModel       = "gemini-4-neon-high"
+	DefaultAgyModel              = "gemini-4-neon"
+	DefaultAgyPrimaryModel       = DefaultAgyModel + "-high"
 	DefaultAgyFlashModel         = "gemini-3.8-flash-low"
 )
 

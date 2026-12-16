@@ -11,7 +11,7 @@
 
 ## Engineering
 
-- [Harness](harness.md) — verification profiles, custom Go AST lints, contract fixtures, hooks
+- [Harness](harness.md) — verification profiles, secret scanning, contract fixtures, hooks
 - [Internals](internals.md) — credential storage, registry, switching, OAuth, quota
 - [ADRs](adr/README.md) — durable architecture decisions
 - [Release process](release.md) — versioning, npm publishing, GitHub release

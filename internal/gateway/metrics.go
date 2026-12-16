@@ -7,19 +7,53 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/backup"
 )
 
 const maxLatencySamples = 256
 
 type routeBucket struct {
-	total      int64
-	failed     int64
-	rateLimit  int64
-	latencies  []int64
-	sampleHead int
+	Total     int64
+	Failed    int64
+	RateLimit int64
+	Latencies []int64
+	TTFB      []int64
+}
+
+type metricsFile struct {
+	Routes  map[string]*routeBucket
+	Routing map[string]int64
+}
+
+// EnableMetrics restores bounded timing samples and counters before serving.
+func (s *Server) EnableMetrics(dir string) error {
+	m := &s.Metrics
+	m.path = filepath.Join(dir, "gateway_metrics.json")
+	m.started = time.Now()
+	m.stats = &s.Stats
+	raw, err := os.ReadFile(m.path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var saved metricsFile
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		return err
+	}
+	m.routes = saved.Routes
+	s.Stats.PrimaryRequests.Store(saved.Routing["primary_requests"])
+	s.Stats.BackgroundRequests.Store(saved.Routing["background_requests"])
+	s.Stats.PromoCreditRequests.Store(saved.Routing["promo_credit_requests"])
+	s.Stats.PromoFallbackRequests.Store(saved.Routing["promo_fallback_requests"])
+	return nil
 }
 
 // LocalMetrics tracks strictly local-only request counts, HTTP 429s, error rates, and p50/p95 latencies.
@@ -28,6 +62,8 @@ type LocalMetrics struct {
 	mu      sync.Mutex
 	started time.Time
 	routes  map[string]*routeBucket
+	path    string
+	stats   *RouterStats
 }
 
 type RouteMetricsRow struct {
@@ -38,6 +74,8 @@ type RouteMetricsRow struct {
 	FailureRatePct float64 `json:"failure_rate_pct"`
 	P50Ms          int64   `json:"p50_ms"`
 	P95Ms          int64   `json:"p95_ms"`
+	TTFBP50Ms      int64   `json:"ttfb_p50_ms"`
+	TTFBP95Ms      int64   `json:"ttfb_p95_ms"`
 }
 
 type MetricsAlert struct {
@@ -59,14 +97,7 @@ type MetricsSnapshot struct {
 	Alerts        []MetricsAlert    `json:"alerts"`
 }
 
-func (m *LocalMetrics) Record(route string, statusCode int, duration time.Duration) {
-	if m == nil || route == "" {
-		return
-	}
-	ms := duration.Milliseconds()
-	if ms < 0 {
-		ms = 0
-	}
+func (m *LocalMetrics) Record(route string, statusCode int, duration, ttfb time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.started.IsZero() {
@@ -80,19 +111,30 @@ func (m *LocalMetrics) Record(route string, statusCode int, duration time.Durati
 		b = &routeBucket{}
 		m.routes[route] = b
 	}
-	b.total++
+	b.Total++
 	if statusCode >= 400 {
-		b.failed++
+		b.Failed++
 	}
 	if statusCode == http.StatusTooManyRequests {
-		b.rateLimit++
+		b.RateLimit++
 	}
-	if len(b.latencies) < maxLatencySamples {
-		b.latencies = append(b.latencies, ms)
-	} else {
-		b.latencies[b.sampleHead] = ms
-		b.sampleHead = (b.sampleHead + 1) % maxLatencySamples
+	b.Latencies = appendSample(b.Latencies, duration)
+	b.TTFB = appendSample(b.TTFB, ttfb)
+	if m.path == "" {
+		return nil
 	}
+	raw, err := json.Marshal(metricsFile{m.routes, routingCounts(m.stats)})
+	if err != nil {
+		return err
+	}
+	return backup.WriteFileAtomic(m.path, raw, 0600)
+}
+
+func appendSample(samples []int64, d time.Duration) []int64 {
+	if len(samples) >= maxLatencySamples {
+		samples = samples[len(samples)-maxLatencySamples+1:]
+	}
+	return append(samples, max(0, d.Milliseconds()))
 }
 
 func percentileInt64(samples []int64, p float64) int64 {
@@ -123,25 +165,27 @@ func (m *LocalMetrics) Snapshot(stats *RouterStats) MetricsSnapshot {
 	alerts := make([]MetricsAlert, 0)
 	var totalReq, totalFail, total429 int64
 	for route, b := range m.routes {
-		totalReq += b.total
-		totalFail += b.failed
-		total429 += b.rateLimit
+		totalReq += b.Total
+		totalFail += b.Failed
+		total429 += b.RateLimit
 		failPct := 0.0
-		if b.total > 0 {
-			failPct = math.Round((float64(b.failed)/float64(b.total))*1000) / 10
+		if b.Total > 0 {
+			failPct = math.Round((float64(b.Failed)/float64(b.Total))*1000) / 10
 		}
-		p50 := percentileInt64(b.latencies, 50)
-		p95 := percentileInt64(b.latencies, 95)
+		p50 := percentileInt64(b.Latencies, 50)
+		p95 := percentileInt64(b.Latencies, 95)
 		rows = append(rows, RouteMetricsRow{
 			Route:          route,
-			Total:          b.total,
-			Failed:         b.failed,
-			RateLimited429: b.rateLimit,
+			Total:          b.Total,
+			Failed:         b.Failed,
+			RateLimited429: b.RateLimit,
 			FailureRatePct: failPct,
 			P50Ms:          p50,
 			P95Ms:          p95,
+			TTFBP50Ms:      percentileInt64(b.TTFB, 50),
+			TTFBP95Ms:      percentileInt64(b.TTFB, 95),
 		})
-		if b.total >= 10 && failPct > 5.0 {
+		if b.Total >= 10 && failPct > 5.0 {
 			sev := "warning"
 			if failPct >= 15.0 {
 				sev = "critical"
@@ -155,12 +199,12 @@ func (m *LocalMetrics) Snapshot(stats *RouterStats) MetricsSnapshot {
 				Message:   route + " failure rate exceeds 5%",
 			})
 		}
-		if b.rateLimit >= 5 {
+		if b.RateLimit >= 5 {
 			alerts = append(alerts, MetricsAlert{
 				Code:      "rate_limit_429_spike",
 				Severity:  "warning",
 				Route:     route,
-				Value:     float64(b.rateLimit),
+				Value:     float64(b.RateLimit),
 				Threshold: 5,
 				Message:   route + " hit 429 rate limits repeatedly",
 			})
@@ -168,6 +212,18 @@ func (m *LocalMetrics) Snapshot(stats *RouterStats) MetricsSnapshot {
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Total > rows[j].Total })
 
+	return MetricsSnapshot{
+		UptimeSeconds: uptime,
+		TotalRequests: totalReq,
+		TotalFailed:   totalFail,
+		Total429:      total429,
+		Routes:        rows,
+		Routing:       routingCounts(stats),
+		Alerts:        alerts,
+	}
+}
+
+func routingCounts(stats *RouterStats) map[string]int64 {
 	routing := map[string]int64{}
 	if stats != nil {
 		routing["primary_requests"] = stats.PrimaryRequests.Load()
@@ -176,25 +232,47 @@ func (m *LocalMetrics) Snapshot(stats *RouterStats) MetricsSnapshot {
 		routing["promo_fallback_requests"] = stats.PromoFallbackRequests.Load()
 	}
 
-	return MetricsSnapshot{
-		UptimeSeconds: uptime,
-		TotalRequests: totalReq,
-		TotalFailed:   totalFail,
-		Total429:      total429,
-		Routes:        rows,
-		Routing:       routing,
-		Alerts:        alerts,
-	}
+	return routing
 }
 
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	status int
+	started   time.Time
+	status    int
+	ttfb      time.Duration
+	seat      string
+	committed bool
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
-	w.status = code
+	if w.status == 0 {
+		w.status = code
+	}
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.ttfb == 0 && len(p) > 0 {
+		w.ttfb = time.Since(w.started)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (s *Server) finishRoute(route string, w *statusCaptureWriter) time.Duration {
+	duration := time.Since(w.started)
+	if w.status == 0 {
+		w.status = 499 // client disconnected before a response
+	}
+	if w.ttfb == 0 {
+		w.ttfb = duration
+	}
+	if err := s.Metrics.Record(route, w.status, duration, w.ttfb); err != nil {
+		s.logf("gateway metrics save failed: %v", err)
+	}
+	return duration
 }
 
 func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {

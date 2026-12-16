@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,9 @@ func (f *fakeIgniteUsage) IgniteGroup(_ context.Context, token *agy.TokenFile, g
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ignited = append(f.ignited, token.Email()+":"+group.Name)
+	if err := f.errors[token.Email()+":"+group.Name]; err != nil {
+		return "", err
+	}
 	models := usage.IgniteModelsForGroup(group)
 	if len(models) > 0 {
 		return models[0], nil
@@ -224,5 +228,71 @@ func TestAppNowStripsMonotonic(t *testing.T) {
 	}
 	if got := (&App{Now: time.Now}).now().String(); strings.Contains(got, " m=") {
 		t.Fatalf("(&App{Now: time.Now}).now() retained monotonic clock: %q", got)
+	}
+}
+
+func TestIgniteForbiddenBackoffByGroup(t *testing.T) {
+	env := newTestEnv(t, false)
+	now := testNow
+	const email = "agent@example.com"
+	app, _, _ := env.app("")
+	if _, err := app.Store.Upsert(makeCLIToken(t, email, "test-sub", "refresh"), "seat", true); err != nil {
+		t.Fatal(err)
+	}
+	group := func(name, window string, reset time.Time) usage.Group {
+		return usage.Group{Name: name, Buckets: []usage.GroupBucket{{Window: window, RemainingFraction: 1, RemainingPercent: 100, ResetTime: reset.Format(time.RFC3339)}}}
+	}
+	fake := &fakeIgniteUsage{groups: map[string]usage.Groups{}, errors: map[string]error{email + ":Gemini": usage.ErrForbidden}}
+	run := func(at time.Time) string {
+		fake.groups[email] = usage.Groups{Groups: []usage.Group{
+			group("Gemini", "weekly", at.Add(7*24*time.Hour)),
+			group("Claude", "5h", at.Add(5*time.Hour)),
+		}}
+		app, _, stderr := env.app("")
+		app.Now = func() time.Time { return at }
+		app.UsageGroups, app.UsageIgniter = fake, fake
+		app.runWatchIgnite("agy")
+		return stderr.String()
+	}
+	if log := run(now); strings.Count(log, "forbidden") != 1 {
+		t.Fatalf("first cycle: %s", log)
+	}
+	if log := run(now.Add(6 * time.Hour)); log != "" || len(fake.ignited) != 3 || fake.ignited[2] != email+":Claude" {
+		t.Fatalf("repeat: %q, calls %v", log, fake.ignited)
+	}
+	if log := run(now.Add(7 * 24 * time.Hour)); strings.Count(log, "forbidden") != 1 {
+		t.Fatalf("after reset: %s", log)
+	}
+}
+
+func TestCodexIgniteForbiddenWithoutReset(t *testing.T) {
+	env := newTestEnv(t, false)
+	store := codex.NewStore(filepath.Join(env.dir, "accounts"), filepath.Join(env.dir, "codex"))
+	if err := store.Save(&codex.AccountsStore{Version: 1, Accounts: []codex.StoredAccount{{ID: "c1", Name: "seat", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "test"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	defer srv.Close()
+	run := func(at time.Time) string {
+		app, _, stderr := env.app("")
+		app.CodexStore = store
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.CodexUsage = &codex.UsageClient{UsageURL: srv.URL, HTTPClient: srv.Client()}
+		app.Now = func() time.Time { return at }
+		app.runWatchIgnite("codex")
+		return stderr.String()
+	}
+	if log := run(testNow); strings.Count(log, "forbidden") != 1 {
+		t.Fatalf("initial log %q", log)
+	}
+	if log := run(testNow.Add(time.Hour)); log != "" || calls.Load() != 1 {
+		t.Fatalf("log %q calls %d", log, calls.Load())
+	}
+	if log := run(testNow.Add(forbiddenCooldown)); strings.Count(log, "forbidden") != 1 || calls.Load() != 2 {
+		t.Fatalf("retry %q calls %d", log, calls.Load())
 	}
 }

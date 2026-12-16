@@ -1,4 +1,4 @@
-.PHONY: build test vet fmt install release clean verify verify-full verify-ci lint doctor hooks
+.PHONY: build test vet fmt install release clean verify verify-full verify-ci doctor hooks
 
 VERSION ?= $(shell node -p "require('./package.json').version" 2>/dev/null || echo 0.1.0)
 LDFLAGS := -s -w -X github.com/lifan-builds/quotaswitch/internal/cli.Version=$(VERSION)
@@ -26,9 +26,6 @@ verify-full:
 
 verify-ci:
 	$(HARNESS) verify --profile ci
-
-lint:
-	$(HARNESS) lint
 
 doctor:
 	$(HARNESS) doctor

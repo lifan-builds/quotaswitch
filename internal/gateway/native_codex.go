@@ -10,13 +10,21 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/registry"
 )
 
 const nativeCodexPath = codex.NativePoolPath
 
-func (s *Server) handleNativeCodex(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleNativeCodex(dst http.ResponseWriter, r *http.Request) {
+	w := &statusCaptureWriter{ResponseWriter: dst, started: time.Now(), seat: "-"}
+	defer func() {
+		duration := s.finishRoute("native_codex", w)
+		s.logf("native_codex status=%d seat=%s ttfb_ms=%d dur_ms=%d committed=%t", w.status, w.seat, w.ttfb.Milliseconds(), duration.Milliseconds(), w.committed)
+	}()
+
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if !net.ParseIP(host).IsLoopback() {
 		writeOpenAIError(w, http.StatusForbidden, "forbidden", "Codex pooling requires a local connection")
@@ -46,7 +54,6 @@ func (s *Server) handleNativeCodex(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusServiceUnavailable, "quota_unavailable", "Codex subscription quota checks are unavailable")
 			return
 		}
-		s.logf("native Codex POST %s", path)
 		r.Header.Set("X-Quotaswitch-Auth", "oauth")
 		r.Header.Del("X-Quotaswitch-Account")
 		s.handleCodexResponsesPassthrough(w, r)
@@ -59,7 +66,7 @@ func (s *Server) handleNativeCodex(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) serveNativeCodexModels(w http.ResponseWriter, r *http.Request, activeToken string, activeAccountID *string) {
+func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request, activeToken string, activeAccountID *string) {
 	base := strings.TrimSpace(s.CodexResponsesURL)
 	if base == "" {
 		base = DefaultCodexResponsesURL
@@ -106,6 +113,7 @@ func (s *Server) serveNativeCodexModels(w http.ResponseWriter, r *http.Request, 
 				if nextResp.StatusCode != http.StatusUnauthorized && nextResp.StatusCode != http.StatusForbidden {
 					_ = resp.Body.Close()
 					resp = nextResp
+					w.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
 					break
 				}
 				_ = nextResp.Body.Close()
@@ -122,6 +130,17 @@ func (s *Server) serveNativeCodexModels(w http.ResponseWriter, r *http.Request, 
 			w.Header().Set(key, v)
 		}
 	}
+	if w.seat == "-" {
+		if data, err := s.Pool.CodexStore.Load(); err == nil {
+			for _, account := range data.Accounts {
+				if account.AuthData.AccessToken == activeToken {
+					w.seat = registry.SafeAlias(account.Name, account.ID)
+					break
+				}
+			}
+		}
+	}
+	w.committed = true
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -17,283 +18,60 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
-func mockLaunchctlPrintDoc(label, state, program string, pid int) string {
-	pidLine := ""
-	if pid > 0 {
-		pidLine = fmt.Sprintf("\tpid = %d\n", pid)
-	}
-	return fmt.Sprintf(`gui/501/%s = {
-	active count = 1
-	type = LaunchAgent
-	state = %s
-	program = %s
-%s	resource coalition = {
-		state = active
-	}
-}
-`, label, state, program, pidLine)
-}
-
-func TestServiceStatusAndRestartLaunchAgents(t *testing.T) {
+func TestServiceLaunchAgents(t *testing.T) {
 	env := newTestEnv(t, false)
-	homeDir := filepath.Join(env.dir, "fake-home")
-	launchDir := filepath.Join(homeDir, "Library", "LaunchAgents")
-	if err := os.MkdirAll(launchDir, 0o700); err != nil {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	t.Setenv("PATH", dir)
+	t.Setenv("CALLS", log)
+	if err := os.WriteFile(filepath.Join(dir, "launchctl"), []byte(`#!/bin/sh
+case "$1" in
+  print)
+    if [ "$UNLOADED" = yes ]; then exit 113; fi
+    case "$2" in
+      */com.lfan.quotaswitch-*) echo 'program = /bin/quotaswitch' ;;
+      *) exit 113 ;;
+    esac ;;
+  kickstart)
+    echo "$*" >> "$CALLS"
+    exit "${KICK_EXIT:-0}" ;;
+  *) exit 2 ;;
+esac
+`), 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, label := range []string{autoswitchLaunchAgentLabel, gatewayLaunchAgentLabel} {
-		if err := os.WriteFile(filepath.Join(launchDir, label+".plist"), []byte("<plist/>"), 0o600); err != nil {
-			t.Fatal(err)
+	run := func(want int, args ...string) string {
+		t.Helper()
+		app, out, stderr := env.app("")
+		if code := app.Run(args); code != want {
+			t.Fatalf("%v: exit %d want %d, %s %s", args, code, want, out, stderr)
 		}
+		return out.String()
 	}
-
-	binPath := filepath.Join(env.dir, "bin", "quotaswitch")
-	if err := os.MkdirAll(filepath.Dir(binPath), 0o700); err != nil {
-		t.Fatal(err)
+	run(2, "gateway", "restart", "--role=autoswitch")
+	if runtime.GOOS != "darwin" {
+		run(0, "service", "restart", "--if-loaded")
+		run(1, "service", "restart")
+		return
 	}
-	if err := os.WriteFile(binPath, []byte("binary"), 0o700); err != nil {
-		t.Fatal(err)
+	t.Setenv("UNLOADED", "yes")
+	run(0, "service", "restart", "--if-loaded")
+	run(1, "gateway", "restart")
+	t.Setenv("UNLOADED", "no")
+	var status struct{ Data serviceReport }
+	if err := json.Unmarshal([]byte(run(0, "service", "status", "--json")), &status); err != nil || status.Data.Loaded != 2 {
+		t.Fatalf("status = %+v, err = %v", status, err)
 	}
-	binUpdated := time.Date(2026, 12, 14, 18, 0, 0, 0, time.Local)
-	if err := os.Chtimes(binPath, binUpdated, binUpdated); err != nil {
-		t.Fatal(err)
-	}
-
-	oldStart := binUpdated.Add(-2 * time.Hour)
-	newStart := binUpdated.Add(1 * time.Second)
-	pids := map[string]int{
-		autoswitchLaunchAgentLabel: 78001,
-		gatewayLaunchAgentLabel:    78002,
-	}
-	starts := map[int]time.Time{
-		78001: oldStart,
-		78002: oldStart,
-		91001: newStart,
-		91002: newStart,
-	}
-	var kickstarted []string
-
-	makeOps := func() *serviceOps {
-		return &serviceOps{
-			GOOS:       "darwin",
-			UID:        501,
-			UIDSet:     true,
-			HomeDir:    homeDir,
-			BinaryPath: binPath,
-			Sleep:      func(time.Duration) {},
-			RunCmd: func(name string, args ...string) (string, string, int, error) {
-				if name != "launchctl" {
-					t.Fatalf("unexpected command %s %v", name, args)
-				}
-				switch args[0] {
-				case "print":
-					target := args[1]
-					for _, label := range []string{autoswitchLaunchAgentLabel, gatewayLaunchAgentLabel} {
-						if target == "gui/501/"+label {
-							return mockLaunchctlPrintDoc(label, "running", binPath, pids[label]), "", 0, nil
-						}
-					}
-					return "", "not found", 113, errors.New("exit 113")
-				case "kickstart":
-					target := args[len(args)-1]
-					kickstarted = append(kickstarted, target)
-					switch target {
-					case "gui/501/" + autoswitchLaunchAgentLabel:
-						pids[autoswitchLaunchAgentLabel] = 91001
-						return "service spawned with pid: 91001\n", "", 0, nil
-					case "gui/501/" + gatewayLaunchAgentLabel:
-						pids[gatewayLaunchAgentLabel] = 91002
-						return "service spawned with pid: 91002\n", "", 0, nil
-					default:
-						return "", "unknown target", 1, errors.New("exit 1")
-					}
-				default:
-					t.Fatalf("unexpected launchctl subcommand %v", args)
-					return "", "", 1, nil
-				}
-			},
-			PsLstart: func(queryPIDs []int) (string, error) {
-				var lines []string
-				for _, pid := range queryPIDs {
-					st, ok := starts[pid]
-					if !ok {
-						continue
-					}
-					lines = append(lines, fmt.Sprintf("%d %s %s daemon", pid, st.In(time.Local).Format("Mon Jan 2 15:04:05 2006"), binPath))
-				}
-				return strings.Join(lines, "\n"), nil
-			},
-		}
-	}
-
-	// 1. `service status --json` detects both loaded LaunchAgents as stale prior to restart.
-	stApp, stOut, stErr := env.app("")
-	stApp.ServiceOps = makeOps()
-	stApp.InspectDaemons = func(string) []staleDaemonInfo { return nil }
-	if code := stApp.Run([]string{"service", "status", "--json"}); code != 0 {
-		t.Fatalf("service status exit=%d err=%s", code, stErr)
-	}
-	var stReport serviceReport
-	if err := json.Unmarshal(decodeTestEnvelope(t, stOut).Data, &stReport); err != nil {
-		t.Fatal(err)
-	}
-	if stReport.Loaded != 2 || len(stReport.Services) != 2 || !stReport.Services[0].Stale || !stReport.Services[1].Stale {
-		t.Fatalf("expected 2 stale loaded services before kickstart, got %+v", stReport)
-	}
-
-	// 2. `daemon restart --dry-run` previews without calling `launchctl kickstart`.
-	dryApp, dryOut, dryErr := env.app("")
-	dryApp.ServiceOps = makeOps()
-	if code := dryApp.Run([]string{"daemon", "restart", "--dry-run", "--json"}); code != 0 {
-		t.Fatalf("daemon restart --dry-run exit=%d err=%s", code, dryErr)
-	}
-	if len(kickstarted) != 0 {
-		t.Fatalf("dry-run must not call launchctl kickstart, got %v", kickstarted)
-	}
-	var dryReport serviceReport
-	if err := json.Unmarshal(decodeTestEnvelope(t, dryOut).Data, &dryReport); err != nil {
-		t.Fatal(err)
-	}
-	if dryReport.WouldRestart != 2 || dryReport.Restarted != 0 {
-		t.Fatalf("unexpected dry-run report: %+v", dryReport)
-	}
-
-	// 3. `service restart --if-loaded --binary <binPath>` kickstarts both and verifies new PIDs >= binary mtime.
-	resApp, resOut, resErr := env.app("")
-	resApp.ServiceOps = makeOps()
-	if code := resApp.Run([]string{"service", "restart", "--if-loaded", "--binary", binPath}); code != 0 {
-		t.Fatalf("service restart exit=%d err=%s out=%s", code, resErr, resOut)
-	}
-	wantKick := []string{
-		"gui/501/" + autoswitchLaunchAgentLabel,
-		"gui/501/" + gatewayLaunchAgentLabel,
-	}
-	if !reflect.DeepEqual(kickstarted, wantKick) {
-		t.Fatalf("kickstarted = %v, want %v", kickstarted, wantKick)
-	}
-	for _, want := range []string{
-		"Restarted autoswitch (com.lfan.quotaswitch-autoswitch): PID 78001 -> 91001",
-		"Restarted gateway (com.lfan.quotaswitch-gateway): PID 78002 -> 91002",
-	} {
-		if !strings.Contains(resOut.String(), want) {
-			t.Errorf("service restart output missing %q:\n%s", want, resOut.String())
-		}
-	}
-}
-
-func TestServiceRestartEdgeCasesAndGatewayRestart(t *testing.T) {
-	env := newTestEnv(t, false)
-	homeDir := filepath.Join(env.dir, "fake-home")
-	if err := os.MkdirAll(filepath.Join(homeDir, "Library", "LaunchAgents"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	binPath := filepath.Join(env.dir, "quotaswitch")
-	if err := os.WriteFile(binPath, []byte("binary"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	binUpdated := time.Date(2026, 12, 14, 18, 30, 0, 0, time.Local)
-	_ = os.Chtimes(binPath, binUpdated, binUpdated)
-
-	// 1. Non-macOS (`linux`) with `--if-loaded` exits 0; without `--if-loaded` exits 1.
-	linuxApp, _, _ := env.app("")
-	linuxApp.InspectDaemons = func(string) []staleDaemonInfo { return nil }
-	linuxApp.ServiceOps = &serviceOps{GOOS: "linux", HomeDir: homeDir}
-	if code := linuxApp.Run([]string{"service", "restart", "--if-loaded"}); code != 0 {
-		t.Fatalf("expected linux --if-loaded exit 0, got %d", code)
-	}
-	linuxStrict, _, linuxErr := env.app("")
-	linuxStrict.InspectDaemons = func(string) []staleDaemonInfo { return nil }
-	linuxStrict.ServiceOps = &serviceOps{GOOS: "linux", HomeDir: homeDir}
-	if code := linuxStrict.Run([]string{"service", "restart"}); code != 1 || !strings.Contains(linuxErr.String(), "only supported on macOS") {
-		t.Fatalf("expected linux strict exit 1, got %d err=%s", code, linuxErr)
-	}
-
-	// 2. Unloaded LaunchAgents on macOS: `--if-loaded` exits 0; explicit `gateway restart` without `--if-loaded` exits 1.
-	unloadedOps := &serviceOps{
-		GOOS:       "darwin",
-		UID:        501,
-		UIDSet:     true,
-		HomeDir:    homeDir,
-		BinaryPath: binPath,
-		RunCmd: func(string, ...string) (string, string, int, error) {
-			return "", "not loaded", 113, errors.New("exit 113")
-		},
-	}
-	uApp, _, _ := env.app("")
-	uApp.ServiceOps = unloadedOps
-	if code := uApp.Run([]string{"service", "restart", "--if-loaded"}); code != 0 {
-		t.Fatalf("unloaded --if-loaded exit=%d, want 0", code)
-	}
-	gwApp, _, gwErr := env.app("")
-	gwApp.ServiceOps = unloadedOps
-	if code := gwApp.Run([]string{"gateway", "restart"}); code != 1 || !strings.Contains(gwErr.String(), "no loaded gateway LaunchAgent") {
-		t.Fatalf("unloaded gateway restart exit=%d err=%s", code, gwErr)
-	}
-	// `gateway restart` must reject `--role`.
-	badGwApp, _, _ := env.app("")
-	badGwApp.ServiceOps = unloadedOps
-	if code := badGwApp.Run([]string{"gateway", "restart", "--role=autoswitch"}); code != 2 {
-		t.Fatalf("expected gateway restart --role=autoswitch exit 2, got %d", code)
-	}
-
-	// 3. Binary mismatch filter (`make install PREFIX=/tmp/staging`) skips host LaunchAgents untouched.
-	var kickCalls int
-	mismatchApp, _, _ := env.app("")
-	mismatchApp.ServiceOps = &serviceOps{
-		GOOS:       "darwin",
-		UID:        501,
-		UIDSet:     true,
-		HomeDir:    homeDir,
-		BinaryPath: binPath,
-		RunCmd: func(_ string, args ...string) (string, string, int, error) {
-			if args[0] == "print" && args[1] == "gui/501/"+autoswitchLaunchAgentLabel {
-				return mockLaunchctlPrintDoc(autoswitchLaunchAgentLabel, "running", "/opt/homebrew/bin/quotaswitch", 55000), "", 0, nil
-			}
-			if args[0] == "kickstart" {
-				kickCalls++
-			}
-			return "", "", 113, errors.New("exit 113")
-		},
-	}
-	if code := mismatchApp.Run([]string{"service", "restart", "--if-loaded", "--binary", filepath.Join(env.dir, "staging", "quotaswitch")}); code != 0 {
-		t.Fatalf("binary mismatch exit=%d, want 0", code)
-	}
-	if kickCalls != 0 {
-		t.Fatalf("expected 0 kickstarts on binary mismatch, got %d", kickCalls)
-	}
-
-	// 4. Stale post-kickstart PID (predating binary mtime) fails verification with exit 1!
-	staleStart := binUpdated.Add(-10 * time.Minute)
-	failApp, failOut, _ := env.app("")
-	failApp.ServiceOps = &serviceOps{
-		GOOS:       "darwin",
-		UID:        501,
-		UIDSet:     true,
-		HomeDir:    homeDir,
-		BinaryPath: binPath,
-		Sleep:      func(time.Duration) {},
-		RunCmd: func(_ string, args ...string) (string, string, int, error) {
-			if args[0] == "print" && args[1] == "gui/501/"+gatewayLaunchAgentLabel {
-				return mockLaunchctlPrintDoc(gatewayLaunchAgentLabel, "running", binPath, 99111), "", 0, nil
-			}
-			if args[0] == "kickstart" {
-				return "service spawned with pid: 99111\n", "", 0, nil
-			}
-			return "", "", 113, errors.New("exit 113")
-		},
-		PsLstart: func([]int) (string, error) {
-			return fmt.Sprintf("99111 %s %s gateway serve", staleStart.In(time.Local).Format("Mon Jan 2 15:04:05 2006"), binPath), nil
-		},
-	}
-	if code := failApp.Run([]string{"gateway", "restart", "--json"}); code != 1 {
-		t.Fatalf("expected verify failure exit 1, got %d out=%s", code, failOut)
-	}
-	var failReport serviceReport
-	if err := json.Unmarshal(decodeTestEnvelope(t, failOut).Data, &failReport); err != nil {
-		t.Fatal(err)
-	}
-	if failReport.Failed != 1 || len(failReport.Services) != 1 || failReport.Services[0].Action != "verify_failed" {
-		t.Fatalf("expected verify_failed report, got %+v", failReport)
+	run(0, "daemon", "restart", "--dry-run")
+	run(0, "service", "restart", "--if-loaded", "--binary", "/tmp/staging")
+	run(0, "service", "restart", "--if-loaded", "--binary", "/bin/quotaswitch")
+	t.Setenv("KICK_EXIT", "7")
+	run(7, "gateway", "restart")
+	got, err := os.ReadFile(log)
+	prefix := "kickstart -k " + launchctlDomain() + "/"
+	want := prefix + autoswitchLaunchAgentLabel + "\n" + strings.Repeat(prefix+gatewayLaunchAgentLabel+"\n", 2)
+	if err != nil || string(got) != want {
+		t.Fatalf("launchctl calls %q, %v, want %q", got, err, want)
 	}
 }
 
@@ -382,7 +160,6 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 		app.InspectAgyProcesses = func(time.Time) agyProcessSummary {
 			return agyProcessSummary{Running: len(procs), RunningACP: len(procs) - 1, Stale: 9, StaleACP: 8}
 		}
-		app.InspectDaemons = func(string) []staleDaemonInfo { return nil }
 		app.OrcaExec = func(args []string) (string, string, int, error) {
 			return orcaJSON, "", 0, nil
 		}

@@ -1,13 +1,13 @@
 # Repository Harness
 
-`cmd/harness` (`internal/harness`) enforces AST lints, secret scan, doc links/version parity, contract fixtures, and commit format.
+`cmd/harness` (`internal/harness`) runs the secret scan, contract fixtures, gofmt, vet, build and tests.
 
 ```shell
 make verify                 # fast gate
 make verify-full            # + -race + current-target npm smoke
 make verify-ci              # CI parity: shuffled -race + all-target npm pack
-make hooks                  # enable .githooks/ (pre-commit + Conventional Commits)
-go run ./cmd/harness list   # authoritative profiles, AST rules, and fixtures
+make hooks                  # enable .githooks/ (pre-commit)
+go run ./cmd/harness list   # authoritative profiles and fixtures
 ```
 
 `harness/fixtures/` holds external credential/registry fixtures validated by `harness contracts`; update only when external schemas change.
