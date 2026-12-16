@@ -177,7 +177,7 @@ func (a *App) collectDash() (dashReport, error) {
 	}
 	for _, row := range report.CodexSeats {
 		if pct, ok := minRowRemainingPct(row); ok {
-			pool.UpdateSeatHeadroom(gateway.BackendCodex, row.ID, pct)
+			pool.UpdateCodexSeatHeadroom(row.ID, pct, row.Usage != nil && row.Usage.FiveHour != nil)
 		}
 	}
 	report.Routing = pool.RoutingSummary(a.gatewayCodexHome(), nil)

@@ -204,7 +204,7 @@ func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate
 		return http.StatusServiceUnavailable, fmt.Errorf("could not verify included subscription quota: %w", err), true
 	}
 	remaining := quota.MinRemainingPercent()
-	s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, remaining)
+	s.Pool.UpdateCodexSeatHeadroom(cand.ID, remaining, quota.HasFiveHourWindow())
 	if quota.WeeklyResetPending || quota.IncludedLimitReached || remaining == 0 {
 		return http.StatusTooManyRequests, errors.New("no included subscription quota available"), true
 	}

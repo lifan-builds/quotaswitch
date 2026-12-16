@@ -48,6 +48,7 @@ type AgyCandidate struct {
 
 type seatHeadroomEntry struct {
 	remainingPct int
+	hasFiveHour  *bool
 	updatedAt    time.Time
 }
 
@@ -156,6 +157,14 @@ func (p *Pool) isCoolingDown(provider, id string, now time.Time) bool {
 }
 
 func (p *Pool) UpdateSeatHeadroom(provider, id string, remainingPct int) {
+	p.updateSeatHeadroom(provider, id, remainingPct, nil)
+}
+
+func (p *Pool) UpdateCodexSeatHeadroom(id string, remainingPct int, hasFiveHour bool) {
+	p.updateSeatHeadroom(BackendCodex, id, remainingPct, &hasFiveHour)
+}
+
+func (p *Pool) updateSeatHeadroom(provider, id string, remainingPct int, hasFiveHour *bool) {
 	if p == nil || strings.TrimSpace(id) == "" {
 		return
 	}
@@ -168,16 +177,26 @@ func (p *Pool) UpdateSeatHeadroom(provider, id string, remainingPct int) {
 	if p.seatHeadroom == nil {
 		p.seatHeadroom = make(map[string]seatHeadroomEntry)
 	}
-	p.seatHeadroom[p.cooldownKey(provider, id)] = seatHeadroomEntry{
+	key := p.cooldownKey(provider, id)
+	if hasFiveHour == nil {
+		if prev, ok := p.seatHeadroom[key]; ok {
+			hasFiveHour = prev.hasFiveHour
+		}
+	} else {
+		v := *hasFiveHour
+		hasFiveHour = &v
+	}
+	p.seatHeadroom[key] = seatHeadroomEntry{
 		remainingPct: remainingPct,
+		hasFiveHour:  hasFiveHour,
 		updatedAt:    p.now(),
 	}
 	p.mu.Unlock()
 }
 
-func (p *Pool) SeatHeadroom(provider, id string) (int, bool) {
+func (p *Pool) seatHeadroomEntry(provider, id string) (seatHeadroomEntry, bool) {
 	if p == nil || strings.TrimSpace(id) == "" {
-		return 0, false
+		return seatHeadroomEntry{}, false
 	}
 	now := p.now()
 	p.mu.Lock()
@@ -185,17 +204,25 @@ func (p *Pool) SeatHeadroom(provider, id string) (int, bool) {
 	key := p.cooldownKey(provider, id)
 	e, ok := p.seatHeadroom[key]
 	if !ok {
-		return 0, false
+		return seatHeadroomEntry{}, false
 	}
 	ttl := seatHeadroomTTL
 	if e.remainingPct == 0 {
 		ttl = seatZeroHeadroomTTL
 		if until, cooling := p.cooldownUntil[key]; cooling && until.After(now) {
-			return 0, true
+			return e, true
 		}
 	}
 	if !e.updatedAt.IsZero() && now.Sub(e.updatedAt) >= ttl {
 		delete(p.seatHeadroom, key)
+		return seatHeadroomEntry{}, false
+	}
+	return e, true
+}
+
+func (p *Pool) SeatHeadroom(provider, id string) (int, bool) {
+	e, ok := p.seatHeadroomEntry(provider, id)
+	if !ok {
 		return 0, false
 	}
 	return e.remainingPct, true
@@ -207,6 +234,24 @@ func (p *Pool) seatHeadroomScore(provider, id string) (score int, known bool) {
 		return 50, false
 	}
 	return pct, true
+}
+
+// codexSeatRank returns (tier, score) for ranking ready Codex OAuth seats:
+// tier 2 = 5H rolling-window seat above reserve (>1%),
+// tier 1 = usable weekly-only or unsampled seat,
+// tier 0 = exhausted or at/below reserve (<=1%).
+func (p *Pool) codexSeatRank(id string) (tier int, score int) {
+	e, ok := p.seatHeadroomEntry(BackendCodex, id)
+	if !ok {
+		return 1, 50
+	}
+	if e.remainingPct <= 1 {
+		return 0, e.remainingPct
+	}
+	if e.hasFiveHour != nil && *e.hasFiveHour {
+		return 2, e.remainingPct
+	}
+	return 1, e.remainingPct
 }
 
 // SyncSeatHeadroom refreshes cached OAuth headroom across Codex and Antigravity seats.
@@ -451,14 +496,20 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 			if !anyHeadroom {
 				return false
 			}
-			si, _ := p.seatHeadroomScore(BackendCodex, readyOAuth[i].ID)
-			sj, _ := p.seatHeadroomScore(BackendCodex, readyOAuth[j].ID)
+			ti, si := p.codexSeatRank(readyOAuth[i].ID)
+			tj, sj := p.codexSeatRank(readyOAuth[j].ID)
+			if ti != tj {
+				return ti > tj
+			}
 			return si > sj
 		})
 	} else if anyHeadroom {
 		sort.SliceStable(readyOAuth, func(i, j int) bool {
-			si, _ := p.seatHeadroomScore(BackendCodex, readyOAuth[i].ID)
-			sj, _ := p.seatHeadroomScore(BackendCodex, readyOAuth[j].ID)
+			ti, si := p.codexSeatRank(readyOAuth[i].ID)
+			tj, sj := p.codexSeatRank(readyOAuth[j].ID)
+			if ti != tj {
+				return ti > tj
+			}
 			return si > sj
 		})
 	}

@@ -148,6 +148,10 @@ func (q QuotaSnapshot) WeeklyResetDue() bool {
 	return q.Weekly != nil && q.Weekly.UsedPercent >= 99
 }
 
+func (q QuotaSnapshot) HasFiveHourWindow() bool {
+	return q.FiveHour != nil
+}
+
 func (q QuotaSnapshot) CandidateAvailable() bool {
 	if q.UnlimitedCredits || q.hasPositiveCreditBalance() {
 		return true

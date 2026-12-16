@@ -126,14 +126,16 @@ var commandSpecs = []CommandSpec{
 			"session. Explicit --model pins stay on their exact Gemini, 3P, Codex, or Devin bucket. For --agent devin,\n" +
 			"--model accepts canonical Devin UIDs and aliases (e.g. claude-opus-5-5-high, opus-5.5-high, opus55-high)\n" +
 			"and atomically configures ~/.config/devin/config.json (agent.model) because Orca rejects --model for devin.\n" +
-			"--auto falls back across subscription pools without paid overage; --work hard prefers Devin Max\n" +
-			"(claude-opus-5-5-high) while weekly headroom is above reserve, falling back to Gemini -> pooled Codex OAuth.\n" +
+			"--auto falls back across subscription pools without paid overage: --work coding prefers pooled Codex\n" +
+			"OAuth (gpt-6.3-astra xhigh, preferring 5H-limited seats) -> Gemini -> Devin; --work hard prefers Devin Max\n" +
+			"(claude-opus-5-5-high) while weekly headroom is above reserve -> Gemini -> Codex; creative/research/coordination\n" +
+			"use Gemini -> Devin (never Codex).\n" +
 			"`prepare-session launch -- <orca command...>` runs the selected Orca launch once and manages leases.",
 		Options: []OptionSpec{
 			{Flag: "--model <id>", Description: "Explicit model pin (Gemini, Claude, GPT, or Devin UID/alias such as claude-opus-5-5-high)"},
 			{Flag: "--agent <id>", Description: "Explicit Orca agent: antigravity, codex, or devin"},
-			{Flag: "--effort <level>", Description: "Reasoning effort for Antigravity or Codex launches (encoded in --model for Devin)"},
-			{Flag: "--auto", Description: "Automatic subscription fallback (coding/etc: Gemini -> Codex -> Devin; hard: Devin opus55-high -> Gemini -> Codex)"},
+			{Flag: "--effort <level>", Description: "Reasoning effort for Antigravity (default high) or Codex (default xhigh); encoded in --model for Devin"},
+			{Flag: "--auto", Description: "Automatic subscription fallback (coding: Codex xhigh -> Gemini -> Devin; creative/etc: Gemini -> Devin; hard: Devin opus55-high -> Gemini -> Codex xhigh)"},
 			{Flag: "--work <kind>", Description: "Work routing for --auto: coding (default), creative, research, coordination, or hard"},
 			{Flag: "--session <id>", Description: "Bind the launch lease and single-execution guard to a session"},
 			{Flag: "--readonly", Description: "Preview the selection without switching, mutating Devin config, reserving a seat, or launching"},

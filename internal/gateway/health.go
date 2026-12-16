@@ -210,6 +210,6 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 	}
 	p.observeSeat(alias, BackendCodex, err, isolated)
 	if err == nil {
-		p.UpdateSeatHeadroom(BackendCodex, acct.ID, snap.MinRemainingPercent())
+		p.UpdateCodexSeatHeadroom(acct.ID, snap.MinRemainingPercent(), snap.HasFiveHourWindow())
 	}
 }

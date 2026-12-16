@@ -668,6 +668,11 @@ func codexResetExpiryDay(rc *codex.ResetCredits, now time.Time) (time.Time, bool
 }
 
 func codexOAuthCandidateBetter(a, b codex.QuotaSnapshot, now time.Time) bool {
+	aHas5h := a.HasFiveHourWindow()
+	bHas5h := b.HasFiveHourWindow()
+	if aHas5h != bHas5h {
+		return aHas5h
+	}
 	aHas := a.ResetCredits.HasAvailable(now)
 	bHas := b.ResetCredits.HasAvailable(now)
 	if aHas != bHas {
@@ -906,8 +911,19 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 					}
 					activeHealthy = !oauthReady
 				}
-			} else {
-				activeHealthy = uErr == nil && !snap.Exhausted()
+			} else if uErr == nil && !snap.Exhausted() {
+				activeHealthy = true
+				if !snap.HasFiveHourWindow() {
+					for i, cand := range data.Accounts {
+						if i == activeIdx || cand.AuthMode == codex.AuthModeAPIKey {
+							continue
+						}
+						if oSnap, oErr := a.CodexUsage.FetchUsageWithResets(ctx, store, cand, false); oErr == nil && oSnap.HasFiveHourWindow() && oSnap.CandidateAvailable() {
+							activeHealthy = false
+							break
+						}
+					}
+				}
 			}
 		}
 		if activeHealthy && !resetRes.Redeemed() {

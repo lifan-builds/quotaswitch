@@ -527,6 +527,133 @@ func TestDefaultAgyPrimaryModelRoutesToNeonHighAndPreservesExplicitCarbonOverrid
 	}
 }
 
+func TestPoolCodexPrefersFiveHourLimitedSeatsOverWeeklyOnly(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	codexStore := codex.NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+
+	wsWeekly := "ws-weekly-only"
+	wsTeamLow := "ws-team-low"
+	wsTeamHigh := "ws-team-high"
+	activeID := "seat-weekly"
+	if err := codexStore.Save(&codex.AccountsStore{
+		Version:         1,
+		ActiveAccountID: &activeID,
+		Accounts: []codex.StoredAccount{
+			{
+				ID:        "seat-weekly",
+				Name:      "ws-4970df",
+				AuthMode:  codex.AuthModeChatGPT,
+				AuthData:  codex.AuthData{Type: codex.AuthModeChatGPT, AccessToken: "tok-weekly", AccountID: &wsWeekly},
+				CreatedAt: now,
+			},
+			{
+				ID:        "seat-team-low",
+				Name:      "team-low",
+				AuthMode:  codex.AuthModeChatGPT,
+				AuthData:  codex.AuthData{Type: codex.AuthModeChatGPT, AccessToken: "tok-team-low", AccountID: &wsTeamLow},
+				CreatedAt: now,
+			},
+			{
+				ID:        "seat-team-high",
+				Name:      "team-high",
+				AuthMode:  codex.AuthModeChatGPT,
+				AuthData:  codex.AuthData{Type: codex.AuthModeChatGPT, AccessToken: "tok-team-high", AccountID: &wsTeamHigh},
+				CreatedAt: now,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	idByName := map[string]string{
+		"ws-4970df": "seat-weekly",
+		"team-low":  "seat-team-low",
+		"team-high": "seat-team-high",
+	}
+
+	pool := NewPool(codexStore, nil, nil, nil)
+	pool.Now = func() time.Time { return now }
+
+	// Active weekly-only seat has 100% weekly, while 5H-limited team seats have 40% and 80%.
+	// Both 5H seats must strictly beat the weekly-only seat, ordered by headroom within the 5H tier.
+	pool.UpdateCodexSeatHeadroom(idByName["ws-4970df"], 100, false)
+	pool.UpdateCodexSeatHeadroom(idByName["team-low"], 40, true)
+	pool.UpdateCodexSeatHeadroom(idByName["team-high"], 80, true)
+
+	cands, err := pool.CodexCandidatesForTier("", "oauth", TierPrimary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cands) != 3 || cands[0].Account.Name != "team-high" || cands[1].Account.Name != "team-low" || cands[2].Account.Name != "ws-4970df" {
+		t.Fatalf("primary order = [%s, %s, %s], want [team-high, team-low, ws-4970df]", cands[0].Account.Name, cands[1].Account.Name, cands[2].Account.Name)
+	}
+
+	// Updating a 5H seat's headroom via UpdateSeatHeadroom (e.g. stream event) preserves its 5H tier.
+	pool.UpdateSeatHeadroom(BackendCodex, idByName["team-low"], 92)
+	cands, err = pool.CodexCandidatesForTier("", "oauth", TierPrimary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cands[0].Account.Name != "team-low" || cands[1].Account.Name != "team-high" || cands[2].Account.Name != "ws-4970df" {
+		t.Fatalf("after stream update order = [%s, %s, %s], want [team-low, team-high, ws-4970df]", cands[0].Account.Name, cands[1].Account.Name, cands[2].Account.Name)
+	}
+
+	// When all 5H seats drop to reserve/exhausted (<=1%), cleanly fall back to weekly-only seat first.
+	pool.UpdateCodexSeatHeadroom(idByName["team-low"], 1, true)
+	pool.UpdateCodexSeatHeadroom(idByName["team-high"], 0, true)
+	cands, err = pool.CodexCandidatesForTier("", "oauth", TierPrimary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cands[0].Account.Name != "ws-4970df" {
+		t.Fatalf("depleted 5H fallback first candidate = %q, want ws-4970df", cands[0].Account.Name)
+	}
+
+	// SyncSeatHeadroom populates 5H vs weekly-only tiers directly from wham usage snapshots.
+	wham := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("ChatGPT-Account-Id") {
+		case wsWeekly:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "self_serve",
+				"rate_limit": map[string]any{
+					"primary_window": map[string]any{"used_percent": 0.0, "limit_window_seconds": 604800, "reset_at": now.Add(5 * 24 * time.Hour).Unix()},
+				},
+			})
+		case wsTeamLow:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "team",
+				"rate_limit": map[string]any{
+					"primary_window":   map[string]any{"used_percent": 30.0, "limit_window_seconds": 18000, "reset_at": now.Add(2 * time.Hour).Unix()},
+					"secondary_window": map[string]any{"used_percent": 10.0, "limit_window_seconds": 604800, "reset_at": now.Add(5 * 24 * time.Hour).Unix()},
+				},
+			})
+		case wsTeamHigh:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "team",
+				"rate_limit": map[string]any{
+					"primary_window":   map[string]any{"used_percent": 5.0, "limit_window_seconds": 18000, "reset_at": now.Add(2 * time.Hour).Unix()},
+					"secondary_window": map[string]any{"used_percent": 2.0, "limit_window_seconds": 604800, "reset_at": now.Add(5 * 24 * time.Hour).Unix()},
+				},
+			})
+		}
+	}))
+	defer wham.Close()
+
+	usageClient := codex.NewUsageClient()
+	usageClient.UsageURL = wham.URL
+	usageClient.Now = func() time.Time { return now }
+	pool.SyncSeatHeadroom(t.Context(), usageClient)
+
+	cands, err = pool.CodexCandidatesForTier("", "oauth", TierPrimary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cands[0].Account.Name != "team-high" || cands[1].Account.Name != "team-low" || cands[2].Account.Name != "ws-4970df" {
+		t.Fatalf("post-sync order = [%s, %s, %s], want [team-high, team-low, ws-4970df]", cands[0].Account.Name, cands[1].Account.Name, cands[2].Account.Name)
+	}
+}
+
 func CreditCalibrationHelper(grant, used float64, exhausted *bool) codex.CreditCalibration {
 	return codex.CreditCalibration{
 		GrantUSD:     &grant,

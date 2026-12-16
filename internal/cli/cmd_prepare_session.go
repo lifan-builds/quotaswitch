@@ -34,6 +34,7 @@ const (
 	defaultOrcaCodexModel     = "gpt-6.3-astra"
 	defaultOrcaDevinHardModel = devin.DefaultHardModel
 	defaultOrcaEffort         = "high"
+	defaultOrcaCodexEffort    = "xhigh"
 	codexSessionReservePct    = 1
 	devinHardReservePct       = 5
 	launchLedgerRetention     = 7 * 24 * time.Hour
@@ -390,7 +391,8 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 
 	// 1. Automatic subscription fallback:
 	//    - --work hard: Devin Max (claude-opus-5-5-high) -> Antigravity Gemini -> pooled GPT.
-	//    - other work: Antigravity Gemini -> pooled GPT (coding) -> native Devin.
+	//    - --work coding: pooled GPT (5H seats preferred, xhigh) -> Antigravity Gemini -> native Devin.
+	//    - creative/research/coordination: Antigravity Gemini -> native Devin (never GPT).
 	if *autoFlag || (*workFlag != "" && agent == "" && trimmedModel == "") {
 		d, _, ok := a.prepareAutoSession(work, *session, *readonly, running)
 		if !ok {
@@ -429,7 +431,7 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 		}
 		chosenEffort := trimmedEffort
 		if chosenEffort == "" {
-			chosenEffort = defaultOrcaEffort
+			chosenEffort = defaultOrcaCodexEffort
 		}
 		d, ok := a.chooseCodexSession(chosenModel, chosenEffort, "codex_oauth")
 		if !ok {
@@ -734,8 +736,9 @@ func (a *App) probeLoopbackGatewayOAuth() (bool, string) {
 
 // chooseCodexSession verifies that Orca's native Codex pool is active on loopback,
 // backed by a live local OAuth login (never an API key), and that at least one
-// ChatGPT OAuth subscription seat has fresh 5-hour and weekly headroom above the
-// 1% reserve. API credit grants and Devin are never counted.
+// ChatGPT OAuth subscription seat has fresh headroom above the 1% reserve.
+// Seats with an active 5-hour rolling window are strictly preferred over
+// weekly-only seats; API credit grants and Devin are never counted.
 func (a *App) chooseCodexSession(model, effort, successDecision string) (sessionDecision, bool) {
 	d := sessionDecision{
 		Bucket:   "codex_oauth",
@@ -773,6 +776,7 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 	now := a.now().UTC()
 
 	var best *accountRow
+	bestHasFiveHour := false
 	bestPct := -1
 	sawSeat := false
 	sawExhausted := false
@@ -782,19 +786,31 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 			continue
 		}
 		sawSeat = true
-		if row.UsageError != "" || row.Usage == nil || row.Usage.Stale || row.Usage.FiveHour == nil || row.Usage.Weekly == nil {
+		if row.UsageError != "" || row.Usage == nil || row.Usage.Stale || (row.Usage.FiveHour == nil && row.Usage.Weekly == nil) {
 			continue
 		}
 		if !row.Usage.UpdatedAt.IsZero() && (row.Usage.UpdatedAt.After(now.Add(5*time.Second)) || now.Sub(row.Usage.UpdatedAt) > 2*time.Minute) {
 			continue
 		}
-		pct := min(row.Usage.FiveHour.RemainingPercent, row.Usage.Weekly.RemainingPercent)
+		hasFiveHour := row.Usage.FiveHour != nil
+		var pct int
+		switch {
+		case row.Usage.FiveHour != nil && row.Usage.Weekly != nil:
+			pct = min(row.Usage.FiveHour.RemainingPercent, row.Usage.Weekly.RemainingPercent)
+		case row.Usage.FiveHour != nil:
+			pct = row.Usage.FiveHour.RemainingPercent
+		default:
+			pct = row.Usage.Weekly.RemainingPercent
+		}
 		if pct <= codexSessionReservePct {
 			sawExhausted = true
 			continue
 		}
-		if pct > bestPct || (pct == bestPct && row.Active) {
+		if best == nil ||
+			(hasFiveHour && !bestHasFiveHour) ||
+			(hasFiveHour == bestHasFiveHour && (pct > bestPct || (pct == bestPct && row.Active))) {
 			best = row
+			bestHasFiveHour = hasFiveHour
 			bestPct = pct
 		}
 	}
@@ -809,23 +825,28 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 		}
 		return d, false
 	}
-	five := best.Usage.FiveHour.RemainingPercent
-	week := best.Usage.Weekly.RemainingPercent
+	if best.Usage.FiveHour != nil {
+		five := best.Usage.FiveHour.RemainingPercent
+		d.Five = &five
+	}
+	if best.Usage.Weekly != nil {
+		week := best.Usage.Weekly.RemainingPercent
+		d.Weekly = &week
+	}
 	at := best.Usage.UpdatedAt.UTC()
 	if at.IsZero() {
 		at = now
 	}
 	var resetAt *time.Time
-	if best.Usage.FiveHour.ResetsAt != nil && (best.Usage.Weekly.ResetsAt == nil || five <= week) {
+	if best.Usage.FiveHour != nil && best.Usage.FiveHour.ResetsAt != nil &&
+		(best.Usage.Weekly == nil || best.Usage.Weekly.ResetsAt == nil || best.Usage.FiveHour.RemainingPercent <= best.Usage.Weekly.RemainingPercent) {
 		t := best.Usage.FiveHour.ResetsAt.UTC()
 		resetAt = &t
-	} else if best.Usage.Weekly.ResetsAt != nil {
+	} else if best.Usage.Weekly != nil && best.Usage.Weekly.ResetsAt != nil {
 		t := best.Usage.Weekly.ResetsAt.UTC()
 		resetAt = &t
 	}
 	d.Alias = safeSessionAlias(best.Alias, best.ID)
-	d.Five = &five
-	d.Weekly = &week
 	d.At = &at
 	d.ResetAt = resetAt
 	d.Decision = successDecision
@@ -836,7 +857,8 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 func (a *App) prepareAutoSession(work, session string, readonly bool, running func() int) (sessionDecision, devin.ModelConfigUpdate, bool) {
 	trace := make([]sessionPoolAttempt, 0, 3)
 
-	if work == "hard" {
+	switch work {
+	case "hard":
 		// Hard-task routing: prefer Devin Max (claude-opus-5-5-high) while
 		// weekly subscription headroom is healthy above reserve (zero paid
 		// overage), falling back to Antigravity Gemini -> pooled Codex OAuth.
@@ -869,7 +891,7 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 		}
 		trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: false, Reason: agyReason})
 
-		codexDecision, codexOK := a.chooseCodexSession(defaultOrcaCodexModel, defaultOrcaEffort, "fallback_codex")
+		codexDecision, codexOK := a.chooseCodexSession(defaultOrcaCodexModel, defaultOrcaCodexEffort, "fallback_codex")
 		if codexOK {
 			trace = append(trace, sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Available: true})
 			codexDecision.Work = work
@@ -890,33 +912,11 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 			Work:     work,
 			Fallback: trace,
 		}, devin.ModelConfigUpdate{}, false
-	}
 
-	// Step 1: Antigravity Gemini (`gemini` bucket).
-	agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, defaultOrcaEffort, session, readonly, running)
-	if code == 0 && ok {
-		trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: true})
-		agyDecision.Work = work
-		agyDecision.Fallback = trace
-		return agyDecision, devin.ModelConfigUpdate{}, true
-	}
-	agyReason := agyDecision.Decision
-	if agyReason == "" {
-		agyReason = "unavailable"
-	}
-	trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: false, Reason: agyReason})
-
-	// Step 2: Pooled GPT (`codex_oauth`), eligible strictly for coding work.
-	if work != "coding" {
-		trace = append(trace, sessionPoolAttempt{
-			Pool:      "codex_oauth",
-			Agent:     "codex",
-			Eligible:  false,
-			Available: false,
-			Reason:    "ineligible_for_" + work,
-		})
-	} else {
-		codexDecision, codexOK := a.chooseCodexSession(defaultOrcaCodexModel, defaultOrcaEffort, "fallback_codex")
+	case "coding":
+		// Coding routing: prefer pooled Codex OAuth (gpt-6.3-astra xhigh,
+		// preferring 5H-limited seats), falling back to Antigravity Gemini -> native Devin.
+		codexDecision, codexOK := a.chooseCodexSession(defaultOrcaCodexModel, defaultOrcaCodexEffort, "primary_codex")
 		if codexOK {
 			trace = append(trace, sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Available: true})
 			codexDecision.Work = work
@@ -930,9 +930,47 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 			Available: false,
 			Reason:    codexDecision.Decision,
 		})
+
+		agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, defaultOrcaEffort, session, readonly, running)
+		if code == 0 && ok {
+			trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: true})
+			agyDecision.Decision = "fallback_gemini"
+			agyDecision.Work = work
+			agyDecision.Fallback = trace
+			return agyDecision, devin.ModelConfigUpdate{}, true
+		}
+		agyReason := agyDecision.Decision
+		if agyReason == "" {
+			agyReason = "unavailable"
+		}
+		trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: false, Reason: agyReason})
+
+	default:
+		// Creative, research, and coordination routing: Antigravity Gemini first,
+		// skipping pooled GPT -> native Devin.
+		agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, defaultOrcaEffort, session, readonly, running)
+		if code == 0 && ok {
+			trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: true})
+			agyDecision.Work = work
+			agyDecision.Fallback = trace
+			return agyDecision, devin.ModelConfigUpdate{}, true
+		}
+		agyReason := agyDecision.Decision
+		if agyReason == "" {
+			agyReason = "unavailable"
+		}
+		trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: false, Reason: agyReason})
+
+		trace = append(trace, sessionPoolAttempt{
+			Pool:      "codex_oauth",
+			Agent:     "codex",
+			Eligible:  false,
+			Available: false,
+			Reason:    "ineligible_for_" + work,
+		})
 	}
 
-	// Step 3: Native Devin (`devin` subscription pool, preserving configured model).
+	// Final fallback: native Devin (`devin` subscription pool, preserving configured model).
 	devinDecision, devinUpd, devinOK := a.chooseDevinSession("fallback_devin", "", 0, readonly)
 	if devinOK {
 		trace = append(trace, sessionPoolAttempt{Pool: "devin", Agent: "devin", Eligible: true, Available: true})
@@ -1128,7 +1166,7 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 		}
 		chosenEffort := mergedEffort
 		if chosenEffort == "" {
-			chosenEffort = defaultOrcaEffort
+			chosenEffort = defaultOrcaCodexEffort
 		}
 		decision, ready = a.chooseCodexSession(chosenModel, chosenEffort, "codex_oauth")
 	case agent == "antigravity" || mergedModel != "":

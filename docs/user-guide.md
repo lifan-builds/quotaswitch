@@ -168,8 +168,9 @@ Read `quotaswitch codex summary --json` before dispatch. Under `data.oauth`, `he
 
 3. **Automatic subscription fallback & single-execution Orca launch (`--auto` / `prepare-session launch`):**
    For unpinned Orca launches, QuotaSwitch evaluates subscription pools without touching OpenAI API credit grants or Devin paid overage:
-   - **`--work hard`:** **Devin Max `claude-opus-5-5-high`** (when usable and weekly headroom is strictly above the 5% reserve) -> **Antigravity Gemini (`--agent antigravity --model gemini-4-neon --effort high`)** -> **pooled Codex OAuth (`--agent codex --model gpt-6.3-astra --effort high`)**.
-   - **`--work coding` (default) / `creative` / `research` / `coordination`:** **Antigravity Gemini (`gemini-4-neon` `high`)** -> **pooled Codex OAuth (`gpt-6.3-astra` `high`, coding only)** -> **native Devin (`--agent devin`)**.
+   - **`--work hard`:** **Devin Max `claude-opus-5-5-high`** (when usable and weekly headroom is strictly above the 5% reserve) -> **Antigravity Gemini (`--agent antigravity --model gemini-4-neon --effort high`)** -> **pooled Codex OAuth (`--agent codex --model gpt-6.3-astra --effort xhigh`, preferring 5H-limited seats)**.
+   - **`--work coding` (default):** **pooled Codex OAuth (`--agent codex --model gpt-6.3-astra --effort xhigh`, preferring 5H-limited seats)** -> **Antigravity Gemini (`gemini-4-neon` `high`)** -> **native Devin (`--agent devin`)**.
+   - **`--work creative` / `research` / `coordination`:** **Antigravity Gemini (`gemini-4-neon` `high`)** -> **native Devin (`--agent devin`)** (never Codex).
 
    ```shell
    # Preview automatic pool selection for hard vs coding vs creative work

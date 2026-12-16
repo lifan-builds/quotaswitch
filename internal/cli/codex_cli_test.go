@@ -1043,3 +1043,124 @@ func TestCodexRotateSkipsResetWhenOnlyFiveHourExhausted(t *testing.T) {
 		t.Fatalf("expected active account %s, got %v", acct2.ID, loaded.ActiveAccountID)
 	}
 }
+
+func TestCodexRotatePrefersFiveHourLimitedSeatsOverWeeklyOnly(t *testing.T) {
+	env := newTestEnv(t, true)
+	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), filepath.Join(env.dir, "codex-home"))
+
+	wsWeekly := "ws-4970df"
+	wsTeamA := "ws-team-a"
+	wsTeamB := "ws-team-b"
+	for _, item := range []struct {
+		email, alias, ws, plan string
+		active                 bool
+	}{
+		{"weekly@example.com", "ws-4970df", wsWeekly, "self_serve", true},
+		{"teama@example.com", "TeamA", wsTeamA, "team", false},
+		{"teamb@example.com", "TeamB", wsTeamB, "team", false},
+	} {
+		ws := item.ws
+		if _, _, err := codexStore.UpsertTokens(codex.TokenData{
+			IDToken:      makeCodexIDToken(t, item.email, ws, ws, item.plan),
+			AccessToken:  "tok-" + ws,
+			RefreshToken: "ref-" + ws,
+			AccountID:    &ws,
+		}, item.alias, item.active, testNow); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	teamADepleted := false
+	teamBDepleted := false
+	whamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("ChatGPT-Account-Id") {
+		case wsWeekly:
+			// Weekly-only seat at 100% remaining (no 5H window).
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "self_serve",
+				"rate_limit": map[string]any{
+					"primary_window": map[string]any{"used_percent": 0.0, "limit_window_seconds": 604800, "reset_at": testNow.Add(5 * 24 * time.Hour).Unix()},
+				},
+			})
+		case wsTeamA:
+			fiveUsed := 40.0
+			if teamADepleted {
+				fiveUsed = 100.0
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "team",
+				"rate_limit": map[string]any{
+					"primary_window":   map[string]any{"used_percent": fiveUsed, "limit_window_seconds": 18000, "reset_at": testNow.Add(2 * time.Hour).Unix()},
+					"secondary_window": map[string]any{"used_percent": 10.0, "limit_window_seconds": 604800, "reset_at": testNow.Add(5 * 24 * time.Hour).Unix()},
+				},
+			})
+		case wsTeamB:
+			fiveUsed := 15.0
+			if teamBDepleted {
+				fiveUsed = 99.0 // 1% left -> below CandidateAvailable threshold
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "team",
+				"rate_limit": map[string]any{
+					"primary_window":   map[string]any{"used_percent": fiveUsed, "limit_window_seconds": 18000, "reset_at": testNow.Add(2 * time.Hour).Unix()},
+					"secondary_window": map[string]any{"used_percent": 5.0, "limit_window_seconds": 604800, "reset_at": testNow.Add(5 * 24 * time.Hour).Unix()},
+				},
+			})
+		}
+	}))
+	defer whamSrv.Close()
+
+	resetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// All seats share an identical reset credit expiry day; 5H tier must still beat weekly-only.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"available_count": 1,
+			"credits":         []map[string]any{{"id": "c-1", "status": "available", "is_supported_by_plan": true, "expires_at": testNow.Add(5 * 24 * time.Hour).UTC().Format(time.RFC3339)}},
+		})
+	}))
+	defer resetSrv.Close()
+
+	codexUsage := codex.NewUsageClient()
+	codexUsage.UsageURL = whamSrv.URL
+	codexUsage.ResetCreditsURL = resetSrv.URL
+	codexUsage.Now = func() time.Time { return testNow }
+
+	newCodexApp := func() (*App, *strings.Builder, *strings.Builder) {
+		app, out, errOut := env.app("")
+		app.CodexStore = codexStore
+		app.CodexUsage = codexUsage
+		app.CodexOps = &codex.ProcessOps{
+			Inspect:           func() codex.ProcessSummary { return codex.ProcessSummary{} },
+			CaptureRecovery:   func(string, []int, time.Time) []codex.RecoveryTarget { return nil },
+			ResumeRecovery:    func(string, []codex.RecoveryTarget) []string { return nil },
+			RestartAppServers: func([]int) int { return 0 },
+		}
+		outBuf := &strings.Builder{}
+		errBuf := &strings.Builder{}
+		app.Out = outBuf
+		app.Err = errBuf
+		_ = out
+		_ = errOut
+		return app, outBuf, errBuf
+	}
+
+	// 1. Active is weekly-only (100% weekly); codex rotate switches off weekly-only onto a 5H-limited team seat.
+	// Within the 5H tier with identical reset expiry, TeamA (90% weekly < 95% weekly) drains first.
+	app1, out1, err1 := newCodexApp()
+	if code := app1.Run([]string{"codex", "rotate"}); code != 0 {
+		t.Fatalf("codex rotate from weekly-only failed: code=%d stderr=%s stdout=%s", code, err1.String(), out1.String())
+	}
+	if !strings.Contains(out1.String(), "Rotated Codex to TeamA") {
+		t.Fatalf("expected rotation to 5H seat TeamA, got %q", out1.String())
+	}
+
+	// 2. When all 5H seats are depleted (TeamA active at 0%, TeamB at 1% reserve), cleanly fall back to weekly-only ws-4970df.
+	teamADepleted = true
+	teamBDepleted = true
+	app2, out2, err2 := newCodexApp()
+	if code := app2.Run([]string{"codex", "rotate"}); code != 0 {
+		t.Fatalf("codex rotate fallback to weekly-only failed: code=%d stderr=%s stdout=%s", code, err2.String(), out2.String())
+	}
+	if !strings.Contains(out2.String(), "Rotated Codex to ws-4970df") {
+		t.Fatalf("expected fallback rotation to weekly-only ws-4970df, got %q", out2.String())
+	}
+}

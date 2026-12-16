@@ -362,8 +362,8 @@ func TestPrepareSessionExplicitDevinAndNoSpendGuards(t *testing.T) {
 }
 
 func TestPrepareSessionAutoWaterfallAndExplicitModelPins(t *testing.T) {
-	// 1. Gemini healthy -> selects Antigravity Gemini (`gemini-4-neon` high) first.
-	t.Run("gemini primary selected when healthy", func(t *testing.T) {
+	// 1. Coding prefers pooled Codex OAuth (gpt-6.3-astra xhigh) first; creative/research/coordination prefer Antigravity Gemini (gemini-4-neon high) and never use Codex.
+	t.Run("coding prefers Codex xhigh while creative research coordination prefer Gemini high", func(t *testing.T) {
 		env, provider := sessionFixture(t)
 		codexStore, codexUsage, gwAddr, cleanup := setupCodexPoolFixture(t, env, 90, 50)
 		defer cleanup()
@@ -377,7 +377,23 @@ func TestPrepareSessionAutoWaterfallAndExplicitModelPins(t *testing.T) {
 		app.GatewayListenAddr = gwAddr
 		app.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 95)}
 
-		for _, work := range []string{"coding", "creative"} {
+		// Coding picks pooled Codex OAuth first with effort=xhigh.
+		code := app.cmdPrepareSession([]string{"--auto", "--work", "coding", "--session", "s1-coding", "--readonly"}, func() int { return 0 })
+		var codingResp struct {
+			Data sessionDecision `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &codingResp); err != nil || code != 0 {
+			t.Fatalf("auto coding failed: code=%d err=%v out=%s", code, err, out)
+		}
+		if codingResp.Data.Decision != "primary_codex" || codingResp.Data.Agent != "codex" || codingResp.Data.Model != "gpt-6.3-astra" || codingResp.Data.Effort != "xhigh" || codingResp.Data.Bucket != "codex_oauth" {
+			t.Fatalf("work=coding expected primary_codex gpt-6.3-astra xhigh, got %+v", codingResp.Data)
+		}
+		if !reflect.DeepEqual(codingResp.Data.OrcaArgs, []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"}) {
+			t.Fatalf("unexpected coding codex orca_args: %+v", codingResp.Data.OrcaArgs)
+		}
+
+		// Creative, research, and coordination stay on Antigravity Gemini high.
+		for _, work := range []string{"creative", "research", "coordination"} {
 			out.Reset()
 			code := app.cmdPrepareSession([]string{"--auto", "--work", work, "--session", "s1-" + work, "--readonly"}, func() int { return 0 })
 			var resp struct {
@@ -392,14 +408,11 @@ func TestPrepareSessionAutoWaterfallAndExplicitModelPins(t *testing.T) {
 		}
 	})
 
-	// 2. Gemini unavailable (0% on Ultra & Free) -> falls back to pooled GPT (`codex` `gpt-6.3-astra` high).
-	t.Run("falls back from Gemini to pooled GPT for coding work", func(t *testing.T) {
+	// 2. Codex OAuth exhausted -> coding falls back to Antigravity Gemini (`gemini-4-neon` high);
+	//    Gemini exhausted -> creative/research/coordination skip Codex and fall back straight to native Devin.
+	t.Run("coding falls back from Codex to Gemini while creative skips Codex to Devin", func(t *testing.T) {
 		env, provider := sessionFixture(t)
-		for k, full := range provider.byID {
-			full.Groups = sessionGroups(0, 100) // Gemini exhausted, 3P still 100% (separate buckets!)
-			provider.byID[k] = full
-		}
-		codexStore, codexUsage, gwAddr, cleanup := setupCodexPoolFixture(t, env, 75, 50)
+		codexStore, codexUsage, gwAddr, cleanup := setupCodexPoolFixture(t, env, 0, 50)
 		defer cleanup()
 
 		app, out, _ := env.app("")
@@ -411,31 +424,56 @@ func TestPrepareSessionAutoWaterfallAndExplicitModelPins(t *testing.T) {
 		app.GatewayListenAddr = gwAddr
 		app.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 95)}
 
-		code := app.cmdPrepareSession([]string{"--auto", "--work", "coding", "--session", "s2"}, func() int { return 2 })
+		code := app.cmdPrepareSession([]string{"--auto", "--work", "coding", "--session", "s2-coding", "--readonly"}, func() int { return 0 })
 		var resp struct {
 			Data sessionDecision `json:"data"`
 		}
 		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || code != 0 {
-			t.Fatalf("auto fallback_codex failed: code=%d err=%v out=%s", code, err, out)
+			t.Fatalf("coding fallback_gemini failed: code=%d err=%v out=%s", code, err, out)
 		}
-		if resp.Data.Decision != "fallback_codex" || resp.Data.Agent != "codex" || resp.Data.Model != "gpt-6.3-astra" || resp.Data.Effort != "high" {
-			t.Fatalf("expected fallback_codex gpt-6.3-astra high, got %+v", resp.Data)
+		if resp.Data.Decision != "fallback_gemini" || resp.Data.Agent != "antigravity" || resp.Data.Model != "gemini-4-neon" || resp.Data.Effort != "high" {
+			t.Fatalf("expected fallback_gemini gemini-4-neon high, got %+v", resp.Data)
 		}
-		if !reflect.DeepEqual(resp.Data.OrcaArgs, []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high"}) {
-			t.Fatalf("unexpected codex orca_args: %+v", resp.Data.OrcaArgs)
+		if !reflect.DeepEqual(resp.Data.OrcaArgs, []string{"--agent", "antigravity", "--model", "gemini-4-neon", "--effort", "high"}) {
+			t.Fatalf("unexpected gemini orca_args: %+v", resp.Data.OrcaArgs)
+		}
+		if len(resp.Data.Fallback) != 2 || resp.Data.Fallback[0].Pool != "codex_oauth" || resp.Data.Fallback[0].Available || resp.Data.Fallback[1].Pool != "gemini" || !resp.Data.Fallback[1].Available {
+			t.Fatalf("unexpected coding fallback trace: %+v", resp.Data.Fallback)
 		}
 
-		// Creative/research work skips pooled GPT and falls straight through to native Devin.
-		out.Reset()
-		var respCreative struct {
-			Data sessionDecision `json:"data"`
+		// Creative/research/coordination work skips pooled GPT even when Codex OAuth has headroom and falls straight through to native Devin when Gemini is exhausted.
+		env2, provider2 := sessionFixture(t)
+		for k, full := range provider2.byID {
+			full.Groups = sessionGroups(0, 100) // Gemini exhausted, 3P still 100% (separate buckets!)
+			provider2.byID[k] = full
 		}
-		codeCreative := app.cmdPrepareSession([]string{"--auto", "--work", "creative", "--session", "s2b"}, func() int { return 2 })
-		if err := json.Unmarshal(out.Bytes(), &respCreative); err != nil || codeCreative != 0 {
-			t.Fatalf("auto creative fallback failed: code=%d err=%v out=%s", codeCreative, err, out)
-		}
-		if respCreative.Data.Decision != "fallback_devin" || respCreative.Data.Agent != "devin" || respCreative.Data.Model != "" || strings.Contains(out.String(), `"model"`) {
-			t.Fatalf("expected creative work to skip GPT and pick devin without model, got %+v", respCreative.Data)
+		codexHealthyStore, codexHealthyUsage, healthyGW, cleanupHealthy := setupCodexPoolFixture(t, env2, 90, 50)
+		defer cleanupHealthy()
+
+		app2, out2, _ := env2.app("")
+		app2.JSON = true
+		app2.UsageFull = provider2
+		app2.CodexStore = codexHealthyStore
+		app2.CodexUsage = codexHealthyUsage
+		app2.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app2.GatewayListenAddr = healthyGW
+		app2.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 95)}
+
+		for _, work := range []string{"creative", "research", "coordination"} {
+			out2.Reset()
+			var respNonCoding struct {
+				Data sessionDecision `json:"data"`
+			}
+			codeNonCoding := app2.cmdPrepareSession([]string{"--auto", "--work", work, "--session", "s2-" + work}, func() int { return 2 })
+			if err := json.Unmarshal(out2.Bytes(), &respNonCoding); err != nil || codeNonCoding != 0 {
+				t.Fatalf("auto %s fallback failed: code=%d err=%v out=%s", work, codeNonCoding, err, out2)
+			}
+			if respNonCoding.Data.Decision != "fallback_devin" || respNonCoding.Data.Agent != "devin" || respNonCoding.Data.Model != "" || strings.Contains(out2.String(), `"model"`) {
+				t.Fatalf("expected %s work to skip GPT and pick devin without model, got %+v", work, respNonCoding.Data)
+			}
+			if len(respNonCoding.Data.Fallback) != 3 || respNonCoding.Data.Fallback[1].Pool != "codex_oauth" || respNonCoding.Data.Fallback[1].Eligible || respNonCoding.Data.Fallback[1].Reason != "ineligible_for_"+work {
+				t.Fatalf("expected codex_oauth ineligible for %s, got %+v", work, respNonCoding.Data.Fallback)
+			}
 		}
 	})
 
@@ -757,7 +795,7 @@ func TestPrepareSessionWorkHardRoutingAndFallback(t *testing.T) {
 		}
 	})
 
-	// 3. Devin exhausted + Gemini exhausted -> --work hard falls back to pooled Codex OAuth gpt-6.3-astra high.
+	// 3. Devin exhausted + Gemini exhausted -> --work hard falls back to pooled Codex OAuth gpt-6.3-astra xhigh.
 	t.Run("falls back to pooled Codex OAuth when Devin and Gemini are exhausted", func(t *testing.T) {
 		env, provider := sessionFixture(t)
 		for k, full := range provider.byID {
@@ -788,8 +826,11 @@ func TestPrepareSessionWorkHardRoutingAndFallback(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || code != 0 {
 			t.Fatalf("hard fallback_codex failed: code=%d err=%v out=%s", code, err, out.String())
 		}
-		if resp.Data.Decision != "fallback_codex" || resp.Data.Agent != "codex" || resp.Data.Model != defaultOrcaCodexModel || resp.Data.Effort != defaultOrcaEffort {
-			t.Fatalf("expected fallback_codex gpt-6.3-astra high, got %+v", resp.Data)
+		if resp.Data.Decision != "fallback_codex" || resp.Data.Agent != "codex" || resp.Data.Model != defaultOrcaCodexModel || resp.Data.Effort != defaultOrcaCodexEffort {
+			t.Fatalf("expected fallback_codex gpt-6.3-astra xhigh, got %+v", resp.Data)
+		}
+		if !reflect.DeepEqual(resp.Data.OrcaArgs, []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"}) {
+			t.Fatalf("unexpected hard fallback_codex orca_args: %+v", resp.Data.OrcaArgs)
 		}
 		if len(resp.Data.Fallback) != 3 || resp.Data.Fallback[0].Reason != "devin_exhausted" || resp.Data.Fallback[1].Available || !resp.Data.Fallback[2].Available {
 			t.Fatalf("unexpected fallback trace: %+v", resp.Data.Fallback)
@@ -889,5 +930,206 @@ func TestPrepareSessionLaunchDevinModelStrippingAndRollback(t *testing.T) {
 	}
 	if cur, err := devin.ReadConfiguredModel(cfgPath); err != nil || cur != "swe-2-high" {
 		t.Fatalf("expected Devin config rolled back to swe-2-high on Orca failure, got %q (%v)", cur, err)
+	}
+}
+
+func TestPrepareSessionCodexFiveHourPreferenceAndEffort(t *testing.T) {
+	env, provider := sessionFixture(t)
+	codexHome := filepath.Join(env.dir, "codex-home")
+	t.Setenv("CODEX_HOME", codexHome)
+	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), codexHome)
+
+	wsWeekly := "ws-weekly-only"
+	wsTeamLow := "ws-team-low"
+	wsTeamHigh := "ws-team-high"
+	for _, s := range []struct {
+		email, alias, ws, plan string
+		active                 bool
+	}{
+		{"weekly@example.com", "ws-4970df", wsWeekly, "self_serve", true},
+		{"teamlow@example.com", "team-low", wsTeamLow, "team", false},
+		{"teamhigh@example.com", "team-high", wsTeamHigh, "team", false},
+	} {
+		ws := s.ws
+		if _, _, err := codexStore.UpsertTokens(codex.TokenData{
+			IDToken:      makeCodexIDToken(t, s.email, ws, ws, s.plan),
+			AccessToken:  "tok-" + ws,
+			RefreshToken: "ref-" + ws,
+			AccountID:    &ws,
+		}, s.alias, s.active, testNow); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	teamLowPct := 55
+	teamHighPct := 88
+	weeklyPct := 100
+	wham := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/reset-credits" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"credits":[]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("ChatGPT-Account-Id") {
+		case wsWeekly:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "self_serve",
+				"rate_limit": map[string]any{
+					"primary_window": map[string]any{"used_percent": float64(100 - weeklyPct), "limit_window_seconds": 604800, "reset_at": testNow.Add(5 * 24 * time.Hour).Unix()},
+				},
+			})
+		case wsTeamLow:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "team",
+				"rate_limit": map[string]any{
+					"primary_window":   map[string]any{"used_percent": float64(100 - teamLowPct), "limit_window_seconds": 18000, "reset_at": testNow.Add(2 * time.Hour).Unix()},
+					"secondary_window": map[string]any{"used_percent": 10.0, "limit_window_seconds": 604800, "reset_at": testNow.Add(5 * 24 * time.Hour).Unix()},
+				},
+			})
+		case wsTeamHigh:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "team",
+				"rate_limit": map[string]any{
+					"primary_window":   map[string]any{"used_percent": float64(100 - teamHighPct), "limit_window_seconds": 18000, "reset_at": testNow.Add(2 * time.Hour).Unix()},
+					"secondary_window": map[string]any{"used_percent": 5.0, "limit_window_seconds": 604800, "reset_at": testNow.Add(5 * 24 * time.Hour).Unix()},
+				},
+			})
+		}
+	}))
+	defer wham.Close()
+
+	codexUsage := codex.NewUsageClient()
+	codexUsage.UsageURL = wham.URL + "/usage"
+	codexUsage.ResetCreditsURL = wham.URL + "/reset-credits"
+	codexUsage.Now = func() time.Time { return testNow }
+
+	pool := gateway.NewPool(codexStore, nil, nil, nil)
+	pool.Now = func() time.Time { return testNow }
+	pool.SyncSeatHeadroom(t.Context(), codexUsage)
+	gwSrv := gateway.NewServer(pool, codexHome, gateway.DefaultAPIKey)
+	liveGW := httptest.NewServer(gwSrv)
+	defer liveGW.Close()
+	if err := codex.EnableCodexPool(codexHome, liveGW.URL); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(liveGW.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newApp := func() (*App, *strings.Builder) {
+		app, _, _ := env.app("")
+		app.JSON = true
+		app.UsageFull = provider
+		app.CodexStore = codexStore
+		app.CodexUsage = codexUsage
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.GatewayListenAddr = u.Host
+		app.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 95)}
+		buf := &strings.Builder{}
+		app.Out = buf
+		return app, buf
+	}
+
+	// 1. 5H-limited team seat strictly beats active weekly-only seat at 100%, and higher headroom wins within the 5H tier.
+	app1, out1 := newApp()
+	if code := app1.cmdPrepareSession([]string{"--auto", "--work", "coding", "--readonly"}, func() int { return 0 }); code != 0 {
+		t.Fatalf("auto coding failed: code=%d out=%s", code, out1.String())
+	}
+	var resp1 struct {
+		Data sessionDecision `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out1.String()), &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if resp1.Data.Decision != "primary_codex" || resp1.Data.Alias != "team-high" || resp1.Data.Agent != "codex" || resp1.Data.Model != "gpt-6.3-astra" || resp1.Data.Effort != "xhigh" {
+		t.Fatalf("expected team-high codex gpt-6.3-astra xhigh, got %+v", resp1.Data)
+	}
+	if resp1.Data.Five == nil || *resp1.Data.Five != 88 || resp1.Data.Weekly == nil || *resp1.Data.Weekly != 95 {
+		t.Fatalf("unexpected quota windows: five=%v weekly=%v", resp1.Data.Five, resp1.Data.Weekly)
+	}
+	if !reflect.DeepEqual(resp1.Data.OrcaArgs, []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"}) {
+		t.Fatalf("unexpected orca_args: %+v", resp1.Data.OrcaArgs)
+	}
+
+	// 2. prepare-session launch passes --agent codex --model gpt-6.3-astra --effort xhigh.
+	var launchedArgs []string
+	appLaunch, outLaunch := newApp()
+	appLaunch.OrcaExec = func(args []string) (string, string, int, error) {
+		launchedArgs = append([]string{}, args...)
+		return `{"ok":true}`, "", 0, nil
+	}
+	if code := appLaunch.Run([]string{
+		"--json", "prepare-session", "launch", "--auto", "--work", "coding", "--session", "coding-launch-1", "--",
+		"orchestration", "worker-start", "--environment", "local", "--worktree", "current", "--spec", "Code task", "--json",
+	}); code != 0 {
+		t.Fatalf("coding launch failed: code=%d out=%s", code, outLaunch.String())
+	}
+	wantLaunch := []string{"orchestration", "worker-start", "--environment", "local", "--worktree", "current", "--spec", "Code task", "--json", "--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"}
+	if !reflect.DeepEqual(launchedArgs, wantLaunch) {
+		t.Fatalf("launch argv:\n got: %v\nwant: %v", launchedArgs, wantLaunch)
+	}
+
+	// 3. Explicit --agent codex defaults to xhigh and respects explicit --effort pin.
+	appExp, outExp := newApp()
+	if code := appExp.cmdPrepareSession([]string{"--agent", "codex", "--readonly"}, func() int { return 0 }); code != 0 {
+		t.Fatalf("explicit codex failed: code=%d out=%s", code, outExp.String())
+	}
+	var respExp struct {
+		Data sessionDecision `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(outExp.String()), &respExp); err != nil {
+		t.Fatal(err)
+	}
+	if respExp.Data.Effort != "xhigh" || respExp.Data.Alias != "team-high" {
+		t.Fatalf("explicit codex expected team-high xhigh, got %+v", respExp.Data)
+	}
+
+	appPin, outPin := newApp()
+	if code := appPin.cmdPrepareSession([]string{"--agent", "codex", "--effort", "medium", "--readonly"}, func() int { return 0 }); code != 0 {
+		t.Fatalf("explicit codex effort pin failed: code=%d out=%s", code, outPin.String())
+	}
+	var respPin struct {
+		Data sessionDecision `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(outPin.String()), &respPin); err != nil {
+		t.Fatal(err)
+	}
+	if respPin.Data.Effort != "medium" || !reflect.DeepEqual(respPin.Data.OrcaArgs, []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "medium"}) {
+		t.Fatalf("explicit codex effort pin not preserved: %+v", respPin.Data)
+	}
+
+	// 4. When all 5H seats are depleted (<=1% reserve), cleanly fall back to weekly-only ws-4970df.
+	teamLowPct = 0
+	teamHighPct = 1
+	appFallbackWeekly, outFallbackWeekly := newApp()
+	if code := appFallbackWeekly.cmdPrepareSession([]string{"--auto", "--work", "coding", "--readonly"}, func() int { return 0 }); code != 0 {
+		t.Fatalf("weekly-only fallback failed: code=%d out=%s", code, outFallbackWeekly.String())
+	}
+	var respWeekly struct {
+		Data sessionDecision `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(outFallbackWeekly.String()), &respWeekly); err != nil {
+		t.Fatal(err)
+	}
+	if respWeekly.Data.Decision != "primary_codex" || respWeekly.Data.Alias != "ws-4970df" || respWeekly.Data.Five != nil || respWeekly.Data.Weekly == nil || *respWeekly.Data.Weekly != 100 || respWeekly.Data.Effort != "xhigh" {
+		t.Fatalf("expected fallback to weekly-only ws-4970df with nil five_hour_pct, got %+v", respWeekly.Data)
+	}
+
+	// 5. When weekly-only seat is also depleted, --work coding cleanly falls back to Antigravity Gemini high.
+	weeklyPct = 1
+	appFallbackGem, outFallbackGem := newApp()
+	if code := appFallbackGem.cmdPrepareSession([]string{"--auto", "--work", "coding", "--readonly"}, func() int { return 0 }); code != 0 {
+		t.Fatalf("gemini fallback failed: code=%d out=%s", code, outFallbackGem.String())
+	}
+	var respGem struct {
+		Data sessionDecision `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(outFallbackGem.String()), &respGem); err != nil {
+		t.Fatal(err)
+	}
+	if respGem.Data.Decision != "fallback_gemini" || respGem.Data.Agent != "antigravity" || respGem.Data.Model != "gemini-4-neon" || respGem.Data.Effort != "high" {
+		t.Fatalf("expected fallback_gemini gemini-4-neon high, got %+v", respGem.Data)
 	}
 }
