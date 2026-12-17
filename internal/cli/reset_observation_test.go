@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,8 +34,16 @@ func (f *resetFixture) observedEnds() (short, week time.Time) {
 
 // A poll can advance one limit even if the other reading is out of date.
 func TestResetMixedObservation(t *testing.T) {
+	testMixedObservation(t, "rotate", "native", "native-depleted")
+}
+
+func TestResetMixedBoundary(t *testing.T) {
+	testMixedObservation(t, "exact", "expired")
+}
+
+func testMixedObservation(t *testing.T, modes ...string) {
 	for _, advance := range []string{"weekly-only", "short"} {
-		for _, via := range []string{"rotate", "native", "native-depleted"} {
+		for _, via := range modes {
 			t.Run(advance+"/"+via, func(t *testing.T) {
 				f := newResetFixture(t)
 				short, week := f.now.Add(5*time.Hour), f.now.Add(6*24*time.Hour)
@@ -47,8 +56,14 @@ func TestResetMixedObservation(t *testing.T) {
 				f.check("seed", 1)
 				early := f.now.Add(time.Hour)
 				used, want := 10, 200
-				if via == "native-depleted" {
+				if via != "rotate" && via != "native" {
 					f.healthy, used, want = false, 100, 429
+				}
+				switch via {
+				case "expired":
+					early = f.now.Add(-time.Minute)
+				case "exact":
+					early = f.now
 				}
 				original := f.url
 				if advance == "weekly-only" {
@@ -118,6 +133,14 @@ func (f *resetFixture) checkObservationEligibility(shape string, end time.Time) 
 }
 
 func TestResetOverlappingObservations(t *testing.T) {
+	testResetOverlap(t, true)
+}
+
+func TestResetConfirmedOverlap(t *testing.T) {
+	testResetOverlap(t, false)
+}
+
+func testResetOverlap(t *testing.T, completed bool) {
 	for _, advance := range []string{"weekly-only", "short"} {
 		for _, order := range []string{"older-first", "later-first"} {
 			t.Run(advance+"/"+order, func(t *testing.T) {
@@ -129,9 +152,15 @@ func TestResetOverlappingObservations(t *testing.T) {
 				}
 				f.run("reset")
 				f.healthy = true
-				f.run("rotate")
+				if completed {
+					f.run("rotate")
+				}
 				f.now = f.now.Add(elapsed)
-				f.check("completed", 1)
+				f.check("initial", 1)
+				state := f.run("reset-pending", "slot").state
+				if completed && state != "none" || !completed && state != "redeemed" {
+					t.Fatal("wrong starting receipt")
+				}
 				early, future := f.now.Add(time.Hour), f.now.Add(duration)
 				ends := [2]time.Time{early, future}
 				if order == "later-first" {
@@ -140,6 +169,7 @@ func TestResetOverlappingObservations(t *testing.T) {
 				both := make(chan struct{}, 2)
 				release := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
 				original := f.url
+				var reads [2]atomic.Int32
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					i := 0
 					if r.URL.Path == "/second/usage" {
@@ -149,10 +179,8 @@ func TestResetOverlappingObservations(t *testing.T) {
 						http.Error(w, "", 500)
 						return
 					}
-					select {
-					case both <- struct{}{}:
-					default:
-						t.Error("unexpected additional check")
+					if reads[i].Add(1) == 1 {
+						both <- struct{}{}
 					}
 					select {
 					case <-release[i]:
@@ -191,7 +219,10 @@ func TestResetOverlappingObservations(t *testing.T) {
 					if i == 0 {
 						want = ends[0]
 					}
-					t.Logf("OVERLAP response=%d latest_saved=%t", i+1, saved.Equal(want))
+					t.Logf("OVERLAP response=%d latest_saved=%t reads=%d prior=%s", i+1, saved.Equal(want), reads[i].Load(), state)
+					if !completed && i == 0 && reads[i].Load() != 2 {
+						t.Error("expected under-lock quota verification")
+					}
 					if !saved.Equal(want) {
 						t.Error("lost newer observation")
 					}
@@ -214,10 +245,22 @@ func TestResetOverlappingObservations(t *testing.T) {
 }
 
 func TestResetObservationOvertaken(t *testing.T) {
-	for _, change := range []string{"completed", "confirmed", "pending", "workspace"} {
+	testResetOvertaken(t, "completed", "confirmed", "pending", "workspace")
+}
+
+func TestResetMixedWorkspaceChanged(t *testing.T) {
+	testResetOvertaken(t, "mixed", "mixed-expired")
+}
+
+func testResetOvertaken(t *testing.T, changes ...string) {
+	for _, change := range changes {
 		t.Run(change, func(t *testing.T) {
 			f := newResetFixture(t)
 			f.shape, f.healthy = "short", true
+			mixed := strings.HasPrefix(change, "mixed")
+			if mixed {
+				f.shape, f.end = "weekly-only", f.now.Add(6*24*time.Hour)
+			}
 			f.run("reset")
 			data, err := f.store.Load()
 			if err != nil {
@@ -225,18 +268,25 @@ func TestResetObservationOvertaken(t *testing.T) {
 			}
 			account := data.Accounts[0]
 			entered, resume := make(chan struct{}, 1), make(chan struct{})
+			var reads atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				select {
-				case entered <- struct{}{}:
-				default:
-					t.Error("stale caller started another lookup")
+				if reads.Add(1) == 1 {
+					entered <- struct{}{}
 				}
 				select {
 				case <-resume:
 				case <-r.Context().Done():
 					return
 				}
-				fmt.Fprintf(w, `{"rate_limit":{"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%d}}}`, f.now.Add(7*24*time.Hour).Unix())
+				if mixed {
+					end := f.now.Add(time.Hour)
+					if change == "mixed-expired" {
+						end = f.now.Add(-time.Minute)
+					}
+					fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_at":%d},"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":%d}}}`, f.now.Add(5*time.Hour).Unix(), end.Unix())
+				} else {
+					fmt.Fprintf(w, `{"rate_limit":{"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%d}}}`, f.now.Add(7*24*time.Hour).Unix())
+				}
 			}))
 			defer srv.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -259,7 +309,7 @@ func TestResetObservationOvertaken(t *testing.T) {
 			if change == "pending" {
 				f.outcome = "delayed-lost"
 			}
-			if change == "workspace" {
+			if change == "workspace" || mixed {
 				f.signIn("b")
 			}
 			f.run("reset")
@@ -270,23 +320,48 @@ func TestResetObservationOvertaken(t *testing.T) {
 			}
 			before := map[string]string{}
 			for _, name := range files {
+				if strings.HasSuffix(name, ".lock") {
+					continue
+				}
 				b, err := os.ReadFile(name)
 				if err != nil {
 					t.Fatal(err)
 				}
 				before[name] = string(b)
 			}
+			if (change == "workspace" || mixed) && (len(before) != 2 || before[f.path] == "") {
+				t.Fatal("expected both workspace receipts")
+			}
 			close(resume)
 			if err := <-done; err != nil {
 				t.Error(err)
 			}
+			unchanged := true
 			for name, raw := range before {
 				b, err := os.ReadFile(name)
 				if err != nil || raw != string(b) {
+					unchanged = false
 					t.Error("overtaken observation changed a receipt")
 				}
 			}
 			f.check("after-stale-return", 2)
+			t.Logf("OVERTAKEN %s unchanged=%t reads=%d receipts=%d", change, unchanged, reads.Load(), len(before))
+			if mixed {
+				if reads.Load() != 2 {
+					t.Error("missing second usage sample")
+				}
+				f.signIn("a")
+				short, week := f.observedEnds()
+				if !short.IsZero() || !week.Equal(f.end) {
+					t.Error("returned workspace retained stale observation")
+				}
+				f.shape = "short"
+				f.end = f.now.Add(time.Hour)
+				f.run("reset")
+				f.check("return-to-original", 3)
+				f.run("reset")
+				f.check("return-repeat", 3)
+			}
 		})
 	}
 }
