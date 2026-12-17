@@ -1345,7 +1345,9 @@ func (a *App) cmdCodexPendingReset(args []string) int {
 	case "workspace_changed":
 		fmt.Fprintf(a.Out, "Reset outcome for %s is unknown. The original workspace is required for retry.\n", result.Account)
 	case "redeemed":
-		if result.PeriodElapsed {
+		if result.PeriodElapsed && result.PeriodUnknown {
+			fmt.Fprintf(a.Out, "The protective interval ended at %s. The reset was confirmed, but its limit is unknown. Fresh usage is required.\n", result.HoldUntil.Format(time.RFC3339Nano))
+		} else if result.PeriodElapsed {
 			fmt.Fprintf(a.Out, "The confirmed reset period ended at %s. Fresh usage and an available credit are required for another reset.\n", result.HoldUntil.Format(time.RFC3339Nano))
 		} else if result.PeriodUnknown {
 			fmt.Fprintf(a.Out, "The reset was confirmed. Its limit is unknown. Until fresh usage identifies the limit, the protective deadline is %s.\n", result.HoldUntil.Format(time.RFC3339Nano))

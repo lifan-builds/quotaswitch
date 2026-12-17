@@ -48,9 +48,37 @@ type resetAttempt struct {
 	End   *time.Time `json:"window_end,omitempty"`
 }
 
+// A healthy reading can advance both limits at once. Keep their ends
+// independently of which reset completed, including across later resets.
+type resetHistory struct {
+	WeeklyObservedEnd *time.Time `json:"weekly_observed_end,omitempty"`
+	ShortObservedEnd  *time.Time `json:"short_observed_end,omitempty"`
+}
+
+func (h *resetHistory) observe(q QuotaSnapshot, now time.Time) bool {
+	before := *h
+	record := func(w *Window, last **time.Time) {
+		if w != nil && w.UsedPercent < 99 && w.ResetsAt != nil && w.ResetsAt.After(now) && (*last == nil || w.ResetsAt.After(**last)) {
+			*last = w.ResetsAt
+		}
+	}
+	record(q.Weekly, &h.WeeklyObservedEnd)
+	record(q.FiveHour, &h.ShortObservedEnd)
+	return before != *h
+}
+
+func (h resetHistory) older(w *Window, short bool) bool {
+	last := h.WeeklyObservedEnd
+	if short {
+		last = h.ShortObservedEnd
+	}
+	return last != nil && w != nil && w.ResetsAt != nil && w.ResetsAt.Before(*last)
+}
+
 // WHAM can report the old weekly usage after consuming a credit. Keep the same
 // redemption across processes until the weekly balance recovers or the window expires.
 type weeklyRedemption struct {
+	resetHistory
 	path          string
 	revision      [sha256.Size]byte
 	Previous      string        `json:"previous_request,omitempty"`
@@ -76,6 +104,15 @@ func readRedemption(path string) (weeklyRedemption, error) {
 	if err == nil {
 		pending.revision = sha256.Sum256(raw)
 		err = json.Unmarshal(raw, &pending)
+		if err == nil && pending.Previous != "" && pending.WindowEnd != nil {
+			// Older completed receipts only retained one observed end.
+			if pending.Short {
+				pending.ShortObservedEnd = pending.WindowEnd
+			} else {
+				pending.WeeklyObservedEnd = pending.WindowEnd
+			}
+			pending.WindowEnd = nil
+		}
 	} else if errors.Is(err, os.ErrNotExist) {
 		err = nil
 	}
@@ -220,6 +257,9 @@ func (s *Store) resetRecord(a StoredAccount) (weeklyRedemption, error) {
 }
 
 func (r weeklyRedemption) period(q QuotaSnapshot) *Window {
+	if r.PeriodUnknown {
+		return nil
+	}
 	if r.Short {
 		return q.FiveHour
 	}
@@ -255,14 +295,15 @@ func (q QuotaSnapshot) waitingForReset(now time.Time) bool {
 }
 
 func (r weeklyRedemption) deadline() *time.Time {
-	if r.WindowEnd != nil {
+	if !r.PeriodUnknown && r.WindowEnd != nil {
 		return r.WindowEnd
 	}
 	if !r.Redeemed || r.ConfirmedAt == nil {
 		return nil
 	}
+	// An unverified period has a seven-day fallback, not a known end.
 	duration := 7 * 24 * time.Hour
-	if r.Short {
+	if !r.PeriodUnknown && r.Short {
 		duration = 5 * time.Hour
 	}
 	end := r.ConfirmedAt.Add(duration)
@@ -271,13 +312,13 @@ func (r weeklyRedemption) deadline() *time.Time {
 
 // Keep the completed operation as a revision even with no reset_at. A
 // concurrent caller can then detect a full send/recovery between its reads.
-func (r weeklyRedemption) completed(end *time.Time) weeklyRedemption {
-	return weeklyRedemption{path: r.path, Seat: r.Seat, Previous: r.RequestID, Short: r.Short, WindowEnd: end}
+func (r weeklyRedemption) completed() weeklyRedemption {
+	return weeklyRedemption{path: r.path, Seat: r.Seat, Previous: r.RequestID, resetHistory: r.resetHistory}
 }
 
 func (r weeklyRedemption) fresh(q QuotaSnapshot, now time.Time) bool {
 	w := r.period(q)
-	if w == nil {
+	if w == nil || r.older(w, r.Short) {
 		return false
 	}
 	end := w.ResetsAt
@@ -299,7 +340,7 @@ func (r *weeklyRedemption) identifyPeriod(q QuotaSnapshot, now time.Time) bool {
 	if w == nil {
 		return false
 	}
-	r.Short, r.PeriodUnknown = w == q.FiveHour, false
+	r.Short, r.PeriodUnknown, r.WindowEnd = w == q.FiveHour, false, nil
 	return true
 }
 
@@ -323,7 +364,11 @@ func (r weeklyRedemption) decide(account StoredAccount, q QuotaSnapshot, now tim
 		if q.freshResetLimit(now) == nil {
 			return r, errStaleReset
 		}
-		return weeklyRedemption{path: r.path}, nil
+		return weeklyRedemption{path: r.path, resetHistory: r.resetHistory}, nil
+	}
+	limit := q.resetLimit()
+	if r.older(limit, limit == q.FiveHour) {
+		return r, errStaleReset
 	}
 	w := r.period(q)
 	if r.WindowEnd != nil && w != nil && w.ResetsAt != nil && w.ResetsAt.Before(*r.WindowEnd) {
@@ -334,15 +379,15 @@ func (r weeklyRedemption) decide(account StoredAccount, q QuotaSnapshot, now tim
 	}
 	if r.Redeemed {
 		identified := r.identifyPeriod(q, now)
-		w = r.period(q)
+		observed := r.Seat != "" && !r.PeriodUnknown && r.observe(q, now)
 		if r.recovered(q, now) {
-			completed := r.completed(w.ResetsAt)
+			completed := r.completed()
 			return completed, completed.save(r.path)
 		}
 		if end := r.deadline(); end != nil && !now.Before(*end) && q.freshResetLimit(now) != nil {
-			return weeklyRedemption{path: r.path}, nil
+			return weeklyRedemption{path: r.path, resetHistory: r.resetHistory}, nil
 		}
-		if identified {
+		if identified || observed {
 			if err := r.save(r.path); err != nil {
 				return r, err
 			}
@@ -352,7 +397,7 @@ func (r weeklyRedemption) decide(account StoredAccount, q QuotaSnapshot, now tim
 	// Only a proven subsequent period supersedes a legacy request. An
 	// uncertain bound operation always keeps its own request and credit.
 	if r.Seat == "" && r.WindowEnd != nil && !now.Before(*r.WindowEnd) && w != nil && w.ResetsAt != nil && w.ResetsAt.After(now) {
-		return weeklyRedemption{path: r.path}, nil
+		return weeklyRedemption{path: r.path, resetHistory: r.resetHistory}, nil
 	}
 	if r.Seat != resetSeatDigest(account) {
 		return r, ErrResetUnbound
@@ -491,7 +536,7 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 	}
 	if pending.RequestID == "" {
 		pending = weeklyRedemption{
-			path: pending.path, Seat: resetSeatDigest(account),
+			path: pending.path, Seat: resetSeatDigest(account), resetHistory: pending.resetHistory,
 			RequestID: newRedeemRequestID(), CreditID: pending.CreditID,
 			Short: quota.FiveHour != nil && quota.resetLimit() == quota.FiveHour,
 		}
@@ -535,7 +580,7 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 			pending.ConfirmedAt = &now
 		}
 	case "no_credit", "nothing_to_reset":
-		pending = pending.completed(nil)
+		pending = pending.completed()
 	default:
 		return quota, nil, errors.Join(ErrResetPending, usage.ErrInvalidResponse)
 	}
@@ -556,6 +601,7 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 		verified := c.now()
 		updated.WeeklyResetPending = pending.Redeemed && updated.waitingForReset(verified)
 		identified := pending.identifyPeriod(updated, verified)
+		observed := pending.Redeemed && !pending.PeriodUnknown && pending.observe(updated, verified)
 		originalEnd := pending.WindowEnd
 		if pending.Redeemed && pending.WindowEnd == nil {
 			if pending.fresh(updated, verified) {
@@ -563,8 +609,8 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 			}
 		}
 		if pending.recovered(updated, verified) {
-			err = pending.completed(pending.period(updated).ResetsAt).save(pending.path)
-		} else if pending.WindowEnd != originalEnd || identified {
+			err = pending.completed().save(pending.path)
+		} else if pending.WindowEnd != originalEnd || identified || observed {
 			err = pending.save(pending.path)
 		}
 	}
