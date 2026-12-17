@@ -337,7 +337,8 @@ printf 'forbidden\n' > forbidden.txt
 }
 
 func TestCodexExecRotatesAfterQuotaErrorOnHealthyActiveSeat(t *testing.T) {
-	fakeCodex := writeFakeCodexExec(t, `if grep -Fq 'exec-active-access' "$CODEX_HOME/auth.json"; then
+	fakeCodex := writeFakeCodexExec(t, `cat >> "$CODEX_EXEC_TEST_ATTEMPTS.context"
+if grep -Fq 'exec-active-access' "$CODEX_HOME/auth.json"; then
   printf 'active\n' >> "$CODEX_EXEC_TEST_ATTEMPTS"
   printf 'usage_limit_exceeded\n' >&2
   exit 1
@@ -394,12 +395,31 @@ printf 'retried on next seat\n'
 	if err := os.Remove(attemptsPath); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(attemptsPath + ".context"); err != nil {
+		t.Fatal(err)
+	}
+	app.Now = func() time.Time {
+		if _, err := os.Stat(attemptsPath); err == nil {
+			return testNow.Add(480 * time.Second)
+		}
+		return testNow
+	}
 	stderr.Reset()
 	if code := app.Run(args); code != 0 {
 		t.Fatalf("codex exec exit = %d, stdout = %q, stderr = %q", code, out.String(), stderr.String())
 	}
 	if got, err := os.ReadFile(attemptsPath); err != nil || string(got) != "active\nnext\n" {
 		t.Errorf("Codex attempts = %q, error = %v, want one attempt per seat", got, err)
+	}
+	contexts, err := os.ReadFile(attemptsPath + ".context")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := testNow.Add(600 * time.Second).Format(time.RFC3339)
+	lines := strings.Split(strings.TrimSpace(string(contexts)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], deadline) || !strings.Contains(lines[1], deadline) ||
+		!strings.Contains(lines[0], "600s remaining") || !strings.Contains(lines[1], "120s remaining") || strings.Contains(lines[1], "600s") {
+		t.Errorf("expected 600s then 120s until %s, got %q", deadline, contexts)
 	}
 	if out.String() != "retried on next seat\n" || stderr.Len() != 0 {
 		t.Errorf("stdout = %q, stderr = %q", out.String(), stderr.String())
@@ -410,6 +430,48 @@ printf 'retried on next seat\n'
 	}
 	if data.ActiveAccountID == nil || *data.ActiveAccountID != nextID {
 		t.Error("retry seat was not saved as the active account")
+	}
+}
+
+func TestCodexExecDeadlineStartsBeforeReadingStdin(t *testing.T) {
+	fakeCodex := writeFakeCodexExec(t, `cat
+for arg in "$@"; do last="$arg"; done
+printf '%s' "$last"
+`)
+	const goal = "Keep the literal 600s deadline and resume state."
+	for _, tc := range []struct {
+		timeout string
+		code    int
+	}{
+		{"15s", 0},
+		{"3s", 124},
+	} {
+		t.Run(tc.timeout, func(t *testing.T) {
+			env := newTestEnv(t, false)
+			app, out, stderr := env.app("")
+			input := strings.NewReader(goal)
+			app.In = input
+			app.Now = func() time.Time {
+				if input.Len() == 0 {
+					return testNow.Add(3 * time.Second)
+				}
+				return testNow
+			}
+			code := app.Run([]string{"codex", "exec", "-C", env.dir, "--raw-prompt", "--timeout", tc.timeout, "--codex-bin", fakeCodex})
+			if code != tc.code {
+				t.Fatalf("exit=%d want %d, stderr=%s", code, tc.code, stderr)
+			}
+			if code == 124 {
+				if out.Len() != 0 || !strings.Contains(stderr.String(), "timed out after 3s") {
+					t.Errorf("expired launch stdout=%q stderr=%q", out, stderr)
+				}
+				return
+			}
+			deadline := testNow.Add(15 * time.Second).Format(time.RFC3339)
+			if !strings.Contains(out.String(), deadline) || !strings.Contains(out.String(), "12s remaining") || !strings.HasSuffix(out.String(), goal+"\n") {
+				t.Errorf("expected 12s until %s and literal stdin, got %q", deadline, out)
+			}
+		})
 	}
 }
 

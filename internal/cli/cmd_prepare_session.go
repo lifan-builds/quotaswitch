@@ -339,10 +339,10 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 
 	// 1. Automatic subscription fallback:
 	//    - --work hard: Devin Max (claude-opus-5-5-high) -> Antigravity Gemini -> pooled GPT.
-	//    - --work coding: pooled GPT (5H seats preferred, xhigh) -> Antigravity Gemini -> native Devin.
+	//    - --work coding: pooled GPT (5H seats preferred) -> Antigravity Gemini -> native Devin.
 	//    - creative/research/coordination: Antigravity Gemini -> native Devin (never GPT).
 	if *autoFlag || (*workFlag != "" && agent == "" && trimmedModel == "") {
-		d, _, ok := a.prepareAutoSession(work, *session, *readonly, running)
+		d, _, ok := a.prepareAutoSession(work, trimmedEffort, *session, *readonly, running)
 		if !ok {
 			return a.sessionResult(d, 1)
 		}
@@ -798,7 +798,15 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 	return d, true
 }
 
-func (a *App) prepareAutoSession(work, session string, readonly bool, running func() int) (sessionDecision, devin.ModelConfigUpdate, bool) {
+func (a *App) prepareAutoSession(work, effort, session string, readonly bool, running func() int) (sessionDecision, devin.ModelConfigUpdate, bool) {
+	// Neon tops out at high. Devin encodes effort in its model ID.
+	codexEffort, geminiEffort := defaultOrcaCodexEffort, defaultOrcaEffort
+	switch effort {
+	case "low", "medium", "high":
+		codexEffort, geminiEffort = effort, effort
+	case "xhigh", "max", "ultra", "persistent":
+		codexEffort = effort
+	}
 	trace := make([]sessionPoolAttempt, 0, 3)
 
 	switch work {
@@ -821,7 +829,7 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 			Reason:    devinDecision.Decision,
 		})
 
-		agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, defaultOrcaEffort, session, readonly, running)
+		agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, geminiEffort, session, readonly, running)
 		if code == 0 && ok {
 			trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: true})
 			agyDecision.Decision = "fallback_gemini"
@@ -835,7 +843,7 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 		}
 		trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: false, Reason: agyReason})
 
-		codexDecision, codexOK := a.chooseCodexSession(defaultOrcaCodexModel, defaultOrcaCodexEffort, "fallback_codex")
+		codexDecision, codexOK := a.chooseCodexSession(defaultOrcaCodexModel, codexEffort, "fallback_codex")
 		if codexOK {
 			trace = append(trace, sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Available: true})
 			codexDecision.Work = work
@@ -858,9 +866,9 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 		}, devin.ModelConfigUpdate{}, false
 
 	case "coding":
-		// Coding routing: prefer pooled Codex OAuth (gpt-6.3-astra xhigh,
+		// Coding routing: prefer pooled Codex OAuth (gpt-6.3-astra,
 		// preferring 5H-limited seats), falling back to Antigravity Gemini -> native Devin.
-		codexDecision, codexOK := a.chooseCodexSession(defaultOrcaCodexModel, defaultOrcaCodexEffort, "primary_codex")
+		codexDecision, codexOK := a.chooseCodexSession(defaultOrcaCodexModel, codexEffort, "primary_codex")
 		if codexOK {
 			trace = append(trace, sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Available: true})
 			codexDecision.Work = work
@@ -875,7 +883,7 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 			Reason:    codexDecision.Decision,
 		})
 
-		agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, defaultOrcaEffort, session, readonly, running)
+		agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, geminiEffort, session, readonly, running)
 		if code == 0 && ok {
 			trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: true})
 			agyDecision.Decision = "fallback_gemini"
@@ -892,7 +900,7 @@ func (a *App) prepareAutoSession(work, session string, readonly bool, running fu
 	default:
 		// Creative, research, and coordination routing: Antigravity Gemini first,
 		// skipping pooled GPT -> native Devin.
-		agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, defaultOrcaEffort, session, readonly, running)
+		agyDecision, code, ok := a.acquireAgySession("gemini", "antigravity", defaultOrcaGeminiModel, geminiEffort, session, readonly, running)
 		if code == 0 && ok {
 			trace = append(trace, sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: true})
 			agyDecision.Work = work
@@ -1130,7 +1138,7 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 	default:
 		// Eligible new Orca launch with no explicit agent or model pin: run
 		// automatic subscription fallback.
-		decision, devinUpd, ready = a.prepareAutoSession(work, session, false, running)
+		decision, devinUpd, ready = a.prepareAutoSession(work, mergedEffort, session, false, running)
 	}
 
 	if !ready {

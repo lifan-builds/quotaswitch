@@ -69,10 +69,11 @@ func (a *App) cmdCodexExec(args []string) int {
 	schema := fs.String("schema", "", "optional JSON Schema file for --output-schema")
 	jsonFlag := fs.Bool("json", false, "enforce structured JSON output")
 	codexBin := fs.String("codex-bin", "codex", "path to codex CLI binary")
-	timeout := fs.Duration("timeout", 10*time.Minute, "subprocess timeout")
+	timeout := fs.Duration("timeout", 10*time.Minute, "total timeout including setup and retries")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
+	deadline := a.now().Add(*timeout).UTC()
 
 	reqModel := strings.TrimSpace(*model)
 	if reqModel == "" {
@@ -158,17 +159,21 @@ func (a *App) cmdCodexExec(args []string) int {
 		}
 	}
 
-	runOnce := func(remaining time.Duration) (string, string, int, bool) {
-		if remaining <= 0 {
-			return "", "", 124, true
-		}
+	runOnce := func() (string, string, int, bool) {
 		useAPIKey := !pooled && liveCodexUsesAPIKey(codexHome)
 		execModel := resolveCodexExecModel(reqModel, useAPIKey)
 		cmdArgs := buildCodexExecArgs(workDir, inGit, sandbox, execModel, useAPIKey, outMsgPath, schemaPath, config, prompt)
+		remaining := deadline.Sub(a.now())
+		if remaining <= 0 {
+			return "", "", 124, true
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), remaining)
 		defer cancel()
 
 		cmd := exec.CommandContext(ctx, *codexBin, cmdArgs...)
+		// Codex appends piped stdin to an explicit prompt as a separate block.
+		cmd.Stdin = strings.NewReader(fmt.Sprintf("QuotaSwitch deadline: %s (%gs remaining at launch).\n",
+			deadline.Format(time.RFC3339Nano), remaining.Truncate(time.Millisecond).Seconds()))
 		cmd.Env = cleanGitEnv()
 		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 		cmd.WaitDelay = 2 * time.Second
@@ -202,17 +207,16 @@ func (a *App) cmdCodexExec(args []string) int {
 		return finalMsg, stderr.String(), exitCode, false
 	}
 
-	deadline := time.Now().Add(*timeout)
 	var finalMsg, errText string
 	var exitCode int
 	var timedOut bool
 	for attempt := 0; ; attempt++ {
 		seatBefore := a.activeCodexAccountID()
-		finalMsg, errText, exitCode, timedOut = runOnce(time.Until(deadline))
+		finalMsg, errText, exitCode, timedOut = runOnce()
 		if timedOut || exitCode == 0 || pooled || !isCodexQuotaError(finalMsg+"\n"+errText) || a.CodexStore == nil {
 			break
 		}
-		if attempt >= maxCodexExecQuotaRetries || time.Until(deadline) <= 5*time.Second {
+		if attempt >= maxCodexExecQuotaRetries || deadline.Sub(a.now()) <= 5*time.Second {
 			break
 		}
 		if !a.rotateCodexAfterQuotaError(seatBefore) {

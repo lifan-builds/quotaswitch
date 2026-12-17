@@ -548,6 +548,73 @@ func TestPrepareSessionAutoWaterfallAndExplicitModelPins(t *testing.T) {
 	})
 }
 
+func TestPrepareSessionAutoEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name, work, effort  string
+		codexPct, geminiPct int
+		agent, model, want  string
+	}{
+		{"coding", "coding", "high", 90, 90, "codex", "gpt-6.3-astra", "high"},
+		{"astra max", "coding", "max", 90, 90, "codex", "gpt-6.3-astra", "max"},
+		{"default", "coding", "", 90, 90, "codex", "gpt-6.3-astra", "xhigh"},
+		{"codex fallback", "hard", "low", 90, 0, "codex", "gpt-6.3-astra", "low"},
+		{"gemini fallback", "coding", "medium", 0, 90, "antigravity", "gemini-4-neon", "medium"},
+		{"gemini maximum", "coding", "xhigh", 0, 90, "antigravity", "gemini-4-neon", "high"},
+		{"gemini first", "research", "low", 90, 90, "antigravity", "gemini-4-neon", "low"},
+		{"devin model encodes effort", "coding", "medium", 0, 0, "devin", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, provider := sessionFixture(t)
+			for id, full := range provider.byID {
+				full.Groups = sessionGroups(tc.geminiPct, 0)
+				provider.byID[id] = full
+			}
+			app, out, stderr := env.app("")
+			app.UsageFull = provider
+			var cleanup func()
+			app.CodexStore, app.CodexUsage, app.GatewayListenAddr, cleanup = setupCodexPoolFixture(t, env, tc.codexPct, 0)
+			defer cleanup()
+			app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+			app.Devin = &stubDevinProvider{status: usableDevinMaxStatus(testNow, 5)}
+			var got []string
+			app.OrcaExec = func(args []string) (string, string, int, error) {
+				got = args
+				return "", "", 0, nil
+			}
+
+			opts := []string{"--auto", "--work", tc.work, "--json"}
+			preview := append([]string{"prepare-session", "--readonly"}, opts...)
+			if tc.effort != "" {
+				preview = append(preview, "--effort", tc.effort)
+			}
+			var resp struct {
+				Data sessionDecision `json:"data"`
+			}
+			if code := app.Run(preview); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil || resp.Data.Effort != tc.want {
+				t.Errorf("preview exit=%d effort=%q, want %q, stderr=%s", code, resp.Data.Effort, tc.want, stderr)
+			}
+			launch := append([]string{"prepare-session", "launch"}, opts...)
+			orca := []string{"orchestration", "worker-start", "--environment", "local"}
+			if tc.effort != "" {
+				// Exercise both sources of the merged effort.
+				if tc.work == "coding" {
+					launch = append(launch, "--effort", tc.effort)
+				} else {
+					orca = append(orca, "--effort="+tc.effort)
+				}
+			}
+			launch = append(append(launch, "--"), orca...)
+			want := []string{"orchestration", "worker-start", "--environment", "local", "--agent", tc.agent}
+			if tc.model != "" {
+				want = append(want, "--model", tc.model, "--effort", tc.want)
+			}
+			if code := app.Run(launch); code != 0 || !reflect.DeepEqual(got, want) {
+				t.Errorf("launch exit=%d argv=%q, want %q, stderr=%s", code, got, want, stderr)
+			}
+		})
+	}
+}
+
 func TestPrepareSessionLaunchOrcaRoutingAndNoDuplicateExecution(t *testing.T) {
 	env, provider := sessionFixture(t)
 	for k, full := range provider.byID {
