@@ -66,7 +66,7 @@ func TestLivePTY(t *testing.T) {
 
 	command := exec.Command(binary, "list", "--live")
 	command.Env = append(os.Environ(),
-		"AGY_AUTH_HOME="+storeDir,
+		"QUOTASWITCH_HOME="+storeDir,
 		"AGY_AUTH_STORAGE=file",
 		"AGY_AUTH_AGY_TOKEN_FILE="+tokenPath,
 		"TERM=xterm-256color",
