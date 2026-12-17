@@ -47,9 +47,11 @@ type AgyCandidate struct {
 }
 
 type seatHeadroomEntry struct {
-	remainingPct int
-	hasFiveHour  *bool
-	updatedAt    time.Time
+	remainingPct     int
+	hasFiveHour      *bool
+	updatedAt        time.Time
+	retryAt          time.Time
+	checkWeeklyReset bool
 }
 
 type Pool struct {
@@ -69,6 +71,7 @@ type Pool struct {
 	preferredAgy      string
 	cooldownUntil     map[string]time.Time
 	seatHeadroom      map[string]seatHeadroomEntry
+	quotaChecks       sync.Map
 	projectCache      map[string]string
 	apiKeyRoundRobin  atomic.Uint64
 	codexRefreshLocks sync.Map
@@ -126,7 +129,12 @@ func (p *Pool) markHealthy(provider, id string, updatePreferred bool) {
 		return
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	key := p.cooldownKey(provider, id)
+	// A stream started before a quota denial can finish well after it.
+	if e, ok := p.seatHeadroom[key]; provider == BackendCodex && ok && e.remainingPct == 0 {
+		return
+	}
 	delete(p.cooldownUntil, key)
 	if e, ok := p.seatHeadroom[key]; ok && e.remainingPct == 0 {
 		delete(p.seatHeadroom, key)
@@ -139,13 +147,16 @@ func (p *Pool) markHealthy(provider, id string, updatePreferred bool) {
 			p.preferredAgy = id
 		}
 	}
-	p.mu.Unlock()
 }
 
 func (p *Pool) isCoolingDown(provider, id string, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	until, ok := p.cooldownUntil[p.cooldownKey(provider, id)]
+	key := p.cooldownKey(provider, id)
+	if p.seatHeadroom[key].retryAt.After(now) {
+		return true
+	}
+	until, ok := p.cooldownUntil[key]
 	if !ok {
 		return false
 	}
@@ -157,41 +168,33 @@ func (p *Pool) isCoolingDown(provider, id string, now time.Time) bool {
 }
 
 func (p *Pool) UpdateSeatHeadroom(provider, id string, remainingPct int) {
-	p.updateSeatHeadroom(provider, id, remainingPct, nil)
+	p.updateSeatHeadroom(provider, id, seatHeadroomEntry{remainingPct: remainingPct})
 }
 
 func (p *Pool) UpdateCodexSeatHeadroom(id string, remainingPct int, hasFiveHour bool) {
-	p.updateSeatHeadroom(BackendCodex, id, remainingPct, &hasFiveHour)
+	p.updateSeatHeadroom(BackendCodex, id, seatHeadroomEntry{remainingPct: remainingPct, hasFiveHour: &hasFiveHour})
 }
 
-func (p *Pool) updateSeatHeadroom(provider, id string, remainingPct int, hasFiveHour *bool) {
+func (p *Pool) updateSeatHeadroom(provider, id string, e seatHeadroomEntry) {
 	if p == nil || strings.TrimSpace(id) == "" {
 		return
 	}
-	if remainingPct < 0 {
-		remainingPct = 0
-	} else if remainingPct > 100 {
-		remainingPct = 100
-	}
+	e.remainingPct = min(100, max(0, e.remainingPct))
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.seatHeadroom == nil {
 		p.seatHeadroom = make(map[string]seatHeadroomEntry)
 	}
 	key := p.cooldownKey(provider, id)
-	if hasFiveHour == nil {
-		if prev, ok := p.seatHeadroom[key]; ok {
-			hasFiveHour = prev.hasFiveHour
-		}
-	} else {
-		v := *hasFiveHour
-		hasFiveHour = &v
+	prev := p.seatHeadroom[key]
+	e.updatedAt = p.now()
+	if prev.retryAt.After(e.updatedAt) && !e.retryAt.After(prev.retryAt) {
+		return
 	}
-	p.seatHeadroom[key] = seatHeadroomEntry{
-		remainingPct: remainingPct,
-		hasFiveHour:  hasFiveHour,
-		updatedAt:    p.now(),
+	if e.hasFiveHour == nil {
+		e.hasFiveHour = prev.hasFiveHour
 	}
-	p.mu.Unlock()
+	p.seatHeadroom[key] = e
 }
 
 func (p *Pool) seatHeadroomEntry(provider, id string) (seatHeadroomEntry, bool) {
@@ -205,6 +208,13 @@ func (p *Pool) seatHeadroomEntry(provider, id string) (seatHeadroomEntry, bool) 
 	e, ok := p.seatHeadroom[key]
 	if !ok {
 		return seatHeadroomEntry{}, false
+	}
+	if !e.retryAt.IsZero() {
+		if !e.retryAt.After(now) {
+			delete(p.seatHeadroom, key)
+			return seatHeadroomEntry{}, false
+		}
+		return e, true
 	}
 	ttl := seatHeadroomTTL
 	if e.remainingPct == 0 {
@@ -480,9 +490,14 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 
 	readyOAuth := make([]CodexCandidate, 0, len(oauthAccts))
 	coolingOAuth := make([]CodexCandidate, 0, len(oauthAccts))
+	exhaustedOAuth := false
 	anyHeadroom := false
 	for offset := 0; offset < len(oauthAccts); offset++ {
 		acct := oauthAccts[(startIdx+offset)%len(oauthAccts)]
+		if p.codexQuotaBlocked(acct.ID, true) {
+			exhaustedOAuth = true
+			continue
+		}
 		cand := buildCodexCandidate(acct, data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID)
 		if p.isCoolingDown(BackendCodex, acct.ID, now) {
 			coolingOAuth = append(coolingOAuth, cand)
@@ -551,6 +566,9 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 		out = append(out, coolingAPI...)
 	}
 	if len(out) == 0 {
+		if exhaustedOAuth {
+			return nil, errNoIncludedQuota
+		}
 		if isolatedOAuth {
 			return nil, errors.New("all matching OAuth seats are isolated")
 		}

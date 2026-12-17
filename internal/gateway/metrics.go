@@ -237,11 +237,13 @@ func routingCounts(stats *RouterStats) map[string]int64 {
 
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	started   time.Time
-	status    int
-	ttfb      time.Duration
-	seat      string
-	committed bool
+	started     time.Time
+	status      int
+	ttfb        time.Duration
+	seat        string
+	committed   bool
+	quotaSkips  int
+	upstream429 int
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {

@@ -14,16 +14,18 @@ import (
 	"time"
 )
 
-type codexStreamFailure struct {
-	status    int
-	retryable bool
-	message   string
+type codexFailure struct {
+	status             int
+	retryable          bool
+	message            string
+	retryAfter         string
+	resetsAt, resetsIn float64
 }
 
-func (e *codexStreamFailure) Error() string { return e.message }
+func (e *codexFailure) Error() string { return e.message }
 
 func codexStreamFailureStatus(err error) (int, bool) {
-	var failure *codexStreamFailure
+	var failure *codexFailure
 	if errors.As(err, &failure) {
 		return failure.status, failure.retryable
 	}
@@ -96,6 +98,9 @@ func codexEventFailure(ev map[string]any, evType string) error {
 	if code == "" {
 		code, _ = details["reason"].(string)
 	}
+	if kind, _ := details["type"].(string); code == "" && isCodexQuotaLimitError(0, kind) {
+		code = kind
+	}
 	if message == "" {
 		message = "Codex upstream " + evType
 	}
@@ -119,7 +124,10 @@ func codexEventFailure(ev map[string]any, evType string) error {
 	case strings.Contains(lower, "invalid_request"), strings.Contains(lower, "model_not_found"), strings.Contains(lower, "unsupported"):
 		status = http.StatusBadRequest
 	}
-	return &codexStreamFailure{
+	resetsAt, _ := details["resets_at"].(float64)
+	resetsIn, _ := details["resets_in_seconds"].(float64)
+	return &codexFailure{
+		resetsAt: resetsAt, resetsIn: resetsIn,
 		status:    status,
 		retryable: !historyError && evType != "response.incomplete" && shouldFailoverStatus(status, message),
 		message:   message,

@@ -782,7 +782,7 @@ func (c *UsageClient) requestUsage(ctx context.Context, account StoredAccount, n
 		return QuotaSnapshot{}, resp.StatusCode, usage.ErrForbidden
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return QuotaSnapshot{}, resp.StatusCode, fmt.Errorf("%w: status %d", usage.ErrHTTP, resp.StatusCode)
+		return QuotaSnapshot{}, resp.StatusCode, &usage.HTTPError{Status: resp.StatusCode}
 	}
 
 	snap, err := parseWhamUsage(body, account.PlanString(), now)
@@ -814,6 +814,7 @@ type whamRateWindow struct {
 	UsedPercent        *float64 `json:"used_percent"`
 	LimitWindowSeconds int64    `json:"limit_window_seconds"`
 	ResetAt            int64    `json:"reset_at"`
+	ResetAfterSeconds  int64    `json:"reset_after_seconds"`
 }
 
 type whamPayload struct {
@@ -865,6 +866,9 @@ func parseWhamUsage(raw []byte, fallbackPlan string, now time.Time) (QuotaSnapsh
 			var resetPtr *time.Time
 			if w.ResetAt > 0 {
 				t := time.Unix(w.ResetAt, 0).UTC()
+				resetPtr = &t
+			} else if w.ResetAfterSeconds > 0 && w.ResetAfterSeconds <= 7*86400 {
+				t := now.UTC().Add(time.Duration(w.ResetAfterSeconds) * time.Second)
 				resetPtr = &t
 			}
 			win := &Window{

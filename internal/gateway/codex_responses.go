@@ -45,19 +45,17 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	ctx := r.Context()
 	var lastStatus int
 	var lastErr error
-	for i := range cfg.candidates {
+	capture, _ := w.(*statusCaptureWriter)
+	initial := len(cfg.candidates)
+	for i := 0; i < len(cfg.candidates); i++ {
 		if ctx.Err() != nil {
 			return true, 0, ctx.Err()
 		}
 		cand := cfg.candidates[i]
-		// Native Codex checks live inclusion and weekly reset eligibility.
-		if !cfg.native && strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderAuth)), "oauth") {
-			if pct, known := s.Pool.SeatHeadroom(BackendCodex, cand.ID); known && pct == 0 {
-				if lastErr == nil {
-					lastErr = errors.New("no remaining OAuth quota")
-				}
-				continue
-			}
+		// Selection is a snapshot. Another request can exhaust a seat while
+		// this request is trying an earlier candidate.
+		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.ID, cfg.native) {
+			continue
 		}
 		if err := s.Pool.EnsureCodexToken(ctx, &cand, false); err != nil {
 			if requestCanceled(ctx, err) {
@@ -71,14 +69,22 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			continue
 		}
 		if cfg.native {
-			if capture, ok := w.(*statusCaptureWriter); ok {
-				capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
-			}
-			if status, err, skip := s.verifyNativeCodexQuota(ctx, cand); skip {
+			if status, err := s.verifyNativeCodexQuota(ctx, cand); err != nil {
 				if requestCanceled(ctx, err) {
 					return true, 0, ctx.Err()
 				}
-				lastStatus, lastErr = status, err
+				if capture != nil {
+					capture.quotaSkips++
+				}
+				// Retry one failed metadata read after trying the other seats.
+				// No inference request has been sent on this candidate.
+				if len(cfg.candidates) == initial && transientQuotaCheck(err) {
+					cfg.candidates = append(cfg.candidates, cand)
+					continue
+				}
+				if lastErr == nil || status != http.StatusTooManyRequests {
+					lastStatus, lastErr = status, err
+				}
 				continue
 			}
 		}
@@ -92,6 +98,12 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 
 		resetAttempted := false
 	retryAfterReset:
+		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.ID, cfg.native) {
+			continue
+		}
+		if cfg.native && capture != nil {
+			capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
+		}
 		resp, status, doErr := s.doCodexResponsesRequest(r, cand, rawBody)
 		if cfg.logAttempt {
 			s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
@@ -106,7 +118,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			if requestCanceled(ctx, refreshErr) {
 				return true, 0, ctx.Err()
 			}
-			if refreshErr == nil {
+			if refreshErr == nil && !s.Pool.codexQuotaBlocked(cand.ID, cfg.native) {
 				resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
 			}
 		}
@@ -121,12 +133,14 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				}
 			}
 			lastStatus, lastErr = status, doErr
-			s.recordCodexQuotaFailure(cand, status, doErr.Error())
+			if capture != nil && status == http.StatusTooManyRequests {
+				capture.upstream429++
+			}
 			if cand.AuthMode != codex.AuthModeAPIKey && isOAuthUnsupportedModelError(status, doErr.Error()) {
 				continue
 			}
 			if shouldFailoverStatus(status, doErr.Error()) {
-				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, doErr.Error()))
+				s.coolCodexCandidate(cand, status, doErr)
 				continue
 			}
 			writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", doErr.Error())
@@ -158,9 +172,8 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					goto retryAfterReset
 				}
 			}
-			s.recordCodexQuotaFailure(cand, lastStatus, outcome.err.Error())
-			if retryable {
-				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(lastStatus, outcome.err.Error()))
+			if retryable || lastStatus == http.StatusTooManyRequests {
+				s.coolCodexCandidate(cand, lastStatus, outcome.err)
 			}
 			if outcome.committed {
 				return true, lastStatus, outcome.err
@@ -196,33 +209,14 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	return false, lastStatus, lastErr
 }
 
-func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate) (int, error, bool) {
-	activeRunning := cand.Active && s.Pool.CodexRunning != nil && s.Pool.CodexRunning()
-	quota, reset, err := s.CodexUsage.FetchUsageWithAutoReset(ctx, s.Pool.CodexStore, cand.Account, activeRunning)
-	if reset.Redeemed() {
-		s.logf("reset_credit_redeemed seat=%s outcome=%q", registry.SafeAlias(cand.Account.Name, cand.ID), reset.Outcome)
-	}
-	if err != nil {
-		s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, err, false)
-		return http.StatusServiceUnavailable, fmt.Errorf("could not verify included subscription quota: %w", err), true
-	}
-	remaining := quota.MinRemainingPercent()
-	s.Pool.UpdateCodexSeatHeadroom(cand.ID, remaining, quota.HasFiveHourWindow())
-	if quota.WeeklyResetPending || quota.IncludedLimitReached || remaining == 0 {
-		return http.StatusTooManyRequests, errors.New("no included subscription quota available"), true
-	}
-	if cand.Active && remaining == 1 {
-		return http.StatusTooManyRequests, errors.New("preserving the signed-in workspace’s last 1% of included quota"), true
-	}
-	return 0, nil, false
-}
-
-func (s *Server) recordCodexQuotaFailure(cand CodexCandidate, status int, errMsg string) {
-	if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(errMsg) {
+func (s *Server) coolCodexCandidate(cand CodexCandidate, status int, err error) {
+	if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(err.Error()) {
 		s.Pool.MarkAPIKeyExhausted(cand.Account)
-	} else if cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, errMsg) {
-		s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, 0)
+	} else if cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, err.Error()) {
+		s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, seatHeadroomEntry{retryAt: codexRetryAt(s.Pool.now(), err)})
+		return
 	}
+	s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, err.Error()))
 }
 
 func (s *Server) recordAPIKeyTokenUsage(acct codex.StoredAccount, model string, usage *ChatCompletionUsage) {
@@ -326,6 +320,10 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		},
 	})
 	if !handled {
+		if errors.Is(lastErr, errQuotaUnavailable) {
+			writeOpenAIError(w, lastStatus, "quota_unavailable", errQuotaUnavailable.Error())
+			return
+		}
 		writeCodexPoolError(w, lastStatus, lastErr)
 	}
 }
@@ -473,8 +471,7 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 			if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(failure.Error()) {
 				s.Pool.MarkAPIKeyExhausted(cand.Account)
 			} else if isCodexQuotaLimitError(status, failure.Error()) {
-				s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, 0)
-				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForStatus(http.StatusTooManyRequests))
+				s.coolCodexCandidate(cand, http.StatusTooManyRequests, failure)
 			}
 		}
 		if readErr != nil {
@@ -637,7 +634,19 @@ func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandi
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return nil, resp.StatusCode, fmt.Errorf("Codex upstream HTTP %d: %s", resp.StatusCode, msg)
+		failure := &codexFailure{status: resp.StatusCode, message: fmt.Sprintf("Codex upstream HTTP %d: %s", resp.StatusCode, msg), retryAfter: resp.Header.Get("Retry-After")}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			var payload struct {
+				Error struct {
+					At float64 `json:"resets_at"`
+					In float64 `json:"resets_in_seconds"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(bodyBytes, &payload) == nil {
+				failure.resetsAt, failure.resetsIn = payload.Error.At, payload.Error.In
+			}
+		}
+		return nil, resp.StatusCode, failure
 	}
 	return resp, resp.StatusCode, nil
 }

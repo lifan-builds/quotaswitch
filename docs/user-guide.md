@@ -92,6 +92,8 @@ Codex keeps its built-in OpenAI provider, model picker, and chat history. QuotaS
 
 QuotaSwitch checks included quota before sending a model request. At **1% or 0% weekly quota**, it checks the workspace’s banked resets and attempts to redeem one. After redemption, it reads quota again before routing the request. A five-hour limit alone does not trigger a reset. Automatic redemption uses an existing reset credit and never purchases one.
 
+A seat with only a weekly window can serve requests when the five-hour seats run out. The gateway skips exhausted seats until the reported reset or retry time and backs off for five minutes when the time is missing or invalid. If a quota check fails temporarily, the gateway tries other seats and can retry the check once. A persistent verification failure returns HTTP 503. The gateway can switch seats on a 429 before sending output to the client.
+
 Codex Desktop can disable Send when the signed-in workspace reaches 1% or 0% in either included window. With `--relaunch` or `--close-desktop`, the watcher rotates that sign-in to the best healthy saved workspace while keeping pooled routing enabled, then auto-continues interrupted sessions. The watcher also checks every saved subscription between requests and redeems a banked reset at the same weekly threshold, even on idle workspaces. If the signed-in workspace’s five-hour or weekly quota is still at 1% or less, the gateway preserves the reserve and uses another eligible subscription. A request already in progress can take the balance below 1%. When no subscription is eligible, the pool stops. API keys remain excluded.
 
 Run `quotaswitch gateway disable --client codex` to restore direct OpenAI requests. The shared gateway continues serving its other clients.
@@ -108,6 +110,10 @@ Restart Antigravity afterwards. GPT models go to the Codex pool; Gemini, Claude,
 
 ### Task-aware routing & credit-expiry autopilot
 
+**For subscription-only use**, choose native Codex or the [OAuth-only base URL](#keep-codex-on-subscriptions). Native Codex sends the original request to the ChatGPT Codex endpoint with workspace authentication. That request can include compressed data, turn state and Codex-specific headers.
+
+The shared `/v1/responses` route can also send standard Responses JSON to the OpenAI platform with an API key. Both `credits_first` and automatic API fallback can incur charges. The local credit ledger estimates usage after requests finish. It cannot reserve provider funds or enforce a free-credit spending cap, even with a token limit. A matching model name alone does not make the two requests interchangeable.
+
 The `:18455` gateway classifies requests into `primary` (interactive architecture, coding, review) and `background` (subagents, batch jobs, summarization, cheap/Flash/mini tasks) via `X-Quotaswitch-Tier` (`primary` | `background` | `subagent` | `batch` | `cheap` | `auto`), `X-Quotaswitch-Task`, or the `quotaswitch/{auto,primary,background}` model profiles:
 
 - **`primary`:** Routes to the highest-headroom primary OAuth seat first, keeping promotional API credits untouched unless every OAuth seat is unavailable.
@@ -123,7 +129,7 @@ quotaswitch gateway models    # model IDs and which pool serves each
 quotaswitch gateway disable   # remove settings keys and LaunchAgent
 ```
 
-On macOS, gateway completions go to `~/Library/Application Support/quotaswitch/gateway.err.log`. Each native Codex request records its HTTP status, seat alias, time to first body byte, total duration and whether the gateway committed an upstream response. Gateway and autoswitch logs rotate at 8 MiB with one `.1` archive per file.
+On macOS, gateway completions go to `~/Library/Application Support/quotaswitch/gateway.err.log`. Each native Codex request records its client-facing HTTP status, last upstream seat alias, time to first body byte, total duration and whether the gateway committed an upstream response. When a quota check skips a seat or the model endpoint returns HTTP 429, a `native_codex_quota` line counts those events separately. Gateway and autoswitch logs rotate at 8 MiB with one `.1` archive per file.
 
 Authenticated `GET /v1/metrics` returns per-route counts and timing percentiles. `ttfb_p50_ms` and `ttfb_p95_ms` measure first-byte latency. `p50_ms` and `p95_ms` cover the entire request. Counts and the last 256 timing samples per route persist in `gateway_metrics.json` across restarts.
 

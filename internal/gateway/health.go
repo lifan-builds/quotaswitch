@@ -201,6 +201,9 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 	alias := registry.SafeAlias(acct.Name, acct.ID)
 	failure := p.health.auth(alias, BackendCodex)
 	isolated := failure.State != ""
+	if e, ok := p.seatHeadroomEntry(BackendCodex, acct.ID); !isolated && ok && !e.retryAt.IsZero() {
+		return
+	}
 	if isolated && p.now().Sub(failure.At) < time.Minute {
 		return
 	}
@@ -228,6 +231,6 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 	}
 	p.observeSeat(alias, BackendCodex, err, isolated)
 	if err == nil {
-		p.UpdateCodexSeatHeadroom(acct.ID, snap.MinRemainingPercent(), snap.HasFiveHourWindow())
+		p.observeCodexQuota(acct.ID, snap, false)
 	}
 }

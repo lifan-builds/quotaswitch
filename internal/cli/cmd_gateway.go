@@ -125,14 +125,19 @@ func (a *App) cmdGatewayServe(args []string) int {
 			}
 		}
 	}()
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
-	}()
-	if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return a.failCode("gateway_failed", "", "gateway stopped: %v", err)
+	// Serve returns as soon as Shutdown closes the listener. Keep the process
+	// alive until the accepted requests, including streaming turns, finish.
+	served := make(chan error, 1)
+	go func() { served <- httpSrv.Serve(ln) }()
+	select {
+	case <-ctx.Done():
+		if err := httpSrv.Shutdown(context.Background()); err != nil {
+			return a.failCode("gateway_failed", "", "gateway shutdown: %v", err)
+		}
+	case err := <-served:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return a.failCode("gateway_failed", "", "gateway stopped: %v", err)
+		}
 	}
 	return 0
 }
