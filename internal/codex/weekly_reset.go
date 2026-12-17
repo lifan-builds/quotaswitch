@@ -59,26 +59,38 @@ type resetHistory struct {
 
 // An observed end orders quota samples independently of the operation's
 // outcome. Even an unknown period can retain a verified healthy end.
-func (h *resetHistory) observe(q QuotaSnapshot, now time.Time) bool {
-	before := *h
-	record := func(w *Window, last **time.Time) {
-		if w != nil && w.UsedPercent < 99 && w.ResetsAt != nil && w.ResetsAt.After(now) && (*last == nil || w.ResetsAt.After(**last)) {
+func (r *weeklyRedemption) observe(q QuotaSnapshot, now time.Time) bool {
+	before := r.resetHistory
+	record := func(w *Window, short bool, last **time.Time) {
+		if r.current(w, short, now) && w.UsedPercent < 99 && w.ResetsAt != nil && (*last == nil || w.ResetsAt.After(**last)) {
 			*last = w.ResetsAt
 		}
 	}
-	record(q.Weekly, &h.WeeklyObservedEnd)
-	record(q.FiveHour, &h.ShortObservedEnd)
-	return before != *h
+	record(q.Weekly, false, &r.WeeklyObservedEnd)
+	record(q.FiveHour, true, &r.ShortObservedEnd)
+	return before != r.resetHistory
 }
 
-func (h resetHistory) older(w *Window, short bool) bool {
-	last := h.WeeklyObservedEnd
-	if short {
-		last = h.ShortObservedEnd
-	} else if h.LegacyWeeklyEnd != nil && (last == nil || h.LegacyWeeklyEnd.After(*last)) {
-		last = h.LegacyWeeklyEnd
+// Only an actual end of the same confirmed limit orders samples. A
+// fallback hold or an unresolved attempt does not date a usage window.
+func (r weeklyRedemption) older(w *Window, short bool) bool {
+	if w == nil || w.ResetsAt == nil {
+		return false
 	}
-	return last != nil && w != nil && w.ResetsAt != nil && w.ResetsAt.Before(*last)
+	if r.Redeemed && !r.PeriodUnknown && r.Short == short && r.WindowEnd != nil && w.ResetsAt.Before(*r.WindowEnd) {
+		return true
+	}
+	last := r.WeeklyObservedEnd
+	if short {
+		last = r.ShortObservedEnd
+	} else if r.LegacyWeeklyEnd != nil && w.ResetsAt.Before(*r.LegacyWeeklyEnd) {
+		return true
+	}
+	return last != nil && w.ResetsAt.Before(*last)
+}
+
+func (r weeklyRedemption) current(w *Window, short bool, now time.Time) bool {
+	return w != nil && (w.ResetsAt == nil || w.ResetsAt.After(now) && !r.older(w, short))
 }
 
 // WHAM can report the old weekly usage after consuming a credit. Keep the same
@@ -292,16 +304,17 @@ func (q QuotaSnapshot) resetLimit() *Window {
 	return q.Weekly
 }
 
-func (h resetHistory) freshLimit(q QuotaSnapshot, now time.Time) *Window {
+func (r weeklyRedemption) freshLimit(q QuotaSnapshot, now time.Time) *Window {
 	w := q.resetLimit()
-	if h.older(w, w == q.FiveHour) || w != nil && w.ResetsAt != nil && !w.ResetsAt.After(now) {
+	if !r.current(w, w == q.FiveHour, now) {
 		return nil
 	}
 	return w
 }
 
-func (h resetHistory) waitingForReset(q QuotaSnapshot, now time.Time) bool {
-	return q.WeeklyResetDue() || q.Weekly == nil && h.freshLimit(q, now) == nil
+func (r weeklyRedemption) waitingForReset(q QuotaSnapshot, now time.Time) bool {
+	return r.Redeemed && q.WeeklyResetDue() ||
+		!r.current(q.FiveHour, true, now) && !r.current(q.Weekly, false, now)
 }
 
 func (r weeklyRedemption) deadline() *time.Time {
@@ -326,17 +339,9 @@ func (r weeklyRedemption) completed() weeklyRedemption {
 	return weeklyRedemption{path: r.path, Seat: r.Seat, Previous: r.RequestID, resetHistory: r.resetHistory}
 }
 
-func (r weeklyRedemption) fresh(q QuotaSnapshot, now time.Time) bool {
-	w := r.period(q)
-	if w == nil || r.older(w, r.Short) {
-		return false
-	}
-	end := w.ResetsAt
-	return end == nil || (end.After(now) && (r.WindowEnd == nil || !end.Before(*r.WindowEnd)))
-}
-
 func (r weeklyRedemption) recovered(q QuotaSnapshot, now time.Time) bool {
-	return r.Redeemed && r.Seat != "" && r.fresh(q, now) && r.period(q).UsedPercent < 99
+	w := r.period(q)
+	return r.Redeemed && r.Seat != "" && r.current(w, r.Short, now) && w.UsedPercent < 99
 }
 
 // A retry may be confirmed without a usable quota reading. A later
@@ -461,11 +466,11 @@ func (c *UsageClient) PrepareManualReset(ctx context.Context, store *Store, acco
 
 // A failed history lookup blocks redemption, but a healthy measurement
 // remains usable whether the first read or the locked reread failed.
-func (h resetHistory) historyReadFailed(q QuotaSnapshot, now time.Time, err error) (QuotaSnapshot, *ConsumeResetResult, error) {
+func (r weeklyRedemption) historyReadFailed(q QuotaSnapshot, now time.Time, err error) (QuotaSnapshot, *ConsumeResetResult, error) {
 	if q.WeeklyResetDue() || q.resetLimit() == nil || q.Exhausted() {
 		return q, nil, err
 	}
-	if h.freshLimit(q, now) == nil {
+	if r.waitingForReset(q, now) {
 		q.WeeklyResetPending = true
 	} else {
 		q.ResetHistoryError = err
@@ -480,13 +485,19 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		return q, nil, err
 	}
 	if readErr != nil {
-		return resetHistory{}.historyReadFailed(q, c.now(), readErr)
+		return weeklyRedemption{}.historyReadFailed(q, c.now(), readErr)
 	}
 	now := c.now()
 	if !q.WeeklyResetDue() && before.RequestID == "" && (before.Seat == "" || !before.observe(q, now)) {
-		// Even a completed receipt can be followed by a stale short-only
-		// sample. Do not let it restore positive native headroom.
-		q.WeeklyResetPending = before.waitingForReset(q, now)
+		// An unchanged reading needs no write. A concurrent operation can
+		// still have advanced its end during the usage lookup.
+		if q.FiveHour != nil && q.FiveHour.ResetsAt != nil || q.Weekly != nil && q.Weekly.ResetsAt != nil {
+			current, err := store.resetRecord(account)
+			if err != nil {
+				return before.historyReadFailed(q, c.now(), err)
+			}
+			q.WeeklyResetPending = current.waitingForReset(q, c.now())
+		}
 		return q, nil, nil
 	}
 	return c.ConsumeResetCredit(ctx, store, account, ResetPlan{Quota: q, before: before, automatic: true}, activeRunning)
@@ -554,18 +565,15 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 					quota.ResetHistoryError = store.saveObservation(account, prior)
 				}
 			}
-			quota.WeeklyResetPending = overtaken && quota.WeeklyResetDue()
+			quota.WeeklyResetPending = overtaken && quota.WeeklyResetDue() || prior.waitingForReset(quota, c.now())
 			return quota, nil, err
 		}
 	}
 	pending, err := prior.decide(store, account, &quota, c.now(), plan)
 	if plan.automatic {
-		if errors.Is(err, errStaleReset) {
-			quota.WeeklyResetPending = prior.Redeemed && prior.waitingForReset(quota, c.now())
-			return quota, nil, nil
-		}
-		if !quota.WeeklyResetDue() {
-			if errors.Is(err, ErrResetPending) || errors.Is(err, ErrResetHeld) {
+		if errors.Is(err, errStaleReset) || !quota.WeeklyResetDue() {
+			quota.WeeklyResetPending = pending.waitingForReset(quota, c.now())
+			if errors.Is(err, errStaleReset) || errors.Is(err, ErrResetPending) || errors.Is(err, ErrResetHeld) {
 				err = nil
 			}
 			return quota, nil, err
@@ -682,14 +690,12 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 	}
 	if err == nil {
 		verified := c.now()
-		updated.WeeklyResetPending = pending.Redeemed && pending.waitingForReset(updated, verified)
+		updated.WeeklyResetPending = pending.waitingForReset(updated, verified)
 		identified := pending.identifyPeriod(updated, verified)
 		observed := pending.Redeemed && pending.observe(updated, verified)
 		originalEnd := pending.WindowEnd
-		if pending.Redeemed && pending.WindowEnd == nil {
-			if pending.fresh(updated, verified) {
-				pending.WindowEnd = pending.period(updated).ResetsAt
-			}
+		if w := pending.period(updated); pending.Redeemed && pending.WindowEnd == nil && pending.current(w, pending.Short, verified) {
+			pending.WindowEnd = w.ResetsAt
 		}
 		if pending.recovered(updated, verified) {
 			err = store.saveObservation(account, pending.completed())
