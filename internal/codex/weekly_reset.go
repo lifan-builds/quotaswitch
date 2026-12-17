@@ -57,16 +57,19 @@ type resetHistory struct {
 	ShortObservedEnd  *time.Time `json:"short_observed_end,omitempty"`
 }
 
-func (h *resetHistory) observe(q QuotaSnapshot, now time.Time) bool {
-	before := *h
+func (r *weeklyRedemption) observe(q QuotaSnapshot, now time.Time) bool {
+	if r.Seat == "" || r.PeriodUnknown || r.observedOperation() == "" {
+		return false
+	}
+	before := r.resetHistory
 	record := func(w *Window, last **time.Time) {
 		if w != nil && w.UsedPercent < 99 && w.ResetsAt != nil && w.ResetsAt.After(now) && (*last == nil || w.ResetsAt.After(**last)) {
 			*last = w.ResetsAt
 		}
 	}
-	record(q.Weekly, &h.WeeklyObservedEnd)
-	record(q.FiveHour, &h.ShortObservedEnd)
-	return before != *h
+	record(q.Weekly, &r.WeeklyObservedEnd)
+	record(q.FiveHour, &r.ShortObservedEnd)
+	return before != r.resetHistory
 }
 
 func (h resetHistory) older(w *Window, short bool) bool {
@@ -374,6 +377,9 @@ func (r weeklyRedemption) decide(store *Store, account StoredAccount, q *QuotaSn
 		}
 		return weeklyRedemption{path: r.path, resetHistory: r.resetHistory}, nil
 	}
+	// A second lookup decides whether to spend, but it can carry an
+	// older end than the first. Retain both healthy observations.
+	observed := plan.automatic && r.observe(plan.Quota, now)
 	limit := q.resetLimit()
 	w := r.period(*q)
 	stale := r.older(limit, limit == q.FiveHour) ||
@@ -382,7 +388,7 @@ func (r weeklyRedemption) decide(store *Store, account StoredAccount, q *QuotaSn
 		// A stale limit cannot resolve the receipt or authorize a send.
 		// The independently measured other limit may still advance.
 		identified := !stale && r.identifyPeriod(*q, now)
-		observed := r.Seat != "" && !r.PeriodUnknown && r.observe(*q, now)
+		observed = r.observe(*q, now) || observed
 		recovered := !stale && r.recovered(*q, now)
 		if recovered {
 			r = r.completed()
@@ -463,7 +469,7 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 	if readErr != nil {
 		return q, nil, readErr
 	}
-	if !q.WeeklyResetDue() && before.RequestID == "" && (before.Seat == "" || !before.observe(q, c.now())) {
+	if !q.WeeklyResetDue() && before.RequestID == "" && !before.observe(q, c.now()) {
 		return q, nil, nil
 	}
 	return c.ConsumeResetCredit(ctx, store, account, ResetPlan{Quota: q, before: before, automatic: true}, activeRunning)
@@ -519,21 +525,20 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 		observeOnly = observeOnly || overtaken && (prior.RequestID == "" || prior.Redeemed)
 		if !observeOnly {
 			quota, err = c.fetchUsage(ctx, store, &account, running, false)
-			if err != nil {
-				return quota, nil, err
-			}
 		}
 		now := c.now()
 		expired := quota.Weekly != nil && quota.Weekly.ResetsAt != nil && !quota.Weekly.ResetsAt.After(now)
-		if observeOnly || expired {
+		if observeOnly || expired || err != nil {
 			// The other limit may still advance on an expired or overtaken
 			// sample. Merge evidence only, never recover or spend from it.
-			op := prior.observedOperation()
-			if op != "" && op == plan.before.observedOperation() && prior.Seat == plan.before.Seat && !prior.PeriodUnknown && prior.observe(quota, now) {
-				quota.ResetHistoryError = store.saveObservation(account, prior)
+			if prior.observedOperation() == plan.before.observedOperation() && prior.Seat == plan.before.Seat {
+				changed := prior.observe(plan.Quota, now)
+				if changedAgain := err == nil && !observeOnly && prior.observe(quota, now); changed || changedAgain {
+					quota.ResetHistoryError = store.saveObservation(account, prior)
+				}
 			}
 			quota.WeeklyResetPending = overtaken && quota.WeeklyResetDue()
-			return quota, nil, nil
+			return quota, nil, err
 		}
 	}
 	pending, err := prior.decide(store, account, &quota, c.now(), plan)
@@ -655,7 +660,7 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 		verified := c.now()
 		updated.WeeklyResetPending = pending.Redeemed && pending.waitingForReset(updated, verified)
 		identified := pending.identifyPeriod(updated, verified)
-		observed := pending.Redeemed && !pending.PeriodUnknown && pending.observe(updated, verified)
+		observed := pending.Redeemed && pending.observe(updated, verified)
 		originalEnd := pending.WindowEnd
 		if pending.Redeemed && pending.WindowEnd == nil {
 			if pending.fresh(updated, verified) {

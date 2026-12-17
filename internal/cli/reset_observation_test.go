@@ -133,14 +133,18 @@ func (f *resetFixture) checkObservationEligibility(shape string, end time.Time) 
 }
 
 func TestResetOverlappingObservations(t *testing.T) {
-	testResetOverlap(t, true)
+	testResetOverlap(t, true, false)
 }
 
 func TestResetConfirmedOverlap(t *testing.T) {
-	testResetOverlap(t, false)
+	testResetOverlap(t, false, false)
 }
 
-func testResetOverlap(t *testing.T, completed bool) {
+func TestResetRegressingSecondRead(t *testing.T) {
+	testResetOverlap(t, false, true)
+}
+
+func testResetOverlap(t *testing.T, completed, regress bool) {
 	for _, advance := range []string{"weekly-only", "short"} {
 		for _, order := range []string{"older-first", "later-first"} {
 			t.Run(advance+"/"+order, func(t *testing.T) {
@@ -190,7 +194,11 @@ func testResetOverlap(t *testing.T, completed bool) {
 						t.Error("observation blocked")
 						return
 					}
-					fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":%d,"reset_at":%d}}}`, seconds, ends[i].Unix())
+					end := ends[i]
+					if regress && reads[i].Load() > 1 {
+						end = early
+					}
+					fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":%d,"reset_at":%d}}}`, seconds, end.Unix())
 				}))
 				defer srv.Close()
 				f.url = srv.URL
