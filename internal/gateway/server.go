@@ -162,23 +162,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.isAuthorized(r) {
 		codexCount, agyCount := 0, 0
-		var creditRem, creditGrant, creditBurn float64
+		var credits *CreditsReport
 		if s.Pool != nil {
 			codexCount, agyCount = s.Pool.Summary()
-			if cr, err := s.Pool.CreditsSummary(); err == nil && cr != nil {
-				creditRem = cr.TotalRemainingUSD
-				creditGrant = cr.TotalGrantUSD
-				creditBurn = cr.TotalBurnRateUSDPerDay
-			}
+			credits, _ = s.Pool.CreditsSummary()
 		}
 		resp["codex_accounts"] = codexCount
 		resp["agy_accounts"] = agyCount
 		resp["models_count"] = len(CombinedModelEntries(s.CodexHome))
-		resp["routing"] = s.Pool.RoutingSummary(s.CodexHome, &s.Stats)
-		if creditGrant > 0 {
-			resp["api_credits_remaining_usd"] = creditRem
-			resp["api_credits_grant_usd"] = creditGrant
-			resp["api_credits_burn_usd_per_day"] = creditBurn
+		resp["routing"] = s.Pool.RoutingSummary(s.CodexHome, &s.Stats, credits)
+		if credits != nil && credits.TotalGrantUSD > 0 {
+			resp["api_credits_remaining_usd"] = credits.TotalRemainingUSD
+			resp["api_credits_grant_usd"] = credits.TotalGrantUSD
+			resp["api_credits_burn_usd_per_day"] = credits.TotalBurnRateUSDPerDay
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -191,7 +187,8 @@ func (s *Server) handleRouting(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.Pool.RoutingSummary(s.CodexHome, &s.Stats))
+	credits, _ := s.Pool.CreditsSummary()
+	_ = json.NewEncoder(w).Encode(s.Pool.RoutingSummary(s.CodexHome, &s.Stats, credits))
 }
 
 func (s *Server) handleCredits(w http.ResponseWriter, _ *http.Request) {
@@ -311,7 +308,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if req.Model == "" && len(steps) == 1 && steps[0].Backend == BackendCodex {
 		req.Model = codexModel
 	}
-	promoConfigured := s.Pool.hasMatchingCodexAPIKey(acctFilter, authPref)
+	promoConfigured := decision.Tier == TierBackground && decision.Explicit && s.Pool.hasMatchingCodexAPIKey(acctFilter, authPref)
 
 	var lastBackend string
 	var lastStatus int

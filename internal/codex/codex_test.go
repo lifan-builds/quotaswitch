@@ -39,6 +39,34 @@ func makeTestIDToken(t *testing.T, email, sub, acctID, plan string, exp time.Tim
 	return "e30." + base64.RawURLEncoding.EncodeToString(raw) + ".sig"
 }
 
+func TestLoadSyncedDistinguishesLiveAndRosterErrors(t *testing.T) {
+	store := NewStore(t.TempDir(), t.TempDir())
+	if err := store.Save(&AccountsStore{Accounts: []StoredAccount{{ID: "first"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.LiveAuthPath(), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := store.LoadSynced(time.Now())
+	if err != nil || data.ByID("first") == nil {
+		t.Fatalf("readable roster lost: %v", err)
+	}
+	data.Accounts[0].ID = "next"
+	if err := store.Save(data); err != nil {
+		t.Fatal(err)
+	}
+	data, err = store.LoadSynced(time.Now())
+	if err != nil || data.ByID("next") == nil || data.ByID("first") != nil {
+		t.Fatalf("stale roster: %v", err)
+	}
+	if err := os.WriteFile(store.AccountsPath(), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadSynced(time.Now()); err == nil {
+		t.Fatal("invalid roster accepted")
+	}
+}
+
 func TestStoreSyncAndResolve(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))

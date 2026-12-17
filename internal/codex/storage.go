@@ -368,6 +368,16 @@ func (s *Store) WriteLiveAuth(account StoredAccount, now time.Time) error {
 	return backup.WriteFileAtomic(s.LiveAuthPath(), encoded, 0o600)
 }
 
+// LoadSynced returns a fresh roster even if live-auth reconciliation fails.
+// SyncActiveFromLiveAuth loads it under the refresh lock before reading auth.json.
+func (s *Store) LoadSynced(now time.Time) (*AccountsStore, error) {
+	data := new(AccountsStore)
+	if _, err := s.SyncActiveFromLiveAuth(data, now); err != nil && data.Accounts == nil {
+		return s.Load()
+	}
+	return data, nil
+}
+
 // SyncActiveFromLiveAuth reconciles single-use refresh tokens rotated by Codex
 // in ~/.codex/auth.json back into the selected Codex accounts.json store.
 func (s *Store) SyncActiveFromLiveAuth(data *AccountsStore, now time.Time) (bool, error) {

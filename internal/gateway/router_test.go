@@ -477,7 +477,7 @@ func TestDefaultAgyPrimaryModelRoutesToNeonHighAndPreservesExplicitCarbonOverrid
 	pool.Now = func() time.Time { return now }
 	pool.UpdateSeatHeadroom(BackendAgy, agyID, 100)
 
-	rt := pool.RoutingSummary(filepath.Join(dir, "codex"), nil)
+	rt := pool.RoutingSummary(filepath.Join(dir, "codex"), nil, nil)
 	if rt.Primary.Provider != BackendAgy || rt.Primary.Model != "gemini-4-neon-high" {
 		t.Fatalf("RoutingSummary.Primary = %+v, want provider=%q model=%q", rt.Primary, BackendAgy, "gemini-4-neon-high")
 	}
@@ -524,6 +524,43 @@ func TestDefaultAgyPrimaryModelRoutesToNeonHighAndPreservesExplicitCarbonOverrid
 		if seenModels[i] != wantUpstream[i] {
 			t.Fatalf("upstream models[%d] = %q, want %q (all=%v)", i, seenModels[i], wantUpstream[i], seenModels)
 		}
+	}
+}
+
+func TestRoutingSummaryFollowsReadySeatsAndCooldownExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	for _, provider := range []string{BackendCodex, BackendAgy} {
+		t.Run(provider, func(t *testing.T) {
+			active, other := "active", "other"
+			var pool *Pool
+			if provider == BackendCodex {
+				store := codex.NewStore(t.TempDir(), t.TempDir())
+				if err := store.Save(&codex.AccountsStore{ActiveAccountID: &active, Accounts: []codex.StoredAccount{
+					{ID: active, Name: active, AuthMode: codex.AuthModeChatGPT},
+					{ID: other, Name: other, AuthMode: codex.AuthModeChatGPT},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				pool = NewPool(store, nil, nil, nil)
+			} else {
+				store := registry.NewStore(t.TempDir())
+				active = addTestAgyRegistryAccount(t, store, "active", "active@example.com", "first", true)
+				other = addTestAgyRegistryAccount(t, store, "other", "other@example.com", "second", false)
+				pool = NewPool(nil, store, nil, nil)
+			}
+			pool.Now = func() time.Time { return now }
+			pool.UpdateSeatHeadroom(provider, active, 95)
+			pool.UpdateSeatHeadroom(provider, other, 50)
+			pool.MarkCooldown(provider, other, time.Minute)
+			for _, shared := range []bool{true, false} {
+				summary := pool.RoutingSummary(t.TempDir(), nil, nil)
+				if summary.Primary.Provider != provider || summary.Background.Provider != provider ||
+					summary.Primary.Account == "" || (summary.Primary.Account == summary.Background.Account) != shared {
+					t.Fatalf("shared=%t, primary=%+v background=%+v", shared, summary.Primary, summary.Background)
+				}
+				now = now.Add(time.Minute)
+			}
+		})
 	}
 }
 

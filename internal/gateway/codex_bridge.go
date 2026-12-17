@@ -301,19 +301,20 @@ func (s *Server) tryCodexChatCompletions(
 		return false, 0, err
 	}
 
-	oauthPayload := buildCodexResponsesPayload(req, upstreamModel, defaultEffort)
-	if decision.Tier == TierPrimary {
-		oauthPayload.ServiceTier = "priority"
-	}
-	rawOAuthBody, err := json.Marshal(oauthPayload)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return true, http.StatusBadRequest, err
-	}
+	useOAuth, useAPI := candidateModes(candidates)
+	payload := buildCodexResponsesPayload(req, upstreamModel, defaultEffort)
 	apiModel := openAIAPIKeyModelFor(decision)
-	apiPayload := buildCodexResponsesPayload(req, apiModel, defaultEffort)
-	apiPayload.ServiceTier = ""
-	rawAPIBody, err := json.Marshal(apiPayload)
+	var rawOAuthBody, rawAPIBody []byte
+	if useOAuth {
+		if decision.Tier == TierPrimary {
+			payload.ServiceTier = "priority"
+		}
+		rawOAuthBody, err = json.Marshal(payload)
+	}
+	if useAPI && err == nil {
+		payload.Model, payload.ServiceTier = apiModel, ""
+		rawAPIBody, err = json.Marshal(payload)
+	}
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return true, http.StatusBadRequest, err
@@ -328,7 +329,7 @@ func (s *Server) tryCodexChatCompletions(
 		apiModel:            apiModel,
 		meterAPIModel:       true,
 		promoFallback:       promoFallback,
-		hadAPIKeyConfigured: s.Pool.hasMatchingCodexAPIKey(acctFilter, authPref),
+		hadAPIKeyConfigured: decision.Tier == TierBackground && useOAuth && s.Pool.hasMatchingCodexAPIKey(acctFilter, authPref),
 		logAttempt:          true,
 		handleResponse: func(resp *http.Response, cand CodexCandidate, candModel string, _ bool) codexResponseOutcome {
 			respModel := responseModelFor(req.Model, decision, candModel)

@@ -383,22 +383,24 @@ func ResolveModel(modelID, codexHome string) (backend string, upstreamModel stri
 		return BackendAgy, cleaned, ""
 	}
 
+	entries := LoadCodexModelEntries(codexHome)
+	primary, fast := primaryAndFastCodex(entries)
+	return resolveCodexModel(cleaned, entries, primary, fast)
+}
+
+func resolveCodexModel(cleaned string, codexEntries []ModelEntry, primaryCodex, fastCodex string) (backend string, upstreamModel string, effort string) {
 	cleaned, effort = splitCodexEffortSuffix(cleaned)
 	lower := strings.ToLower(cleaned)
 
-	codexEntries := LoadCodexModelEntries(codexHome)
-	primaryCodex, fastCodex := primaryAndFastCodex(codexEntries)
-
 	// Standard OpenAI model aliases -> map to user's available Codex models if not directly in cache
-	knownCodex := make(map[string]string, len(codexEntries))
-	for _, e := range codexEntries {
-		knownCodex[strings.ToLower(e.ModelID)] = e.ModelID
-	}
-	if exact, ok := knownCodex[lower]; ok {
-		if effort == "" {
-			effort = defaultEffortForModel(exact)
+	for i := len(codexEntries) - 1; i >= 0; i-- {
+		exact := codexEntries[i].ModelID
+		if strings.ToLower(exact) == lower {
+			if effort == "" {
+				effort = defaultEffortForModel(exact)
+			}
+			return BackendCodex, exact, effort
 		}
-		return BackendCodex, exact, effort
 	}
 
 	switch lower {
@@ -429,11 +431,15 @@ func primaryAndFastCodex(entries []ModelEntry) (string, string) {
 	}
 	var primary, fast string
 	for _, e := range entries {
-		if !isFastCodexSlug(e.ModelID) && primary == "" {
+		isFast := isFastCodexSlug(e.ModelID)
+		if !isFast && primary == "" {
 			primary = e.ModelID
 		}
-		if isFastCodexSlug(e.ModelID) && fast == "" {
+		if isFast && fast == "" {
 			fast = e.ModelID
+		}
+		if primary != "" && fast != "" {
+			break
 		}
 	}
 	if primary == "" {

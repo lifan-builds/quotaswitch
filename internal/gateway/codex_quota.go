@@ -23,7 +23,11 @@ var (
 
 func (p *Pool) codexQuotaBlocked(id string, canCheckReset bool) bool {
 	e, ok := p.seatHeadroomEntry(BackendCodex, id)
-	return ok && e.remainingPct == 0 && !(canCheckReset && e.checkWeeklyReset)
+	return ok && e.quotaBlocked(canCheckReset)
+}
+
+func (e seatHeadroomEntry) quotaBlocked(canCheckReset bool) bool {
+	return e.remainingPct == 0 && !(canCheckReset && e.checkWeeklyReset)
 }
 
 // The sampler never redeems a banked weekly reset. Leave that check to the

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -266,12 +267,11 @@ func (a *App) cmdCodexUsage(args []string) int {
 	if a.CodexUsage == nil {
 		return a.failCode("quota_error", "", "Codex quota client is unavailable")
 	}
-	data, err := store.Load()
+	now := a.now()
+	data, err := store.LoadSynced(now)
 	if err != nil {
 		return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
 	}
-	now := a.now()
-	_, _ = store.SyncActiveFromLiveAuth(data, now)
 	if len(data.Accounts) == 0 {
 		return a.failCode("account_not_found", "Run `quotaswitch codex add` or `quotaswitch codex login` first.", "no stored Codex accounts")
 	}
@@ -426,8 +426,8 @@ func (a *App) performCodexSwitch(store *codex.Store, targetID string, relaunch, 
 	}
 
 	// Keep ranking tied to the sampled ID even when usage checks changed the roster.
-	data := new(codex.AccountsStore)
-	if _, err := store.SyncActiveFromLiveAuth(data, now); err != nil && data.Accounts == nil {
+	data, err := store.LoadSynced(now)
+	if err != nil {
 		return nil, a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
 	}
 	target := data.ByID(targetID)
@@ -522,11 +522,10 @@ func (a *App) cmdCodexSwitch(args []string) int {
 	if code != 0 {
 		return code
 	}
-	data, err := store.Load()
+	data, err := store.LoadSynced(a.now())
 	if err != nil {
 		return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
 	}
-	_, _ = store.SyncActiveFromLiveAuth(data, a.now())
 
 	target, err := codex.Resolve(data, fs.Arg(0))
 	if err != nil {
@@ -1024,67 +1023,51 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		}
 	}
 
-	// Build ring-ordered candidate indices starting right after activeIdx.
-	order := make([]int, 0, len(data.Accounts))
-	if activeIdx >= 0 {
-		for offset := 1; offset < len(data.Accounts); offset++ {
-			order = append(order, (activeIdx+offset)%len(data.Accounts))
-		}
-	} else {
-		for i := range data.Accounts {
-			order = append(order, i)
+	// Preserve the sampled ring, including tie order, across subsequent store reloads.
+	order := make([]*codex.StoredAccount, 0, len(data.Accounts))
+	for offset := 1; offset <= len(data.Accounts); offset++ {
+		idx := (activeIdx + offset) % len(data.Accounts)
+		if idx != activeIdx {
+			order = append(order, &data.Accounts[idx])
 		}
 	}
 
 	type scoredCandidate struct {
-		idx  int
+		seat *codex.StoredAccount
 		snap codex.QuotaSnapshot
 	}
 	var ranked []scoredCandidate
 	var resettable []scoredCandidate
-	for _, idx := range order {
-		cand := data.Accounts[idx]
+	for _, cand := range order {
 		if cand.AuthMode == codex.AuthModeAPIKey {
 			continue
 		}
-		snap, uErr := a.CodexUsage.FetchUsageWithResets(ctx, store, cand, false)
+		snap, uErr := a.CodexUsage.FetchUsageWithResets(ctx, store, *cand, false)
 		if uErr != nil {
 			continue
 		}
 		if snap.WeeklyResetDue() && snap.ResetCredits.HasAvailable(now) {
-			resettable = append(resettable, scoredCandidate{idx: idx, snap: snap})
+			resettable = append(resettable, scoredCandidate{seat: cand, snap: snap})
 		} else if snap.CandidateAvailable() {
-			ranked = append(ranked, scoredCandidate{idx: idx, snap: snap})
+			ranked = append(ranked, scoredCandidate{seat: cand, snap: snap})
 		}
 	}
-	for i := 1; i < len(ranked); i++ {
-		cur := ranked[i]
-		j := i - 1
-		for j >= 0 && codexOAuthCandidateBetter(cur.snap, ranked[j].snap, now) {
-			ranked[j+1] = ranked[j]
-			j--
-		}
-		ranked[j+1] = cur
-	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		return codexOAuthCandidateBetter(ranked[i].snap, ranked[j].snap, now)
+	})
 
 	// If all other OAuth seats are currently exhausted, redeem the soonest-expiring
 	// reset credit on another OAuth seat and switch to it before falling back to API keys.
 	if len(ranked) == 0 && len(resettable) > 0 {
-		for i := 1; i < len(resettable); i++ {
-			cur := resettable[i]
-			j := i - 1
-			for j >= 0 && codexResettableCandidateBetter(cur.snap, resettable[j].snap, now) {
-				resettable[j+1] = resettable[j]
-				j--
-			}
-			resettable[j+1] = cur
-		}
+		sort.SliceStable(resettable, func(i, j int) bool {
+			return codexResettableCandidateBetter(resettable[i].snap, resettable[j].snap, now)
+		})
 		for _, item := range resettable {
 			current, err := store.Load()
 			if err != nil {
 				continue
 			}
-			cand := current.ByID(data.Accounts[item.idx].ID)
+			cand := current.ByID(item.seat.ID)
 			if cand == nil {
 				continue
 			}
@@ -1093,7 +1076,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 				continue
 			}
 			if !resetRes.Redeemed() {
-				ranked = append(ranked, scoredCandidate{idx: item.idx, snap: postSnap})
+				ranked = append(ranked, scoredCandidate{seat: item.seat, snap: postSnap})
 				break
 			}
 			res, exitCode := a.performCodexSwitch(store, cand.ID, relaunch, closeDesktop || relaunch, noAutoContinue)
@@ -1130,8 +1113,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 
 	// Fall back to API-key credit accounts (earliest expiry first) only when all OAuth seats are exhausted.
 	if len(ranked) == 0 {
-		for _, idx := range order {
-			cand := data.Accounts[idx]
+		for _, cand := range order {
 			if cand.AuthMode != codex.AuthModeAPIKey {
 				continue
 			}
@@ -1141,35 +1123,23 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			if cand.SubscriptionExpiresAt != nil && !cand.SubscriptionExpiresAt.After(now) {
 				continue
 			}
-			snap, uErr := a.CodexUsage.FetchUsage(ctx, store, cand, false)
+			snap, uErr := a.CodexUsage.FetchUsage(ctx, store, *cand, false)
 			if uErr != nil || !snap.HasCredits || !snap.CandidateAvailable() {
 				continue
 			}
-			ranked = append(ranked, scoredCandidate{idx: idx, snap: snap})
+			ranked = append(ranked, scoredCandidate{seat: cand, snap: snap})
 		}
-		for i := 1; i < len(ranked); i++ {
-			cur := ranked[i]
-			j := i - 1
-			for j >= 0 {
-				ei := data.Accounts[ranked[j].idx].SubscriptionExpiresAt
-				ej := data.Accounts[cur.idx].SubscriptionExpiresAt
-				swap := false
-				if ei == nil && ej != nil {
-					swap = true
-				} else if ei != nil && ej != nil && ej.Before(*ei) {
-					swap = true
-				} else if (ei == nil && ej == nil || ei != nil && ej != nil && ei.Equal(*ej)) &&
-					ranked[j].snap.MinRemainingPercent() < cur.snap.MinRemainingPercent() {
-					swap = true
+		sort.SliceStable(ranked, func(i, j int) bool {
+			ei, ej := ranked[i].seat.SubscriptionExpiresAt, ranked[j].seat.SubscriptionExpiresAt
+			if ei == nil || ej == nil {
+				if ei != ej {
+					return ei != nil
 				}
-				if !swap {
-					break
-				}
-				ranked[j+1] = ranked[j]
-				j--
+			} else if !ei.Equal(*ej) {
+				return ei.Before(*ej)
 			}
-			ranked[j+1] = cur
-		}
+			return ranked[i].snap.MinRemainingPercent() > ranked[j].snap.MinRemainingPercent()
+		})
 	}
 
 	if len(ranked) == 0 {
@@ -1182,7 +1152,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		exitCode = 1
 	)
 	for _, item := range ranked {
-		res, exitCode = a.performCodexSwitch(store, data.Accounts[item.idx].ID, relaunch, closeDesktop || relaunch, noAutoContinue)
+		res, exitCode = a.performCodexSwitch(store, item.seat.ID, relaunch, closeDesktop || relaunch, noAutoContinue)
 		if exitCode == 0 {
 			bestSnap = item.snap
 			break
@@ -1363,11 +1333,10 @@ func (a *App) cmdCodexWarmup(args []string) int {
 	if a.CodexUsage == nil {
 		return a.failCode("quota_error", "", "Codex quota client is unavailable")
 	}
-	data, err := store.Load()
+	data, err := store.LoadSynced(a.now())
 	if err != nil {
 		return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
 	}
-	_, _ = store.SyncActiveFromLiveAuth(data, a.now())
 	if len(data.Accounts) == 0 {
 		return a.failCode("account_not_found", "", "no stored Codex accounts")
 	}
@@ -1442,11 +1411,10 @@ func (a *App) cmdCodexStatus(args []string) int {
 	if code != 0 {
 		return code
 	}
-	data, err := store.Load()
+	data, err := store.LoadSynced(a.now())
 	if err != nil {
 		return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
 	}
-	_, _ = store.SyncActiveFromLiveAuth(data, a.now())
 	proc := a.codexOps().Inspect()
 
 	activeName := "(none)"

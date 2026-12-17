@@ -419,8 +419,7 @@ func (a *App) cmdUsageAllProviders() int {
 	agyRows, _ := a.agyAccountRows(true)
 	var codexRows []accountRow
 	if a.CodexStore != nil && a.CodexStore.Exists() {
-		if data, err := a.CodexStore.Load(); err == nil {
-			_, _ = a.CodexStore.SyncActiveFromLiveAuth(data, now)
+		if data, err := a.CodexStore.LoadSynced(now); err == nil {
 			codexRows = a.buildCodexAccountRows(a.CodexStore, data, now, true)
 		}
 	}

@@ -161,7 +161,7 @@ func (p *Pool) isCoolingDown(provider, id string, now time.Time) bool {
 		return false
 	}
 	if !until.After(now) {
-		delete(p.cooldownUntil, p.cooldownKey(provider, id))
+		delete(p.cooldownUntil, key)
 		return false
 	}
 	return true
@@ -238,30 +238,44 @@ func (p *Pool) SeatHeadroom(provider, id string) (int, bool) {
 	return e.remainingPct, true
 }
 
-func (p *Pool) seatHeadroomScore(provider, id string) (score int, known bool) {
-	pct, ok := p.SeatHeadroom(provider, id)
-	if !ok {
-		return 50, false
-	}
-	return pct, true
+// Rank ready seats from one reading each. Sorting must not take locks or
+// observe different scores for the same seat as concurrent requests finish.
+type seatRank struct {
+	index       int
+	active      bool
+	tier, score int
 }
 
-// codexSeatRank returns (tier, score) for ranking ready Codex OAuth seats:
-// tier 2 = 5H rolling-window seat above reserve (>1%),
-// tier 1 = usable weekly-only or unsampled seat,
-// tier 0 = exhausted or at/below reserve (<=1%).
-func (p *Pool) codexSeatRank(id string) (tier int, score int) {
-	e, ok := p.seatHeadroomEntry(BackendCodex, id)
-	if !ok {
-		return 1, 50
+func (p *Pool) rankSeat(provider, id string, index int, active bool) (seatRank, bool) {
+	r := seatRank{index: index, active: active, tier: 1, score: 50}
+	e, known := p.seatHeadroomEntry(provider, id)
+	if known {
+		r.score = e.remainingPct
+		if provider == BackendCodex {
+			if e.quotaBlocked(true) {
+				return r, false
+			}
+			if e.remainingPct <= 1 {
+				r.tier = 0
+			} else if e.hasFiveHour != nil && *e.hasFiveHour {
+				r.tier = 2
+			}
+		}
 	}
-	if e.remainingPct <= 1 {
-		return 0, e.remainingPct
-	}
-	if e.hasFiveHour != nil && *e.hasFiveHour {
-		return 2, e.remainingPct
-	}
-	return 1, e.remainingPct
+	return r, true
+}
+
+func sortReadySeats(seats []seatRank, background bool) {
+	sort.SliceStable(seats, func(i, j int) bool {
+		a, b := seats[i], seats[j]
+		if background && a.active != b.active {
+			return !a.active
+		}
+		if a.tier != b.tier {
+			return a.tier > b.tier
+		}
+		return a.score > b.score
+	})
 }
 
 // SyncSeatHeadroom refreshes cached OAuth headroom across Codex and Antigravity seats.
@@ -411,28 +425,30 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 	if p.CodexStore == nil {
 		return nil, errors.New("Codex account store is not configured")
 	}
-	data, err := p.CodexStore.Load()
+	now := p.now()
+	data, err := p.CodexStore.LoadSynced(now)
 	if err != nil {
 		return nil, err
 	}
-	now := p.now()
-	_, _ = p.CodexStore.SyncActiveFromLiveAuth(data, now)
 	if len(data.Accounts) == 0 {
 		if _, _, addErr := p.CodexStore.AddFromLiveAuth("", now); addErr == nil {
-			data, _ = p.CodexStore.Load()
+			data, err = p.CodexStore.Load()
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if len(data.Accounts) == 0 {
 		return nil, codex.ErrNoAccounts
 	}
 
-	ledger, _ := p.CodexStore.LoadCreditLedger()
-
+	var ledger *codex.CreditLedger
 	var apiAccts []codex.StoredAccount
-	var oauthAccts []codex.StoredAccount
+	oauthAccts := make([]int, 0, len(data.Accounts))
 	exhaustedAPICount := 0
 	isolatedOAuth := false
-	for _, acct := range data.Accounts {
+	needLedger := strings.TrimSpace(accountFilter) == ""
+	for idx, acct := range data.Accounts {
 		if !matchesAccountFilter(acct, accountFilter) {
 			continue
 		}
@@ -443,11 +459,13 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 			if acct.AuthData.Key == nil || strings.TrimSpace(*acct.AuthData.Key) == "" {
 				continue
 			}
-			if strings.TrimSpace(accountFilter) == "" && ledger != nil {
-				if entry, ok := ledger.Lookup(acct); ok && (entry.Exhausted || (entry.GrantUSD > 0 && entry.RemainingUSD(now, acct.SubscriptionExpiresAt) <= 0)) {
-					exhaustedAPICount++
-					continue
-				}
+			if needLedger {
+				ledger, _ = p.CodexStore.LoadCreditLedger()
+				needLedger = false
+			}
+			if entry, ok := ledger.Lookup(acct); ok && (entry.Exhausted || (entry.GrantUSD > 0 && entry.RemainingUSD(now, acct.SubscriptionExpiresAt) <= 0)) {
+				exhaustedAPICount++
+				continue
 			}
 			apiAccts = append(apiAccts, acct)
 		} else if useOAuth && acct.AuthMode == codex.AuthModeChatGPT {
@@ -455,7 +473,7 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 				isolatedOAuth = true
 				continue
 			}
-			oauthAccts = append(oauthAccts, acct)
+			oauthAccts = append(oauthAccts, idx)
 		}
 	}
 	sortAPIKeyAccountsByExpiry(apiAccts)
@@ -469,8 +487,8 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 
 	startIdx := 0
 	if preferred != "" {
-		for i, a := range oauthAccts {
-			if a.ID == preferred {
+		for i, idx := range oauthAccts {
+			if data.Accounts[idx].ID == preferred {
 				startIdx = i
 				break
 			}
@@ -478,7 +496,7 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 	}
 
 	readyAPI := make([]CodexCandidate, 0, len(apiAccts))
-	coolingAPI := make([]CodexCandidate, 0, len(apiAccts))
+	var coolingAPI []CodexCandidate
 	for _, acct := range apiAccts {
 		cand := buildCodexCandidate(acct, data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID)
 		if p.isCoolingDown(BackendCodex, acct.ID, now) {
@@ -488,53 +506,35 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 		}
 	}
 
-	readyOAuth := make([]CodexCandidate, 0, len(oauthAccts))
-	coolingOAuth := make([]CodexCandidate, 0, len(oauthAccts))
+	ready := make([]seatRank, 0, len(oauthAccts))
+	var coolingOAuth []CodexCandidate
 	exhaustedOAuth := false
-	anyHeadroom := false
-	for offset := 0; offset < len(oauthAccts); offset++ {
-		acct := oauthAccts[(startIdx+offset)%len(oauthAccts)]
-		if p.codexQuotaBlocked(acct.ID, true) {
+	for offset := range oauthAccts {
+		idx := oauthAccts[(startIdx+offset)%len(oauthAccts)]
+		acct := &data.Accounts[idx]
+		active := data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID
+		rank, eligible := p.rankSeat(BackendCodex, acct.ID, idx, active)
+		if !eligible {
 			exhaustedOAuth = true
 			continue
 		}
-		cand := buildCodexCandidate(acct, data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID)
 		if p.isCoolingDown(BackendCodex, acct.ID, now) {
-			coolingOAuth = append(coolingOAuth, cand)
+			coolingOAuth = append(coolingOAuth, buildCodexCandidate(*acct, active))
 		} else {
-			if _, ok := p.SeatHeadroom(BackendCodex, acct.ID); ok {
-				anyHeadroom = true
-			}
-			readyOAuth = append(readyOAuth, cand)
+			ready = append(ready, rank)
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(tier), TierBackground) || apiFirst {
-		sort.SliceStable(readyOAuth, func(i, j int) bool {
-			if readyOAuth[i].Active != readyOAuth[j].Active {
-				return !readyOAuth[i].Active
-			}
-			if !anyHeadroom {
-				return false
-			}
-			ti, si := p.codexSeatRank(readyOAuth[i].ID)
-			tj, sj := p.codexSeatRank(readyOAuth[j].ID)
-			if ti != tj {
-				return ti > tj
-			}
-			return si > sj
-		})
-	} else if anyHeadroom {
-		sort.SliceStable(readyOAuth, func(i, j int) bool {
-			ti, si := p.codexSeatRank(readyOAuth[i].ID)
-			tj, sj := p.codexSeatRank(readyOAuth[j].ID)
-			if ti != tj {
-				return ti > tj
-			}
-			return si > sj
-		})
-	}
+	sortReadySeats(ready, apiFirst || strings.EqualFold(strings.TrimSpace(tier), TierBackground))
 
-	orderedReadyAPI := make([]CodexCandidate, 0, len(readyAPI))
+	out := make([]CodexCandidate, 0, len(readyAPI)+len(ready)+len(coolingAPI)+len(coolingOAuth))
+	appendOAuth := func() {
+		for _, rank := range ready {
+			out = append(out, buildCodexCandidate(data.Accounts[rank.index], rank.active))
+		}
+	}
+	if !apiFirst {
+		appendOAuth()
+	}
 	if len(readyAPI) > 0 {
 		soonest := readyAPI[0].Account.SubscriptionExpiresAt
 		bucketSize := 1
@@ -548,20 +548,16 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 		if bucketSize > 1 {
 			start = int((p.apiKeyRoundRobin.Add(1) - 1) % uint64(bucketSize))
 		}
-		orderedReadyAPI = append(orderedReadyAPI, readyAPI[start:bucketSize]...)
-		orderedReadyAPI = append(orderedReadyAPI, readyAPI[:start]...)
-		orderedReadyAPI = append(orderedReadyAPI, readyAPI[bucketSize:]...)
+		out = append(out, readyAPI[start:bucketSize]...)
+		out = append(out, readyAPI[:start]...)
+		out = append(out, readyAPI[bucketSize:]...)
 	}
 
-	out := make([]CodexCandidate, 0, len(orderedReadyAPI)+len(readyOAuth)+len(coolingAPI)+len(coolingOAuth))
 	if apiFirst {
-		out = append(out, orderedReadyAPI...)
-		out = append(out, readyOAuth...)
+		appendOAuth()
 		out = append(out, coolingAPI...)
 		out = append(out, coolingOAuth...)
 	} else {
-		out = append(out, readyOAuth...)
-		out = append(out, orderedReadyAPI...)
 		out = append(out, coolingOAuth...)
 		out = append(out, coolingAPI...)
 	}
@@ -744,42 +740,25 @@ func (p *Pool) AgyCandidatesForTier(accountFilter, tier string) ([]AgyCandidate,
 		return nil, errors.New("no stored Antigravity accounts available")
 	}
 
-	ready := make([]AgyCandidate, 0, len(all))
-	cooling := make([]AgyCandidate, 0, len(all))
-	anyHeadroom := false
-	for _, cand := range all {
+	ready := make([]seatRank, 0, len(all))
+	var cooling []AgyCandidate
+	for idx, cand := range all {
 		if p.health.auth(cand.Alias, BackendAgy).State != "" {
 			continue
 		}
 		if p.isCoolingDown(BackendAgy, cand.ID, now) {
 			cooling = append(cooling, cand)
 		} else {
-			if _, ok := p.SeatHeadroom(BackendAgy, cand.ID); ok {
-				anyHeadroom = true
-			}
-			ready = append(ready, cand)
+			rank, _ := p.rankSeat(BackendAgy, cand.ID, idx, cand.Active)
+			ready = append(ready, rank)
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(tier), TierBackground) {
-		sort.SliceStable(ready, func(i, j int) bool {
-			if ready[i].Active != ready[j].Active {
-				return !ready[i].Active
-			}
-			if !anyHeadroom {
-				return false
-			}
-			si, _ := p.seatHeadroomScore(BackendAgy, ready[i].ID)
-			sj, _ := p.seatHeadroomScore(BackendAgy, ready[j].ID)
-			return si > sj
-		})
-	} else if anyHeadroom {
-		sort.SliceStable(ready, func(i, j int) bool {
-			si, _ := p.seatHeadroomScore(BackendAgy, ready[i].ID)
-			sj, _ := p.seatHeadroomScore(BackendAgy, ready[j].ID)
-			return si > sj
-		})
+	sortReadySeats(ready, strings.EqualFold(strings.TrimSpace(tier), TierBackground))
+	out := make([]AgyCandidate, 0, len(ready)+len(cooling))
+	for _, rank := range ready {
+		out = append(out, all[rank.index])
 	}
-	return append(ready, cooling...), nil
+	return append(out, cooling...), nil
 }
 
 func agyLiveCandidateID(tf *agy.TokenFile) string {

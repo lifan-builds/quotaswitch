@@ -74,12 +74,11 @@ func (a *App) cmdCodexSummary(args []string) int {
 	if code != 0 {
 		return code
 	}
-	data, err := store.Load()
+	now := a.now()
+	data, err := store.LoadSynced(now)
 	if err != nil {
 		return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
 	}
-	now := a.now()
-	_, _ = store.SyncActiveFromLiveAuth(data, now)
 
 	pool := gateway.NewPool(store, a.Store, a.Storage, nil)
 	pool.Now = a.now

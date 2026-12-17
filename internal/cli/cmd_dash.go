@@ -103,9 +103,8 @@ func (a *App) dashOnce(frame *[]string) int {
 func (a *App) collectDash() (dashReport, error) {
 	now := a.now()
 	report := dashReport{UpdatedAt: now.UTC(), CreditGrants: []gateway.AccountCreditStatus{}}
-	var agyErr, creditsErr error
+	var agyErr error
 	var codexRows []accountRow
-	var credits *gateway.CreditsReport
 	var store *codex.Store
 	if a.CodexStore != nil && a.CodexStore.Exists() {
 		store = a.CodexStore
@@ -127,14 +126,10 @@ func (a *App) collectDash() (dashReport, error) {
 	go func() {
 		defer wg.Done()
 		if store != nil {
-			if data, err := store.Load(); err == nil {
-				_, _ = store.SyncActiveFromLiveAuth(data, now)
+			if data, err := store.LoadSynced(now); err == nil {
 				codexRows = a.buildCodexAccountRows(store, data, now, true)
 			}
 		}
-		pool := gateway.NewPool(store, a.Store, a.Storage, nil)
-		pool.Now = a.now
-		credits, creditsErr = pool.CreditsSummary()
 	}()
 	go func() {
 		defer wg.Done()
@@ -155,6 +150,9 @@ func (a *App) collectDash() (dashReport, error) {
 	if agyErr != nil {
 		return report, agyErr
 	}
+	pool := gateway.NewPool(store, a.Store, a.Storage, nil)
+	pool.Now = a.now
+	credits, creditsErr := pool.CreditsSummary()
 	if creditsErr != nil {
 		return report, creditsErr
 	}
@@ -168,8 +166,6 @@ func (a *App) collectDash() (dashReport, error) {
 	}
 	report.CreditGrants = credits.Accounts
 
-	pool := gateway.NewPool(store, a.Store, a.Storage, nil)
-	pool.Now = a.now
 	for _, row := range report.Antigravity {
 		if pct, ok := agyRowHeadroomPct(row); ok {
 			pool.UpdateSeatHeadroom(gateway.BackendAgy, row.ID, pct)
@@ -180,7 +176,7 @@ func (a *App) collectDash() (dashReport, error) {
 			pool.UpdateCodexSeatHeadroom(row.ID, pct, row.Usage != nil && row.Usage.FiveHour != nil)
 		}
 	}
-	report.Routing = pool.RoutingSummary(a.gatewayCodexHome(), nil)
+	report.Routing = pool.RoutingSummary(a.gatewayCodexHome(), nil, credits)
 	mergeLiveRoutingStats(&report.Routing, report.Gateway.Health)
 	report.AntigravityAlerts = a.collectDashAntigravityAlerts()
 	return report, nil

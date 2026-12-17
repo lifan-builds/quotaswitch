@@ -41,6 +41,17 @@ type codexCandidateLoopConfig struct {
 	handleResponse      func(resp *http.Response, cand CodexCandidate, candModel string, hasNext bool) codexResponseOutcome
 }
 
+func candidateModes(candidates []CodexCandidate) (oauth, api bool) {
+	for i := range candidates {
+		if candidates[i].AuthMode == codex.AuthModeAPIKey {
+			api = true
+		} else {
+			oauth = true
+		}
+	}
+	return oauth, api
+}
+
 func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, cfg codexCandidateLoopConfig) (bool, int, error) {
 	ctx := r.Context()
 	var lastStatus int
@@ -243,6 +254,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 	}
 	var oauthModel, apiModel string
 	var hasModelField bool
+	var rawMap map[string]json.RawMessage
 	decision := RouteDecision{Tier: TierPrimary}
 	oauthBodyBytes := bodyBytes
 	apiBodyBytes := bodyBytes
@@ -250,8 +262,9 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 
 	if !native {
 		var rawInputModel string
-		var rawMap map[string]json.RawMessage
-		if json.Unmarshal(bodyBytes, &rawMap) == nil {
+		if json.Unmarshal(bodyBytes, &rawMap) != nil {
+			rawMap = nil
+		} else {
 			if rawMap == nil {
 				writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "expected a JSON object")
 				return
@@ -276,27 +289,19 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		}
 		oauthModel, _ = codexOAuthModelFor(decision, s.CodexHome)
 		apiModel = openAIAPIKeyModelFor(decision)
-		if rawMap != nil {
-			apiBodyBytes, oauthBodyBytes = prepareResponsesBodies(rawMap, bodyBytes, decision, hasModelField, apiModel, oauthModel)
-		}
 	}
-
-	acctFilter := r.Header.Get(HeaderAccount)
-	authPref := r.Header.Get(HeaderAuth)
-	var candidates []CodexCandidate
-	var err error
-	if native || s.Pool == nil {
-		if s.Pool != nil {
-			candidates, err = s.Pool.CodexCandidatesWithMode(acctFilter, authPref)
-		} else {
-			err = errors.New("Codex account store is not configured")
-		}
-	} else {
-		candidates, err = s.Pool.CodexCandidatesForTier(acctFilter, authPref, decision.Tier)
+	if s.Pool == nil {
+		writeCodexPoolError(w, 0, errors.New("Codex account store is not configured"))
+		return
 	}
+	acctFilter, authPref := r.Header.Get(HeaderAccount), r.Header.Get(HeaderAuth)
+	candidates, err := s.Pool.CodexCandidatesForTier(acctFilter, authPref, decision.Tier)
 	if err != nil || len(candidates) == 0 {
 		writeCodexPoolError(w, 0, err)
 		return
+	}
+	if rawMap != nil {
+		apiBodyBytes, oauthBodyBytes = prepareResponsesBodies(rawMap, bodyBytes, decision, hasModelField, apiModel, oauthModel, candidates)
 	}
 
 	handled, lastStatus, lastErr := s.runCodexCandidateLoop(w, r, codexCandidateLoopConfig{
@@ -308,7 +313,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		apiModel:            apiModel,
 		meterAPIModel:       hasModelField,
 		native:              native,
-		hadAPIKeyConfigured: !native && s.Pool.hasMatchingCodexAPIKey(acctFilter, authPref),
+		hadAPIKeyConfigured: decision.Tier == TierBackground && s.Pool.hasMatchingCodexAPIKey(acctFilter, authPref),
 		handleResponse: func(resp *http.Response, cand CodexCandidate, candModel string, hasNext bool) codexResponseOutcome {
 			if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 				usage, complete, committed, streamErr := s.forwardResponsesStream(r.Context(), w, resp, cand, decision.Tier, candModel, hasNext)
@@ -328,9 +333,10 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 	}
 }
 
-func prepareResponsesBodies(rawMap map[string]json.RawMessage, origBody []byte, decision RouteDecision, hasModelField bool, apiModel, oauthModel string) (apiBody, oauthBody []byte) {
+func prepareResponsesBodies(rawMap map[string]json.RawMessage, origBody []byte, decision RouteDecision, hasModelField bool, apiModel, oauthModel string, candidates []CodexCandidate) (apiBody, oauthBody []byte) {
+	useOAuth, useAPI := candidateModes(candidates)
 	apiBody = origBody
-	if hasModelField {
+	if useAPI && hasModelField {
 		if encoded, err := json.Marshal(apiModel); err == nil {
 			rawMap["model"] = encoded
 		}
@@ -339,6 +345,9 @@ func prepareResponsesBodies(rawMap map[string]json.RawMessage, origBody []byte, 
 		}
 	}
 
+	if !useOAuth {
+		return apiBody, nil
+	}
 	if _, hasStore := rawMap["store"]; !hasStore {
 		rawMap["store"] = json.RawMessage("false")
 	}

@@ -297,7 +297,8 @@ func codexOAuthModelFor(d RouteDecision, codexHome string) (string, string) {
 		}
 		return primaryCodex, defaultEffortForModel(primaryCodex)
 	}
-	_, upstream, eff := ResolveModel(d.RequestedModel, codexHome)
+	model := strings.TrimPrefix(strings.TrimSpace(d.RequestedModel), "models/")
+	_, upstream, eff := resolveCodexModel(model, entries, primaryCodex, fastCodex)
 	if d.Tier == TierBackground {
 		if d.Explicit && !isFastCodexSlug(upstream) {
 			return fastCodex, "low"
@@ -430,7 +431,7 @@ func (p *Pool) preferAgyPrimary(acctFilter, authPref string) bool {
 	return hasA && (!hasC || aPct > cPct)
 }
 
-func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) RoutingSummary {
+func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats, credits *CreditsReport) RoutingSummary {
 	out := RoutingSummary{
 		AutopilotState: "idle",
 		Primary:        RoutingTierTarget{Tier: TierPrimary, Mode: "unavailable"},
@@ -507,7 +508,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) RoutingSumma
 
 	// Determine background / subagent / batch credit-expiry autopilot target (side-effect-free).
 	var activeCredit *AccountCreditStatus
-	if credits, err := p.CreditsSummary(); err == nil && credits != nil {
+	if credits != nil {
 		for i := range credits.Accounts {
 			st := &credits.Accounts[i]
 			if st.Expired || st.CoolingDown || st.depleted() {
@@ -553,10 +554,10 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) RoutingSumma
 			}
 		}
 	case len(codexOAuth) > 0:
-		bgCodex, _ := p.CodexCandidatesForTier("", "oauth", TierBackground)
 		cand := codexOAuth[0]
-		if len(bgCodex) > 0 {
-			cand = bgCodex[0]
+		// Background demotes the active seat only among ready candidates.
+		if cand.Active && len(codexOAuth) > 1 && !p.isCoolingDown(BackendCodex, codexOAuth[1].ID, p.now()) {
+			cand = codexOAuth[1]
 		}
 		detail := "secondary seat"
 		if cand.Active {
@@ -572,10 +573,10 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) RoutingSumma
 			Detail:   detail,
 		}
 	case len(agyPrimary) > 0:
-		bgAgy, _ := p.AgyCandidatesForTier("", TierBackground)
 		cand := agyPrimary[0]
-		if len(bgAgy) > 0 {
-			cand = bgAgy[0]
+		// Background demotes the active seat only among ready candidates.
+		if cand.Active && len(agyPrimary) > 1 && !p.isCoolingDown(BackendAgy, agyPrimary[1].ID, p.now()) {
+			cand = agyPrimary[1]
 		}
 		detail := "secondary Flash seat"
 		if cand.Active {
