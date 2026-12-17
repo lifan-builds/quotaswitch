@@ -57,19 +57,18 @@ type resetHistory struct {
 	ShortObservedEnd  *time.Time `json:"short_observed_end,omitempty"`
 }
 
-func (r *weeklyRedemption) observe(q QuotaSnapshot, now time.Time) bool {
-	if r.Seat == "" || r.PeriodUnknown || r.observedOperation() == "" {
-		return false
-	}
-	before := r.resetHistory
+// An observed end orders quota samples independently of the operation's
+// outcome. Even an unknown period can retain a verified healthy end.
+func (h *resetHistory) observe(q QuotaSnapshot, now time.Time) bool {
+	before := *h
 	record := func(w *Window, last **time.Time) {
 		if w != nil && w.UsedPercent < 99 && w.ResetsAt != nil && w.ResetsAt.After(now) && (*last == nil || w.ResetsAt.After(**last)) {
 			*last = w.ResetsAt
 		}
 	}
-	record(q.Weekly, &r.WeeklyObservedEnd)
-	record(q.FiveHour, &r.ShortObservedEnd)
-	return before != r.resetHistory
+	record(q.Weekly, &h.WeeklyObservedEnd)
+	record(q.FiveHour, &h.ShortObservedEnd)
+	return before != *h
 }
 
 func (h resetHistory) older(w *Window, short bool) bool {
@@ -379,7 +378,7 @@ func (r weeklyRedemption) decide(store *Store, account StoredAccount, q *QuotaSn
 	}
 	// A second lookup decides whether to spend, but it can carry an
 	// older end than the first. Retain both healthy observations.
-	observed := plan.automatic && r.observe(plan.Quota, now)
+	observed := plan.automatic && r.Seat != "" && r.observedOperation() != "" && r.observe(plan.Quota, now)
 	limit := q.resetLimit()
 	w := r.period(*q)
 	stale := r.older(limit, limit == q.FiveHour) ||
@@ -388,7 +387,7 @@ func (r weeklyRedemption) decide(store *Store, account StoredAccount, q *QuotaSn
 		// A stale limit cannot resolve the receipt or authorize a send.
 		// The independently measured other limit may still advance.
 		identified := !stale && r.identifyPeriod(*q, now)
-		observed = r.observe(*q, now) || observed
+		observed = (r.Seat != "" && r.observe(*q, now)) || observed
 		recovered := !stale && r.recovered(*q, now)
 		if recovered {
 			r = r.completed()
@@ -460,6 +459,16 @@ func (c *UsageClient) PrepareManualReset(ctx context.Context, store *Store, acco
 	return plan, err
 }
 
+// A failed history lookup blocks redemption, but a healthy measurement
+// remains usable whether the first read or the locked reread failed.
+func (q QuotaSnapshot) historyReadFailed(err error) (QuotaSnapshot, *ConsumeResetResult, error) {
+	if !q.WeeklyResetDue() && (q.Weekly != nil || q.FiveHour != nil) && !q.Exhausted() {
+		q.ResetHistoryError = err
+		return q, nil, nil
+	}
+	return q, nil, err
+}
+
 func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store, account StoredAccount, activeRunning bool) (QuotaSnapshot, *ConsumeResetResult, error) {
 	before, readErr := store.resetRecord(account)
 	q, err := c.fetchUsage(ctx, store, &account, activeRunning, false)
@@ -467,9 +476,9 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		return q, nil, err
 	}
 	if readErr != nil {
-		return q, nil, readErr
+		return q.historyReadFailed(readErr)
 	}
-	if !q.WeeklyResetDue() && before.RequestID == "" && !before.observe(q, c.now()) {
+	if !q.WeeklyResetDue() && before.RequestID == "" && (before.Seat == "" || !before.observe(q, c.now())) {
 		return q, nil, nil
 	}
 	return c.ConsumeResetCredit(ctx, store, account, ResetPlan{Quota: q, before: before, automatic: true}, activeRunning)
@@ -505,16 +514,15 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 	quota := plan.Quota
 	observeOnly := plan.automatic && plan.before.RequestID == "" && !quota.WeeklyResetDue()
 	unlock, err := filelock.Acquire(store.weeklyResetPath(account.ID) + ".lock")
-	if err != nil {
-		if observeOnly {
-			quota.ResetHistoryError = err
-			return quota, nil, nil
-		}
-		return quota, nil, err
+	var prior weeklyRedemption
+	if err == nil {
+		defer unlock()
+		prior, err = store.resetRecord(account)
 	}
-	defer unlock()
-	prior, err := store.resetRecord(account)
 	if err != nil {
+		if plan.automatic {
+			return quota.historyReadFailed(err)
+		}
 		return quota, nil, err
 	}
 	overtaken := plan.before.revision != prior.revision
@@ -531,7 +539,8 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 		if observeOnly || expired || err != nil {
 			// The other limit may still advance on an expired or overtaken
 			// sample. Merge evidence only, never recover or spend from it.
-			if prior.observedOperation() == plan.before.observedOperation() && prior.Seat == plan.before.Seat {
+			op := prior.observedOperation()
+			if op != "" && op == plan.before.observedOperation() && prior.Seat != "" && prior.Seat == plan.before.Seat {
 				changed := prior.observe(plan.Quota, now)
 				if changedAgain := err == nil && !observeOnly && prior.observe(quota, now); changed || changedAgain {
 					quota.ResetHistoryError = store.saveObservation(account, prior)
@@ -599,6 +608,7 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 			RequestID: newRedeemRequestID(), CreditID: pending.CreditID,
 			Short: quota.FiveHour != nil && quota.resetLimit() == quota.FiveHour,
 		}
+		pending.observe(quota, c.now())
 	} else if pending.Seat != resetSeatDigest(account) {
 		return quota, nil, ErrResetUnbound
 	}

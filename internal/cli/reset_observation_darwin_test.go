@@ -24,6 +24,14 @@ import (
 // A file flag denies replacement of just the active receipt, leaving the
 // slot lock, peer receipt and the roster writable throughout the command.
 func TestResetObservationSaveError(t *testing.T) {
+	testResetHistoryFailure(t, false)
+}
+
+func TestResetObservationRereadError(t *testing.T) {
+	testResetHistoryFailure(t, true)
+}
+
+func testResetHistoryFailure(t *testing.T, reread bool) {
 	for _, mode := range []string{"rotate", "native", "confirmed", "usage-error", "depleted", "pending-write"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newResetFixture(t)
@@ -49,7 +57,10 @@ func TestResetObservationSaveError(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = unix.Chflags(f.path, unix.UF_IMMUTABLE); err != nil {
+			if !reread {
+				err = unix.Chflags(f.path, unix.UF_IMMUTABLE)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
@@ -61,9 +72,12 @@ func TestResetObservationSaveError(t *testing.T) {
 			if err = backup.WriteFileAtomic(peer, []byte(`{"request_id":""}`), 0600); err != nil {
 				t.Fatal("peer must remain writable")
 			}
-			if err = backup.WriteFileAtomic(f.path, []byte("{}"), 0600); err == nil {
-				t.Fatal("active history must be immutable")
+			if !reread {
+				if err = backup.WriteFileAtomic(f.path, []byte("{}"), 0600); err == nil {
+					t.Fatal("active history must be immutable")
+				}
 			}
+			var denyRead sync.Once
 			var mu sync.Mutex
 			var attempts, stops int
 			ops, debits := map[string]bool{}, map[string]bool{}
@@ -74,6 +88,19 @@ func TestResetObservationSaveError(t *testing.T) {
 				id := r.Header.Get("ChatGPT-Account-Id")
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/usage"):
+					if id == "a" && reread {
+						denyRead.Do(func() {
+							if e := os.Chmod(f.path, 0); e != nil {
+								t.Error(e)
+							}
+							if _, e := os.ReadFile(f.path); !os.IsPermission(e) {
+								t.Error("reread should be denied")
+							}
+							if e := backup.WriteFileAtomic(peer, []byte(`{"request_id":""}`), 0600); e != nil {
+								t.Error(e)
+							}
+						})
+					}
 					if id == "a" && mode == "usage-error" {
 						http.Error(w, "unavailable", 503)
 						return
@@ -133,6 +160,22 @@ func TestResetObservationSaveError(t *testing.T) {
 				return result.ExitCode
 			}
 			code := call()
+			healthy := mode == "rotate" || mode == "native" || mode == "confirmed"
+			if reread {
+				if healthy && warned {
+					again := call()
+					t.Logf("DENIED-REPEAT %s code=%d reported=%t", mode, again, warned)
+					if again != code || !warned {
+						t.Error("an unreadable receipt displaced the healthy observation on repeat")
+					}
+				}
+				if _, e := os.ReadFile(f.path); !os.IsPermission(e) {
+					t.Fatal("active history was not denied throughout")
+				}
+				if err = os.Chmod(f.path, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			saved, err := os.ReadFile(f.path)
 			if err != nil || string(saved) != string(original) {
 				t.Fatal("failed replacement changed history")
@@ -143,7 +186,6 @@ func TestResetObservationSaveError(t *testing.T) {
 			}
 			active := data.ActiveAccountID != nil && *data.ActiveAccountID == "slot"
 			want := map[string]int{"rotate": 0, "native": 200, "confirmed": 0, "usage-error": 503, "depleted": 503, "pending-write": 1}[mode]
-			healthy := mode == "rotate" || mode == "native" || mode == "confirmed"
 			mu.Lock()
 			t.Logf("DENIED %s code=%d active=%t stops=%d attempts=%d operations=%d debits=%d peer_writable=true", mode, code, active, stops, attempts, len(ops), len(debits))
 			t.Logf("WARNING %s reported=%t", mode, warned)
