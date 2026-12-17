@@ -820,7 +820,7 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 			}
 		}
 	}
-	if activeIdx >= 0 && results[activeIdx].err == nil && codexSigninQuotaLow(results[activeIdx].snap) {
+	if activeIdx >= 0 && (results[activeIdx].err == nil || errors.Is(results[activeIdx].err, codex.ErrResetUnbound)) && codexSigninQuotaLow(results[activeIdx].snap) {
 		bestIdx := -1
 		for i, acct := range data.Accounts {
 			if i == activeIdx || acct.AuthMode != codex.AuthModeChatGPT || results[i].err != nil || !results[i].snap.CandidateAvailable() {
@@ -919,10 +919,14 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	ctx, cancel := context.WithTimeout(context.Background(), codexUsageTimeout)
 	defer cancel()
 
+	var unresolved error
 	if activeIdx >= 0 && (!force || preferResetActive) {
 		activeAcct := data.Accounts[activeIdx]
 		snap, resetRes, uErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, activeAcct, codexRunning)
-		if errors.Is(uErr, codex.ErrResetPending) || errors.Is(uErr, codex.ErrActiveChanged) || errors.Is(uErr, codex.ErrNotFound) {
+		if errors.Is(uErr, codex.ErrResetUnbound) {
+			// Allow a usable alternative, without spending on a second seat.
+			unresolved = uErr
+		} else if errors.Is(uErr, codex.ErrResetPending) || errors.Is(uErr, codex.ErrActiveChanged) || errors.Is(uErr, codex.ErrNotFound) {
 			return codexRotateOutcome{ExitCode: a.failCode("quota_error", "", "%v", uErr), ResetRedeemed: resetRes.Redeemed()}
 		}
 		activeHealthy := false
@@ -1111,7 +1115,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 
 	// If all other OAuth seats are currently exhausted, redeem the soonest-expiring
 	// reset credit on another OAuth seat and switch to it before falling back to API keys.
-	if len(ranked) == 0 && len(resettable) > 0 {
+	if unresolved == nil && len(ranked) == 0 && len(resettable) > 0 {
 		sort.SliceStable(resettable, func(i, j int) bool {
 			return codexResettableCandidateBetter(resettable[i].snap, resettable[j].snap, now)
 		})
@@ -1126,6 +1130,10 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			}
 			postSnap, resetRes, rErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, *cand, false)
 			if !resetRes.Redeemed() {
+				if errors.Is(rErr, codex.ErrResetUnbound) {
+					unresolved = rErr
+					break
+				}
 				if errors.Is(rErr, codex.ErrResetPending) || errors.Is(rErr, codex.ErrActiveChanged) {
 					return codexRotateOutcome{ExitCode: a.failCode("quota_error", "", "%v", rErr)}
 				}
@@ -1219,6 +1227,9 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	}
 
 	if len(ranked) == 0 {
+		if unresolved != nil {
+			return codexRotateOutcome{ExitCode: a.failCode("quota_error", "", "%v", unresolved)}
+		}
 		return codexRotateOutcome{ExitCode: a.failCode("quota_exhausted", "Run `quotaswitch codex usage --all` to inspect reset times.", "no other Codex account currently has available quota")}
 	}
 

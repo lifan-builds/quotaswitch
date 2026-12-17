@@ -152,19 +152,17 @@ func (a *App) collectDash() (dashReport, error) {
 	}
 	pool := gateway.NewPool(store, a.Store, a.Storage, nil)
 	pool.Now = a.now
-	report.CodexSeats = []accountRow{}
-	for _, row := range codexRows {
-		if row.AuthMethod == codex.AuthModeChatGPT {
-			report.CodexSeats = append(report.CodexSeats, row)
-		}
-	}
-
 	for _, row := range report.Antigravity {
 		if pct, ok := agyRowHeadroomPct(row); ok {
 			pool.UpdateSeatHeadroom(gateway.BackendAgy, row.ID, pct)
 		}
 	}
-	for _, row := range report.CodexSeats {
+	seats := []accountRow{}
+	for _, row := range codexRows {
+		if row.AuthMethod != codex.AuthModeChatGPT {
+			continue
+		}
+		seats = append(seats, row)
 		if pct, ok := minRowRemainingPct(row); ok {
 			pool.UpdateCodexSeatHeadroom(row.ID, pct, row.Usage != nil && row.Usage.FiveHour != nil)
 		}
@@ -173,6 +171,7 @@ func (a *App) collectDash() (dashReport, error) {
 	if creditsErr != nil {
 		return report, creditsErr
 	}
+	report.CodexSeats = seats
 	report.Codex = summarizeCodex(codexRows, credits, now)
 	report.Codex.UsageFetched = true
 	report.CreditGrants = credits.Accounts

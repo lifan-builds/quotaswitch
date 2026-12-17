@@ -18,7 +18,10 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
-var ErrResetPending = errors.New("previous Codex reset outcome is unresolved")
+var (
+	ErrResetPending = errors.New("previous Codex reset outcome is unresolved")
+	ErrResetUnbound = fmt.Errorf("%w: cannot verify the original workspace", ErrResetPending)
+)
 
 // A local ID can outlive its workspace. Bind an in-flight redemption to
 // stable provider identity, independent of credential and alias changes.
@@ -117,7 +120,12 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		}
 	}
 	if pending.RequestID != "" && !pending.Redeemed && pending.Seat != resetSeatDigest(account) {
-		return quota, nil, ErrResetPending
+		// An old or rebound request cannot be replayed or marked recovered
+		// from this seat's usage. Its current quota is still usable.
+		if !quota.WeeklyResetDue() {
+			return quota, nil, nil
+		}
+		return quota, nil, ErrResetUnbound
 	}
 	if !quota.WeeklyResetDue() {
 		return quota, nil, pending.observeRecovery(path, quota)

@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -449,6 +450,99 @@ func TestCodexRotationPreservesNewSignIn(t *testing.T) {
 				if json.Unmarshal(doc.Data, &got) != nil || !got.Redeemed || got.Account.ID != "a" {
 					t.Errorf("incorrect redemption report %+v", got)
 				}
+			}
+		})
+	}
+}
+
+// Released versions could save an unresolved request without a workspace
+// binding or even a reset time. Leave it intact across CLI invocations.
+func TestCodexRotateLegacyReset(t *testing.T) {
+	for _, withEnd := range []bool{false, true} {
+		t.Run(fmt.Sprintf("window=%t", withEnd), func(t *testing.T) {
+			env := newTestEnv(t, false)
+			dir, home := filepath.Join(env.dir, "store"), filepath.Join(env.dir, "codex-home")
+			store := codex.NewStore(dir, home)
+			a, b := rotationSeat(t, "a"), rotationSeat(t, "b")
+			if err := store.Save(&codex.AccountsStore{ActiveAccountID: &a.ID, Accounts: []codex.StoredAccount{a, b}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.WriteLiveAuth(a, testNow); err != nil {
+				t.Fatal(err)
+			}
+			record := `{"request_id":"original","credit_id":"first"`
+			end := testNow.Add(5 * time.Minute)
+			if withEnd {
+				record += fmt.Sprintf(`,"window_end":%q`, end.Format(time.RFC3339))
+			}
+			path := filepath.Join(dir, fmt.Sprintf("weekly-reset-%x", sha256.Sum256([]byte(a.ID))))
+			record += "}"
+			if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, step := range []struct {
+				name                string
+				usedA, usedB, fiveB int
+				later               bool
+				want                string
+			}{
+				{"healthy", 10, 100, 10, false, "a"},
+				{"healthy after restart", 10, 100, 10, false, "a"},
+				{"no eligible seat", 100, 100, 10, false, ""},
+				{"healthy alternative", 100, 10, 10, false, "b"},
+				{"return to recovered seat", 10, 10, 100, false, "a"},
+				{"later healthy window", 10, 100, 10, true, "a"},
+			} {
+				t.Run(step.name, func(t *testing.T) {
+					now := testNow
+					if step.later {
+						now = now.Add(10 * time.Minute)
+					}
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						switch r.URL.Path {
+						case "/usage":
+							five, used := 10, step.usedA
+							if r.Header.Get("ChatGPT-Account-Id") == "b" {
+								five, used = step.fiveB, step.usedB
+							}
+							field := ""
+							if withEnd || step.later {
+								field = fmt.Sprintf(`,"reset_at":%d`, now.Add(5*time.Minute).Unix())
+							}
+							fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":18000},"secondary_window":{"used_percent":%d,"limit_window_seconds":604800%s}}}`, five, used, field)
+						case "/credits":
+							io.WriteString(w, `{"available_count":1,"credits":[{"id":"second","status":"available","is_supported_by_plan":true}]}`)
+						default:
+							t.Errorf("unexpected spend or refresh: %s", r.URL.Path)
+							http.NotFound(w, r)
+						}
+					}))
+					defer server.Close()
+					app, out, _ := env.app("")
+					app.Now = func() time.Time { return now }
+					app.CodexStore = codex.NewStore(dir, home)
+					app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+					app.CodexUsage = codex.NewUsageClient()
+					app.CodexUsage.Now = app.Now
+					app.CodexUsage.OAuth = codex.OAuthConfig{Issuer: server.URL, ClientID: "test"}
+					app.CodexUsage.UsageURL, app.CodexUsage.ResetCreditsURL = server.URL+"/usage", server.URL+"/credits"
+					code := app.Run([]string{"codex", "rotate", "--no-auto-continue", "--json"})
+					doc := decodeTestEnvelope(t, out)
+					got, err := store.Load()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if step.want == "" {
+						if code != 1 || doc.Error == nil || doc.Error.Code != "quota_error" || *got.ActiveAccountID != "a" {
+							t.Fatalf("exit=%d error=%+v active=%s", code, doc.Error, *got.ActiveAccountID)
+						}
+					} else if code != 0 || doc.Error != nil || *got.ActiveAccountID != step.want {
+						t.Fatalf("exit=%d error=%+v active=%s", code, doc.Error, *got.ActiveAccountID)
+					}
+					if raw, err := os.ReadFile(path); err != nil || string(raw) != record {
+						t.Errorf("unresolved record changed: %v", err)
+					}
+				})
 			}
 		})
 	}
