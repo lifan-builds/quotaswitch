@@ -306,7 +306,7 @@ var commandSpecs = []CommandSpec{
 	{
 		Name:     "codex",
 		Group:    "Account management",
-		Synopsis: "codex <list|usage|credits|billing|summary|exec|switch|rotate|reset|add|login|warmup|status>",
+		Synopsis: "codex <list|usage|credits|billing|summary|exec|switch|rotate|reset|reset-pending|add|login|warmup|status>",
 		Summary:  "Manage and auto-rotate OpenAI Codex accounts",
 		Usage: []string{
 			"quotaswitch codex list [--active] [--no-sync] [--no-usage]",
@@ -318,6 +318,7 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch codex switch <query|-> [--relaunch] [--close-desktop] [--no-auto-continue]",
 			"quotaswitch codex rotate [--relaunch] [--close-desktop] [--no-auto-continue] [--force] [--watch] [--interval <duration>]",
 			"quotaswitch codex reset [<query>] [--credit <id>] [--dry-run]",
+			"quotaswitch codex reset-pending <seat> [--retire <confirmation>]",
 			"quotaswitch codex add [--alias <name>]",
 			"quotaswitch codex login [--alias <name>] [--no-browser] [--no-activate]",
 			"quotaswitch codex warmup [<query> | --all]",
@@ -329,9 +330,15 @@ var commandSpecs = []CommandSpec{
 			"single-use refresh tokens automatically, fetches 5-hour and weekly ChatGPT\n" +
 			"quota windows, automatically redeems soonest-expiring rate-limit reset credits\n" +
 			"when a seat exhausts its quota, restarts IDE codex app-server extensions,\n" +
-			"relaunches Codex Desktop, and auto-continues quota-stopped sessions via `codex queue`.",
+			"relaunches Codex Desktop, and auto-continues quota-stopped sessions via `codex queue`.\n\n" +
+			"For an unresolved legacy reset, inspect `codex reset-pending <seat>` and\n" +
+			"repeat with the displayed --retire confirmation. The old outcome stays unknown.\n" +
+			"Retirement spends nothing. Resets pause for seven days or until the recorded\n" +
+			"window ends, whichever is later. Afterward, fresh usage and available credits\n" +
+			"can trigger a new automatic reset. Other seats and usable quota remain available.",
 		Options: []OptionSpec{
 			{Flag: "--no-activate", Description: "Save a login without changing live auth or the active account"},
+			{Flag: "--retire <confirmation>", Description: "Inspect reset-pending first. Retire one legacy request offline and pause this seat’s manual and automatic resets for at least seven days."},
 			{Flag: "--relaunch", Description: "Gracefully quit and reopen Codex Desktop when switching/rotating"},
 			{Flag: "--close-desktop", Description: "Gracefully close running Codex processes before switching"},
 			{Flag: "--no-auto-continue", Description: "Do not auto-continue interrupted Codex sessions"},

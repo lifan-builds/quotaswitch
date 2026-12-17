@@ -53,6 +53,9 @@ func (a *App) cmdCodex(args []string) int {
 	case "reset":
 		a.Command = "codex.reset"
 		return a.cmdCodexReset(rest)
+	case "reset-pending":
+		a.Command = "codex.reset-pending"
+		return a.cmdCodexPendingReset(rest)
 	case "add":
 		a.Command = "codex.add"
 		return a.cmdCodexAdd(rest)
@@ -78,7 +81,7 @@ func (a *App) cmdCodex(args []string) int {
 		a.Command = "codex.status"
 		return a.cmdCodexStatus(rest)
 	default:
-		return a.usageFor("codex", "unknown codex subcommand %q (expected list, usage, credits, billing, summary, exec, switch, rotate, reset, add, login, warmup, or status)", sub)
+		return a.usageFor("codex", "unknown codex subcommand %q (expected list, usage, credits, billing, summary, exec, switch, rotate, reset, reset-pending, add, login, warmup, or status)", sub)
 	}
 }
 
@@ -820,7 +823,7 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 			}
 		}
 	}
-	if activeIdx >= 0 && (results[activeIdx].err == nil || errors.Is(results[activeIdx].err, codex.ErrResetUnbound)) && codexSigninQuotaLow(results[activeIdx].snap) {
+	if activeIdx >= 0 && (results[activeIdx].err == nil || errors.Is(results[activeIdx].err, codex.ErrResetUnbound) || errors.Is(results[activeIdx].err, codex.ErrResetHeld)) && codexSigninQuotaLow(results[activeIdx].snap) {
 		bestIdx := -1
 		for i, acct := range data.Accounts {
 			if i == activeIdx || acct.AuthMode != codex.AuthModeChatGPT || results[i].err != nil || !results[i].snap.CandidateAvailable() {
@@ -923,7 +926,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	if activeIdx >= 0 && (!force || preferResetActive) {
 		activeAcct := data.Accounts[activeIdx]
 		snap, resetRes, uErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, activeAcct, codexRunning)
-		if errors.Is(uErr, codex.ErrResetUnbound) {
+		if errors.Is(uErr, codex.ErrResetUnbound) || errors.Is(uErr, codex.ErrResetHeld) {
 			// Allow a usable alternative, without spending on a second seat.
 			unresolved = uErr
 		} else if errors.Is(uErr, codex.ErrResetPending) || errors.Is(uErr, codex.ErrActiveChanged) || errors.Is(uErr, codex.ErrNotFound) {
@@ -1115,7 +1118,9 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 
 	// If all other OAuth seats are currently exhausted, redeem the soonest-expiring
 	// reset credit on another OAuth seat and switch to it before falling back to API keys.
-	if unresolved == nil && len(ranked) == 0 && len(resettable) > 0 {
+	// Retirement pauses only its own seat. An unresolved operation still
+	// blocks a second spend during this rotation.
+	if !errors.Is(unresolved, codex.ErrResetUnbound) && len(ranked) == 0 && len(resettable) > 0 {
 		sort.SliceStable(resettable, func(i, j int) bool {
 			return codexResettableCandidateBetter(resettable[i].snap, resettable[j].snap, now)
 		})
@@ -1130,6 +1135,10 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			}
 			postSnap, resetRes, rErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, *cand, false)
 			if !resetRes.Redeemed() {
+				if errors.Is(rErr, codex.ErrResetHeld) {
+					unresolved = rErr
+					continue
+				}
 				if errors.Is(rErr, codex.ErrResetUnbound) {
 					unresolved = rErr
 					break
@@ -1228,7 +1237,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 
 	if len(ranked) == 0 {
 		if unresolved != nil {
-			return codexRotateOutcome{ExitCode: a.failCode("quota_error", "", "%v", unresolved)}
+			return codexRotateOutcome{ExitCode: a.failCode("quota_error", "Inspect the affected seat with `quotaswitch codex reset-pending <seat>`.", "%v", unresolved)}
 		}
 		return codexRotateOutcome{ExitCode: a.failCode("quota_exhausted", "Run `quotaswitch codex usage --all` to inspect reset times.", "no other Codex account currently has available quota")}
 	}
@@ -1280,6 +1289,57 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		fmt.Fprintf(a.Out, "Auto-continued %d interrupted Codex session(s).\n", len(res.AutoContinued))
 	}
 	return codexRotateOutcome{ExitCode: 0, Rotated: true}
+}
+
+func (a *App) cmdCodexPendingReset(args []string) int {
+	fs := a.newFlagSet("codex")
+	retire := fs.String("retire", "", "confirm retirement of an unresolved legacy request")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 1 || (fs.NFlag() > 0 && *retire == "") {
+		return a.usageFor("codex", "reset-pending requires one seat and a confirmation when using --retire")
+	}
+	store, code := a.requireCodexStore()
+	if code != 0 {
+		return code
+	}
+	data, err := store.Load()
+	if err != nil {
+		return a.failCode("codex_store_error", "", "%v", err)
+	}
+	target, err := codex.Resolve(data, fs.Arg(0))
+	if err != nil {
+		return a.failCode("account_not_found", "", "%v", err)
+	}
+	if target.AuthMode != codex.AuthModeChatGPT {
+		return a.failCode("unsupported_account", "", "Only Codex subscriptions have weekly resets.")
+	}
+	result, err := store.PendingReset(*target, *retire, a.now)
+	if err != nil {
+		return a.failCode("reset_pending_error", "", "%v", err)
+	}
+	if a.JSON {
+		return a.okJSON(result)
+	}
+	switch result.State {
+	case "unbound":
+		fmt.Fprintf(a.Out, "The previous reset outcome for %s is unknown. Retirement sends no request and pauses manual and automatic resets for this seat for at least seven days, until approximately %s if confirmed now.\n", result.Account, result.ProposedUntil.Format(time.RFC3339))
+		fmt.Fprintf(a.Out, "To retire only this request, repeat the command with --retire %s\n", result.Confirmation)
+	case "retired":
+		fmt.Fprintf(a.Out, "The previous reset outcome for %s remains unknown. Manual and automatic resets for this seat are paused until %s.\n", result.Account, result.HoldUntil.Format(time.RFC3339))
+	case "hold_elapsed":
+		fmt.Fprintf(a.Out, "The reset hold for %s ended at %s. The previous outcome remains unknown.\n", result.Account, result.HoldUntil.Format(time.RFC3339))
+	case "retry_pending":
+		fmt.Fprintf(a.Out, "Reset outcome for %s is unknown. Automatic retry uses the original request.\n", result.Account)
+	case "workspace_changed":
+		fmt.Fprintf(a.Out, "Reset outcome for %s is unknown. The original workspace is required for retry.\n", result.Account)
+	case "redeemed":
+		fmt.Fprintf(a.Out, "The reset on %s was redeemed.\n", result.Account)
+	default:
+		fmt.Fprintf(a.Out, "No pending reset for %s.\n", result.Account)
+	}
+	return 0
 }
 
 func (a *App) cmdCodexReset(args []string) int {
@@ -1375,6 +1435,9 @@ func (a *App) cmdCodexReset(args []string) int {
 
 	res, err := a.CodexUsage.ConsumeResetCredit(ctx, store, *target, creditID, activeRunning)
 	if err != nil {
+		if errors.Is(err, codex.ErrResetPending) || errors.Is(err, codex.ErrResetHeld) {
+			return a.failCode("reset_failed", "Inspect this seat with `quotaswitch codex reset-pending <seat>`.", "%v", err)
+		}
 		return a.failCode("reset_failed", "", "could not redeem reset credit on %s: %v", target.DisplayName(), err)
 	}
 	postSnap := snap

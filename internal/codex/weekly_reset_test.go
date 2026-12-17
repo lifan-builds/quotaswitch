@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lifan-builds/quotaswitch/internal/filelock"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
@@ -182,5 +183,125 @@ func TestAutoResetRetriesLostResponseWithSameRedemption(t *testing.T) {
 	quota, reset, err := fetch()
 	if err != nil || !reset.Redeemed() || reset.CreditID != "banked-1" || quota.Weekly == nil || quota.Weekly.RemainingPercent != 100 || attempts.Load() != 2 {
 		t.Fatalf("restarted client: weekly=%+v, reset=%+v, err=%v, attempts=%d", quota.Weekly, reset, err, attempts.Load())
+	}
+}
+
+func TestRetirePendingResetIsScopedAndAtomic(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	for _, scenario := range []string{"rebind", "new-request", "renew", "failed-write", "concurrent-confirm", "interrupted"} {
+		t.Run(scenario, func(t *testing.T) {
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := NewStore(t.TempDir(), t.TempDir())
+			a, b := "original", "different"
+			seat := StoredAccount{ID: "test", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccountID: &a, AccessToken: "old", RefreshToken: "first"}}
+			must(s.Save(&AccountsStore{Accounts: []StoredAccount{seat}}))
+			path := s.weeklyResetPath(seat.ID)
+			pending := weeklyRedemption{RequestID: "original", CreditID: "banked"}
+			must(pending.save(path))
+			before, err := s.PendingReset(seat, "", clock)
+			must(err)
+			if before.Confirmation == "" {
+				t.Fatal("missing confirmation")
+			}
+			original, err := os.ReadFile(path)
+			must(err)
+			confirm := func() (ResetStatus, error) { return s.PendingReset(seat, before.Confirmation, clock) }
+			switch scenario {
+			case "rebind", "renew":
+				next := seat
+				if scenario == "rebind" {
+					next.AuthData.AccountID = &b
+				}
+				next.AuthData.RefreshToken = "rotated"
+				next.AuthData.AccessToken = "rotated"
+				must(s.PersistRefreshedAccount(next, seat.AuthData.RefreshToken, now))
+				if scenario == "rebind" {
+					if _, err := confirm(); !errors.Is(err, ErrResetMismatch) {
+						t.Fatal("stale target accepted")
+					}
+					if _, err := s.PendingReset(next, before.Confirmation, clock); !errors.Is(err, ErrResetMismatch) {
+						t.Fatal("stale code accepted for replacement")
+					}
+				} else {
+					result, err := confirm()
+					must(err)
+					if result.State != "retired" {
+						t.Fatal("same workspace renewal prevented retirement")
+					}
+					return
+				}
+			case "new-request":
+				unlock, err := filelock.Acquire(path + ".lock")
+				must(err)
+				result := make(chan error, 1)
+				go func() { _, err := confirm(); result <- err }()
+				pending.RequestID = "replacement"
+				err = pending.save(path)
+				original, readErr := os.ReadFile(path)
+				unlock()
+				must(err)
+				must(readErr)
+				if err := <-result; !errors.Is(err, ErrResetMismatch) {
+					t.Fatal("retired a replacement request")
+				}
+				current, err := os.ReadFile(path)
+				must(err)
+				if string(current) != string(original) {
+					t.Fatal("changed replacement request")
+				}
+				return
+			case "failed-write":
+				must(os.Chmod(s.SwitcherDir, 0500))
+				defer os.Chmod(s.SwitcherDir, 0700)
+				if f, err := os.CreateTemp(s.SwitcherDir, "probe"); err == nil {
+					f.Close()
+					t.Skip("filesystem permits writes to read-only directory")
+				}
+				if _, err := confirm(); err == nil {
+					t.Fatal("failed save reported success")
+				}
+			case "interrupted":
+				must(os.WriteFile(filepath.Join(s.SwitcherDir, ".backup-interrupted"), []byte("{"), 0600))
+				again, err := NewStore(s.SwitcherDir, s.CodexHome).PendingReset(seat, "", clock)
+				must(err)
+				if before.Confirmation != again.Confirmation {
+					t.Fatal("partial write changed pending request")
+				}
+			case "concurrent-confirm":
+				results := make(chan ResetStatus, 8)
+				for range 8 {
+					go func() {
+						status, err := confirm()
+						if err != nil {
+							t.Error(err)
+						}
+						results <- status
+					}()
+				}
+				for range 8 {
+					result := <-results
+					if result.HoldUntil == nil || !result.HoldUntil.Equal(*before.ProposedUntil) {
+						t.Error("inconsistent deadline")
+					}
+				}
+				info, err := os.Stat(path)
+				must(err)
+				if info.Mode().Perm() != 0600 {
+					t.Error("retired record permissions changed")
+				}
+				return
+			}
+			after, err := os.ReadFile(path)
+			must(err)
+			if string(after) != string(original) {
+				t.Fatal("unconfirmed pending request changed")
+			}
+		})
 	}
 }

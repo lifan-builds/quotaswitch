@@ -555,12 +555,19 @@ func TestFirstRoutingSummaryAfterLiveAPIKeyImport(t *testing.T) {
 				w := httptest.NewRecorder()
 				srv.ServeHTTP(w, r)
 				var summary RoutingSummary
+				count := -1
 				var target any = &summary
 				if path == "/healthz" {
-					target = &struct{ Routing *RoutingSummary }{&summary}
+					target = &struct {
+						Routing *RoutingSummary
+						Count   *int `json:"codex_accounts"`
+					}{&summary, &count}
 				}
 				if err := json.Unmarshal(w.Body.Bytes(), target); err != nil {
 					t.Fatal(err)
+				}
+				if path == "/healthz" && count != min(i, 1) {
+					t.Errorf("request %d count before routing import = %d", i, count)
 				}
 				if w.Code != 200 || summary.Primary.Mode != primary || summary.Background.Mode != background {
 					t.Errorf("request %d: status=%d routing=%+v", i+1, w.Code, summary)

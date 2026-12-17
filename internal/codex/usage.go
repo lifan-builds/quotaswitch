@@ -416,10 +416,6 @@ func newRedeemRequestID() string {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, account StoredAccount, creditID string, activeRunning bool) (*ConsumeResetResult, error) {
-	return c.consumeResetCredit(ctx, store, &account, creditID, newRedeemRequestID(), activeRunning)
-}
-
 func (c *UsageClient) consumeResetCredit(ctx context.Context, store *Store, account *StoredAccount, creditID, reqID string, activeRunning bool) (*ConsumeResetResult, error) {
 	if account.AuthMode == AuthModeAPIKey {
 		return nil, errors.New("API-key accounts do not support rate-limit reset credits")

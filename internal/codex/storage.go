@@ -221,12 +221,20 @@ func (s *Store) Exists() bool {
 }
 
 func (s *Store) Load() (*AccountsStore, error) {
+	return s.loadIfChanged(nil)
+}
+
+func (s *Store) loadIfChanged(known *AccountsStore) (*AccountsStore, error) {
 	raw, err := os.ReadFile(s.AccountsPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return &AccountsStore{Version: 1, Accounts: []StoredAccount{}, revision: sha256.Sum256(nil)}, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	revision := sha256.Sum256(raw)
+	if known != nil && len(raw) != 0 && revision == known.revision {
+		return known, nil
 	}
 	var data AccountsStore
 	if err := json.Unmarshal(raw, &data); err != nil {
@@ -238,7 +246,7 @@ func (s *Store) Load() (*AccountsStore, error) {
 	if data.Accounts == nil {
 		data.Accounts = []StoredAccount{}
 	}
-	data.revision = sha256.Sum256(raw)
+	data.revision = revision
 	return &data, nil
 }
 
@@ -446,14 +454,24 @@ func (s *Store) WriteLiveAuth(account StoredAccount, now time.Time) error {
 	return backup.WriteFileAtomic(s.LiveAuthPath(), encoded, 0o600)
 }
 
-// LoadSynced returns a fresh roster even if live-auth reconciliation fails.
-// SyncActiveFromLiveAuth loads it under the refresh lock before reading auth.json.
+// LoadSynced rejects malformed input before waiting on the refresh lock.
+// Reuse the decoded roster only if its revision still matches under lock.
 func (s *Store) LoadSynced(now time.Time) (*AccountsStore, error) {
-	data := new(AccountsStore)
-	if _, err := s.SyncActiveFromLiveAuth(data, now); err != nil && data.Accounts == nil {
-		return s.Load()
+	data, err := s.Load()
+	if err != nil {
+		return nil, err
 	}
-	return data, nil
+	unlock, err := s.lockAccounts()
+	if err != nil {
+		return data, nil
+	}
+	defer unlock()
+	current, err := s.loadIfChanged(data)
+	if err != nil {
+		return data, nil
+	}
+	_, _ = s.syncActiveLocked(current, now)
+	return current, nil
 }
 
 // SyncActiveFromLiveAuth reconciles single-use refresh tokens rotated by Codex

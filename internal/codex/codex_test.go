@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/lifan-builds/quotaswitch/internal/filelock"
 )
 
 func makeTestIDToken(t *testing.T, email, sub, acctID, plan string, exp time.Time) string {
@@ -37,6 +38,35 @@ func makeTestIDToken(t *testing.T, email, sub, acctID, plan string, exp time.Tim
 		t.Fatal(err)
 	}
 	return "e30." + base64.RawURLEncoding.EncodeToString(raw) + ".sig"
+}
+
+func TestLoadSyncedRejectsMalformedRosterBeforeLock(t *testing.T) {
+	store := NewStore(t.TempDir(), t.TempDir())
+	if err := os.WriteFile(store.AccountsPath(), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadSynced(time.Now()); err == nil {
+		t.Fatal("accepted malformed roster")
+	}
+	lock := filepath.Join(store.SwitcherDir, "accounts.lock")
+	if _, err := os.Stat(lock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid roster created a lock: %v", err)
+	}
+	release, err := filelock.Acquire(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	done := make(chan error, 1)
+	go func() { _, err := store.LoadSynced(time.Now()); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "invalid Codex accounts.json") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("malformed roster waited for the refresh lock")
+	}
 }
 
 func TestLoadSyncedDistinguishesLiveAndRosterErrors(t *testing.T) {

@@ -162,10 +162,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.isAuthorized(r) {
 		codexCount, agyCount := 0, 0
-		routing, credits, _ := s.Pool.RoutingSummary(s.CodexHome, &s.Stats)
 		if s.Pool != nil {
 			codexCount, agyCount = s.Pool.Summary()
 		}
+		routing, credits, _ := s.Pool.RoutingSummary(s.CodexHome, &s.Stats)
 		resp["codex_accounts"] = codexCount
 		resp["agy_accounts"] = agyCount
 		resp["models_count"] = len(CombinedModelEntries(s.CodexHome))

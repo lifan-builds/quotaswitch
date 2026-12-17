@@ -152,6 +152,16 @@ func (a *App) collectDash() (dashReport, error) {
 	}
 	pool := gateway.NewPool(store, a.Store, a.Storage, nil)
 	pool.Now = a.now
+	// A cold routing lookup may import live credentials. The dashboard
+	// shows the pre-import roster and must surface ledger errors first.
+	var initial *gateway.CreditsReport
+	if store != nil && len(codexRows) == 0 {
+		var err error
+		initial, err = pool.CreditsSummary()
+		if err != nil {
+			return report, err
+		}
+	}
 	for _, row := range report.Antigravity {
 		if pct, ok := agyRowHeadroomPct(row); ok {
 			pool.UpdateSeatHeadroom(gateway.BackendAgy, row.ID, pct)
@@ -168,6 +178,9 @@ func (a *App) collectDash() (dashReport, error) {
 		}
 	}
 	routing, credits, creditsErr := pool.RoutingSummary(a.gatewayCodexHome(), nil)
+	if initial != nil {
+		credits = initial
+	}
 	if creditsErr != nil {
 		return report, creditsErr
 	}

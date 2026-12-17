@@ -19,8 +19,10 @@ import (
 )
 
 var (
-	ErrResetPending = errors.New("previous Codex reset outcome is unresolved")
-	ErrResetUnbound = fmt.Errorf("%w: cannot verify the original workspace", ErrResetPending)
+	ErrResetPending  = errors.New("previous Codex reset outcome is unresolved")
+	ErrResetUnbound  = fmt.Errorf("%w: cannot verify the original workspace", ErrResetPending)
+	ErrResetHeld     = errors.New("manual and automatic resets are paused for this account")
+	ErrResetMismatch = errors.New("the pending reset or workspace changed. Check reset-pending again")
 )
 
 // A local ID can outlive its workspace. Bind an in-flight redemption to
@@ -41,11 +43,116 @@ func resetSeatDigest(a StoredAccount) string {
 // WHAM can report the old weekly usage after consuming a credit. Keep the same
 // redemption across processes until the weekly balance recovers or the window expires.
 type weeklyRedemption struct {
-	Seat      string     `json:"seat,omitempty"`
-	RequestID string     `json:"request_id"`
-	CreditID  string     `json:"credit_id,omitempty"`
-	WindowEnd *time.Time `json:"window_end,omitempty"`
-	Redeemed  bool       `json:"redeemed,omitempty"`
+	Seat         string     `json:"seat,omitempty"`
+	RequestID    string     `json:"request_id"`
+	CreditID     string     `json:"credit_id,omitempty"`
+	WindowEnd    *time.Time `json:"window_end,omitempty"`
+	Redeemed     bool       `json:"redeemed,omitempty"`
+	RetiredUntil *time.Time `json:"retired_until,omitempty"`
+}
+
+func (s *Store) weeklyResetPath(id string) string {
+	return filepath.Join(s.SwitcherDir, fmt.Sprintf("weekly-reset-%x", sha256.Sum256([]byte(id))))
+}
+
+func readRedemption(path string) (weeklyRedemption, error) {
+	var pending weeklyRedemption
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		err = json.Unmarshal(raw, &pending)
+	} else if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	return pending, err
+}
+
+type ResetStatus struct {
+	Account       string     `json:"account"`
+	State         string     `json:"state"`
+	Outcome       string     `json:"outcome,omitempty"`
+	Confirmation  string     `json:"confirmation,omitempty"`
+	ProposedUntil *time.Time `json:"proposed_hold_until,omitempty"`
+	HoldUntil     *time.Time `json:"hold_until,omitempty"`
+	Scope         string     `json:"scope,omitempty"`
+}
+
+// PendingReset only inspects local state. Confirmation retires one unbound
+// request without guessing the original workspace, window, or outcome.
+func (s *Store) PendingReset(sample StoredAccount, confirmation string, clock func() time.Time) (ResetStatus, error) {
+	path := s.weeklyResetPath(sample.ID)
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return ResetStatus{}, err
+	}
+	defer unlock()
+	release, err := s.lockAccounts()
+	if err != nil {
+		return ResetStatus{}, err
+	}
+	defer release()
+	data, err := s.Load()
+	if err != nil {
+		return ResetStatus{}, err
+	}
+	account := data.MatchSeat(sample)
+	if account == nil {
+		return ResetStatus{}, ErrResetMismatch
+	}
+	pending, err := readRedemption(path)
+	if err != nil {
+		return ResetStatus{}, err
+	}
+	status := ResetStatus{Account: account.DisplayName(), State: "none"}
+	switch {
+	case pending.RequestID == "":
+	case pending.Redeemed:
+		status.State, status.Outcome = "redeemed", "confirmed"
+	case pending.Seat != "":
+		status.State, status.Outcome = "retry_pending", "unknown"
+		if pending.Seat != resetSeatDigest(*account) {
+			status.State = "workspace_changed"
+		}
+	default:
+		now := clock().UTC()
+		status.Outcome, status.Scope = "unknown", "manual_and_automatic"
+		// The fingerprint includes the current identity and exact original
+		// operation. Repeating it never extends an existing hold.
+		until := pending.RetiredUntil
+		pending.RetiredUntil = nil
+		raw, err := json.Marshal(pending)
+		if err != nil {
+			return ResetStatus{}, err
+		}
+		sum := sha256.Sum256(append(raw, []byte("\x00"+account.ID+"\x00"+resetSeatDigest(*account))...))
+		code := fmt.Sprintf("%x", sum[:16])
+		if confirmation != "" && confirmation != code {
+			return ResetStatus{}, ErrResetMismatch
+		}
+		if until == nil {
+			end := now.Add(7 * 24 * time.Hour)
+			if pending.WindowEnd != nil && pending.WindowEnd.After(end) {
+				end = pending.WindowEnd.UTC()
+			}
+			if confirmation == "" {
+				status.State, status.Confirmation, status.ProposedUntil = "unbound", code, &end
+				return status, nil
+			}
+			pending.RetiredUntil = &end
+			if err := pending.save(path); err != nil {
+				return ResetStatus{}, err
+			}
+			until = &end
+		}
+		status.State, status.HoldUntil = "retired", until
+		if !now.Before(*until) {
+			status.State = "hold_elapsed"
+		}
+		return status, nil
+	}
+	if confirmation != "" {
+		return ResetStatus{}, ErrResetMismatch
+	}
+	return status, nil
 }
 
 func (r weeklyRedemption) save(path string) error {
@@ -54,6 +161,37 @@ func (r weeklyRedemption) save(path string) error {
 		return err
 	}
 	return backup.WriteFileAtomic(path, raw, 0o600)
+}
+
+// Manual requests share the weekly lock so a new request cannot bypass a
+// pending automatic redemption or race an offline retirement.
+func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, account StoredAccount, creditID string, activeRunning bool) (*ConsumeResetResult, error) {
+	path := store.weeklyResetPath(account.ID)
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	pending, err := readRedemption(path)
+	if err != nil {
+		return nil, err
+	}
+	if pending.RetiredUntil != nil {
+		if c.now().Before(*pending.RetiredUntil) {
+			return nil, ErrResetHeld
+		}
+	} else if pending.RequestID != "" && !pending.Redeemed {
+		return nil, ErrResetPending
+	}
+	data, err := store.Load()
+	if err != nil {
+		return nil, err
+	}
+	current := data.MatchSeat(account)
+	if current == nil {
+		return nil, ErrNotFound
+	}
+	return c.consumeResetCredit(ctx, store, current, creditID, newRedeemRequestID(), activeRunning)
 }
 
 func (r weeklyRedemption) observeRecovery(path string, quota QuotaSnapshot) error {
@@ -77,7 +215,7 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 	if err != nil || account.AuthMode == AuthModeAPIKey {
 		return quota, nil, err
 	}
-	path := filepath.Join(store.SwitcherDir, fmt.Sprintf("weekly-reset-%x", sha256.Sum256([]byte(account.ID))))
+	path := store.weeklyResetPath(account.ID)
 	if !quota.WeeklyResetDue() {
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			return quota, nil, nil
@@ -89,13 +227,8 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 	}
 	defer unlock()
 
-	var pending weeklyRedemption
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		if err := json.Unmarshal(raw, &pending); err != nil {
-			return quota, nil, err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	pending, err := readRedemption(path)
+	if err != nil {
 		return quota, nil, err
 	}
 	if !quota.WeeklyResetDue() && pending.RequestID == "" {
@@ -109,6 +242,17 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 	end := quota.Weekly.ResetsAt
 	if end != nil && !end.After(c.now()) {
 		return quota, nil, nil
+	}
+	if until := pending.RetiredUntil; until != nil {
+		if !quota.WeeklyResetDue() {
+			return quota, nil, nil
+		}
+		if c.now().Before(*until) {
+			return quota, nil, ErrResetHeld
+		}
+		// The elapsed hold permits a new operation only on fresh quota
+		// evidence. Never reuse the legacy credit or request ID.
+		pending = weeklyRedemption{}
 	}
 	if end != nil && pending.WindowEnd != nil {
 		if end.Before(*pending.WindowEnd) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,6 +50,53 @@ func newDashEnv(t *testing.T) (*testEnv, *codex.Store) {
 		t.Fatalf("calibrate failed: %s", calErr)
 	}
 	return env, codexStore
+}
+
+func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
+	for _, kind := range []string{"absent", "empty"} {
+		t.Run(kind, func(t *testing.T) {
+			env := newTestEnv(t, false)
+			store := codex.NewStore(t.TempDir(), t.TempDir())
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind == "empty" {
+				must(store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{}}))
+			}
+			key := "fixture"
+			must(store.WriteLiveAuth(codex.StoredAccount{AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Key: &key}}, testNow))
+			must(os.WriteFile(store.CreditLedgerPath(), []byte("{"), 0600))
+			before, _ := os.ReadFile(store.AccountsPath())
+			for step := 0; step < 3; step++ {
+				app, out, _ := env.app("")
+				app.CodexStore = store
+				app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+				app.GatewayListenAddr = closedGatewayAddr(t)
+				app.GatewaySettingsPath = filepath.Join(env.dir, "settings")
+				code := app.Run([]string{"dash", "--json"})
+				doc := decodeTestEnvelope(t, out)
+				if step == 0 {
+					after, err := os.ReadFile(store.AccountsPath())
+					if code != 1 || doc.Error == nil || doc.Error.Code != "registry_error" || string(before) != string(after) || (kind == "absent") != os.IsNotExist(err) {
+						t.Fatal("dashboard imported a seat before reporting the bad ledger")
+					}
+					must(os.Remove(store.CreditLedgerPath()))
+					continue
+				}
+				var report dashReport
+				must(json.Unmarshal(doc.Data, &report))
+				data, err := store.Load()
+				must(err)
+				if code != 0 || len(report.CreditGrants) != step-1 || report.Codex.APICredits.Orgs != step-1 || len(data.Accounts) != 1 || data.ActiveAccountID == nil ||
+					report.Routing.Primary.Mode != "api_credits_only" || report.Routing.Background.Mode != "promo_credits_first" {
+					t.Fatalf("unexpected cold dashboard frame %d", step)
+				}
+			}
+		})
+	}
 }
 
 func TestDashJSONContract(t *testing.T) {
