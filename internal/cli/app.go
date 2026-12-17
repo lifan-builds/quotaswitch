@@ -67,6 +67,7 @@ type App struct {
 	StderrFile            *os.File
 	reader                *bufio.Reader
 	lastNotifiedUpdate    string
+	lastQuotaWarning      string
 }
 
 func New() (*App, error) {

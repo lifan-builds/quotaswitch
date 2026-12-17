@@ -49,6 +49,7 @@ type sessionPoolAttempt struct {
 }
 
 type sessionDecision struct {
+	Sample             *usage.Sample        `json:"sample,omitempty"`
 	Alias              string               `json:"account_alias"`
 	Bucket             string               `json:"bucket"`
 	Five               *int                 `json:"five_hour_pct"`
@@ -161,82 +162,27 @@ func orcaArgsForSelection(agent, model, effort string) []string {
 	return args
 }
 
-// Rotation ignores Free Claude quota and may use the Argon group. For a
-// specific ACP model, rank only the two windows belonging to its bucket.
+// The sampler has already resolved the requested model and its windows.
 func sessionQuota(row *accountRow, bucket string, now time.Time) (sessionDecision, bool) {
 	d := sessionDecision{Alias: safeSessionAlias(row.Alias, row.ID), Bucket: bucket}
-	if !groupDataUsable(row) || row.UsageError != "" {
+	if row.Usage == nil || row.Usage.Stale || row.UsageError != "" {
 		return d, false
 	}
-	at := row.groups.UpdatedAt.UTC()
-	if at.After(now) || now.Sub(at) > 2*time.Minute {
+	s := row.Usage.Sample
+	if s == nil || s.SampledAt.After(now) || now.Sub(s.SampledAt) > 2*time.Minute {
 		return d, false
 	}
-	var bindingReset *time.Time
-	var bindingPct int
-	collectGroup := func(match func(gName usage.Group) bool) bool {
-		for _, g := range row.groups.Groups {
-			if !match(g) {
-				continue
-			}
-			five, week := groupBucket(g, "5h"), groupBucket(g, "weekly")
-			if five == nil || week == nil {
-				return false
-			}
-			if d.Five == nil || five.RemainingPercent < *d.Five {
-				v := five.RemainingPercent
-				d.Five = &v
-			}
-			if d.Weekly == nil || week.RemainingPercent < *d.Weekly {
-				v := week.RemainingPercent
-				d.Weekly = &v
-			}
-			for _, b := range []*struct {
-				pct   int
-				reset string
-			}{
-				{five.RemainingPercent, five.ResetTime},
-				{week.RemainingPercent, week.ResetTime},
-			} {
-				if rst := parseBucketResetTime(b.reset); rst != nil && (bindingReset == nil || b.pct < bindingPct) {
-					bindingPct = b.pct
-					bindingReset = rst
-				}
-			}
-		}
-		return true
+	d.Sample = s
+	d.At = &s.SampledAt
+	d.Five, d.Weekly = s.FiveHour.RemainingPercent, s.Weekly.RemainingPercent
+	if !s.Complete() {
+		return d, false
 	}
-	if bucket == "3p" {
-		if !collectGroup(isClaudeGroup) {
-			return d, false
-		}
-	} else if bucket == "gemini" {
-		if !collectGroup(isGeminiModelsGroup) {
-			return d, false
-		}
-		if d.Five == nil || d.Weekly == nil {
-			if !collectGroup(isArgonGroup) {
-				return d, false
-			}
-		}
+	d.ResetAt = s.FiveHour.ResetsAt
+	if d.ResetAt == nil || (*d.Weekly < *d.Five && s.Weekly.ResetsAt != nil) {
+		d.ResetAt = s.Weekly.ResetsAt
 	}
-	d.At = &at
-	d.ResetAt = bindingReset
-	return d, d.Five != nil && d.Weekly != nil
-}
-
-func parseBucketResetTime(raw string) *time.Time {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if parsed, err := time.Parse(layout, raw); err == nil {
-			u := parsed.UTC()
-			return &u
-		}
-	}
-	return nil
+	return d, true
 }
 
 func isPaidAgySessionPlan(plan string) bool {
@@ -257,6 +203,7 @@ func chooseSession(rows []accountRow, active, bucket string, now time.Time) (*ac
 		row := &rows[i]
 		d, ok := sessionQuota(row, bucket, now)
 		if row.ID == active {
+			unknown.Sample = d.Sample
 			if !ok {
 				return nil, unknown
 			}
@@ -288,7 +235,7 @@ func chooseSession(rows []accountRow, active, bucket string, now time.Time) (*ac
 		live.Decision = "pause"
 		return nil, live
 	}
-	if bestUltra < 10 && bestFree >= 20 {
+	if bestUltra < usage.LowHeadroomPercent && bestFree >= 20 {
 		fallback.Decision = "rotate_free"
 		return free, fallback
 	}
@@ -327,6 +274,7 @@ func (a *App) sessionResult(d sessionDecision, code int) int {
 		}
 	}
 	fmt.Fprintf(a.Out, "%s %s %s %s\n", d.Decision, target, d.Alias, d.Lease)
+	renderSample(a.Out, "", d.Sample)
 	return code
 }
 
@@ -554,7 +502,7 @@ func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session st
 	}
 
 	rows := a.pickerRows(reg.Accounts, active, nil)
-	a.enrichUsageFull(rows)
+	a.enrichUsageFull(rows, model)
 	target, d := chooseSession(rows, active, bucket, a.now())
 	if explicitAgent != "" {
 		chosenEffort := effort

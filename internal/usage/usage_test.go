@@ -82,7 +82,7 @@ func TestFetchPlanAndSummary(t *testing.T) {
 		HTTPClient: server.Client(),
 		Now:        func() time.Time { return usageTestNow },
 	}
-	snapshot, err := client.Fetch(context.Background(), "acct_1", usageTestToken(usageTestNow.Add(time.Hour)))
+	snapshot, err := client.Fetch(WithModel(t.Context(), "claude-opus", "explicit"), "acct_1", usageTestToken(usageTestNow.Add(time.Hour)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestFetchFull(t *testing.T) {
 			_ = json.NewEncoder(writer).Encode(map[string]any{"paidTier": map[string]any{"id": "g1-pro-tier"}})
 		case strings.HasSuffix(request.URL.Path, ":retrieveUserQuotaSummary"):
 			_ = json.NewEncoder(writer).Encode(map[string]any{"groups": []any{
-				map[string]any{"displayName": "Gemini Models", "buckets": []any{
+				map[string]any{"displayName": "Gemini Models", "description": "Gemini 4 Neon", "buckets": []any{
 					map[string]any{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.6, "resetTime": "2026-10-29T13:11:00Z"},
 					map[string]any{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.8, "resetTime": "2026-10-22T18:11:00Z"},
 				}},
@@ -408,8 +408,7 @@ func TestSummaryChoosesMostConstrainedWindow(t *testing.T) {
 	}`), &summary); err != nil {
 		t.Fatal(err)
 	}
-	snapshot := Snapshot{}
-	applySummary(&snapshot, summary)
+	snapshot := parseSummary(WithModel(t.Context(), "claude-opus", "explicit"), summary, "", usageTestNow, cloudCodeSource, "unknown").Snapshot
 	if snapshot.FiveHour == nil || snapshot.FiveHour.RemainingPercent != 20 {
 		t.Errorf("five hour = %+v", snapshot.FiveHour)
 	}
@@ -557,9 +556,7 @@ func TestWallClockStripsMonotonic(t *testing.T) {
 	}
 }
 
-func TestSnapshotPreservesPerGroupSummariesAndBestHeadroom(t *testing.T) {
-	f99, f91, f100, f0, f89 := 0.99, 0.91, 1.0, 0.0, 0.89
-	ultraSnap := Snapshot{Plan: "Ultra"}
+func TestSnapshotPreservesPerGroupSummariesAndModelHeadroom(t *testing.T) {
 	var ultraSummary quotaSummaryResponse
 	_ = json.Unmarshal([]byte(`{
 		"groups": [
@@ -579,12 +576,7 @@ func TestSnapshotPreservesPerGroupSummariesAndBestHeadroom(t *testing.T) {
 			}
 		]
 	}`), &ultraSummary)
-	_ = f99
-	_ = f91
-	_ = f100
-	_ = f0
-	_ = f89
-	applySummary(&ultraSnap, ultraSummary)
+	ultraSnap := parseSummary(t.Context(), ultraSummary, "Ultra", usageTestNow, aiCodeSource, "gemini-4").Snapshot
 
 	if len(ultraSnap.Groups) != 2 {
 		t.Fatalf("groups = %d, want 2", len(ultraSnap.Groups))
@@ -595,11 +587,10 @@ func TestSnapshotPreservesPerGroupSummariesAndBestHeadroom(t *testing.T) {
 	if ultraSnap.Groups[1].Name != "Claude and GPT models" || ultraSnap.Groups[1].FiveHour.RemainingPercent != 100 || ultraSnap.Groups[1].Weekly.RemainingPercent != 0 {
 		t.Fatalf("unexpected Claude group summary: %+v", ultraSnap.Groups[1])
 	}
-	if pct, ok := ultraSnap.BestPrimaryHeadroom(); !ok || pct != 91 {
-		t.Fatalf("Ultra BestPrimaryHeadroom() = %d, %v; want 91, true", pct, ok)
+	if pct, ok := ultraSnap.PrimaryHeadroom(); !ok || pct != 91 {
+		t.Fatalf("Ultra Headroom() = %d, %v; want 91, true", pct, ok)
 	}
 
-	freeSnap := Snapshot{Plan: "Free"}
 	var freeSummary quotaSummaryResponse
 	_ = json.Unmarshal([]byte(`{
 		"groups": [
@@ -619,9 +610,9 @@ func TestSnapshotPreservesPerGroupSummariesAndBestHeadroom(t *testing.T) {
 			}
 		]
 	}`), &freeSummary)
-	applySummary(&freeSnap, freeSummary)
-	if pct, ok := freeSnap.BestPrimaryHeadroom(); !ok || pct != 0 {
-		t.Fatalf("Free BestPrimaryHeadroom() = %d, %v; want 0, true (must ignore Free Claude 100%%)", pct, ok)
+	freeSnap := parseSummary(t.Context(), freeSummary, "Free", usageTestNow, aiCodeSource, "gemini-4").Snapshot
+	if pct, ok := freeSnap.PrimaryHeadroom(); !ok || pct != 0 {
+		t.Fatalf("Free Headroom() = %d, %v; want 0, true (must ignore Free Claude 100%%)", pct, ok)
 	}
 }
 
@@ -775,6 +766,8 @@ func TestClientFallsBackToCloudCode(t *testing.T) {
 	}{
 		{"error", http.StatusServiceUnavailable, ""},
 		{"empty with license", http.StatusOK, `{"quotaSummary":{"groups":[]}}`},
+		{"missing track response", http.StatusOK, `{"quotaSummary":{"groups":[{"displayName":"All Models","buckets":[{"bucketId":"gemini-4-neon-high","remainingFraction":1}]}]}}`},
+		{"legacy IDs override label", http.StatusOK, `{"buckets":[{"model":{"modelId":"gemini-3.8-flash"}}],"quotaSummary":{"groups":[{"displayName":"Gemini 4","buckets":[{"bucketId":"gemini-weekly","remainingFraction":1}]}]}}`},
 		{"legacy catalog", http.StatusOK, `{
 			"buckets":[{"model":{"modelId":"gemini-3.8-flash"},"remainingFraction":1}],
 			"quotaSummary":{"groups":[{"displayName":"Gemini Models",

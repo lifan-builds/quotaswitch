@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ const usageGroupWorkers = 8
 func (a *App) cmdUsage(args []string) int {
 	fs := a.newFlagSet("usage")
 	provider := fs.String("provider", "agy", "provider to inspect: agy, codex, devin, or all")
+	model := fs.String("model", "", "Antigravity model to sample")
 	all := fs.Bool("all", false, "show every stored account")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
@@ -32,7 +34,11 @@ func (a *App) cmdUsage(args []string) int {
 	if *all && fs.NArg() > 0 {
 		return a.usageFor("usage", "usage --all does not take a query")
 	}
-	switch strings.ToLower(strings.TrimSpace(*provider)) {
+	prov := strings.ToLower(strings.TrimSpace(*provider))
+	if *model != "" && prov != "agy" {
+		return a.usageFor("usage", "--model requires the agy provider")
+	}
+	switch prov {
 	case "agy":
 	case "codex":
 		var fwd []string
@@ -62,7 +68,7 @@ func (a *App) cmdUsage(args []string) int {
 		return a.usageFor("usage", "provider must be 'agy', 'codex', 'devin', or 'all'")
 	}
 	if *all {
-		return a.cmdUsageAll()
+		return a.cmdUsageAll(*model)
 	}
 
 	reg, err := a.Store.Load()
@@ -76,7 +82,9 @@ func (a *App) cmdUsage(args []string) int {
 	if a.UsageGroups == nil {
 		return a.failCode("quota_error", "Try again later.", "quota group provider is unavailable")
 	}
-	groups, err := a.fetchUsageGroups(tokenFile)
+	ctx, cancel := context.WithTimeout(a.quotaContext(context.Background(), *model), usageGroupTimeout)
+	defer cancel()
+	groups, err := a.UsageGroups.FetchGroups(ctx, tokenFile)
 	if err != nil {
 		return a.quotaFailure(err, usageLabel(account, tokenFile))
 	}
@@ -86,6 +94,7 @@ func (a *App) cmdUsage(args []string) int {
 			"account":     account,
 			"email":       tokenFile.Email(),
 			"plan":        groups.Plan,
+			"sample":      groups.Sample,
 			"description": groups.Description,
 			"updated_at":  groups.UpdatedAt,
 			"groups":      groups.Groups,
@@ -93,6 +102,7 @@ func (a *App) cmdUsage(args []string) int {
 	}
 
 	fmt.Fprintf(a.Out, "Account: %s\n", usageLabel(account, tokenFile))
+	renderSample(a.Out, "", groups.Sample)
 	if len(groups.Groups) == 0 {
 		fmt.Fprintln(a.Out, "No quota groups returned.")
 		return 0
@@ -102,10 +112,31 @@ func (a *App) cmdUsage(args []string) int {
 	return 0
 }
 
-func (a *App) fetchUsageGroups(token *agy.TokenFile) (usage.Groups, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), usageGroupTimeout)
-	defer cancel()
-	return a.UsageGroups.FetchGroups(ctx, token)
+func renderSample(out io.Writer, prefix string, s *usage.Sample) {
+	if s == nil {
+		return
+	}
+	show := func(w usage.SampleWindow) string {
+		if w.RemainingPercent == nil {
+			return "missing"
+		}
+		return fmt.Sprintf("%d%%", *w.RemainingPercent)
+	}
+	source := s.Source
+	if s.Fallback {
+		source += " (fallback)"
+	}
+	fmt.Fprintf(out, "%s%s (%s) · group %s · 5h %s · weekly %s\n",
+		prefix, s.Model, s.ModelSource, s.SampledGroup, show(s.FiveHour), show(s.Weekly))
+	fmt.Fprintf(out, "%s%s · %s\n", prefix, source, s.SampledAt.Format(time.RFC3339))
+	for _, code := range s.Warnings {
+		switch code {
+		case usage.LowWeekly:
+			fmt.Fprintf(out, "%sWARNING %s: %s weekly %s is below %d%%. Route new work to another pool.\n", prefix, code, s.ExpectedGroup, show(s.Weekly), usage.LowHeadroomPercent)
+		case usage.GroupMismatch:
+			fmt.Fprintf(out, "%sWARNING %s: expected %s, sampled %s. Check the model before routing.\n", prefix, code, s.ExpectedGroup, s.SampledGroup)
+		}
+	}
 }
 
 type usageAccount struct {
@@ -115,7 +146,7 @@ type usageAccount struct {
 	err    error
 }
 
-func (a *App) cmdUsageAll() int {
+func (a *App) cmdUsageAll(model string) int {
 	if a.UsageGroups == nil {
 		return a.failCode("quota_error", "Try again later.", "quota group provider is unavailable")
 	}
@@ -143,7 +174,7 @@ func (a *App) cmdUsageAll() int {
 		accounts[i].token = rows[i].token
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), usageGroupTimeout)
+	ctx, cancel := context.WithTimeout(a.quotaContext(context.Background(), model), usageGroupTimeout)
 	defer cancel()
 	jobs := make(chan int)
 	workers := usageGroupWorkers
@@ -195,6 +226,7 @@ func (a *App) cmdUsageAll() int {
 			}
 			if accounts[i].err == nil {
 				item["plan"] = accounts[i].groups.Plan
+				item["sample"] = accounts[i].groups.Sample
 				item["description"] = accounts[i].groups.Description
 				item["updated_at"] = accounts[i].groups.UpdatedAt
 				item["groups"] = accounts[i].groups.Groups
@@ -236,6 +268,11 @@ func (a *App) renderUsageAllTable(accounts []usageAccount) {
 			}})
 			continue
 		}
+		if account.groups.Sample != nil {
+			var info strings.Builder
+			renderSample(&info, number+"  ", account.groups.Sample)
+			rows = append(rows, tableRow{Group: strings.TrimSuffix(info.String(), "\n")})
+		}
 		if len(account.groups.Groups) == 0 {
 			rows = append(rows, tableRow{Cells: []string{number, label, "(no quota groups returned)", "-", "-", "-", "-"}})
 			continue
@@ -247,12 +284,12 @@ func (a *App) renderUsageAllTable(accounts []usageAccount) {
 				rowNumber = number
 				rowLabel = label
 			}
-			five := groupBucket(group, "5h")
-			weekly := groupBucket(group, "weekly")
+			five := group.Bucket("5h")
+			weekly := group.Bucket("weekly")
 			rows = append(rows, tableRow{Cells: []string{
 				rowNumber,
 				rowLabel,
-				group.Name,
+				quotaGroupLabel(group.Name, group.ModelGroup),
 				a.groupPercent(five),
 				formatGroupReset(five),
 				a.groupPercent(weekly),
@@ -273,10 +310,10 @@ func (a *App) renderUsageGroupTable(groups usage.Groups) {
 	}
 	rows := make([]tableRow, 0, len(groups.Groups))
 	for _, group := range groups.Groups {
-		five := groupBucket(group, "5h")
-		weekly := groupBucket(group, "weekly")
+		five := group.Bucket("5h")
+		weekly := group.Bucket("weekly")
 		rows = append(rows, tableRow{Cells: []string{
-			group.Name,
+			quotaGroupLabel(group.Name, group.ModelGroup),
 			a.groupPercent(five),
 			formatGroupReset(five),
 			a.groupPercent(weekly),
@@ -291,46 +328,6 @@ func (a *App) groupPercent(bucket *usage.GroupBucket) string {
 		return "-"
 	}
 	return a.quotaPercent(bucket.RemainingPercent, false)
-}
-
-func groupBucket(group usage.Group, window string) *usage.GroupBucket {
-	var best *usage.GroupBucket
-	for i := range group.Buckets {
-		bucket := &group.Buckets[i]
-		if bucketUsageWindow(bucket.Window, bucket.ID) != window {
-			continue
-		}
-		if best == nil || bucket.RemainingFraction < best.RemainingFraction {
-			best = bucket
-		}
-	}
-	return best
-}
-
-func bucketUsageWindow(window, bucketID string) string {
-	if normalized := normalizeUsageWindow(window); normalized != "" {
-		return normalized
-	}
-	id := strings.ToLower(strings.TrimSpace(bucketID))
-	switch {
-	case strings.HasSuffix(id, "-5h") || strings.Contains(id, "5h"):
-		return "5h"
-	case strings.HasSuffix(id, "-weekly") || strings.Contains(id, "weekly"):
-		return "weekly"
-	default:
-		return ""
-	}
-}
-
-func normalizeUsageWindow(window string) string {
-	switch strings.ToLower(strings.TrimSpace(window)) {
-	case "5h", "5-hour", "five_hour", "five-hour":
-		return "5h"
-	case "weekly", "week":
-		return "weekly"
-	default:
-		return ""
-	}
 }
 
 func formatGroupReset(bucket *usage.GroupBucket) string {

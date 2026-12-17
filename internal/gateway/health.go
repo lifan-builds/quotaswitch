@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,12 +25,13 @@ import (
 )
 
 type HealthEvent struct {
-	Alias   string     `json:"account_alias"`
-	Bucket  string     `json:"bucket"`
-	Class   string     `json:"error_class"`
-	State   string     `json:"state"`
-	At      time.Time  `json:"timestamp"`
-	Expires *time.Time `json:"expires_at,omitempty"`
+	Sample  *usage.Sample `json:"sample,omitempty"`
+	Alias   string        `json:"account_alias"`
+	Bucket  string        `json:"bucket"`
+	Class   string        `json:"error_class"`
+	State   string        `json:"state"`
+	At      time.Time     `json:"timestamp"`
+	Expires *time.Time    `json:"expires_at,omitempty"`
 }
 
 type healthFile struct {
@@ -131,6 +133,22 @@ func (h *healthTracker) transition(e HealthEvent) {
 		return true
 	})
 	h.writeFailed = err != nil
+}
+
+func (p *Pool) observeQuota(alias string, s *usage.Sample) {
+	if s == nil || s.SampledGroup == "unknown" || s.ExpectedGroup == "unknown" {
+		return
+	}
+	for _, code := range []string{usage.GroupMismatch, usage.LowWeekly} {
+		state := "recovered"
+		if slices.Contains(s.Warnings, code) {
+			state = "warning"
+		} else if code == usage.LowWeekly && s.Weekly.RemainingPercent == nil {
+			// A missing sample cannot establish recovery.
+			continue
+		}
+		p.health.transition(HealthEvent{Alias: alias, Bucket: BackendAgy + "/" + s.ExpectedGroup, Class: code, State: state, At: s.SampledAt, Sample: s})
+	}
 }
 
 func (p *Pool) observeCredits(report *CreditsReport) {

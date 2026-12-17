@@ -91,7 +91,7 @@ func TestDashAndListRenderPerGroupAntigravityQuotasAndHeadroom(t *testing.T) {
 		Weekly:   &usage.Window{RemainingPercent: 0, ResetsAt: &weekReset, Group: "Claude and GPT models"},
 		Groups: []usage.GroupSummary{
 			{
-				Name:     "Gemini Models",
+				Name: "Gemini Models", ModelGroup: "gemini-4",
 				FiveHour: &usage.Window{RemainingPercent: 99, ResetsAt: &fiveReset, Group: "Gemini Models"},
 				Weekly:   &usage.Window{RemainingPercent: 91, ResetsAt: &weekReset, Group: "Gemini Models"},
 			},
@@ -109,7 +109,7 @@ func TestDashAndListRenderPerGroupAntigravityQuotasAndHeadroom(t *testing.T) {
 		Weekly:   &usage.Window{RemainingPercent: 89, ResetsAt: &weekReset, Group: "Gemini Models"},
 		Groups: []usage.GroupSummary{
 			{
-				Name:     "Gemini Models",
+				Name: "Gemini Models", ModelGroup: "gemini-4",
 				FiveHour: &usage.Window{RemainingPercent: 60, ResetsAt: &fiveReset, Group: "Gemini Models"},
 				Weekly:   &usage.Window{RemainingPercent: 89, ResetsAt: &weekReset, Group: "Gemini Models"},
 			},
@@ -318,14 +318,15 @@ func TestPrepareSessionArgonAndProPlanSupport(t *testing.T) {
 	if got := sessionBucket("gemini-4-argon"); got != "gemini" {
 		t.Fatalf("sessionBucket(gemini-4-argon) = %q, want gemini", got)
 	}
-	proGroups := sessionGroups(85, 40)
+	proGroups := sessionGroups(0, 40)
+	proGroups.Groups[2].Buckets[1].RemainingPercent = 85
 	freeGroups := sessionGroups(50, 100)
 	rows := []accountRow{
-		{ID: "p", Alias: "pro-acct", Plan: "Pro", groups: &proGroups},
-		{ID: "f", Alias: "free-acct", Plan: "Free", groups: &freeGroups},
+		sessionRow("p", "Pro", proGroups, "gemini-4-argon"),
+		sessionRow("f", "Free", freeGroups, "gemini-4-argon"),
 	}
 	target, d := chooseSession(rows, "p", sessionBucket("gemini-4-argon"), testNow)
-	if target == nil || target.ID != "p" || d.Decision != "primary" {
+	if target == nil || target.ID != "p" || d.Decision != "primary" || *d.Weekly != 85 {
 		t.Fatalf("expected Pro plan primary selection for gemini-4-argon, got target=%v decision=%+v", target, d)
 	}
 }
@@ -356,7 +357,7 @@ func TestDashAndListGroupResetsWhenGeminiHasCapacityAndClaudeEmpty(t *testing.T)
 		Weekly:   &usage.Window{RemainingPercent: 0, ResetsAt: &claudeWeekReset, Group: "Claude and GPT models"},
 		Groups: []usage.GroupSummary{
 			{
-				Name:     "Gemini Models",
+				Name: "Gemini Models", ModelGroup: "gemini-4",
 				FiveHour: &usage.Window{RemainingPercent: 80, ResetsAt: &gemFiveReset, Group: "Gemini Models"},
 				Weekly:   &usage.Window{RemainingPercent: 86, ResetsAt: &gemWeekReset, Group: "Gemini Models"},
 			},
@@ -571,7 +572,7 @@ func TestListSyncActiveUnifiedAccountPreservesPlanUsageAndSwitchedAt(t *testing.
 			_, _ = w.Write([]byte(`{"licenses":[{"userTier":"g1-ultra-tier","tierDisplayName":"Google AI Ultra"}]}`))
 		case strings.HasSuffix(r.URL.Path, ":fetchQuotaStatus"):
 			_, _ = w.Write([]byte(`{"quotaSummary":{"groups":[` +
-				`{"displayName":"Gemini Models","buckets":[` +
+				`{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[` +
 				`{"bucketId":"gemini-5h","refreshWindowLabel":"5h","remainingFraction":0.80,"resetTime":"` + gemFiveReset + `"},` +
 				`{"bucketId":"gemini-weekly","refreshWindowLabel":"weekly","remainingFraction":0.86,"resetTime":"` + gemWeekReset + `"}` +
 				`]},` +
@@ -644,5 +645,128 @@ func TestListSyncActiveUnifiedAccountPreservesPlanUsageAndSwitchedAt(t *testing.
 	}
 	if strings.Contains(stOut.String(), "predate") {
 		t.Fatalf("spurious stale-process warning in status after list sync:\n%s", stOut.String())
+	}
+}
+
+func TestQuotaSampleConsumers(t *testing.T) {
+	env := newTestEnv(t, true)
+	app, _, _ := env.app("")
+	if _, err := app.Store.Upsert(env.raw, "seat", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(env.dir, "antigravity_state.pbtxt"), []byte("last_selected_agent_model: MODEL_GEMINI_4_NEON_HIGH\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Aicode-Account-Track") != "consumer" {
+			t.Error("missing consumer account track")
+		}
+		switch r.URL.Path {
+		case "/ai:fetchLicenses":
+			w.Write([]byte(`{"licenses":[{"userTier":"g1-ultra-tier"}]}`))
+		case "/ai:fetchQuotaStatus":
+			w.Write([]byte(`{"quotaSummary":{"groups":[{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.86},{"bucketId":"gemini-weekly","remainingFraction":0.05}]},{"displayName":"Claude","buckets":[{"bucketId":"3p-5h","remainingFraction":1},{"bucketId":"3p-weekly","remainingFraction":1}]}]}}`))
+		case "/cc:loadCodeAssist":
+			w.Write([]byte(`{}`))
+		case "/cc:retrieveUserQuotaSummary":
+			w.Write([]byte(`{"groups":[{"displayName":"Gemini 3","buckets":[{"bucketId":"gemini-weekly","remainingFraction":1}]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	c := &usage.Client{Endpoint: server.URL + "/cc", AICodeEndpoint: server.URL + "/ai", HTTPClient: server.Client(), Now: func() time.Time { return testNow }}
+	run := func(args ...string) string {
+		t.Helper()
+		a, out, errOut := env.app("")
+		a.UsageGroups, a.Usage, a.UsageFull = c, c, c
+		a.Width = 80
+		a.AntigravityDataDir = env.dir
+		a.GatewaySettingsPath = filepath.Join(env.dir, "gateway.json")
+		a.GatewayListenAddr = closedGatewayAddr(t)
+		if code := a.Run(args); code != 0 {
+			t.Fatalf("%v exit=%d %s", args, code, errOut)
+		}
+		return out.String()
+	}
+	for _, args := range [][]string{{"usage"}, {"usage", "--all"}, {"dash"}, {"list", "--no-sync"}} {
+		t.Run(args[0]+strings.Join(args[1:], ""), func(t *testing.T) {
+			text := run(args...)
+			for _, want := range []string{"Gemini 4 Neon (active)", "group gemini-4", "5h 86%", "weekly 5%", "WARNING low_weekly", "aicode.fetchQuotaStatus", testNow.Format(time.RFC3339)} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("missing %q in %s", want, text)
+				}
+			}
+			var doc struct {
+				Data struct {
+					Sample   *usage.Sample `json:"sample"`
+					Accounts []struct {
+						Sample *usage.Sample
+						Usage  *usage.Snapshot
+					}
+					Antigravity []struct{ Usage *usage.Snapshot }
+				}
+			}
+			if err := json.Unmarshal([]byte(run(append(args, "--json")...)), &doc); err != nil {
+				t.Fatal(err)
+			}
+			s := doc.Data.Sample
+			switch args[0] {
+			case "list":
+				s = doc.Data.Accounts[0].Usage.Sample
+			case "dash":
+				s = doc.Data.Antigravity[0].Usage.Sample
+			case "usage":
+				if len(args) > 1 {
+					s = doc.Data.Accounts[0].Sample
+				}
+			}
+			if s == nil || s.Fallback || s.ModelSource != "active" || s.SampledGroup != "gemini-4" || *s.Weekly.RemainingPercent != 5 || len(s.Warnings) != 1 || s.Warnings[0] != usage.LowWeekly {
+				t.Fatalf("bad sample %+v", s)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		model string
+		want  []string
+	}{
+		{"claude-opus", []string{`"model_source":"explicit"`, `"sampled_group":"3p"`, `"warnings":[]`, `"remaining_percent":100`}},
+		{"gemini-4-argon", []string{`"sampled_group":"gemini-3"`, `"warnings":["model_group_mismatch"]`, `"status":"missing","remaining_percent":null`, `"fallback":true`}},
+	} {
+		var doc struct {
+			Data struct{ Sample json.RawMessage }
+		}
+		if err := json.Unmarshal([]byte(run("usage", "--model", tc.model, "--json")), &doc); err != nil {
+			t.Fatal(err)
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, doc.Data.Sample); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(compact.String(), want) {
+				t.Errorf("missing %s in %s", want, compact.String())
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(env.dir, "antigravity_state.pbtxt"), []byte("last_selected_agent_model: MODEL_PLACEHOLDER_M417\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	watch, out, _ := env.app("")
+	watch.AntigravityDataDir = env.dir
+	watch.UsageFull = c
+	for range 2 {
+		if code := watch.Run([]string{"rotate", "--target=cli"}); code != 0 {
+			t.Fatalf("rotate exit %d", code)
+		}
+	}
+	if strings.Count(out.String(), "WARNING model_group_mismatch") != 1 || strings.Count(out.String(), "weekly missing") != 2 {
+		t.Fatal(out.String())
+	}
+	if text := run("rotate", "--target=cli", "--json"); !strings.Contains(text, "snapshot_unknown") || !strings.Contains(text, "model_group_mismatch") {
+		t.Fatalf("rotate accepted the wrong pool: %s", text)
+	}
+	if text := run("usage", "--model", "gemini-4-argon"); !strings.Contains(text, "WARNING model_group_mismatch") || !strings.Contains(text, "weekly missing") || !strings.Contains(text, "(fallback)") {
+		t.Fatal(text)
 	}
 }

@@ -286,17 +286,18 @@ var commandSpecs = []CommandSpec{
 	{
 		Name:     "usage",
 		Group:    "Account management",
-		Synopsis: "usage [query] [--all] [--provider <agy|codex|devin|all>]",
+		Synopsis: "usage [query] [--all] [--model <id>] [--provider <agy|codex|devin|all>]",
 		Summary:  "Show Antigravity, Codex, or Devin quota usage",
 		Usage: []string{
-			"quotaswitch usage [<query>] [--provider <agy|codex|devin|all>]",
-			"quotaswitch usage --all [--provider <agy|codex|all>]",
+			"quotaswitch usage [<query>] [--model <id>] [--provider <agy|codex|devin|all>]",
+			"quotaswitch usage --all [--model <id>] [--provider <agy|codex|all>]",
 		},
 		Description: "Show the same quota groups as `agy /usage`: Gemini Models, Claude and GPT\n" +
 			"models, and any tier-specific group such as Ultra. Each group shows its 5-hour\n" +
 			"and weekly remaining percentage plus reset times. Pass --provider=devin to inspect\n" +
 			"Devin Max subscription usage, or --provider=all to compare every provider.",
 		Options: []OptionSpec{
+			{Flag: "--model <id>", Description: "Sample this Antigravity model (default: active selection or gemini-4-neon)"},
 			{Flag: "--provider <name>", Description: "Provider to inspect: agy, codex, devin, or all (default \"agy\")"},
 			{Flag: "--all", Description: "Show every stored account"},
 		},

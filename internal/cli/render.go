@@ -6,6 +6,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -138,7 +139,20 @@ func groupDisplayRows(rows []accountRow) []displayAccountRow {
 	return result
 }
 
+func renderSeatSamples(out io.Writer, rows []accountRow) {
+	for _, row := range rows {
+		if row.Usage != nil {
+			prefix := fmt.Sprintf("%02d  ", row.Number)
+			if row.Usage.Stale {
+				prefix += "stale "
+			}
+			renderSample(out, prefix, row.Usage.Sample)
+		}
+	}
+}
+
 func (a *App) renderAccountRows(rows []accountRow, now time.Time) {
+	renderSeatSamples(a.Out, rows)
 	a.renderAccountTable(rows, now, -1, "\n")
 }
 
@@ -257,7 +271,7 @@ func (a *App) accountGroupTableRows(row accountRow, now time.Time, indent, withR
 				cells = append(cells, "")
 			}
 		}
-		groupName := g.Name
+		groupName := quotaGroupLabel(g.Name, g.ModelGroup)
 		if groupName == "" {
 			groupName = "-"
 		}
@@ -300,6 +314,20 @@ func windowResetCell(w *usage.Window) string {
 		return "-"
 	}
 	return w.ResetsAt.Local().Format("2006-01-02 15:04")
+}
+
+func quotaGroupLabel(name, group string) string {
+	if strings.EqualFold(name, "Gemini Models") {
+		switch group {
+		case "gemini-4":
+			return "Gemini Models (4)"
+		case "gemini-3":
+			return "Gemini Models (3)"
+		case "unknown":
+			return "Gemini Models (?)"
+		}
+	}
+	return name
 }
 
 func shortQuotaGroupName(name string) string {

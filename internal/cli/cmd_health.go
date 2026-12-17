@@ -34,6 +34,7 @@ func (a *App) cmdHealth(args []string) int {
 				if _, err := fmt.Fprintln(a.Out, e.At.Format(time.RFC3339), e.Alias, e.Bucket, e.Class, e.State); err != nil {
 					return err
 				}
+				renderSample(a.Out, "", e.Sample)
 			}
 			return nil
 		})

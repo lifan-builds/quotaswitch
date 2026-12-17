@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -15,10 +16,15 @@ import (
 )
 
 func sessionGroups(gemini, third int) usage.Groups {
-	group := func(name string, pct int) usage.Group {
-		return usage.Group{Name: name, Buckets: []usage.GroupBucket{{Window: "5h", RemainingPercent: 100}, {Window: "weekly", RemainingPercent: pct}}}
+	group := func(name, id string, pct int) usage.Group {
+		return usage.Group{Name: name, ModelGroup: id, Buckets: []usage.GroupBucket{{Window: "5h", RemainingPercent: 100}, {Window: "weekly", RemainingPercent: pct}}}
 	}
-	return usage.Groups{UpdatedAt: testNow, Groups: []usage.Group{group("Gemini Models", gemini), group("Claude Family", third), group("Gemini 4 Argon", 0)}}
+	return usage.Groups{UpdatedAt: testNow, Groups: []usage.Group{group("Gemini Models", "gemini-4", gemini), group("Claude Family", "3p", third), group("Gemini 4 Argon", "gemini-4-argon", 0)}}
+}
+
+func sessionRow(id, plan string, g usage.Groups, model string) accountRow {
+	snapshot := g.Snapshot(usage.WithModel(context.Background(), model, "explicit"))
+	return accountRow{ID: id, Plan: plan, Usage: &snapshot, groups: &g}
 }
 
 func TestPrepareSessionBucketAndHysteresis(t *testing.T) {
@@ -39,7 +45,7 @@ func TestPrepareSessionBucketAndHysteresis(t *testing.T) {
 		{"claude-opus", "f", 24, 0, "pause"},
 	} {
 		u, f := sessionGroups(92, tc.primary), sessionGroups(47, tc.free)
-		rows := []accountRow{{ID: "u", Plan: "Ultra", groups: &u}, {ID: "f", Plan: "Free", groups: &f}}
+		rows := []accountRow{sessionRow("u", "Ultra", u, tc.model), sessionRow("f", "Free", f, tc.model)}
 		_, d := chooseSession(rows, tc.active, sessionBucket(tc.model), testNow)
 		if d.Decision != tc.want {
 			t.Errorf("%s %d/%d: %s", tc.model, tc.primary, tc.free, d.Decision)
@@ -47,12 +53,13 @@ func TestPrepareSessionBucketAndHysteresis(t *testing.T) {
 	}
 	u, f := sessionGroups(92, 100), sessionGroups(47, 100)
 	u.Groups[1].Buckets[0].RemainingPercent = 5
-	rows := []accountRow{{ID: "u", Plan: "Ultra", groups: &u}, {ID: "f", Plan: "Free", groups: &f}}
+	rows := []accountRow{sessionRow("u", "Ultra", u, "claude-opus"), sessionRow("f", "Free", f, "claude-opus")}
 	if target, _ := chooseSession(rows, "u", "3p", testNow); target != &rows[1] {
 		t.Fatal("short window ignored")
 	}
 	for _, change := range []func(){func() { u.Stale = true }, func() { u.Stale = false; u.UpdatedAt = testNow.Add(-3 * time.Minute) }, func() { u.UpdatedAt = testNow; u.Groups[1].Buckets = u.Groups[1].Buckets[:1] }} {
 		change()
+		rows[0] = sessionRow("u", "Ultra", u, "claude-opus")
 		if target, d := chooseSession(rows, "u", "3p", testNow); target != nil || d.Decision != "snapshot_unknown" {
 			t.Fatal("switched on incomplete data")
 		}

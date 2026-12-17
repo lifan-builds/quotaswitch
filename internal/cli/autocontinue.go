@@ -352,6 +352,8 @@ func classifyModelEnumSpec(enumVal string) (hubModelSpec, string) {
 		return hubModelSpec{BaseModel: "Claude Sonnet 5.5", Effort: "high"}, "claude"
 	case strings.Contains(upper, "CLAUDE") || strings.Contains(upper, "GPT") || strings.Contains(upper, "OPENAI") || strings.Contains(upper, "OPUS") || strings.Contains(upper, "SONNET"):
 		return defaultClaudeModelSpec(), "claude"
+	case strings.Contains(upper, "GEMINI_3"):
+		return hubModelSpec{BaseModel: "Gemini 3"}, "gemini"
 	case strings.Contains(upper, "GEMINI"):
 		return hubModelSpec{BaseModel: "Gemini 4 Neon", Effort: "high"}, "gemini"
 	}

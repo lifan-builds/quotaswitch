@@ -333,7 +333,7 @@ func (a *App) loadLiveRows(mode liveMode, withUsage bool) ([]accountRow, string,
 		}
 	}
 	if withUsage {
-		a.enrichUsageFull(rows)
+		a.enrichUsageFull(rows, "")
 	}
 	return rows, source, nil
 }
@@ -471,6 +471,9 @@ func groupMinRemaining(g usage.Group) (int, bool) {
 }
 
 func isGeminiModelsGroup(g usage.Group) bool {
+	if g.ModelGroup != "" {
+		return g.ModelGroup == "gemini-4"
+	}
 	name := strings.ToLower(strings.TrimSpace(g.Name))
 	return name == "gemini models" || (strings.Contains(name, "gemini") && !strings.Contains(name, "argon"))
 }
@@ -545,7 +548,7 @@ func quotaExhausted(row *accountRow) bool {
 const minCandidateQuotaPercent = 2
 
 func quotaAvailable(row *accountRow) bool {
-	if row == nil || row.UsageError != "" {
+	if row == nil || row.UsageError != "" || (row.groups != nil && row.groups.Sample != nil && !row.groups.Sample.Complete()) {
 		return false
 	}
 	if claudePct, hasClaude, argonPct, hasArgon := priorityGroupQuotas(row); hasClaude || hasArgon {

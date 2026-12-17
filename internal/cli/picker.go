@@ -112,7 +112,7 @@ func (a *App) chooseAccountNumberedMode(accounts []registry.Account, activeID, t
 	rows := a.pickerRows(accounts, activeID, numbers)
 	if withUsage {
 		fmt.Fprintln(a.Out, "Loading quota...")
-		a.enrichUsage(rows)
+		a.enrichUsage(rows, "")
 	}
 	a.renderAccountRows(rows, a.now())
 	answer, err := a.readLine("Select account number: ")
@@ -157,7 +157,7 @@ func (a *App) chooseAccountInteractiveMode(accounts []registry.Account, activeID
 	if withUsage {
 		fmt.Fprintf(a.Out, "%s\r\n", a.bold(title))
 		fmt.Fprintf(a.Out, "%s\r\n", a.dim("Loading quota..."))
-		a.enrichUsage(rows)
+		a.enrichUsage(rows, "")
 	}
 	now := a.now()
 

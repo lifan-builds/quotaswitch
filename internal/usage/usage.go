@@ -48,6 +48,7 @@ var (
 )
 
 type Window struct {
+	BucketID         string     `json:"bucket_id,omitempty"`
 	RemainingPercent int        `json:"remaining_percent"`
 	ResetsAt         *time.Time `json:"resets_at,omitempty"`
 	Group            string     `json:"group,omitempty"`
@@ -73,27 +74,15 @@ func (s Snapshot) LimitGroup() string {
 }
 
 type GroupSummary struct {
+	ModelGroup  string  `json:"model_group,omitempty"`
 	Name        string  `json:"name"`
 	Description string  `json:"description,omitempty"`
 	FiveHour    *Window `json:"five_hour,omitempty"`
 	Weekly      *Window `json:"weekly,omitempty"`
 }
 
-func (g GroupSummary) MinRemainingPercent() (int, bool) {
-	pct := 100
-	has := false
-	if g.FiveHour != nil {
-		pct = g.FiveHour.RemainingPercent
-		has = true
-	}
-	if g.Weekly != nil && (!has || g.Weekly.RemainingPercent < pct) {
-		pct = g.Weekly.RemainingPercent
-		has = true
-	}
-	return pct, has
-}
-
 type Snapshot struct {
+	Sample    *Sample        `json:"sample,omitempty"`
 	Plan      string         `json:"-"`
 	FiveHour  *Window        `json:"five_hour,omitempty"`
 	Weekly    *Window        `json:"weekly,omitempty"`
@@ -102,37 +91,23 @@ type Snapshot struct {
 	Stale     bool           `json:"stale,omitempty"`
 }
 
-// BestPrimaryHeadroom returns the best remaining quota percentage across usable
-// model groups so an account with 0% Claude weekly and 88% Gemini weekly still
-// reports 88% Gemini headroom instead of 0%.
-func (s Snapshot) BestPrimaryHeadroom() (int, bool) {
-	if len(s.Groups) > 0 {
-		freePlan := strings.EqualFold(strings.TrimSpace(s.Plan), "Free")
-		best := -1
-		for _, g := range s.Groups {
-			lower := strings.ToLower(strings.TrimSpace(g.Name))
-			if freePlan && (strings.Contains(lower, "claude") || strings.Contains(lower, "gpt")) {
-				continue
-			}
-			if pct, ok := g.MinRemainingPercent(); ok && pct > best {
-				best = pct
+// PrimaryHeadroom ranks the gateway's Gemini 4 route independently of
+// whichever model is selected in Desktop.
+func (s Snapshot) PrimaryHeadroom() (int, bool) {
+	if s.Stale {
+		return 0, false
+	}
+	var pct int
+	var found bool
+	for _, g := range s.Groups {
+		if g.ModelGroup == "gemini-4" && g.FiveHour != nil && g.Weekly != nil {
+			remaining := min(g.FiveHour.RemainingPercent, g.Weekly.RemainingPercent)
+			if !found || remaining < pct {
+				pct, found = remaining, true
 			}
 		}
-		if best >= 0 {
-			return best, true
-		}
 	}
-	pct := 100
-	has := false
-	if s.FiveHour != nil {
-		pct = s.FiveHour.RemainingPercent
-		has = true
-	}
-	if s.Weekly != nil && (!has || s.Weekly.RemainingPercent < pct) {
-		pct = s.Weekly.RemainingPercent
-		has = true
-	}
-	return pct, has
+	return pct, found
 }
 
 type Provider interface {
@@ -274,17 +249,25 @@ func (c *Client) fetch(ctx context.Context, token *agy.TokenFile, withDetail boo
 func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail bool) (Full, error) {
 	plan, ai := c.fetchAICode(ctx, accessToken)
 	if ai.QuotaSummary != nil {
+		catalog := "unknown"
+		for _, b := range ai.Buckets {
+			group := modelGroup(b.Model.ModelID)
+			if group == "gemini-4" || group == "gemini-3" {
+				if catalog != "unknown" && catalog != group {
+					catalog = "unknown"
+					break
+				}
+				catalog = group
+			}
+		}
 		now := c.now().UTC()
-		summary := quotaSummaryFromAICode(ai)
-		snap := Snapshot{UpdatedAt: now}
-		applySummary(&snap, summary)
-		if snap.FiveHour != nil || snap.Weekly != nil {
+		full := parseSummary(ctx, *ai.QuotaSummary, plan, now, aiCodeSource, catalog)
+		if full.Snapshot.FiveHour != nil || full.Snapshot.Weekly != nil {
 			if plan == "" {
 				_, assist, _ := c.loadCodeAssist(ctx, accessToken)
 				plan = planLabel(assist)
+				full.Snapshot.Plan, full.Groups.Plan = plan, plan
 			}
-			snap.Plan = plan
-			full := Full{Snapshot: snap, Groups: groupsFromSummary(summary, plan, now)}
 			if withDetail {
 				full.Detail = detailFromAICode(plan, ai, now)
 			}
@@ -297,8 +280,7 @@ func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail 
 		return Full{}, err
 	}
 	plan = cmp.Or(plan, planLabel(assist))
-	now := c.now().UTC()
-	full := Full{Snapshot: Snapshot{Plan: plan, UpdatedAt: now}}
+	full := Full{Snapshot: Snapshot{Plan: plan}}
 	var wg sync.WaitGroup
 	var quota quotaResponse
 	var quotaErr error
@@ -311,10 +293,11 @@ func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail 
 	}
 	var summary quotaSummaryResponse
 	full.Err = c.post(ctx, "retrieveUserQuotaSummary", quotaSummaryRequest{Project: project}, accessToken, &summary)
+	now := c.now().UTC()
+	full.Snapshot.UpdatedAt = now
 	wg.Wait()
 	if full.Err == nil {
-		applySummary(&full.Snapshot, summary)
-		full.Groups = groupsFromSummary(summary, plan, now)
+		full = parseSummary(ctx, summary, plan, now, cloudCodeSource, "unknown")
 	}
 	if !withDetail {
 		return full, full.Err
@@ -559,23 +542,7 @@ type aiCodeQuotaStatusResponse struct {
 			ModelID string `json:"modelId"`
 		} `json:"model"`
 	} `json:"buckets"`
-	QuotaSummary *struct {
-		Description string `json:"description"`
-		Groups      []struct {
-			DisplayName string `json:"displayName"`
-			Description string `json:"description"`
-			Buckets     []struct {
-				BucketID           string   `json:"bucketId"`
-				DisplayName        string   `json:"displayName"`
-				Description        string   `json:"description"`
-				Window             string   `json:"window"`
-				RefreshWindowLabel string   `json:"refreshWindowLabel"`
-				RemainingFraction  *float64 `json:"remainingFraction"`
-				ResetTime          string   `json:"resetTime"`
-				Disabled           bool     `json:"disabled"`
-			} `json:"buckets"`
-		} `json:"groups"`
-	} `json:"quotaSummary"`
+	QuotaSummary *quotaSummaryResponse `json:"quotaSummary"`
 }
 
 func planLabelFromLicenses(resp aiCodeLicensesResponse) string {
@@ -591,61 +558,6 @@ func planLabelFromLicenses(resp aiCodeLicensesResponse) string {
 		}
 	}
 	return ""
-}
-
-func quotaSummaryFromAICode(resp aiCodeQuotaStatusResponse) quotaSummaryResponse {
-	if resp.QuotaSummary == nil {
-		return quotaSummaryResponse{}
-	}
-	out := quotaSummaryResponse{
-		Description: resp.QuotaSummary.Description,
-	}
-	for _, g := range resp.QuotaSummary.Groups {
-		group := struct {
-			DisplayName string `json:"displayName"`
-			Description string `json:"description"`
-			Buckets     []struct {
-				BucketID          string   `json:"bucketId"`
-				DisplayName       string   `json:"displayName"`
-				Description       string   `json:"description"`
-				Window            string   `json:"window"`
-				RemainingFraction *float64 `json:"remainingFraction"`
-				ResetTime         string   `json:"resetTime"`
-			} `json:"buckets"`
-		}{
-			DisplayName: g.DisplayName,
-			Description: g.Description,
-		}
-		for _, b := range g.Buckets {
-			win := strings.TrimSpace(b.Window)
-			if win == "" {
-				win = strings.TrimSpace(b.RefreshWindowLabel)
-			}
-			frac := b.RemainingFraction
-			// Proto3 JSON omits remainingFraction when its value is 0 (exhausted).
-			if frac == nil && bucketWindow(win, b.BucketID) != "" {
-				zero := 0.0
-				frac = &zero
-			}
-			group.Buckets = append(group.Buckets, struct {
-				BucketID          string   `json:"bucketId"`
-				DisplayName       string   `json:"displayName"`
-				Description       string   `json:"description"`
-				Window            string   `json:"window"`
-				RemainingFraction *float64 `json:"remainingFraction"`
-				ResetTime         string   `json:"resetTime"`
-			}{
-				BucketID:          b.BucketID,
-				DisplayName:       b.DisplayName,
-				Description:       b.Description,
-				Window:            win,
-				RemainingFraction: frac,
-				ResetTime:         b.ResetTime,
-			})
-		}
-		out.Groups = append(out.Groups, group)
-	}
-	return out
 }
 
 func detailFromAICode(plan string, resp aiCodeQuotaStatusResponse, now time.Time) Detail {
@@ -691,20 +603,6 @@ func (c *Client) fetchAICode(ctx context.Context, accessToken string) (string, a
 	err := c.getAICode(ctx, "fetchQuotaStatus", accessToken, &quota)
 	wg.Wait()
 	if err != nil || quota.QuotaSummary == nil {
-		return plan, aiCodeQuotaStatusResponse{}
-	}
-	// The Gemini 3 Flash/Pro pool has its own windows, unrelated to Gemini 4.
-	// Check the model IDs, since a genuine Gemini 4 window can also be full.
-	legacyGemini := false
-	for _, b := range quota.Buckets {
-		if strings.HasPrefix(b.Model.ModelID, "gemini-4-") {
-			return plan, quota
-		}
-		if strings.HasPrefix(b.Model.ModelID, "gemini-3.") {
-			legacyGemini = true
-		}
-	}
-	if legacyGemini {
 		return plan, aiCodeQuotaStatusResponse{}
 	}
 	return plan, quota
@@ -811,13 +709,18 @@ func ShortError(err error) string {
 	}
 }
 
+type cacheKey struct {
+	account string
+	target  target
+}
+
 type Cache struct {
 	Provider Provider
 	TTL      time.Duration
 	Now      func() time.Time
 
 	mu      sync.Mutex
-	entries map[string]cacheEntry
+	entries map[cacheKey]cacheEntry
 }
 
 type cacheEntry struct {
@@ -838,7 +741,8 @@ func (c *Cache) Fetch(ctx context.Context, key string, token *agy.TokenFile) (Sn
 	}
 	now := c.now()
 	c.mu.Lock()
-	entry, found := c.entries[key]
+	k := cacheKey{key, modelTarget(ctx)}
+	entry, found := c.entries[k]
 	c.mu.Unlock()
 	if found && now.Sub(entry.Fetched) < c.ttl() {
 		return entry.Snapshot, nil
@@ -854,9 +758,9 @@ func (c *Cache) Fetch(ctx context.Context, key string, token *agy.TokenFile) (Sn
 	}
 	c.mu.Lock()
 	if c.entries == nil {
-		c.entries = map[string]cacheEntry{}
+		c.entries = map[cacheKey]cacheEntry{}
 	}
-	c.entries[key] = cacheEntry{Snapshot: snapshot, Fetched: now}
+	c.entries[k] = cacheEntry{Snapshot: snapshot, Fetched: now}
 	c.mu.Unlock()
 	return snapshot, nil
 }
@@ -890,7 +794,7 @@ type FullCache struct {
 	Now      func() time.Time
 
 	mu      sync.Mutex
-	entries map[string]fullCacheEntry
+	entries map[cacheKey]fullCacheEntry
 }
 
 type fullCacheEntry struct {
@@ -912,7 +816,8 @@ func (c *FullCache) FetchFull(ctx context.Context, key string, token *agy.TokenF
 	}
 	now := c.now()
 	c.mu.Lock()
-	entry, found := c.entries[key]
+	k := cacheKey{key, modelTarget(ctx)}
+	entry, found := c.entries[k]
 	c.mu.Unlock()
 	if found && now.Sub(entry.Fetched) < c.ttl() {
 		return entry.Full, entry.Err
@@ -923,9 +828,9 @@ func (c *FullCache) FetchFull(ctx context.Context, key string, token *agy.TokenF
 		if errors.Is(err, ErrForbidden) {
 			c.mu.Lock()
 			if c.entries == nil {
-				c.entries = map[string]fullCacheEntry{}
+				c.entries = map[cacheKey]fullCacheEntry{}
 			}
-			c.entries[key] = fullCacheEntry{Full: full, Err: err, Fetched: now}
+			c.entries[k] = fullCacheEntry{Full: full, Err: err, Fetched: now}
 			c.mu.Unlock()
 			return full, err
 		}
@@ -942,9 +847,9 @@ func (c *FullCache) FetchFull(ctx context.Context, key string, token *agy.TokenF
 	}
 	c.mu.Lock()
 	if c.entries == nil {
-		c.entries = map[string]fullCacheEntry{}
+		c.entries = map[cacheKey]fullCacheEntry{}
 	}
-	c.entries[key] = fullCacheEntry{Full: full, Fetched: now}
+	c.entries[k] = fullCacheEntry{Full: full, Fetched: now}
 	c.mu.Unlock()
 	return full, nil
 }
@@ -1018,49 +923,15 @@ type quotaSummaryResponse struct {
 		DisplayName string `json:"displayName"`
 		Description string `json:"description"`
 		Buckets     []struct {
-			BucketID          string   `json:"bucketId"`
-			DisplayName       string   `json:"displayName"`
-			Description       string   `json:"description"`
-			Window            string   `json:"window"`
-			RemainingFraction *float64 `json:"remainingFraction"`
-			ResetTime         string   `json:"resetTime"`
+			BucketID           string   `json:"bucketId"`
+			DisplayName        string   `json:"displayName"`
+			Description        string   `json:"description"`
+			Window             string   `json:"window"`
+			RefreshWindowLabel string   `json:"refreshWindowLabel"`
+			RemainingFraction  *float64 `json:"remainingFraction"`
+			ResetTime          string   `json:"resetTime"`
 		} `json:"buckets"`
 	} `json:"groups"`
-}
-
-func applySummary(snapshot *Snapshot, summary quotaSummaryResponse) {
-	for _, group := range summary.Groups {
-		var gFive, gWeek *Window
-		for _, bucket := range group.Buckets {
-			if bucket.RemainingFraction == nil {
-				continue
-			}
-			window := bucketWindow(bucket.Window, bucket.BucketID)
-			if window == "" {
-				continue
-			}
-			candidate := Window{RemainingPercent: percent(*bucket.RemainingFraction), Group: group.DisplayName}
-			if reset, ok := parseReset(bucket.ResetTime); ok {
-				candidate.ResetsAt = &reset
-			}
-			switch window {
-			case "5h":
-				snapshot.FiveHour = lowerWindow(snapshot.FiveHour, candidate)
-				gFive = lowerWindow(gFive, candidate)
-			case "weekly":
-				snapshot.Weekly = lowerWindow(snapshot.Weekly, candidate)
-				gWeek = lowerWindow(gWeek, candidate)
-			}
-		}
-		if strings.TrimSpace(group.DisplayName) != "" && (gFive != nil || gWeek != nil) {
-			snapshot.Groups = append(snapshot.Groups, GroupSummary{
-				Name:        group.DisplayName,
-				Description: group.Description,
-				FiveHour:    gFive,
-				Weekly:      gWeek,
-			})
-		}
-	}
 }
 
 func percent(fraction float64) int {

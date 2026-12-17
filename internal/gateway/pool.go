@@ -311,8 +311,13 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 				snap, uErr := p.AgyUsage.Fetch(ctx, acct.ID, tf)
 				p.observeSeat(alias, BackendAgy, uErr, failure.State != "")
 				if uErr == nil {
-					if pct, has := snap.BestPrimaryHeadroom(); has {
+					p.observeQuota(alias, snap.Sample)
+					if pct, has := snap.PrimaryHeadroom(); has {
 						p.UpdateSeatHeadroom(BackendAgy, acct.ID, pct)
+					} else {
+						p.mu.Lock()
+						delete(p.seatHeadroom, p.cooldownKey(BackendAgy, acct.ID))
+						p.mu.Unlock()
 					}
 				}
 			}

@@ -6,8 +6,10 @@ package usage
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -194,5 +196,111 @@ func TestFetchGroupsRetriesOnAuthError(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestModelWindowProvenance(t *testing.T) {
+	const other = `{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-5h","remainingFraction":1},{"bucketId":"3p-weekly","remainingFraction":1}]}`
+	const gemini = `{"displayName":"Gemini Models","description":"Gemini 4 Neon, Gemini 4 Carbon","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.86},{"bucketId":"gemini-weekly","remainingFraction":0.05}]}`
+	for _, tc := range []struct {
+		name, model, groups, sampled string
+		five, weekly                 int
+		warnings                     []string
+	}{
+		{"low vs full", DefaultModel, other + "," + gemini, "gemini-4", 86, 5, []string{LowWeekly}},
+		{"matching healthy", "claude-opus", gemini + "," + other, "3p", 100, 100, nil},
+		{"low boundary", DefaultModel, strings.Replace(gemini, "0.05", "0.09", 1), "gemini-4", 86, 9, []string{LowWeekly}},
+		{"healthy boundary", DefaultModel, strings.Replace(gemini, "0.05", "0.10", 1), "gemini-4", 86, 10, nil},
+		{"full matching", "gemini-4-carbon", strings.Replace(gemini, "0.05", "1", 1), "gemini-4", 86, 100, nil},
+		{"missing weekly", DefaultModel, strings.Replace(gemini, "0.05", "null", 1) + "," + other, "gemini-4", 86, -1, nil},
+		{"missing five", DefaultModel, strings.Replace(gemini, "0.86", "null", 1) + "," + other, "gemini-4", -1, 5, []string{LowWeekly}},
+		{"mismatch", DefaultModel, other, "3p", -1, -1, []string{GroupMismatch}},
+		{"unified neon", DefaultModel, strings.Replace(gemini, "Gemini 4 Carbon", "Gemini 4 Argon, Gemini 3.8 Flash", 1), "gemini-4", 86, 5, []string{LowWeekly}},
+		{"unified argon", "gemini-4-argon", strings.Replace(gemini, "Gemini 4 Carbon", "Gemini 4 Argon, Gemini 3.8 Flash", 1), "gemini-4", 86, 5, []string{LowWeekly}},
+		{"argon separate", "gemini-4-argon", gemini, "gemini-4", -1, -1, []string{GroupMismatch}},
+		{"legacy only", DefaultModel, strings.Replace(gemini, "Gemini 4 Neon, Gemini 4 Carbon", "Gemini Flash, Gemini Pro", 1), "gemini-3", -1, -1, []string{GroupMismatch}},
+		{"unknown group", DefaultModel, strings.Replace(gemini, "Gemini 4 Neon, Gemini 4 Carbon", "", 1), "unknown", -1, -1, nil},
+		{"unknown model", "other", gemini, "gemini-4", -1, -1, nil},
+		{"missing groups", DefaultModel, "", "unknown", -1, -1, nil},
+		{"unwindowed", DefaultModel, `{"displayName":"All Models","buckets":[{"bucketId":"gemini-4-neon-high","remainingFraction":1}]}`, "gemini-4", -1, -1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var summary quotaSummaryResponse
+			if err := json.Unmarshal([]byte(`{"groups":[`+tc.groups+`]}`), &summary); err != nil {
+				t.Fatal(err)
+			}
+			full := parseSummary(WithModel(t.Context(), tc.model, "active"), summary, "Ultra", usageTestNow, cloudCodeSource, "unknown")
+			s := full.Snapshot.Sample
+			if s != full.Groups.Sample || s.Model != tc.model || s.ModelSource != "active" || s.SampledGroup != tc.sampled || !s.Fallback || s.Source != cloudCodeSource || s.SampledAt != usageTestNow || s.Warnings == nil || !slices.Equal(s.Warnings, tc.warnings) {
+				t.Fatalf("sample = %+v", s)
+			}
+			check := func(w SampleWindow, raw *Window, want int) {
+				t.Helper()
+				if want < 0 {
+					if raw != nil || w.Status != "missing" || w.RemainingPercent != nil {
+						t.Fatalf("missing window = %+v, raw = %+v", w, raw)
+					}
+				} else if raw == nil || raw.RemainingPercent != want || w.Status != "ok" || w.RemainingPercent == nil || *w.RemainingPercent != want || w.BucketID == "" {
+					t.Fatalf("window = %+v, raw = %+v, want %d", w, raw, want)
+				}
+			}
+			check(s.FiveHour, full.Snapshot.FiveHour, tc.five)
+			check(s.Weekly, full.Snapshot.Weekly, tc.weekly)
+		})
+	}
+}
+
+func TestConsumerTrackFallbackAndModelCache(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Aicode-Account-Track") != "consumer" || !strings.HasPrefix(r.UserAgent(), "antigravity/cli/") {
+			t.Errorf("missing consumer header or CLI user agent on %s", r.URL.Path)
+			fmt.Fprint(w, `{"groups":[{"displayName":"All Models","buckets":[{"remainingFraction":1}]}]}`)
+			return
+		}
+		switch r.URL.Path {
+		case "/ai:fetchLicenses":
+			fmt.Fprint(w, `{"licenses":[{"userTier":"g1-ultra-tier"}]}`)
+		case "/ai:fetchQuotaStatus":
+			fmt.Fprint(w, `{"buckets":[{"model":{"modelId":"gemini-3.8-flash"}}],"quotaSummary":{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","remainingFraction":1},{"bucketId":"gemini-5h","remainingFraction":1}]}]}}`)
+		case "/cc:loadCodeAssist":
+			fmt.Fprint(w, `{}`)
+		case "/cc:retrieveUserQuotaSummary":
+			fmt.Fprint(w, `{"groups":[{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.05},{"bucketId":"gemini-5h","remainingFraction":0.86}]}]}`)
+		case "/cc:retrieveUserQuota":
+			fmt.Fprint(w, `{}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	c := &Client{Endpoint: server.URL + "/cc", AICodeEndpoint: server.URL + "/ai", HTTPClient: server.Client(), UserAgent: DefaultUserAgent("test"), Now: func() time.Time { return usageTestNow }}
+	tok := usageTestToken(usageTestNow.Add(time.Hour))
+	cache, full := NewCache(c), NewFullCache(c)
+	for _, model := range []string{"gemini-3.8-flash", DefaultModel, "gemini-3.8-flash"} {
+		ctx := WithModel(t.Context(), model, "explicit")
+		snap, err := cache.Fetch(ctx, "same", tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, err := full.FetchFull(ctx, "same", tok)
+		if err != nil || all.Err != nil {
+			t.Fatalf("full: %v, %v", err, all.Err)
+		}
+		groups, err := c.FetchGroups(ctx, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []*Sample{snap.Sample, all.Snapshot.Sample, all.Groups.Sample, groups.Sample} {
+			if s.Model != model || s.SampledGroup != modelGroup(model) || s.SampledAt != usageTestNow {
+				t.Fatalf("cache crossed models: %+v", s)
+			}
+			if model == DefaultModel {
+				if !s.Fallback || s.Source != cloudCodeSource || *s.Weekly.RemainingPercent != 5 || !slices.Equal(s.Warnings, []string{LowWeekly}) {
+					t.Fatalf("fallback: %+v", s)
+				}
+			} else if s.Fallback || s.Source != aiCodeSource || *s.Weekly.RemainingPercent != 100 || len(s.Warnings) != 0 {
+				t.Fatalf("legacy sample: %+v", s)
+			}
+		}
 	}
 }

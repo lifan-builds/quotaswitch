@@ -3289,11 +3289,12 @@ type mapFullUsageProvider struct {
 	errs map[string]error
 }
 
-func (m *mapFullUsageProvider) FetchFull(_ context.Context, key string, _ *agy.TokenFile) (usage.Full, error) {
+func (m *mapFullUsageProvider) FetchFull(ctx context.Context, key string, _ *agy.TokenFile) (usage.Full, error) {
 	if err, ok := m.errs[key]; ok {
 		return usage.Full{}, err
 	}
 	if full, ok := m.byID[key]; ok {
+		full.Snapshot.Sample = full.Groups.Snapshot(ctx).Sample
 		return full, nil
 	}
 	return usage.Full{}, usage.ErrUnavailable

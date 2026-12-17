@@ -155,7 +155,7 @@ func (a *App) cmdList(args []string) int {
 
 	if !*noUsage {
 		failures := map[string]int{}
-		for code, count := range a.enrichUsage(storedRows) {
+		for code, count := range a.enrichUsage(storedRows, "") {
 			failures[code] += count
 		}
 		if currentRow != nil {
@@ -169,7 +169,7 @@ func (a *App) cmdList(args []string) int {
 			}
 			if !enriched {
 				single := []accountRow{*currentRow}
-				for code, count := range a.enrichUsage(single) {
+				for code, count := range a.enrichUsage(single, "") {
 					failures[code] += count
 				}
 				*currentRow = single[0]

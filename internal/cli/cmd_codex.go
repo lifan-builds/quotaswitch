@@ -1599,7 +1599,7 @@ func (a *App) agyAccountRows(fetchUsage bool) ([]accountRow, error) {
 	}
 	rows := a.pickerRows(reg.Accounts, activeID, accountNumbers(reg))
 	if fetchUsage {
-		a.enrichUsage(rows)
+		a.enrichUsage(rows, "")
 	}
 	return rows, nil
 }

@@ -307,12 +307,44 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 		activeAccount = reg.FindByID(activeID)
 	}
 
+	var model string
+	switch groupPolicy {
+	case "gemini":
+		model = usage.DefaultModel
+	case "3p":
+		model = "3p"
+	}
+
 	// Fast path: when not forced, check only the active account first. On healthy
 	// polls (>95% of watch cycles), this avoids querying all other stored accounts.
 	if !force && activeIdx >= 0 && rows[activeIdx].ID != "" {
-		a.enrichUsageFull(rows[activeIdx : activeIdx+1])
+		a.enrichUsageFull(rows[activeIdx:activeIdx+1], model)
 	} else {
-		a.enrichUsageFull(rows)
+		a.enrichUsageFull(rows, model)
+	}
+
+	var sample *usage.Sample
+	if activeRow != nil && activeRow.groups != nil {
+		sample = activeRow.groups.Sample
+	}
+	if sample != nil && !a.JSON {
+		// The watcher prints fresh readings each cycle, but announces a
+		// continuing condition only once per account and pool.
+		key := activeID + "/" + sample.ExpectedGroup + "/" + strings.Join(sample.Warnings, ",")
+		if key == a.lastQuotaWarning {
+			current := *sample
+			current.Warnings = nil
+			sample = &current
+		}
+		a.lastQuotaWarning = key
+	}
+	if !force && sample != nil && !sample.Complete() {
+		if a.JSON {
+			return a.okJSON(map[string]any{"rotated": false, "reason": "snapshot_unknown", "account": activeAccount, "sample": sample})
+		}
+		renderSample(a.Out, "", sample)
+		fmt.Fprintln(a.Out, "Waiting for both quota windows before rotating.")
+		return 0
 	}
 
 	activeGroup := a.effectiveRotateGroup(groupPolicy, tgt, reg, deskDir)
@@ -363,6 +395,9 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 				"reason":  "active_healthy",
 				"account": activeAccount,
 			}
+			if sample != nil {
+				payload["sample"] = sample
+			}
 			if hasClaude {
 				payload["claude_remaining_percent"] = claudePct
 			}
@@ -387,7 +422,9 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 			fmt.Fprintf(a.Out, "Auto-continued %d stopped conversation(s).\n", len(autoContinued))
 		}
 		rem := quotaRemaining(activeRow)
-		if hasClaude || hasArgon {
+		if sample != nil {
+			renderSample(a.Out, "", sample)
+		} else if hasClaude || hasArgon {
 			fmt.Fprintf(a.Out, "Active account %s is healthy (Claude: %d%%, Gemini 4 Argon: %d%%, %d%% quota remaining). No rotation needed. Use --force to switch anyway.\n", activeRow.displayName(), claudePct, argonPct, rem)
 		} else {
 			fmt.Fprintf(a.Out, "Active account %s is healthy (%d%% quota remaining). No rotation needed. Use --force to switch anyway.\n", activeRow.displayName(), rem)
@@ -423,7 +460,7 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 			other = append(other, rows[i])
 			otherIdx = append(otherIdx, i)
 		}
-		a.enrichUsageFull(other)
+		a.enrichUsageFull(other, model)
 		for j, i := range otherIdx {
 			rows[i] = other[j]
 		}

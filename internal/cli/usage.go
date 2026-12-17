@@ -28,21 +28,35 @@ type usageRowResult struct {
 
 type usageFetcher func(ctx context.Context, key string, token *agy.TokenFile) usageRowResult
 
-func (a *App) enrichUsage(rows []accountRow) map[string]int {
+func (a *App) quotaContext(ctx context.Context, model string) context.Context {
+	if model = strings.TrimSpace(model); model != "" {
+		return usage.WithModel(ctx, model, "explicit")
+	}
+	var dir string
+	if a.Desktop != nil {
+		dir = a.Desktop.ConfigDir
+	}
+	if spec, _ := detectActiveModelSpecAndGroup(dir, a.AntigravityDataDir); spec.BaseModel != "" {
+		return usage.WithModel(ctx, spec.BaseModel, "active")
+	}
+	return ctx
+}
+
+func (a *App) enrichUsage(rows []accountRow, model string) map[string]int {
 	if a.Usage == nil {
 		return nil
 	}
-	return a.enrichRows(rows, func(ctx context.Context, key string, token *agy.TokenFile) usageRowResult {
+	return a.enrichRows(rows, model, func(ctx context.Context, key string, token *agy.TokenFile) usageRowResult {
 		snapshot, err := a.Usage.Fetch(ctx, key, token)
 		return usageRowResult{snapshot: snapshot, err: err}
 	})
 }
 
-func (a *App) enrichUsageFull(rows []accountRow) map[string]int {
+func (a *App) enrichUsageFull(rows []accountRow, model string) map[string]int {
 	if a.UsageFull == nil {
-		return a.enrichUsage(rows)
+		return a.enrichUsage(rows, model)
 	}
-	return a.enrichRows(rows, func(ctx context.Context, key string, token *agy.TokenFile) usageRowResult {
+	return a.enrichRows(rows, model, func(ctx context.Context, key string, token *agy.TokenFile) usageRowResult {
 		full, err := a.UsageFull.FetchFull(ctx, key, token)
 		if err != nil {
 			return usageRowResult{err: err}
@@ -52,7 +66,7 @@ func (a *App) enrichUsageFull(rows []accountRow) map[string]int {
 			detail := full.Detail
 			result.detail = &detail
 		}
-		if len(full.Groups.Groups) > 0 {
+		if full.Groups.Sample != nil || len(full.Groups.Groups) > 0 {
 			groups := full.Groups
 			result.groups = &groups
 		}
@@ -63,7 +77,7 @@ func (a *App) enrichUsageFull(rows []accountRow) map[string]int {
 	})
 }
 
-func (a *App) enrichRows(rows []accountRow, fetch usageFetcher) map[string]int {
+func (a *App) enrichRows(rows []accountRow, model string, fetch usageFetcher) map[string]int {
 	if fetch == nil || len(rows) == 0 {
 		return nil
 	}
@@ -83,7 +97,7 @@ func (a *App) enrichRows(rows []accountRow, fetch usageFetcher) map[string]int {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), usageFetchTimeout)
+	ctx, cancel := context.WithTimeout(a.quotaContext(context.Background(), model), usageFetchTimeout)
 	defer cancel()
 	queue := make(chan job)
 	var wait sync.WaitGroup
@@ -102,7 +116,7 @@ func (a *App) enrichRows(rows []accountRow, fetch usageFetcher) map[string]int {
 				if result.snapshot.Plan != "" {
 					rows[job.index].Plan = result.snapshot.Plan
 				}
-				if result.snapshot.FiveHour != nil || result.snapshot.Weekly != nil {
+				if result.snapshot.Sample != nil || result.snapshot.FiveHour != nil || result.snapshot.Weekly != nil {
 					value := result.snapshot
 					rows[job.index].Usage = &value
 				}

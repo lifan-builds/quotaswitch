@@ -190,11 +190,7 @@ func agyRowHeadroomPct(row accountRow) (int, bool) {
 	if row.Usage == nil {
 		return 0, false
 	}
-	snap := *row.Usage
-	if snap.Plan == "" {
-		snap.Plan = row.Plan
-	}
-	return snap.BestPrimaryHeadroom()
+	return row.Usage.PrimaryHeadroom()
 }
 
 func (a *App) collectDashAntigravityAlerts() []string {
@@ -272,6 +268,7 @@ func (a *App) dashLines(r dashReport) []string {
 		fmt.Fprintln(&buf, a.bold(a.yellow(alert)))
 	}
 	if len(r.Antigravity) > 0 {
+		renderSeatSamples(&buf, r.Antigravity)
 		a.renderDashSeats(&buf, width, r.Antigravity, now)
 	}
 
@@ -433,7 +430,7 @@ func (a *App) renderDashSeats(buf *bytes.Buffer, width int, rows []accountRow, n
 				cells = append(cells, "", " ", "", "")
 			}
 			cells = append(cells,
-				shortQuotaGroupName(g.Name),
+				shortQuotaGroupName(quotaGroupLabel(g.Name, g.ModelGroup)),
 				a.windowUsageCell(g.FiveHour, row.Usage.Stale),
 				a.windowUsageCell(g.Weekly, row.Usage.Stale),
 			)

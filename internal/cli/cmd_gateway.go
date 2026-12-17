@@ -111,7 +111,7 @@ func (a *App) cmdGatewayServe(args []string) int {
 			a.maybeNotifyUpdate()
 			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			srv.Pool.SyncSeatHeadroom(syncCtx, srv.CodexUsage)
+			srv.Pool.SyncSeatHeadroom(a.quotaContext(syncCtx, ""), srv.CodexUsage)
 		}
 		syncOnce()
 		ticker := time.NewTicker(60 * time.Second)

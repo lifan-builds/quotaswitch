@@ -183,3 +183,64 @@ func TestHealthAgyQuarantine(t *testing.T) {
 		t.Fatalf("unexpected attempts %d events %d", attempts, len(events))
 	}
 }
+
+func TestQuotaSamplerTransitions(t *testing.T) {
+	dir := t.TempDir()
+	store := registry.NewStore(dir)
+	id := addTestAgyRegistryAccount(t, store, "seat", "seat@example.com", "fixture", true)
+	var response atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Aicode-Account-Track") != "consumer" {
+			t.Error("quota sampler lost consumer track")
+		}
+		switch r.URL.Path {
+		case "/test:loadCodeAssist":
+			fmt.Fprint(w, `{}`)
+		case "/test:retrieveUserQuotaSummary":
+			fmt.Fprint(w, response.Load().(string))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	newPool := func() *Pool {
+		client := &usage.Client{Endpoint: server.URL + "/test", HTTPClient: server.Client()}
+		p := NewPool(nil, store, nil, client)
+		if err := p.EnableHealth(dir); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := newPool()
+	sample := func(group string, weekly int) {
+		response.Store(fmt.Sprintf(`{"groups":[{"displayName":%q,"buckets":[{"window":"5h","remainingFraction":0.86},{"window":"weekly","remainingFraction":%.2f}]},{"displayName":"Claude","buckets":[{"window":"5h","remainingFraction":1},{"window":"weekly","remainingFraction":1}]}]}`, group, float64(weekly)/100))
+		p.SyncSeatHeadroom(t.Context(), nil)
+	}
+	sample("Gemini 4", 5)
+	if pct, ok := p.SeatHeadroom(BackendAgy, id); !ok || pct != 5 {
+		t.Fatalf("primary headroom = %d, %v", pct, ok)
+	}
+	sample("Gemini 4", 4)
+	p = newPool()
+	sample("Gemini 4", 3)
+	events := drain(t, dir)
+	if len(events) != 1 || events[0].Class != usage.LowWeekly || events[0].State != "warning" || events[0].Sample == nil || *events[0].Sample.Weekly.RemainingPercent != 5 {
+		t.Fatalf("expected one low transition across restart, got %+v", events)
+	}
+	sample("Gemini 3", 100)
+	sample("Gemini 3", 100)
+	if _, ok := p.SeatHeadroom(BackendAgy, id); ok {
+		t.Fatal("old or unrelated headroom retained after mismatch")
+	}
+	events = drain(t, dir)
+	if len(events) != 1 || events[0].Class != usage.GroupMismatch || events[0].Sample.SampledGroup != "gemini-3" || events[0].Sample.Weekly.RemainingPercent != nil {
+		t.Fatalf("unexpected mismatch events %+v", events)
+	}
+	sample("Gemini 4", 10)
+	sample("Gemini 4", 60)
+	sample("Gemini 4", 9)
+	events = drain(t, dir)
+	if len(events) != 3 || events[0].State != "recovered" || events[1].State != "recovered" || events[2].Class != usage.LowWeekly || events[2].State != "warning" {
+		t.Fatalf("missing recovery or second low transition %+v", events)
+	}
+}

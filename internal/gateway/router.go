@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
 const (
@@ -29,7 +30,7 @@ const (
 
 	DefaultAPIKeyPrimaryModel    = "gpt-5.4"
 	DefaultAPIKeyBackgroundModel = "gpt-5.4-mini"
-	DefaultAgyModel              = "gemini-4-neon"
+	DefaultAgyModel              = usage.DefaultModel
 	DefaultAgyPrimaryModel       = DefaultAgyModel + "-high"
 	DefaultAgyFlashModel         = "gemini-3.8-flash-low"
 )
