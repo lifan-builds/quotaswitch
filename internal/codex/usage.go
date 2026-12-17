@@ -488,6 +488,14 @@ func (c *UsageClient) requestConsumeResetCredit(ctx context.Context, endpoint st
 		return nil, resp.StatusCode, usage.ErrForbidden
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Only a structured rejection establishes a non-redemption. A
+		// status code or free-form error alone cannot resolve a lost reply.
+		switch resp.StatusCode {
+		case http.StatusBadRequest, http.StatusConflict, http.StatusUnprocessableEntity:
+			if result, err := parseConsumeResetCredit(body, creditID); err == nil && (result.Outcome == "no_credit" || result.Outcome == "nothing_to_reset") {
+				return result, resp.StatusCode, nil
+			}
+		}
 		msg := strings.TrimSpace(string(body))
 		if len(msg) > 200 {
 			msg = msg[:200]

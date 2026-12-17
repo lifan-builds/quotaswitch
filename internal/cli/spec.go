@@ -318,6 +318,7 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch codex switch <query|-> [--relaunch] [--close-desktop] [--no-auto-continue]",
 			"quotaswitch codex rotate [--relaunch] [--close-desktop] [--no-auto-continue] [--force] [--watch] [--interval <duration>]",
 			"quotaswitch codex reset [<query>] [--credit <id>] [--dry-run]",
+			"quotaswitch codex reset <seat> --retry <confirmation>",
 			"quotaswitch codex reset-pending <seat> [--retire <confirmation>]",
 			"quotaswitch codex add [--alias <name>]",
 			"quotaswitch codex login [--alias <name>] [--no-browser] [--no-activate]",
@@ -331,14 +332,18 @@ var commandSpecs = []CommandSpec{
 			"quota windows, automatically redeems soonest-expiring rate-limit reset credits\n" +
 			"when a seat exhausts its quota, restarts IDE codex app-server extensions,\n" +
 			"relaunches Codex Desktop, and auto-continues quota-stopped sessions via `codex queue`.\n\n" +
-			"For an unresolved legacy reset, inspect `codex reset-pending <seat>` and\n" +
-			"repeat with the displayed --retire confirmation. The old outcome stays unknown.\n" +
+			"Inspect `codex reset-pending <seat>` offline. A bound pending request can\n" +
+			"be retried with `codex reset <seat> --retry <confirmation>`. This can\n" +
+			"spend the original credit if the first attempt did not succeed.\n" +
+			"For an unbound or undated legacy reset, repeat the inspection with the\n" +
+			"displayed --retire confirmation. The recorded outcome stays the same.\n" +
 			"Retirement spends nothing. Resets pause for seven days or until the recorded\n" +
 			"window ends, whichever is later. Afterward, fresh usage and available credits\n" +
 			"can trigger a new automatic reset. Other seats and usable quota remain available.",
 		Options: []OptionSpec{
 			{Flag: "--no-activate", Description: "Save a login without changing live auth or the active account"},
 			{Flag: "--retire <confirmation>", Description: "Inspect reset-pending first. Retire one legacy request offline and pause this seat’s manual and automatic resets for at least seven days."},
+			{Flag: "--retry <confirmation>", Description: "Retry the pending operation for the same workspace and original credit only."},
 			{Flag: "--relaunch", Description: "Gracefully quit and reopen Codex Desktop when switching/rotating"},
 			{Flag: "--close-desktop", Description: "Gracefully close running Codex processes before switching"},
 			{Flag: "--no-auto-continue", Description: "Do not auto-continue interrupted Codex sessions"},
