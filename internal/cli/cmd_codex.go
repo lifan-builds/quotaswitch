@@ -1347,6 +1347,8 @@ func (a *App) cmdCodexPendingReset(args []string) int {
 	case "redeemed":
 		if result.PeriodElapsed {
 			fmt.Fprintf(a.Out, "The confirmed reset period ended at %s. Fresh usage and an available credit are required for another reset.\n", result.HoldUntil.Format(time.RFC3339Nano))
+		} else if result.PeriodUnknown {
+			fmt.Fprintf(a.Out, "The reset was confirmed. Its limit is unknown. Until fresh usage identifies the limit, the protective deadline is %s.\n", result.HoldUntil.Format(time.RFC3339Nano))
 		} else {
 			fmt.Fprintf(a.Out, "The reset was confirmed. If usage has not recovered, check again after %s.\n", result.HoldUntil.Format(time.RFC3339Nano))
 		}

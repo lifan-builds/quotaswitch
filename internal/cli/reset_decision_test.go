@@ -26,6 +26,8 @@ type resetFixture struct {
 	t                         *testing.T
 	store                     *codex.Store
 	now                       time.Time
+	end                       time.Time
+	clock                     func() time.Time
 	url, path, shape, outcome string
 	healthy, dated            bool
 	mu                        sync.Mutex
@@ -138,6 +140,9 @@ func (f *resetFixture) respond(w http.ResponseWriter, r *http.Request) {
 		if f.dated {
 			at = fmt.Sprintf(`,"reset_at":%d`, f.now.Add(time.Hour).Unix())
 		}
+		if !f.end.IsZero() {
+			at = fmt.Sprintf(`,"reset_at":%d`, f.end.Unix())
+		}
 		if f.outcome == "stale" {
 			at = fmt.Sprintf(`,"reset_at":%d`, f.now.Add(-time.Second).Unix())
 		}
@@ -161,7 +166,7 @@ func (f *resetFixture) respond(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(w, `{"available_count":1,"credits":[{"id":%q,"status":"available","is_supported_by_plan":true}]}`, credit)
 	case "credits/consume":
-		if n == 1 && (f.outcome == "lost" || strings.HasPrefix(f.outcome, "delayed")) {
+		if n == 1 && (f.outcome == "lost" || strings.HasPrefix(f.outcome, "delayed")) || n == 2 && f.outcome == "delayed-lost" {
 			conn, _, err := w.(http.Hijacker).Hijack()
 			if err != nil {
 				f.t.Error(err)
@@ -211,6 +216,9 @@ func (f *resetFixture) command(who string, args ...string) func() resetResult {
 	a.CodexStore = codex.NewStore(f.store.SwitcherDir, f.store.CodexHome)
 	a.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
 	a.Now = func() time.Time { return f.now }
+	if f.clock != nil {
+		a.Now = f.clock
+	}
 	a.CodexUsage = codex.NewUsageClient()
 	a.CodexUsage.Now = a.Now
 	a.CodexUsage.OAuth = codex.OAuthConfig{Issuer: f.url, ClientID: "test"}
@@ -770,6 +778,175 @@ func TestResetCreditTargetOnRetry(t *testing.T) {
 					f.check("exact", 1)
 				})
 			}
+		}
+	}
+}
+
+func TestResetStaleInitialDeadline(t *testing.T) {
+	for _, phase := range []string{"past", "boundary", "during-lookup", "during-consume"} {
+		for _, outcome := range []string{"lost", "write"} {
+			t.Run(phase+"/"+outcome, func(t *testing.T) {
+				f := newResetFixture(t)
+				f.shape, f.outcome = "weekly-only", outcome
+				f.end = f.now
+				if phase == "past" {
+					f.end = f.now.Add(-time.Second)
+				}
+				if strings.HasPrefix(phase, "during") {
+					f.end = f.now.Add(time.Second)
+					// Advance after the sample is chosen, or inside the POST itself.
+					current := f.now
+					f.clock = func() time.Time { f.mu.Lock(); defer f.mu.Unlock(); return current }
+					f.before = func(_ string, method string, n int) {
+						if phase == "during-lookup" && method == "usage" && n == 0 || phase == "during-consume" && method == "credits/consume" && n == 1 {
+							f.mu.Lock()
+							current = testNow.Add(time.Second)
+							f.mu.Unlock()
+						}
+					}
+				}
+				first := f.run("reset")
+				if err := os.Chmod(f.store.SwitcherDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				f.check("initial", 1)
+				f.now = testNow.Add(2 * time.Second)
+				f.clock = nil
+				if first.code != 1 {
+					t.Error("lost confirmation or write failure not reported")
+				}
+				raw, err := os.ReadFile(f.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var old struct {
+					End *time.Time `json:"window_end"`
+				}
+				if json.Unmarshal(raw, &old) != nil {
+					t.Fatal("invalid operation")
+				}
+				cutoff := f.now.Add(4 * 24 * time.Hour)
+				f.end = cutoff
+				f.run("rotate")
+				f.check("resolved", 1)
+				status := f.run("reset-pending", "slot")
+				t.Logf("BOUNDARY prior_end=%t current_end=%t", old.End != nil, strings.Contains(status.body, cutoff.Format(time.RFC3339Nano)))
+				if !strings.Contains(status.body, cutoff.Format(time.RFC3339Nano)) {
+					t.Error("current limit was not protected")
+				}
+				f.run("rotate")
+				f.check("stale-reopen", 1)
+				f.now = cutoff.Add(-time.Nanosecond)
+				f.run("rotate")
+				f.check("stale-before", 1)
+				f.now = cutoff
+				f.end = f.now.Add(7 * 24 * time.Hour)
+				f.run("rotate")
+				f.check("stale-next", 2)
+			})
+		}
+	}
+}
+
+func TestResetAcceptanceLimit(t *testing.T) {
+	for _, original := range []string{"short", "weekly-only"} {
+		for _, observed := range []string{"dated", "undated", "missing", "expired", "failed", "already", "write", "lost-again"} {
+			t.Run(original+"/"+observed, func(t *testing.T) {
+				f := newResetFixture(t)
+				f.shape, f.dated, f.outcome = original, true, "delayed"
+				if observed == "already" {
+					f.outcome = "lost"
+				}
+				if observed == "failed" {
+					f.outcome = "delayed-failed"
+				}
+				if observed == "write" {
+					f.outcome = "delayed-write"
+				}
+				if observed == "lost-again" {
+					f.outcome = "delayed-lost"
+				}
+				f.countOnly = observed == "undated"
+				f.run("reset")
+				status := f.run("reset-pending", "slot")
+				if status.confirm == "" {
+					t.Fatal("missing operation")
+				}
+				f.mu.Lock()
+				initial := len(f.debits)
+				f.mu.Unlock()
+				if (observed == "already") != (initial == 1) {
+					t.Fatal("wrong initial debit")
+				}
+				f.now = f.now.Add(2 * time.Hour)
+				target, action, duration := "weekly-only", "rotate", 7*24*time.Hour
+				if original == "weekly-only" {
+					target, action, duration = "short", "reset", 5*time.Hour
+				}
+				f.shape = target
+				f.dated = false
+				current := f.now.Add(duration)
+				if observed == "dated" || observed == "already" || observed == "write" || observed == "lost-again" {
+					current = f.now.Add(duration - time.Hour)
+					f.end = current
+				}
+				if observed == "missing" {
+					f.shape = "absent"
+				}
+				if observed == "expired" {
+					f.end = f.now
+				}
+				res := f.run("reset", "slot", "--retry", status.confirm)
+				if err := os.Chmod(f.store.SwitcherDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				f.check("acceptance", 1)
+				if observed == "write" || observed == "lost-again" {
+					if res.code != 1 {
+						t.Fatal("uncertain state not reported")
+					}
+					pending := f.run("reset-pending", "slot")
+					res = f.run("reset", "slot", "--retry", pending.confirm)
+					if res.outcome != "already_redeemed" {
+						t.Fatal("expected earlier confirmation")
+					}
+					f.check("acceptance-recovered", 1)
+				}
+				if observed == "already" {
+					if res.outcome != "already_redeemed" {
+						t.Fatal("previous acceptance lost")
+					}
+					f.run(action)
+					f.check("prior-eligible", 2)
+					return
+				}
+				uncertain := observed == "missing" || observed == "expired" || observed == "failed"
+				status = f.run("reset-pending", "slot")
+				if uncertain {
+					if !strings.Contains(status.body, f.now.Add(7*24*time.Hour).Format(time.RFC3339Nano)) || !strings.Contains(status.body, `"period_unknown": true`) {
+						t.Error("missing conservative deadline before fresh evidence")
+					}
+				}
+				f.shape = target
+				f.end = current
+				f.run(action)
+				f.check("acceptance-reopen", 1)
+				status = f.run("reset-pending", "slot")
+				match := strings.Contains(status.body, current.Format(time.RFC3339Nano))
+				t.Logf("ACCEPTED current=%s uncertain=%t deadline_match=%t", target, uncertain, match)
+				if !match {
+					t.Error("wrong effective deadline")
+				}
+				f.now = current.Add(-time.Nanosecond)
+				f.run(action)
+				f.check("acceptance-before", 1)
+				f.now = current
+				f.end = f.now.Add(duration)
+				f.run(action)
+				f.check("acceptance-next", 2)
+				f.run(action)
+				f.check("acceptance-repeat", 2)
+			})
 		}
 	}
 }
