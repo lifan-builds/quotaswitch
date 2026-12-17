@@ -34,6 +34,7 @@ var (
 
 	ErrNoLiveAuth    = errors.New("no live Codex auth.json found")
 	ErrNoAccounts    = errors.New("no stored Codex accounts")
+	ErrActiveChanged = errors.New("active Codex account changed during selection")
 	ErrNotFound      = errors.New("matching Codex account not found")
 	ErrAmbiguous     = errors.New("query matches multiple Codex accounts")
 	ErrMissingTokens = errors.New("Codex account is missing OAuth tokens")
@@ -137,6 +138,7 @@ type IDTokenClaims struct {
 
 type Store struct {
 	ActiveCodexInUse func() bool
+	RotationSource   *AccountsStore
 	SwitcherDir      string
 	CodexHome        string
 }
@@ -350,6 +352,30 @@ func (a StoredAccount) workspaceID(claims IDTokenClaims) string {
 	return claims.ChatGPTAccountID
 }
 
+// CheckSelection keeps the starting sign-in distinct from the target seat.
+// A concurrent sign-in to the intended target already satisfies the selection.
+func (s *Store) CheckSelection(current *AccountsStore, target StoredAccount) error {
+	start := s.RotationSource
+	if start != nil {
+		if current.ActiveAccountID == nil {
+			if start.ActiveAccountID != nil {
+				return ErrActiveChanged
+			}
+		} else if id := *current.ActiveAccountID; id != target.ID {
+			if start.ActiveAccountID == nil || id != *start.ActiveAccountID {
+				return ErrActiveChanged
+			}
+			if original := start.ByID(id); original != nil && current.MatchSeat(*original) == nil {
+				return ErrActiveChanged
+			}
+		}
+	}
+	if current.MatchSeat(target) == nil {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // ActivateAccount commits the latest credentials for the selected ID under the
 // same lock as roster changes and single-use token refreshes.
 func (s *Store) ActivateAccount(sample StoredAccount, now time.Time) (StoredAccount, error) {
@@ -362,20 +388,32 @@ func (s *Store) ActivateAccount(sample StoredAccount, now time.Time) (StoredAcco
 	if err != nil {
 		return StoredAccount{}, err
 	}
-	target := data.MatchSeat(sample)
-	if target == nil {
-		return StoredAccount{}, ErrNotFound
+	if err := s.CheckSelection(data, sample); err != nil {
+		return StoredAccount{}, err
 	}
+	if _, err := s.syncActiveLocked(data, now); err != nil {
+		return StoredAccount{}, err
+	}
+	if err := s.CheckSelection(data, sample); err != nil {
+		return StoredAccount{}, err
+	}
+	target := data.ByID(sample.ID)
 	if target.AuthMode == AuthModeChatGPT && TokenExpiresWithin(target.AuthData.AccessToken, now, 0) {
 		return StoredAccount{}, errors.New("Codex access token expired before activation")
 	}
+	// Commit the roster first so a failed save cannot switch only auth.json.
+	previousID, previousUse := data.ActiveAccountID, target.LastUsedAt
 	ts := now.UTC()
 	target.LastUsedAt = &ts
 	data.ActiveAccountID = &target.ID
-	if err := s.WriteLiveAuth(*target, now); err != nil {
-		return StoredAccount{}, &os.PathError{Op: "could not write", Path: s.LiveAuthPath(), Err: err}
+	if err := s.saveAccounts(data); err != nil {
+		return StoredAccount{}, err
 	}
-	return *target, s.saveAccounts(data)
+	if err := s.WriteLiveAuth(*target, now); err != nil {
+		data.ActiveAccountID, target.LastUsedAt = previousID, previousUse
+		return StoredAccount{}, errors.Join(&os.PathError{Op: "could not write", Path: s.LiveAuthPath(), Err: err}, s.saveAccounts(data))
+	}
+	return *target, nil
 }
 
 func (s *Store) WriteLiveAuth(account StoredAccount, now time.Time) error {
@@ -431,6 +469,10 @@ func (s *Store) SyncActiveFromLiveAuth(data *AccountsStore, now time.Time) (bool
 		return false, err
 	}
 	*data = *current
+	return s.syncActiveLocked(data, now)
+}
+
+func (s *Store) syncActiveLocked(data *AccountsStore, now time.Time) (bool, error) {
 	live, err := s.ReadLiveAuth()
 	if err != nil {
 		if errors.Is(err, ErrNoLiveAuth) {
@@ -561,6 +603,11 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 	data, err := s.Load()
 	if err != nil {
 		return StoredAccount{}, err
+	}
+	if s.RotationSource != nil {
+		if _, err := s.syncActiveLocked(data, opts.Now); err != nil {
+			return StoredAccount{}, err
+		}
 	}
 	idx := slices.IndexFunc(data.Accounts, func(account StoredAccount) bool {
 		return account.ID == opts.AccountID

@@ -15,11 +15,30 @@ import (
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
 	"github.com/lifan-builds/quotaswitch/internal/filelock"
+	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
+
+var ErrResetPending = errors.New("previous Codex reset outcome is unresolved")
+
+// A local ID can outlive its workspace. Bind an in-flight redemption to
+// stable provider identity, independent of credential and alias changes.
+func resetSeatDigest(a StoredAccount) string {
+	claims := ParseIDTokenClaims(a.AuthData.IDToken)
+	subject := claims.Sub
+	if subject == "" {
+		subject = claims.Email
+	}
+	workspace := a.workspaceID(claims)
+	if workspace == "" && subject == "" {
+		subject = a.AuthData.AccessToken
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(workspace+"\x00"+subject)))
+}
 
 // WHAM can report the old weekly usage after consuming a credit. Keep the same
 // redemption across processes until the weekly balance recovers or the window expires.
 type weeklyRedemption struct {
+	Seat      string     `json:"seat,omitempty"`
 	RequestID string     `json:"request_id"`
 	CreditID  string     `json:"credit_id,omitempty"`
 	WindowEnd *time.Time `json:"window_end,omitempty"`
@@ -97,6 +116,9 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 			quota.WeeklyResetPending = false
 		}
 	}
+	if pending.RequestID != "" && !pending.Redeemed && pending.Seat != resetSeatDigest(account) {
+		return quota, nil, ErrResetPending
+	}
 	if !quota.WeeklyResetDue() {
 		return quota, nil, pending.observeRecovery(path, quota)
 	}
@@ -110,6 +132,7 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		if err != nil || !credits.HasAvailable(c.now()) {
 			return quota, nil, err
 		}
+		pending.Seat = resetSeatDigest(account)
 		pending.RequestID = newRedeemRequestID()
 		pending.WindowEnd = quota.Weekly.ResetsAt
 		if next := credits.NextExpiringCredit(c.now()); next != nil {
@@ -117,15 +140,17 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		}
 	}
 	// A seat may have disappeared while the quota and credit requests ran.
-	current, err := store.Load()
-	if err != nil {
+	current := new(AccountsStore)
+	if _, err := store.SyncActiveFromLiveAuth(current, c.now()); err != nil {
 		return quota, nil, err
 	}
-	seat := current.MatchSeat(account)
-	if seat == nil {
-		return quota, nil, ErrNotFound
+	if err := store.CheckSelection(current, account); err != nil {
+		if !newRequest {
+			return quota, nil, errors.Join(ErrResetPending, err)
+		}
+		return quota, nil, err
 	}
-	account = *seat
+	account = *current.ByID(account.ID)
 	if newRequest {
 		if err := pending.save(path); err != nil {
 			return quota, nil, err
@@ -133,6 +158,9 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 	}
 	result, err := c.consumeResetCredit(ctx, store, &account, pending.CreditID, pending.RequestID, activeRunning)
 	if err != nil {
+		if errors.Is(err, usage.ErrNetwork) || errors.Is(err, usage.ErrTimeout) || errors.Is(err, usage.ErrInvalidResponse) {
+			return quota, nil, errors.Join(ErrResetPending, err)
+		}
 		return quota, nil, err
 	}
 	if !result.Redeemed() {

@@ -428,10 +428,13 @@ func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount,
 	if err != nil {
 		return nil, &ErrorDoc{Code: "codex_store_error", Message: fmt.Sprintf("could not load Codex accounts: %v", err)}
 	}
-	target := data.MatchSeat(sample)
-	if target == nil {
-		return nil, &ErrorDoc{Code: "account_not_found", Hint: "Run `quotaswitch codex list` to view stored accounts.", Message: codex.ErrNotFound.Error()}
+	if err := store.CheckSelection(data, sample); err != nil {
+		if errors.Is(err, codex.ErrNotFound) {
+			return nil, &ErrorDoc{Code: "account_not_found", Hint: "Run `quotaswitch codex list` to view stored accounts.", Message: codex.ErrNotFound.Error()}
+		}
+		return nil, &ErrorDoc{Code: "codex_store_error", Message: err.Error()}
 	}
+	target := data.ByID(sample.ID)
 
 	// Validate/refresh target account tokens BEFORE closing running Codex processes
 	// so a rejected refresh token never strands an active Desktop/CLI session.
@@ -465,23 +468,57 @@ func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount,
 		recoveryTargets = ops.CaptureRecovery(store.CodexHome, proc.SessionPIDs(), now)
 	}
 
+	// Capture and client shutdown can both let another process change the
+	// selected account. Recheck before each disruptive operation.
+	recheck := func() error {
+		current := new(codex.AccountsStore)
+		if _, err := store.SyncActiveFromLiveAuth(current, a.now()); err != nil {
+			return err
+		}
+		if err := store.CheckSelection(current, sample); err != nil {
+			return err
+		}
+		if codex.TokenExpiresWithin(current.ByID(sample.ID).AuthData.AccessToken, a.now(), 0) {
+			return errors.New("Codex access token expired before shutdown")
+		}
+		return nil
+	}
+	desktopClosed := false
+	abort := func(err error) (*codexSwitchResult, *ErrorDoc) {
+		if desktopClosed && relaunch && len(proc.DesktopBundles) > 0 {
+			err = errors.Join(err, ops.ReopenDesktop(proc.DesktopBundles))
+		}
+		return nil, &ErrorDoc{Code: "codex_store_error", Message: err.Error()}
+	}
 	if proc.Running() {
 		if len(proc.DesktopPIDs) > 0 {
-			_ = ops.QuitDesktop(proc.DesktopBundles, proc.DesktopQuitPIDs())
+			if err := recheck(); err != nil {
+				return abort(err)
+			}
+			if err := ops.QuitDesktop(proc.DesktopBundles, proc.DesktopQuitPIDs()); err != nil {
+				return abort(err)
+			}
+			desktopClosed = true
 		}
 		if len(proc.CLIPIDs) > 0 {
-			_ = ops.StopCLI(proc.CLIPIDs)
+			if err := recheck(); err != nil {
+				return abort(err)
+			}
+			if err := ops.StopCLI(proc.CLIPIDs); err != nil {
+				return abort(err)
+			}
 		}
-		_, _ = store.SyncActiveFromLiveAuth(data, now)
 	}
 
-	activated, err := store.ActivateAccount(sample, now)
+	activated, err := store.ActivateAccount(sample, a.now())
 	if err != nil {
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) && pathErr.Path == store.LiveAuthPath() {
-			return nil, &ErrorDoc{Code: "codex_write_error", Message: err.Error()}
+			_, failure := abort(err)
+			failure.Code = "codex_write_error"
+			return nil, failure
 		}
-		return nil, &ErrorDoc{Code: "codex_store_error", Message: fmt.Sprintf("could not save %s: %v", store.AccountsPath(), err)}
+		return abort(fmt.Errorf("could not save %s: %w", store.AccountsPath(), err))
 	}
 
 	reloaded := 0
@@ -496,17 +533,25 @@ func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount,
 		}
 	}
 
-	var autoContinued []string
-	if !noAutoContinue && len(recoveryTargets) > 0 {
-		autoContinued = ops.ResumeRecovery(store.CodexHome, recoveryTargets)
-	}
-
 	return &codexSwitchResult{
 		Account:           activated,
 		DesktopRelaunched: relaunched,
 		AppServersReload:  reloaded,
-		AutoContinued:     autoContinued,
+		AutoContinued:     a.resumeCodexSessions(store, activated, recoveryTargets),
 	}, nil
+}
+
+// Never replay an interrupted task into a newer sign-in.
+func (a *App) resumeCodexSessions(store *codex.Store, seat codex.StoredAccount, targets []codex.RecoveryTarget) []string {
+	if len(targets) == 0 {
+		return nil
+	}
+	var current codex.AccountsStore
+	if _, err := store.SyncActiveFromLiveAuth(&current, a.now()); err != nil ||
+		current.ActiveAccountID == nil || *current.ActiveAccountID != seat.ID || current.MatchSeat(seat) == nil {
+		return nil
+	}
+	return a.codexOps().ResumeRecovery(store.CodexHome, targets)
 }
 
 func (a *App) cmdCodexSwitch(args []string) int {
@@ -535,7 +580,9 @@ func (a *App) cmdCodexSwitch(args []string) int {
 		return a.failCode("account_not_found", "Run `quotaswitch codex list` to view stored accounts.", "%v", err)
 	}
 
-	res, failure := a.performCodexSwitch(store, *target, *relaunch, *closeDesktop, *noAutoContinue)
+	switchStore := *store
+	switchStore.RotationSource = data
+	res, failure := a.performCodexSwitch(&switchStore, *target, *relaunch, *closeDesktop, *noAutoContinue)
 	if failure != nil {
 		return a.errorDoc(1, *failure)
 	}
@@ -843,6 +890,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		if syncErr != nil {
 			return codexRotateOutcome{ExitCode: a.failCode("codex_store_error", "", "could not reconcile the signed-in Codex account: %v", syncErr)}
 		}
+		store.RotationSource = data
 		return a.maintainPooledCodex(store, data, relaunch, closeDesktop, noAutoContinue)
 	}
 	if len(data.Accounts) == 0 {
@@ -854,6 +902,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		return codexRotateOutcome{ExitCode: a.failCode("account_not_found", "Run `quotaswitch codex add` or `quotaswitch codex login` first.", "no stored Codex accounts")}
 	}
 
+	store.RotationSource = data
 	proc := a.codexOps().Inspect()
 	codexRunning := proc.Running()
 
@@ -873,6 +922,9 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	if activeIdx >= 0 && (!force || preferResetActive) {
 		activeAcct := data.Accounts[activeIdx]
 		snap, resetRes, uErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, activeAcct, codexRunning)
+		if errors.Is(uErr, codex.ErrResetPending) || errors.Is(uErr, codex.ErrActiveChanged) || errors.Is(uErr, codex.ErrNotFound) {
+			return codexRotateOutcome{ExitCode: a.failCode("quota_error", "", "%v", uErr), ResetRedeemed: resetRes.Redeemed()}
+		}
 		activeHealthy := false
 		if !force {
 			if activeAcct.AuthMode == codex.AuthModeAPIKey {
@@ -905,15 +957,20 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 				}
 			}
 		}
+		quotaStopped := func() []codex.RecoveryTarget {
+			var pending []codex.RecoveryTarget
+			targets := a.codexOps().CaptureRecovery(store.CodexHome, proc.SessionPIDs(), now)
+			for _, t := range codex.FilterUnrecoveredTargets(store.CodexHome, targets) {
+				if t.QuotaStopped {
+					pending = append(pending, t)
+				}
+			}
+			return pending
+		}
 		if activeHealthy && !resetRes.Redeemed() {
 			var pending []codex.RecoveryTarget
 			if !noAutoContinue && !snap.WeeklyResetDue() {
-				targets := a.codexOps().CaptureRecovery(store.CodexHome, proc.SessionPIDs(), now)
-				for _, t := range codex.FilterUnrecoveredTargets(store.CodexHome, targets) {
-					if t.QuotaStopped {
-						pending = append(pending, t)
-					}
-				}
+				pending = quotaStopped()
 			}
 			hasQuotaStopped := len(pending) > 0
 			// Heal split-brain when auth.json already points to a healthy account
@@ -949,10 +1006,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 				return codexRotateOutcome{ExitCode: 0, Rotated: true}
 			}
 
-			var autoContinued []string
-			if !noAutoContinue && len(pending) > 0 {
-				autoContinued = a.codexOps().ResumeRecovery(store.CodexHome, pending)
-			}
+			autoContinued := a.resumeCodexSessions(store, activeAcct, pending)
 			if a.JSON {
 				payload := map[string]any{
 					"provider":          "codex",
@@ -992,16 +1046,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			}
 			var autoContinued []string
 			if !noAutoContinue && proc.Running() && codexResetQuotaAvailable(snap) {
-				targets := a.codexOps().CaptureRecovery(store.CodexHome, proc.SessionPIDs(), now)
-				var pending []codex.RecoveryTarget
-				for _, t := range codex.FilterUnrecoveredTargets(store.CodexHome, targets) {
-					if t.QuotaStopped {
-						pending = append(pending, t)
-					}
-				}
-				if len(pending) > 0 {
-					autoContinued = a.codexOps().ResumeRecovery(store.CodexHome, pending)
-				}
+				autoContinued = a.resumeCodexSessions(store, activeAcct, quotaStopped())
 			}
 			if a.JSON {
 				payload := map[string]any{
@@ -1081,6 +1126,9 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			}
 			postSnap, resetRes, rErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, *cand, false)
 			if !resetRes.Redeemed() {
+				if errors.Is(rErr, codex.ErrResetPending) || errors.Is(rErr, codex.ErrActiveChanged) {
+					return codexRotateOutcome{ExitCode: a.failCode("quota_error", "", "%v", rErr)}
+				}
 				if rErr != nil || !codexResetQuotaAvailable(postSnap) {
 					continue
 				}

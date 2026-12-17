@@ -5,11 +5,14 @@ package codex
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,6 +110,9 @@ func TestAutoResetRetriesLostResponseWithSameRedemption(t *testing.T) {
 				conn.Close()
 				return
 			}
+			if r.Header.Get("ChatGPT-Account-Id") != "a" || r.Header.Get("Authorization") != "Bearer renewed" {
+				t.Error("retry used a different workspace or stale credentials")
+			}
 			if req != *first.Load() || req.RequestID == "" || req.CreditID != "banked-1" {
 				t.Errorf("retried redemption %+v, first %+v", req, first.Load())
 			}
@@ -118,7 +124,8 @@ func TestAutoResetRetriesLostResponseWithSameRedemption(t *testing.T) {
 	defer server.Close()
 
 	storeDir, codexDir := t.TempDir(), t.TempDir()
-	account := StoredAccount{ID: "seat", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccessToken: "test-token"}}
+	a, b := "a", "b"
+	account := StoredAccount{ID: "seat", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccountID: &a, AccessToken: "test-token", RefreshToken: "first"}}
 	if err := NewStore(storeDir, codexDir).Save(&AccountsStore{Accounts: []StoredAccount{account}}); err != nil {
 		t.Fatal(err)
 	}
@@ -129,8 +136,48 @@ func TestAutoResetRetriesLostResponseWithSameRedemption(t *testing.T) {
 		client.ResetCreditsURL = server.URL + "/credits"
 		return client.FetchUsageWithAutoReset(context.Background(), NewStore(storeDir, codexDir), account, true)
 	}
-	if _, reset, err := fetch(); !errors.Is(err, usage.ErrNetwork) || reset != nil || attempts.Load() != 1 {
+	if _, reset, err := fetch(); !errors.Is(err, ErrResetPending) || !errors.Is(err, usage.ErrNetwork) || reset != nil || attempts.Load() != 1 {
 		t.Fatalf("lost first reply: reset=%+v, err=%v, attempts=%d", reset, err, attempts.Load())
+	}
+	reopen := func(workspace *string, token string) {
+		t.Helper()
+		store := NewStore(storeDir, codexDir)
+		next := account
+		next.AuthData.AccountID, next.AuthData.AccessToken, next.AuthData.RefreshToken = workspace, token, token+"-refresh"
+		if err := store.PersistRefreshedAccount(next, account.AuthData.RefreshToken, now); err != nil {
+			t.Fatal(err)
+		}
+		data, err := store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		account = *data.ByID(account.ID)
+	}
+	checkPending := func() {
+		t.Helper()
+		if _, reset, err := fetch(); !errors.Is(err, ErrResetPending) || reset != nil || attempts.Load() != 1 {
+			t.Fatalf("unbound retry: reset=%+v, err=%v, attempts=%d", reset, err, attempts.Load())
+		}
+	}
+	reopen(&b, "rebound")
+	checkPending()
+	reopen(&a, "renewed")
+	path := filepath.Join(storeDir, fmt.Sprintf("weekly-reset-%x", sha256.Sum256([]byte(account.ID))))
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy weeklyRedemption
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	legacy.Seat = ""
+	if err := legacy.save(path); err != nil {
+		t.Fatal(err)
+	}
+	checkPending()
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
 	}
 	quota, reset, err := fetch()
 	if err != nil || !reset.Redeemed() || reset.CreditID != "banked-1" || quota.Weekly == nil || quota.Weekly.RemainingPercent != 100 || attempts.Load() != 2 {
