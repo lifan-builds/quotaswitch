@@ -795,6 +795,9 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 	failures := make([]map[string]string, 0)
 	for i, result := range results {
 		acct := data.Accounts[i]
+		if result.snap.ResetHistoryError != nil {
+			a.warn("could not update local reset history for %s", acct.DisplayName())
+		}
 		if result.reset.Redeemed() {
 			redemptions = append(redemptions, map[string]string{"account_id": acct.ID, "credit_id": result.reset.CreditID})
 			if !a.JSON {
@@ -926,6 +929,9 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	if activeIdx >= 0 && (!force || preferResetActive) {
 		activeAcct := data.Accounts[activeIdx]
 		snap, resetRes, uErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, activeAcct, codexRunning)
+		if snap.ResetHistoryError != nil {
+			a.warn("could not update local reset history for the active Codex account")
+		}
 		if errors.Is(uErr, codex.ErrResetUnbound) || errors.Is(uErr, codex.ErrResetHeld) {
 			// Allow a usable alternative, without spending on a second seat.
 			unresolved = uErr

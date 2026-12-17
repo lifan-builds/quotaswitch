@@ -119,6 +119,7 @@ type QuotaSnapshot struct {
 	Weekly               *Window       `json:"weekly,omitempty"`
 	IncludedLimitReached bool          `json:"-"`
 	WeeklyResetPending   bool          `json:"-"`
+	ResetHistoryError    error         `json:"-"`
 	HasCredits           bool          `json:"has_credits,omitempty"`
 	UnlimitedCredits     bool          `json:"unlimited_credits,omitempty"`
 	CreditBalance        string        `json:"credit_balance,omitempty"`
