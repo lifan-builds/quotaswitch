@@ -136,8 +136,9 @@ type IDTokenClaims struct {
 }
 
 type Store struct {
-	SwitcherDir string
-	CodexHome   string
+	ActiveCodexInUse func() bool
+	SwitcherDir      string
+	CodexHome        string
 }
 
 func DefaultStore() (*Store, error) {
@@ -313,9 +314,45 @@ func (data *AccountsStore) ByID(id string) *StoredAccount {
 	return nil
 }
 
+// MatchSeat rejects a reused local ID whose provider account has changed.
+// Token rotation and alias edits alone do not change the seat.
+func (data *AccountsStore) MatchSeat(sample StoredAccount) *StoredAccount {
+	current := data.ByID(sample.ID)
+	if current == nil || !current.sameSeat(sample) {
+		return nil
+	}
+	return current
+}
+
+func (a StoredAccount) sameSeat(b StoredAccount) bool {
+	if a.ID != b.ID || a.AuthMode != b.AuthMode {
+		return false
+	}
+	if a.AuthMode == AuthModeAPIKey {
+		return a.AuthData.Key != nil && b.AuthData.Key != nil && *a.AuthData.Key == *b.AuthData.Key
+	}
+	ac, bc := ParseIDTokenClaims(a.AuthData.IDToken), ParseIDTokenClaims(b.AuthData.IDToken)
+	if a.workspaceID(ac) != b.workspaceID(bc) {
+		return false
+	}
+	if ac.Sub != "" || bc.Sub != "" {
+		return ac.Sub == bc.Sub
+	}
+	return strings.EqualFold(ac.Email, bc.Email)
+}
+
+func (a StoredAccount) workspaceID(claims IDTokenClaims) string {
+	if a.AuthData.AccountID != nil {
+		if id := strings.TrimSpace(*a.AuthData.AccountID); id != "" {
+			return id
+		}
+	}
+	return claims.ChatGPTAccountID
+}
+
 // ActivateAccount commits the latest credentials for the selected ID under the
 // same lock as roster changes and single-use token refreshes.
-func (s *Store) ActivateAccount(id string, now time.Time) (StoredAccount, error) {
+func (s *Store) ActivateAccount(sample StoredAccount, now time.Time) (StoredAccount, error) {
 	unlock, err := s.lockAccounts()
 	if err != nil {
 		return StoredAccount{}, err
@@ -325,13 +362,16 @@ func (s *Store) ActivateAccount(id string, now time.Time) (StoredAccount, error)
 	if err != nil {
 		return StoredAccount{}, err
 	}
-	target := data.ByID(id)
+	target := data.MatchSeat(sample)
 	if target == nil {
 		return StoredAccount{}, ErrNotFound
 	}
+	if target.AuthMode == AuthModeChatGPT && TokenExpiresWithin(target.AuthData.AccessToken, now, 0) {
+		return StoredAccount{}, errors.New("Codex access token expired before activation")
+	}
 	ts := now.UTC()
 	target.LastUsedAt = &ts
-	data.ActiveAccountID = &id
+	data.ActiveAccountID = &target.ID
 	if err := s.WriteLiveAuth(*target, now); err != nil {
 		return StoredAccount{}, &os.PathError{Op: "could not write", Path: s.LiveAuthPath(), Err: err}
 	}
@@ -492,6 +532,7 @@ func olderLiveTokens(live *AuthDotJson, acct *StoredAccount, liveClaims IDTokenC
 const refreshLockTimeout = 30 * time.Second
 
 type RefreshAccountOptions struct {
+	ExpectedSeat     *StoredAccount
 	AccountID        string
 	OAuth            OAuthConfig
 	Force            bool
@@ -529,6 +570,9 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 	}
 
 	acct := data.Accounts[idx]
+	if opts.ExpectedSeat != nil && !acct.sameSeat(*opts.ExpectedSeat) {
+		return StoredAccount{}, ErrNotFound
+	}
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -547,7 +591,7 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 		return acct, nil
 	}
 	if opts.ActiveCodexInUse != nil && data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID && opts.ActiveCodexInUse() {
-		if curAccess != "" && !opts.Force {
+		if curAccess != "" && !opts.Force && !TokenExpiresWithin(curAccess, now, 0) {
 			return acct, nil
 		}
 		return StoredAccount{}, errors.New("active Codex account is in use by Codex; skipping token refresh")
@@ -569,7 +613,11 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 	if err != nil {
 		return StoredAccount{}, err
 	}
-	return s.persistRefreshedAccountLocked(data, idx, refreshed, curRefresh, now)
+	updated, err := s.persistRefreshedAccountLocked(data, idx, refreshed, curRefresh, now)
+	if err == nil && opts.ExpectedSeat != nil && !updated.sameSeat(*opts.ExpectedSeat) {
+		return StoredAccount{}, ErrNotFound
+	}
+	return updated, err
 }
 
 func (s *Store) PersistRefreshedAccount(account StoredAccount, previousToken string, now time.Time) error {
@@ -655,13 +703,7 @@ func sameIdentity(a StoredAccount, claims IDTokenClaims, accountID string) bool 
 		return false
 	}
 	storedClaims := ParseIDTokenClaims(a.AuthData.IDToken)
-	storedAcctID := ""
-	if a.AuthData.AccountID != nil {
-		storedAcctID = strings.TrimSpace(*a.AuthData.AccountID)
-	}
-	if storedAcctID == "" {
-		storedAcctID = storedClaims.ChatGPTAccountID
-	}
+	storedAcctID := a.workspaceID(storedClaims)
 	if accountID != "" && storedAcctID != "" && accountID != storedAcctID {
 		return false
 	}

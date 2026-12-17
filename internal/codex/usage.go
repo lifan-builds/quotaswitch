@@ -451,6 +451,9 @@ func (c *UsageClient) consumeResetCredit(ctx context.Context, store *Store, acco
 }
 
 func (c *UsageClient) requestConsumeResetCredit(ctx context.Context, endpoint string, account StoredAccount, creditID, redeemRequestID string) (*ConsumeResetResult, int, error) {
+	if TokenExpiresWithin(account.AuthData.AccessToken, c.now(), 0) {
+		return nil, 0, usage.ErrAuth
+	}
 	payload := map[string]any{
 		"redeem_request_id": redeemRequestID,
 	}
@@ -734,12 +737,14 @@ func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, accou
 		return nil, errors.New("missing Codex store")
 	}
 	refreshed, err := store.RefreshAccount(ctx, RefreshAccountOptions{
-		AccountID:       account.ID,
-		OAuth:           c.OAuth,
-		Force:           force,
-		Now:             c.now(),
-		PreviousAccess:  account.AuthData.AccessToken,
-		PreviousRefresh: account.AuthData.RefreshToken,
+		AccountID:        account.ID,
+		ExpectedSeat:     &account,
+		ActiveCodexInUse: store.ActiveCodexInUse,
+		OAuth:            c.OAuth,
+		Force:            force,
+		Now:              c.now(),
+		PreviousAccess:   account.AuthData.AccessToken,
+		PreviousRefresh:  account.AuthData.RefreshToken,
 	})
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {

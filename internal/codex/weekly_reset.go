@@ -121,7 +121,7 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 	if err != nil {
 		return quota, nil, err
 	}
-	seat := current.ByID(account.ID)
+	seat := current.MatchSeat(account)
 	if seat == nil {
 		return quota, nil, ErrNotFound
 	}

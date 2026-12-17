@@ -152,19 +152,12 @@ func (a *App) collectDash() (dashReport, error) {
 	}
 	pool := gateway.NewPool(store, a.Store, a.Storage, nil)
 	pool.Now = a.now
-	credits, creditsErr := pool.CreditsSummary()
-	if creditsErr != nil {
-		return report, creditsErr
-	}
-	report.Codex = summarizeCodex(codexRows, credits, now)
-	report.Codex.UsageFetched = true
 	report.CodexSeats = []accountRow{}
 	for _, row := range codexRows {
 		if row.AuthMethod == codex.AuthModeChatGPT {
 			report.CodexSeats = append(report.CodexSeats, row)
 		}
 	}
-	report.CreditGrants = credits.Accounts
 
 	for _, row := range report.Antigravity {
 		if pct, ok := agyRowHeadroomPct(row); ok {
@@ -176,7 +169,14 @@ func (a *App) collectDash() (dashReport, error) {
 			pool.UpdateCodexSeatHeadroom(row.ID, pct, row.Usage != nil && row.Usage.FiveHour != nil)
 		}
 	}
-	report.Routing = pool.RoutingSummary(a.gatewayCodexHome(), nil, credits)
+	routing, credits, creditsErr := pool.RoutingSummary(a.gatewayCodexHome(), nil)
+	if creditsErr != nil {
+		return report, creditsErr
+	}
+	report.Codex = summarizeCodex(codexRows, credits, now)
+	report.Codex.UsageFetched = true
+	report.CreditGrants = credits.Accounts
+	report.Routing = routing
 	mergeLiveRoutingStats(&report.Routing, report.Gateway.Health)
 	report.AntigravityAlerts = a.collectDashAntigravityAlerts()
 	return report, nil

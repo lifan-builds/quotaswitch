@@ -410,29 +410,27 @@ type codexSwitchResult struct {
 	AutoContinued     []string
 }
 
-func (a *App) performCodexSwitch(store *codex.Store, targetID string, relaunch, closeDesktop, noAutoContinue bool) (*codexSwitchResult, int) {
+func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount, relaunch, closeDesktop, noAutoContinue bool) (*codexSwitchResult, *ErrorDoc) {
 	now := a.now()
 	ops := a.codexOps()
 	proc := ops.Inspect()
 
 	if proc.Running() && !relaunch && !closeDesktop {
-		return nil, a.failCode(
-			"codex_running",
-			"Pass `--relaunch` or `--close-desktop` to gracefully close Codex before switching.",
-			"Codex is currently running (Desktop PIDs: %v, CLI PIDs: %v)",
-			proc.DesktopPIDs,
-			proc.CLIPIDs,
-		)
+		return nil, &ErrorDoc{
+			Code:    "codex_running",
+			Hint:    "Pass `--relaunch` or `--close-desktop` to gracefully close Codex before switching.",
+			Message: fmt.Sprintf("Codex is currently running (Desktop PIDs: %v, CLI PIDs: %v)", proc.DesktopPIDs, proc.CLIPIDs),
+		}
 	}
 
 	// Keep ranking tied to the sampled ID even when usage checks changed the roster.
 	data, err := store.LoadSynced(now)
 	if err != nil {
-		return nil, a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
+		return nil, &ErrorDoc{Code: "codex_store_error", Message: fmt.Sprintf("could not load Codex accounts: %v", err)}
 	}
-	target := data.ByID(targetID)
+	target := data.MatchSeat(sample)
 	if target == nil {
-		return nil, a.failCode("account_not_found", "Run `quotaswitch codex list` to view stored accounts.", "%v", codex.ErrNotFound)
+		return nil, &ErrorDoc{Code: "account_not_found", Hint: "Run `quotaswitch codex list` to view stored accounts.", Message: codex.ErrNotFound.Error()}
 	}
 
 	// Validate/refresh target account tokens BEFORE closing running Codex processes
@@ -443,8 +441,9 @@ func (a *App) performCodexSwitch(store *codex.Store, targetID string, relaunch, 
 			cfg = a.CodexUsage.OAuth
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, rErr := store.RefreshAccount(ctx, codex.RefreshAccountOptions{
+		refreshed, rErr := store.RefreshAccount(ctx, codex.RefreshAccountOptions{
 			AccountID:        target.ID,
+			ExpectedSeat:     &sample,
 			ActiveCodexInUse: proc.Running,
 			OAuth:            cfg,
 			Now:              now,
@@ -453,8 +452,12 @@ func (a *App) performCodexSwitch(store *codex.Store, targetID string, relaunch, 
 		})
 		cancel()
 		if rErr != nil {
-			return nil, a.failCode("token_refresh_failed", "Run `quotaswitch codex login` to re-authenticate this account.", "could not refresh Codex token for %s: %v", target.DisplayName(), rErr)
+			return nil, &ErrorDoc{Code: "token_refresh_failed", Hint: "Run `quotaswitch codex login` to re-authenticate this account.", Message: fmt.Sprintf("could not refresh Codex token for %s: %v", target.DisplayName(), rErr)}
 		}
+		target = &refreshed
+	}
+	if target.AuthMode == codex.AuthModeChatGPT && codex.TokenExpiresWithin(target.AuthData.AccessToken, a.now(), 0) {
+		return nil, &ErrorDoc{Code: "token_refresh_failed", Message: "Codex access token is expired", Hint: "Sign in again before switching."}
 	}
 
 	var recoveryTargets []codex.RecoveryTarget
@@ -472,13 +475,13 @@ func (a *App) performCodexSwitch(store *codex.Store, targetID string, relaunch, 
 		_, _ = store.SyncActiveFromLiveAuth(data, now)
 	}
 
-	activated, err := store.ActivateAccount(targetID, now)
+	activated, err := store.ActivateAccount(sample, now)
 	if err != nil {
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) && pathErr.Path == store.LiveAuthPath() {
-			return nil, a.failCode("codex_write_error", "", "%v", err)
+			return nil, &ErrorDoc{Code: "codex_write_error", Message: err.Error()}
 		}
-		return nil, a.failCode("codex_store_error", "", "could not save %s: %v", store.AccountsPath(), err)
+		return nil, &ErrorDoc{Code: "codex_store_error", Message: fmt.Sprintf("could not save %s: %v", store.AccountsPath(), err)}
 	}
 
 	reloaded := 0
@@ -503,7 +506,7 @@ func (a *App) performCodexSwitch(store *codex.Store, targetID string, relaunch, 
 		DesktopRelaunched: relaunched,
 		AppServersReload:  reloaded,
 		AutoContinued:     autoContinued,
-	}, 0
+	}, nil
 }
 
 func (a *App) cmdCodexSwitch(args []string) int {
@@ -532,9 +535,9 @@ func (a *App) cmdCodexSwitch(args []string) int {
 		return a.failCode("account_not_found", "Run `quotaswitch codex list` to view stored accounts.", "%v", err)
 	}
 
-	res, exitCode := a.performCodexSwitch(store, target.ID, *relaunch, *closeDesktop, *noAutoContinue)
-	if exitCode != 0 {
-		return exitCode
+	res, failure := a.performCodexSwitch(store, *target, *relaunch, *closeDesktop, *noAutoContinue)
+	if failure != nil {
+		return a.errorDoc(1, *failure)
 	}
 
 	if a.JSON {
@@ -781,9 +784,10 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 			}
 		}
 		if bestIdx >= 0 {
-			res, exitCode := a.performCodexSwitch(store, data.Accounts[bestIdx].ID, relaunch, closeDesktop || relaunch, noAutoContinue)
-			if exitCode != 0 {
-				return codexRotateOutcome{ExitCode: exitCode}
+			res, failure := a.performCodexSwitch(store, data.Accounts[bestIdx], relaunch, closeDesktop || relaunch, noAutoContinue)
+			if failure != nil {
+				outcome.ExitCode = a.errorDoc(1, *failure)
+				return outcome
 			}
 			outcome.Rotated = true
 			if a.JSON {
@@ -825,6 +829,10 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	if a.CodexUsage == nil {
 		return codexRotateOutcome{ExitCode: a.failCode("quota_error", "", "Codex quota client is unavailable")}
 	}
+	// The active seat can change between polling and an OAuth retry.
+	rotationStore := *store
+	rotationStore.ActiveCodexInUse = func() bool { return a.codexOps().Inspect().Running() }
+	store = &rotationStore
 	data, err := store.Load()
 	if err != nil {
 		return codexRotateOutcome{ExitCode: a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)}
@@ -912,9 +920,9 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			// while a running Desktop/CLI session is stuck in memory on an older
 			// exhausted account and hits usage_limit_exceeded.
 			if hasQuotaStopped && (relaunch || closeDesktop) && proc.Running() && snap.MinRemainingPercent() >= 2 {
-				res, exitCode := a.performCodexSwitch(store, activeAcct.ID, relaunch, closeDesktop || relaunch, noAutoContinue)
-				if exitCode != 0 {
-					return codexRotateOutcome{ExitCode: exitCode}
+				res, failure := a.performCodexSwitch(store, activeAcct, relaunch, closeDesktop || relaunch, noAutoContinue)
+				if failure != nil {
+					return codexRotateOutcome{ExitCode: a.errorDoc(1, *failure)}
 				}
 				if a.JSON {
 					payload := map[string]any{
@@ -1067,21 +1075,41 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			if err != nil {
 				continue
 			}
-			cand := current.ByID(item.seat.ID)
+			cand := current.MatchSeat(*item.seat)
 			if cand == nil {
 				continue
 			}
 			postSnap, resetRes, rErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, *cand, false)
-			if rErr != nil || !codexResetQuotaAvailable(postSnap) {
-				continue
-			}
 			if !resetRes.Redeemed() {
+				if rErr != nil || !codexResetQuotaAvailable(postSnap) {
+					continue
+				}
 				ranked = append(ranked, scoredCandidate{seat: item.seat, snap: postSnap})
 				break
 			}
-			res, exitCode := a.performCodexSwitch(store, cand.ID, relaunch, closeDesktop || relaunch, noAutoContinue)
-			if exitCode != 0 {
-				continue
+			// A confirmed spend ends this rotation even if the subsequent
+			// quota check or switch fails. Never spend another seat's reset.
+			var res *codexSwitchResult
+			var failure *ErrorDoc
+			switch {
+			case rErr != nil:
+				failure = &ErrorDoc{Code: "quota_error", Message: fmt.Sprintf("could not verify the updated quota: %v", rErr)}
+			case !codexResetQuotaAvailable(postSnap):
+				failure = &ErrorDoc{Code: "quota_exhausted", Message: "no other Codex account has verified quota yet after the reset", Hint: "Run `quotaswitch codex usage --all` to inspect reset times."}
+			default:
+				res, failure = a.performCodexSwitch(store, *item.seat, relaunch, closeDesktop || relaunch, noAutoContinue)
+			}
+			if failure != nil {
+				if a.JSON {
+					code := a.emitJSONExit(1, map[string]any{
+						"provider": "codex", "rotated": false, "reset_redeemed": true,
+						"account": map[string]string{"id": cand.ID, "name": cand.Name}, "outcome": resetRes.Outcome, "credit_id": resetRes.CreditID,
+						"reason": failure.Code, "errors": []ErrorDoc{*failure},
+					})
+					return codexRotateOutcome{ExitCode: code, ResetRedeemed: true}
+				}
+				fmt.Fprintf(a.Out, "Redeemed a reset credit on Codex account %s.\n", cand.DisplayName())
+				return codexRotateOutcome{ExitCode: a.errorDoc(1, *failure), ResetRedeemed: true}
 			}
 			if a.JSON {
 				payload := map[string]any{
@@ -1149,17 +1177,21 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	var (
 		res      *codexSwitchResult
 		bestSnap codex.QuotaSnapshot
-		exitCode = 1
+		failure  *ErrorDoc
 	)
 	for _, item := range ranked {
-		res, exitCode = a.performCodexSwitch(store, item.seat.ID, relaunch, closeDesktop || relaunch, noAutoContinue)
-		if exitCode == 0 {
+		res, failure = a.performCodexSwitch(store, *item.seat, relaunch, closeDesktop || relaunch, noAutoContinue)
+		if failure == nil {
 			bestSnap = item.snap
 			break
 		}
+		// Only preflight failures can safely try another ranked seat.
+		if failure.Code != "account_not_found" && failure.Code != "token_refresh_failed" {
+			break
+		}
 	}
-	if exitCode != 0 {
-		return codexRotateOutcome{ExitCode: exitCode}
+	if failure != nil {
+		return codexRotateOutcome{ExitCode: a.errorDoc(1, *failure)}
 	}
 
 	if a.JSON {

@@ -162,15 +162,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.isAuthorized(r) {
 		codexCount, agyCount := 0, 0
-		var credits *CreditsReport
+		routing, credits, _ := s.Pool.RoutingSummary(s.CodexHome, &s.Stats)
 		if s.Pool != nil {
 			codexCount, agyCount = s.Pool.Summary()
-			credits, _ = s.Pool.CreditsSummary()
 		}
 		resp["codex_accounts"] = codexCount
 		resp["agy_accounts"] = agyCount
 		resp["models_count"] = len(CombinedModelEntries(s.CodexHome))
-		resp["routing"] = s.Pool.RoutingSummary(s.CodexHome, &s.Stats, credits)
+		resp["routing"] = routing
 		if credits != nil && credits.TotalGrantUSD > 0 {
 			resp["api_credits_remaining_usd"] = credits.TotalRemainingUSD
 			resp["api_credits_grant_usd"] = credits.TotalGrantUSD
@@ -187,8 +186,8 @@ func (s *Server) handleRouting(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	credits, _ := s.Pool.CreditsSummary()
-	_ = json.NewEncoder(w).Encode(s.Pool.RoutingSummary(s.CodexHome, &s.Stats, credits))
+	routing, _, _ := s.Pool.RoutingSummary(s.CodexHome, &s.Stats)
+	_ = json.NewEncoder(w).Encode(routing)
 }
 
 func (s *Server) handleCredits(w http.ResponseWriter, _ *http.Request) {

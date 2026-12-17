@@ -731,7 +731,7 @@ func TestCreditsSummaryRawBurnAndExpiredBurnAndUnroundedRoutingAlignment(t *test
 	if err != nil || len(cands) != 1 || cands[0].ID != "a1" {
 		t.Fatalf("CodexCandidatesForTier = %+v, err=%v; want [a1]", cands, err)
 	}
-	rt := pool.RoutingSummary(filepath.Join(dir, "codex"), nil, rep1)
+	rt, _, _ := pool.RoutingSummary(filepath.Join(dir, "codex"), nil)
 	if rt.Background.Mode != "promo_credits_first" || rt.Background.Account != "a1" {
 		t.Fatalf("RoutingSummary diverged from CodexCandidatesForTier on sub-cent remaining: %+v", rt.Background)
 	}

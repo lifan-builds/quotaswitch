@@ -431,7 +431,7 @@ func (p *Pool) preferAgyPrimary(acctFilter, authPref string) bool {
 	return hasA && (!hasC || aPct > cPct)
 }
 
-func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats, credits *CreditsReport) RoutingSummary {
+func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSummary, *CreditsReport, error) {
 	out := RoutingSummary{
 		AutopilotState: "idle",
 		Primary:        RoutingTierTarget{Tier: TierPrimary, Mode: "unavailable"},
@@ -444,7 +444,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats, credits *Cre
 		out.PromoFallbackRequests = stats.PromoFallbackRequests.Load()
 	}
 	if p == nil {
-		return out
+		return out, nil, nil
 	}
 
 	primaryCodex, fastCodex := primaryAndFastCodex(LoadCodexModelEntries(codexHome))
@@ -506,7 +506,8 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats, credits *Cre
 		}
 	}
 
-	// Determine background / subagent / batch credit-expiry autopilot target (side-effect-free).
+	// Candidate reconciliation above may have imported a live API key into an empty store.
+	credits, creditsErr := p.CreditsSummary()
 	var activeCredit *AccountCreditStatus
 	if credits != nil {
 		for i := range credits.Accounts {
@@ -592,7 +593,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats, credits *Cre
 			Detail:   detail,
 		}
 	}
-	return out
+	return out, credits, creditsErr
 }
 
 func extractCodexStreamHeadroom(ev map[string]any) (int, bool) {

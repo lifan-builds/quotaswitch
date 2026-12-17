@@ -477,7 +477,7 @@ func TestDefaultAgyPrimaryModelRoutesToNeonHighAndPreservesExplicitCarbonOverrid
 	pool.Now = func() time.Time { return now }
 	pool.UpdateSeatHeadroom(BackendAgy, agyID, 100)
 
-	rt := pool.RoutingSummary(filepath.Join(dir, "codex"), nil, nil)
+	rt, _, _ := pool.RoutingSummary(filepath.Join(dir, "codex"), nil)
 	if rt.Primary.Provider != BackendAgy || rt.Primary.Model != "gemini-4-neon-high" {
 		t.Fatalf("RoutingSummary.Primary = %+v, want provider=%q model=%q", rt.Primary, BackendAgy, "gemini-4-neon-high")
 	}
@@ -527,6 +527,49 @@ func TestDefaultAgyPrimaryModelRoutesToNeonHighAndPreservesExplicitCarbonOverrid
 	}
 }
 
+func TestFirstRoutingSummaryAfterLiveAPIKeyImport(t *testing.T) {
+	for _, path := range []string{"/v1/routing", "/healthz"} {
+		t.Run(path, func(t *testing.T) {
+			store := codex.NewStore(t.TempDir(), t.TempDir())
+			key := "fixture"
+			if err := store.WriteLiveAuth(codex.StoredAccount{AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Key: &key}}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			srv := NewServer(NewPool(store, nil, nil, nil), store.CodexHome, "fixture")
+			for i := range 3 {
+				primary, background := "api_credits_only", "promo_credits_first"
+				if i == 2 {
+					data, err := store.Load()
+					if err != nil {
+						t.Fatal(err)
+					}
+					expired := time.Now().Add(-time.Hour)
+					data.Accounts[0].SubscriptionExpiresAt = &expired
+					if err := store.Save(data); err != nil {
+						t.Fatal(err)
+					}
+					primary, background = "unavailable", "unavailable"
+				}
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.Header.Set("Authorization", "Bearer fixture")
+				w := httptest.NewRecorder()
+				srv.ServeHTTP(w, r)
+				var summary RoutingSummary
+				var target any = &summary
+				if path == "/healthz" {
+					target = &struct{ Routing *RoutingSummary }{&summary}
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), target); err != nil {
+					t.Fatal(err)
+				}
+				if w.Code != 200 || summary.Primary.Mode != primary || summary.Background.Mode != background {
+					t.Errorf("request %d: status=%d routing=%+v", i+1, w.Code, summary)
+				}
+			}
+		})
+	}
+}
+
 func TestRoutingSummaryFollowsReadySeatsAndCooldownExpiry(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	for _, provider := range []string{BackendCodex, BackendAgy} {
@@ -553,7 +596,7 @@ func TestRoutingSummaryFollowsReadySeatsAndCooldownExpiry(t *testing.T) {
 			pool.UpdateSeatHeadroom(provider, other, 50)
 			pool.MarkCooldown(provider, other, time.Minute)
 			for _, shared := range []bool{true, false} {
-				summary := pool.RoutingSummary(t.TempDir(), nil, nil)
+				summary, _, _ := pool.RoutingSummary(t.TempDir(), nil)
 				if summary.Primary.Provider != provider || summary.Background.Provider != provider ||
 					summary.Primary.Account == "" || (summary.Primary.Account == summary.Background.Account) != shared {
 					t.Fatalf("shared=%t, primary=%+v background=%+v", shared, summary.Primary, summary.Background)
