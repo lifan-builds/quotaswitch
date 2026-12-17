@@ -158,6 +158,10 @@ func (f *resetFixture) respond(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":18000%s}}}`, used, at)
 			return
 		}
+		if f.shape == "short-due" {
+			fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":18000%s},"secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_at":%d}}}`, used, at, f.now.Add(6*24*time.Hour).Unix())
+			return
+		}
 		fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000},"secondary_window":{"used_percent":%d,"limit_window_seconds":604800%s}}}`, used, at)
 	case "credits":
 		if f.countOnly && n == 0 {

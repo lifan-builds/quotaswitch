@@ -41,22 +41,29 @@ func resetSeatDigest(a StoredAccount) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(workspace+"\x00"+subject)))
 }
 
+// An ambiguous attempt may have taken effect against a different limit
+// from the one selected when the operation was first created.
+type resetAttempt struct {
+	Short bool       `json:"five_hour"`
+	End   *time.Time `json:"window_end,omitempty"`
+}
+
 // WHAM can report the old weekly usage after consuming a credit. Keep the same
 // redemption across processes until the weekly balance recovers or the window expires.
 type weeklyRedemption struct {
 	path          string
 	revision      [sha256.Size]byte
-	Previous      string     `json:"previous_request,omitempty"`
-	Short         bool       `json:"five_hour,omitempty"`
-	ConfirmedAt   *time.Time `json:"confirmed_at,omitempty"`
-	PeriodUnknown bool       `json:"period_unknown,omitempty"`
-	Seat          string     `json:"seat,omitempty"`
-	RequestID     string     `json:"request_id"`
-	CreditID      string     `json:"credit_id,omitempty"`
-	AttemptEnd    *time.Time `json:"attempt_window_end,omitempty"`
-	WindowEnd     *time.Time `json:"window_end,omitempty"`
-	Redeemed      bool       `json:"redeemed,omitempty"`
-	RetiredUntil  *time.Time `json:"retired_until,omitempty"`
+	Previous      string        `json:"previous_request,omitempty"`
+	Short         bool          `json:"five_hour,omitempty"`
+	ConfirmedAt   *time.Time    `json:"confirmed_at,omitempty"`
+	PeriodUnknown bool          `json:"period_unknown,omitempty"`
+	Seat          string        `json:"seat,omitempty"`
+	RequestID     string        `json:"request_id"`
+	CreditID      string        `json:"credit_id,omitempty"`
+	Attempt       *resetAttempt `json:"attempt,omitempty"`
+	WindowEnd     *time.Time    `json:"window_end,omitempty"`
+	Redeemed      bool          `json:"redeemed,omitempty"`
+	RetiredUntil  *time.Time    `json:"retired_until,omitempty"`
 }
 
 func (s *Store) weeklyResetPath(id string) string {
@@ -226,21 +233,25 @@ func (r weeklyRedemption) creditSelection() string {
 	return "recorded"
 }
 
-// Once a receipt expires, validate the limit that would be reset now.
-// The provider can stop returning the previously used limit altogether.
-func (p ResetPlan) eligibleLimit(q QuotaSnapshot) *Window {
-	if !p.automatic && !q.WeeklyResetDue() && q.FiveHour != nil {
+// The applicable limit depends on the reading, regardless of the caller.
+// Only a due weekly limit can authorize an automatic request.
+func (q QuotaSnapshot) resetLimit() *Window {
+	if !q.WeeklyResetDue() && q.FiveHour != nil {
 		return q.FiveHour
 	}
 	return q.Weekly
 }
 
-func (p ResetPlan) freshLimit(q QuotaSnapshot, now time.Time) *Window {
-	w := p.eligibleLimit(q)
+func (q QuotaSnapshot) freshResetLimit(now time.Time) *Window {
+	w := q.resetLimit()
 	if w != nil && w.ResetsAt != nil && !w.ResetsAt.After(now) {
 		return nil
 	}
 	return w
+}
+
+func (q QuotaSnapshot) waitingForReset(now time.Time) bool {
+	return q.WeeklyResetDue() || q.Weekly == nil && q.freshResetLimit(now) == nil
 }
 
 func (r weeklyRedemption) deadline() *time.Time {
@@ -280,11 +291,11 @@ func (r weeklyRedemption) recovered(q QuotaSnapshot, now time.Time) bool {
 // A retry may be confirmed without a usable quota reading. A later
 // observation can identify the duration, but cannot date the original
 // window. Count the whole interval from the persisted confirmation.
-func (r *weeklyRedemption) identifyPeriod(plan ResetPlan, q QuotaSnapshot, now time.Time) bool {
+func (r *weeklyRedemption) identifyPeriod(q QuotaSnapshot, now time.Time) bool {
 	if !r.PeriodUnknown {
 		return false
 	}
-	w := plan.freshLimit(q, now)
+	w := q.freshResetLimit(now)
 	if w == nil {
 		return false
 	}
@@ -309,7 +320,7 @@ func (r weeklyRedemption) decide(account StoredAccount, q QuotaSnapshot, now tim
 		if now.Before(*r.RetiredUntil) {
 			return r, ErrResetHeld
 		}
-		if plan.freshLimit(q, now) == nil {
+		if q.freshResetLimit(now) == nil {
 			return r, errStaleReset
 		}
 		return weeklyRedemption{path: r.path}, nil
@@ -322,13 +333,13 @@ func (r weeklyRedemption) decide(account StoredAccount, q QuotaSnapshot, now tim
 		return r, nil
 	}
 	if r.Redeemed {
-		identified := r.identifyPeriod(plan, q, now)
+		identified := r.identifyPeriod(q, now)
 		w = r.period(q)
 		if r.recovered(q, now) {
 			completed := r.completed(w.ResetsAt)
 			return completed, completed.save(r.path)
 		}
-		if end := r.deadline(); end != nil && !now.Before(*end) && plan.freshLimit(q, now) != nil {
+		if end := r.deadline(); end != nil && !now.Before(*end) && q.freshResetLimit(now) != nil {
 			return weeklyRedemption{path: r.path}, nil
 		}
 		if identified {
@@ -422,14 +433,14 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 		if err != nil {
 			return quota, nil, err
 		}
-		if quota.Weekly != nil && plan.freshLimit(quota, c.now()) == nil {
+		if quota.Weekly != nil && quota.Weekly.ResetsAt != nil && !quota.Weekly.ResetsAt.After(c.now()) {
 			return quota, nil, nil
 		}
 	}
 	pending, err := prior.decide(account, quota, c.now(), plan)
 	if plan.automatic {
 		if errors.Is(err, errStaleReset) {
-			quota.WeeklyResetPending = prior.Redeemed && (quota.Weekly == nil || quota.WeeklyResetDue())
+			quota.WeeklyResetPending = prior.Redeemed && quota.waitingForReset(c.now())
 			return quota, nil, nil
 		}
 		if !quota.WeeklyResetDue() {
@@ -474,33 +485,33 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 	account = *current.ByID(account.ID)
 	// The durable request identifies what to retry. Only a window still
 	// current when an attempt finishes can bound an earlier acceptance.
-	previousEnd := pending.AttemptEnd
-	if plan.automatic && plan.freshLimit(quota, c.now()) == nil {
+	previous := pending.Attempt
+	if plan.automatic && quota.freshResetLimit(c.now()) == nil {
 		return quota, nil, nil
 	}
 	if pending.RequestID == "" {
 		pending = weeklyRedemption{
 			path: pending.path, Seat: resetSeatDigest(account),
 			RequestID: newRedeemRequestID(), CreditID: pending.CreditID,
-			Short: quota.FiveHour != nil && plan.eligibleLimit(quota) == quota.FiveHour,
+			Short: quota.FiveHour != nil && quota.resetLimit() == quota.FiveHour,
 		}
 	} else if pending.Seat != resetSeatDigest(account) {
 		return quota, nil, ErrResetUnbound
 	}
 	// A crash, lost reply or failed confirmation write must not make this
 	// attempt look as though it necessarily finished in a previous period.
-	if prior.RequestID != pending.RequestID || previousEnd != nil || pending.WindowEnd != nil {
-		pending.AttemptEnd, pending.WindowEnd = nil, nil
+	if prior.RequestID != pending.RequestID || previous != nil || pending.WindowEnd != nil {
+		pending.Attempt, pending.WindowEnd = nil, nil
 		if err := pending.save(pending.path); err != nil {
 			return quota, nil, err
 		}
 	}
 	result, err := c.consumeResetCredit(ctx, store, &account, pending.CreditID, pending.RequestID, running)
 	now := c.now().UTC()
-	limit := plan.freshLimit(quota, now)
+	limit := quota.freshResetLimit(now)
 	if err != nil {
-		if limit != nil && limit.ResetsAt != nil {
-			pending.AttemptEnd = limit.ResetsAt
+		if limit != nil {
+			pending.Attempt = &resetAttempt{Short: limit == quota.FiveHour, End: limit.ResetsAt}
 			err = errors.Join(err, pending.save(pending.path))
 		}
 		return quota, nil, errors.Join(ErrResetPending, err)
@@ -509,8 +520,8 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 	switch result.Outcome {
 	case "reset", "already_redeemed":
 		pending.Redeemed = true
-		if result.Outcome == "already_redeemed" && previousEnd != nil {
-			pending.WindowEnd = previousEnd
+		if result.Outcome == "already_redeemed" && previous != nil {
+			pending.Short, pending.WindowEnd = previous.Short, previous.End
 		} else {
 			// Explicit retries have no usage sample. Protect the longest
 			// interval until verification identifies the applicable limit.
@@ -542,9 +553,9 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 		return quota, result, nil
 	}
 	if err == nil {
-		updated.WeeklyResetPending = pending.Redeemed && (updated.Weekly == nil || updated.WeeklyResetDue())
 		verified := c.now()
-		identified := pending.identifyPeriod(plan, updated, verified)
+		updated.WeeklyResetPending = pending.Redeemed && updated.waitingForReset(verified)
+		identified := pending.identifyPeriod(updated, verified)
 		originalEnd := pending.WindowEnd
 		if pending.Redeemed && pending.WindowEnd == nil {
 			if pending.fresh(updated, verified) {
