@@ -793,6 +793,10 @@ func TestConsumeResetCreditAndNextExpiringSelection(t *testing.T) {
 
 	var gotBody map[string]any
 	consumeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, `{"rate_limit":{"secondary_window":{"used_percent":0,"limit_window_seconds":604800}}}`)
+			return
+		}
 		if r.Method != http.MethodPost {
 			t.Errorf("method = %s, want POST", r.Method)
 		}
@@ -812,9 +816,10 @@ func TestConsumeResetCreditAndNextExpiringSelection(t *testing.T) {
 
 	client := NewUsageClient()
 	client.ConsumeResetCreditURL = consumeSrv.URL
+	client.UsageURL, client.ResetCreditsURL = consumeSrv.URL+"/usage", consumeSrv.URL+"/credits"
 	client.Now = func() time.Time { return now }
 
-	res, err := client.ConsumeResetCredit(context.Background(), store, *acct, "soon", false)
+	_, res, err := client.ConsumeResetCredit(context.Background(), store, *acct, QuotaSnapshot{}, "soon", false)
 	if err != nil {
 		t.Fatalf("ConsumeResetCredit failed: %v", err)
 	}

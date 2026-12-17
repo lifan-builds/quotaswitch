@@ -170,7 +170,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		resp["agy_accounts"] = agyCount
 		resp["models_count"] = len(CombinedModelEntries(s.CodexHome))
 		resp["routing"] = routing
-		if credits != nil && credits.TotalGrantUSD > 0 {
+		// Routing can import the first account after the health snapshot.
+		if codexCount > 0 && credits != nil && credits.TotalGrantUSD > 0 {
 			resp["api_credits_remaining_usd"] = credits.TotalRemainingUSD
 			resp["api_credits_grant_usd"] = credits.TotalGrantUSD
 			resp["api_credits_burn_usd_per_day"] = credits.TotalBurnRateUSDPerDay

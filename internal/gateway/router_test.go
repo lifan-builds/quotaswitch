@@ -531,6 +531,9 @@ func TestFirstRoutingSummaryAfterLiveAPIKeyImport(t *testing.T) {
 	for _, path := range []string{"/v1/routing", "/healthz"} {
 		t.Run(path, func(t *testing.T) {
 			store := codex.NewStore(t.TempDir(), t.TempDir())
+			if err := os.WriteFile(store.CreditLedgerPath(), []byte(`{"version":1,"accounts":{"API Key account":{"grant_usd":25}}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
 			key := "fixture"
 			if err := store.WriteLiveAuth(codex.StoredAccount{AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Key: &key}}, time.Now()); err != nil {
 				t.Fatal(err)
@@ -568,6 +571,18 @@ func TestFirstRoutingSummaryAfterLiveAPIKeyImport(t *testing.T) {
 				}
 				if path == "/healthz" && count != min(i, 1) {
 					t.Errorf("request %d count before routing import = %d", i, count)
+				}
+				if path == "/healthz" && i < 2 {
+					var fields map[string]json.RawMessage
+					if err := json.Unmarshal(w.Body.Bytes(), &fields); err != nil {
+						t.Fatal(err)
+					}
+					for field, want := range map[string]string{"api_credits_remaining_usd": "25", "api_credits_grant_usd": "25", "api_credits_burn_usd_per_day": "0"} {
+						got, exists := fields[field]
+						if i == 0 && exists || i == 1 && string(got) != want {
+							t.Errorf("health request %d: %s=%s", i, field, got)
+						}
+					}
 				}
 				if w.Code != 200 || summary.Primary.Mode != primary || summary.Background.Mode != background {
 					t.Errorf("request %d: status=%d routing=%+v", i+1, w.Code, summary)

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ import (
 )
 
 func TestCodexLegacyResetRetirement(t *testing.T) {
-	for _, kind := range []string{"without", "with", "later"} {
+	for _, kind := range []string{"without", "without-pool", "with", "later"} {
 		t.Run(kind, func(t *testing.T) {
 			env := newTestEnv(t, false)
 			must := func(err error) {
@@ -42,14 +43,15 @@ func TestCodexLegacyResetRetirement(t *testing.T) {
 			}
 			selectSeat(a, a)
 			record := []byte(`{"request_id":"old","credit_id":"old-credit"}`)
-			end := testNow.Add(7 * 24 * time.Hour)
-			if kind != "without" {
+			now := testNow.Add(123456789 * time.Nanosecond)
+			end := now.Add(7 * 24 * time.Hour)
+			if !strings.HasPrefix(kind, "without") {
 				known := testNow.Add(24 * time.Hour)
 				if kind == "later" {
 					known = end.Add(48 * time.Hour)
 					end = known
 				}
-				record = []byte(fmt.Sprintf(`{"request_id":"old","credit_id":"old-credit","window_end":%q}`, known.Format(time.RFC3339)))
+				record = []byte(fmt.Sprintf(`{"request_id":"old","credit_id":"old-credit","window_end":%q}`, known.Format(time.RFC3339Nano)))
 			}
 			path := filepath.Join(store.SwitcherDir, fmt.Sprintf("weekly-reset-%x", sha256.Sum256([]byte(a.ID))))
 			must(os.WriteFile(path, record, 0600))
@@ -57,7 +59,6 @@ func TestCodexLegacyResetRetirement(t *testing.T) {
 				Request string `json:"request_id"`
 			}
 			must(json.Unmarshal(record, &previous))
-			now := testNow
 			var sends, otherSends, requests atomic.Int32
 			run := func(mode string, want int, args ...string) string {
 				t.Helper()
@@ -132,7 +133,7 @@ func TestCodexLegacyResetRetirement(t *testing.T) {
 			text := run("offline", 0, "reset-pending", "a")
 			var status codex.ResetStatus
 			must(json.Unmarshal([]byte(run("offline", 0, "reset-pending", "a", "--json")), &status))
-			if status.Outcome != "unknown" || status.State != "unbound" || status.Scope != "manual_and_automatic" || status.Confirmation == "" || !status.ProposedUntil.Equal(end) || !strings.Contains(text, "unknown") || !strings.Contains(text, status.Confirmation) || !strings.Contains(text, end.Format(time.RFC3339)) {
+			if status.Outcome != "unknown" || status.State != "unbound" || status.Scope != "manual_and_automatic" || status.Confirmation == "" || !status.ProposedUntil.Equal(end) || !strings.Contains(text, "unknown") || !strings.Contains(text, status.Confirmation) || !strings.Contains(text, end.Format(time.RFC3339Nano)) {
 				t.Fatal("missing preview details")
 			}
 			run("before", 1, "reset", "a", "--json")
@@ -149,18 +150,28 @@ func TestCodexLegacyResetRetirement(t *testing.T) {
 				t.Fatal("preview or failed confirmation changed the record")
 			}
 			text = run("offline", 0, "reset-pending", "a", "--retire", status.Confirmation)
-			if !strings.Contains(text, end.Format(time.RFC3339)) || !strings.Contains(text, "unknown") {
+			if !strings.Contains(text, end.Format(time.RFC3339Nano)) || !strings.Contains(text, "unknown") {
 				t.Fatal("missing actual deadline")
 			}
 			retired, err := os.ReadFile(path)
 			must(err)
+			var saved struct {
+				Until time.Time `json:"retired_until"`
+			}
+			must(json.Unmarshal(retired, &saved))
+			if !saved.Until.Equal(end) {
+				t.Fatal("stored deadline differs from the preview and confirmation")
+			}
 			now = now.Add(time.Hour)
 			var repeated codex.ResetStatus
 			must(json.Unmarshal([]byte(run("offline", 0, "reset-pending", "a", "--retire", status.Confirmation, "--json")), &repeated))
 			if repeated.State != "retired" || repeated.Outcome != "unknown" || !repeated.HoldUntil.Equal(end) {
 				t.Fatal("repeat extended hold")
 			}
-			now = end.Add(-time.Second)
+			now = end.Add(-time.Nanosecond)
+			if text := run("offline", 0, "reset-pending", "a"); !strings.Contains(text, "paused until "+end.Format(time.RFC3339Nano)) {
+				t.Fatal("hold ended early or deadline was rounded on restart")
+			}
 			run("held", 1, "reset", "a", "--json")
 			run("held", 1, "rotate", "--no-auto-continue", "--json")
 			run("healthy", 0, "rotate", "--no-auto-continue", "--json")
@@ -180,12 +191,23 @@ func TestCodexLegacyResetRetirement(t *testing.T) {
 			must(codex.EnableCodexPool(store.CodexHome, gateway.DefaultGatewayURL))
 			run("pool", 0, "rotate", "--no-auto-continue", "--json")
 			selectSeat(a, a)
+			pooled := kind != "without"
+			if !pooled {
+				must(codex.DisableCodexPool(store.CodexHome))
+			}
 			now = end
+			if text := run("offline", 0, "reset-pending", "a"); !strings.Contains(text, "ended at "+end.Format(time.RFC3339Nano)) {
+				t.Fatal("elapsed hold did not show its exact deadline")
+			}
 			if !strings.Contains(run("offline", 0, "reset-pending", "a", "--json"), "hold_elapsed") {
 				t.Fatal("expired hold not reported")
 			}
 			for _, mode := range []string{"missing", "stale", "no-credit"} {
-				run(mode, 0, "rotate", "--no-auto-continue", "--json")
+				want := 0
+				if !pooled && mode != "missing" {
+					want = 1 // No other seat and the active quota is exhausted.
+				}
+				run(mode, want, "rotate", "--no-auto-continue", "--json")
 			}
 			after, err := os.ReadFile(path)
 			must(err)
@@ -193,12 +215,173 @@ func TestCodexLegacyResetRetirement(t *testing.T) {
 				t.Fatal("retirement or invalid quota allowed a spend")
 			}
 			now = now.Add(time.Second)
-			run("ready", 0, "rotate", "--no-auto-continue", "--json")
+			result := run("ready", 0, "rotate", "--no-auto-continue", "--json")
+			if pooled != strings.Contains(result, "gateway_managed") || (!pooled && !strings.Contains(result, "reset_credit_redeemed")) {
+				t.Fatal("wrong rotation path after hold")
+			}
 			run("healthy", 0, "rotate", "--no-auto-continue", "--json")
 			run("offline", 1, "reset-pending", "a", "--retire", status.Confirmation, "--json")
 			if sends.Load() != 1 {
 				t.Fatalf("expected one new request after hold, got %d", sends.Load())
 			}
 		})
+	}
+}
+
+func TestManualAndAutomaticResetShareOperation(t *testing.T) {
+	for _, first := range []string{"reset", "rotate"} {
+		for _, lost := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s-first/lost=%t", first, lost), func(t *testing.T) {
+				must := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				store := codex.NewStore(t.TempDir(), t.TempDir())
+				seat := rotationSeat(t, "a")
+				seat.AuthData.IDToken = makeCodexIDTokenAt(t, "test@invalid.test", seat.ID, seat.ID, "team", testNow.Add(30*24*time.Hour))
+				must(store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{seat}, ActiveAccountID: &seat.ID}))
+				must(store.WriteLiveAuth(seat, testNow))
+				now := testNow
+				path := filepath.Join(store.SwitcherDir, fmt.Sprintf("weekly-reset-%x", sha256.Sum256([]byte(seat.ID))))
+				must(os.WriteFile(path, []byte(`{"request_id":"old"}`), 0600))
+				clock := func() time.Time { return now }
+				status, err := store.PendingReset(seat, "", clock)
+				must(err)
+				_, err = store.PendingReset(seat, status.Confirmation, clock)
+				must(err)
+				now = now.Add(8 * 24 * time.Hour)
+				var mu sync.Mutex
+				attempts := 0
+				ops := map[string]string{}
+				debits := map[string]bool{}
+				entered, waiting, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var queued sync.Once
+				end := now.Add(time.Hour)
+				five, weekly := 10, 100
+				// Keep returning the same exhausted snapshot while the provider's
+				// available-credit list already reflects the first debit.
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/usage":
+						mu.Lock()
+						at, seen, short, long := end, attempts, five, weekly
+						mu.Unlock()
+						if seen == 1 {
+							queued.Do(func() { close(waiting) })
+						}
+						fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":18000},"secondary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}}}`, short, long, at.Unix())
+					case "/credits":
+						mu.Lock()
+						n := len(debits) + 1
+						mu.Unlock()
+						fmt.Fprintf(w, `{"available_count":1,"credits":[{"id":"c%d","status":"available","is_supported_by_plan":true}]}`, n)
+					case "/credits/consume":
+						var req map[string]string
+						if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+							t.Error(err)
+							return
+						}
+						op, credit := req["redeem_request_id"], req["credit_id"]
+						mu.Lock()
+						attempts++
+						n := attempts
+						prev, retry := ops[op]
+						if op == "" || credit == "" || retry && prev != credit {
+							t.Error("invalid request or changed credit on retry")
+						}
+						ops[op] = credit
+						debits[credit] = true
+						mu.Unlock()
+						if n == 1 {
+							close(entered)
+							<-release
+							if lost {
+								conn, _, err := w.(http.Hijacker).Hijack()
+								if err != nil {
+									t.Error(err)
+									return
+								}
+								conn.Close()
+								return
+							}
+						}
+						if retry {
+							io.WriteString(w, `{"code":"already_redeemed"}`)
+						} else {
+							io.WriteString(w, `{"code":"reset"}`)
+						}
+					default:
+						t.Error("unexpected refresh or request")
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+				command := func(name string) func() int {
+					app, _, _ := newTestEnv(t, false).app("")
+					app.Now = func() time.Time { return now }
+					app.CodexStore = codex.NewStore(store.SwitcherDir, store.CodexHome)
+					app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+					app.CodexUsage = codex.NewUsageClient()
+					app.CodexUsage.Now = app.Now
+					app.CodexUsage.OAuth = codex.OAuthConfig{Issuer: srv.URL, ClientID: "test"}
+					app.CodexUsage.UsageURL, app.CodexUsage.ResetCreditsURL = srv.URL+"/usage", srv.URL+"/credits"
+					return func() int { return app.Run([]string{"codex", name, "--json"}) }
+				}
+				second := "reset"
+				if first == "reset" {
+					second = "rotate"
+				}
+				one, two := command(first), command(second)
+				oneDone, twoDone := make(chan int, 1), make(chan int, 1)
+				go func() { oneDone <- one() }()
+				select {
+				case <-entered:
+				case <-time.After(3 * time.Second):
+					close(release)
+					t.Fatal("first operation never reached the provider")
+				}
+				go func() { twoDone <- two() }()
+				select {
+				case <-waiting:
+				case <-time.After(3 * time.Second):
+					close(release)
+					t.Fatal("second caller did not sample usage")
+				}
+				close(release)
+				firstCode, secondCode := <-oneDone, <-twoDone
+				if (firstCode == 1) != lost || (secondCode == 0) != (lost && first == "reset") {
+					t.Errorf("unexpected overlapping exits %d and %d", firstCode, secondCode)
+				}
+				command("rotate")()
+				mu.Lock()
+				expected := 1
+				if lost {
+					expected++
+				}
+				if attempts != expected || len(ops) != 1 || len(debits) != 1 {
+					t.Error("stale quota caused another reset or lost an idempotent retry")
+				}
+				now = end.Add(time.Second)
+				end = now.Add(7 * 24 * time.Hour)
+				mu.Unlock()
+				command("rotate")()
+				mu.Lock()
+				if attempts != expected+1 || len(ops) != 2 || len(debits) != 2 {
+					t.Error("new weekly period did not permit exactly one new reset")
+				}
+				five, weekly = 100, 10
+				mu.Unlock()
+				if command("reset")() != 0 {
+					t.Fatal("unrelated five-hour manual reset blocked")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if len(ops) != 3 || len(debits) != 3 {
+					t.Fatal("missing separate deliberate reset")
+				}
+			})
+		}
 	}
 }

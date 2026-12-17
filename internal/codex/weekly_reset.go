@@ -163,39 +163,66 @@ func (r weeklyRedemption) save(path string) error {
 	return backup.WriteFileAtomic(path, raw, 0o600)
 }
 
-// Manual requests share the weekly lock so a new request cannot bypass a
-// pending automatic redemption or race an offline retirement.
-func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, account StoredAccount, creditID string, activeRunning bool) (*ConsumeResetResult, error) {
+// Manual requests share the weekly lock and durable operation with rotation.
+// A credit list can update before the usage snapshot reflects a redemption.
+func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, account StoredAccount, quota QuotaSnapshot, creditID string, activeRunning bool) (QuotaSnapshot, *ConsumeResetResult, error) {
 	path := store.weeklyResetPath(account.ID)
 	unlock, err := filelock.Acquire(path + ".lock")
 	if err != nil {
-		return nil, err
+		return quota, nil, err
 	}
 	defer unlock()
 	pending, err := readRedemption(path)
 	if err != nil {
-		return nil, err
+		return quota, nil, err
 	}
-	if pending.RetiredUntil != nil {
-		if c.now().Before(*pending.RetiredUntil) {
-			return nil, ErrResetHeld
+	now := c.now()
+	if until := pending.RetiredUntil; until != nil {
+		if now.Before(*until) {
+			return quota, nil, ErrResetHeld
 		}
-	} else if pending.RequestID != "" && !pending.Redeemed {
-		return nil, ErrResetPending
+		if quota.Weekly == nil || (quota.Weekly.ResetsAt != nil && !quota.Weekly.ResetsAt.After(now)) {
+			return quota, nil, errors.New("fresh weekly usage is required after a reset hold")
+		}
+		pending = weeklyRedemption{}
+	}
+	if pending.nextWindow(quota, now) {
+		pending = weeklyRedemption{}
+	}
+	if pending.WindowEnd != nil && quota.Weekly != nil && quota.Weekly.ResetsAt != nil && quota.Weekly.ResetsAt.Before(*pending.WindowEnd) {
+		return quota, nil, errors.New("weekly usage is older than the last reset")
+	}
+	if pending.Redeemed {
+		if quota.WeeklyResetDue() || (quota.Weekly == nil && pending.WindowEnd != nil) {
+			return quota, nil, errors.New("a reset was already redeemed. Wait for updated quota before requesting another")
+		}
+		// Healthy weekly quota does not preclude an intentional manual
+		// reset of a separate five-hour limit.
+		pending = weeklyRedemption{}
+	}
+	if pending.RequestID == "" {
+		pending.CreditID = creditID
+	} else if pending.CreditID != creditID {
+		return quota, nil, ErrResetPending
 	}
 	data, err := store.Load()
 	if err != nil {
-		return nil, err
+		return quota, nil, err
 	}
 	current := data.MatchSeat(account)
 	if current == nil {
-		return nil, ErrNotFound
+		return quota, nil, ErrNotFound
 	}
-	return c.consumeResetCredit(ctx, store, current, creditID, newRedeemRequestID(), activeRunning)
+	return c.submitResetLocked(ctx, store, *current, quota, pending, activeRunning, true)
+}
+
+func (r weeklyRedemption) nextWindow(quota QuotaSnapshot, now time.Time) bool {
+	return r.WindowEnd != nil && !r.WindowEnd.After(now) && quota.Weekly != nil &&
+		quota.Weekly.ResetsAt != nil && quota.Weekly.ResetsAt.After(now)
 }
 
 func (r weeklyRedemption) observeRecovery(path string, quota QuotaSnapshot) error {
-	if r.RequestID == "" || quota.Weekly == nil || quota.WeeklyResetDue() {
+	if !r.Redeemed || quota.Weekly == nil || quota.WeeklyResetDue() {
 		return nil
 	}
 	end := quota.Weekly.ResetsAt
@@ -258,7 +285,7 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		if end.Before(*pending.WindowEnd) {
 			return quota, nil, nil
 		}
-		if end.After(*pending.WindowEnd) && !pending.WindowEnd.After(c.now()) {
+		if pending.nextWindow(quota, c.now()) {
 			pending = weeklyRedemption{}
 			quota.WeeklyResetPending = false
 		}
@@ -278,15 +305,11 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		return quota, nil, nil
 	}
 
-	newRequest := pending.RequestID == ""
-	if newRequest {
+	if pending.RequestID == "" {
 		credits, err := c.FetchResetCredits(ctx, account)
 		if err != nil || !credits.HasAvailable(c.now()) {
 			return quota, nil, err
 		}
-		pending.Seat = resetSeatDigest(account)
-		pending.RequestID = newRedeemRequestID()
-		pending.WindowEnd = quota.Weekly.ResetsAt
 		if next := credits.NextExpiringCredit(c.now()); next != nil {
 			pending.CreditID = next.ID
 		}
@@ -297,16 +320,29 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		return quota, nil, err
 	}
 	if err := store.CheckSelection(current, account); err != nil {
-		if !newRequest {
+		if pending.RequestID != "" {
 			return quota, nil, errors.Join(ErrResetPending, err)
 		}
 		return quota, nil, err
 	}
-	account = *current.ByID(account.ID)
-	if newRequest {
+	return c.submitResetLocked(ctx, store, *current.ByID(account.ID), quota, pending, activeRunning, false)
+}
+
+// Both callers hold the per-seat lock from the last state read through
+// verification. Persist the exact operation before a potentially lost reply.
+func (c *UsageClient) submitResetLocked(ctx context.Context, store *Store, account StoredAccount, quota QuotaSnapshot, pending weeklyRedemption, activeRunning, manual bool) (QuotaSnapshot, *ConsumeResetResult, error) {
+	path := store.weeklyResetPath(account.ID)
+	if pending.RequestID == "" {
+		pending.Seat = resetSeatDigest(account)
+		pending.RequestID = newRedeemRequestID()
+		if quota.Weekly != nil {
+			pending.WindowEnd = quota.Weekly.ResetsAt
+		}
 		if err := pending.save(path); err != nil {
 			return quota, nil, err
 		}
+	} else if pending.Seat != resetSeatDigest(account) {
+		return quota, nil, ErrResetUnbound
 	}
 	result, err := c.consumeResetCredit(ctx, store, &account, pending.CreditID, pending.RequestID, activeRunning)
 	if err != nil {
@@ -315,17 +351,24 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		}
 		return quota, nil, err
 	}
-	if !result.Redeemed() {
-		return quota, result, os.Remove(path)
+	pending.Redeemed = result.Redeemed()
+	if pending.Redeemed {
+		err = pending.save(path)
+	} else {
+		err = os.Remove(path)
 	}
-	pending.Redeemed = true
-	if err := pending.save(path); err != nil {
+	if err != nil || (!pending.Redeemed && !manual) {
 		return quota, result, err
 	}
-	quota, err = c.fetchUsage(ctx, store, &account, activeRunning, false)
-	if err == nil {
-		quota.WeeklyResetPending = quota.Weekly == nil || quota.WeeklyResetDue()
-		err = pending.observeRecovery(path, quota)
+	updated, err := c.fetchUsage(ctx, store, &account, activeRunning, manual)
+	if err != nil && manual {
+		// Manual reset has always returned the original snapshot if the
+		// post-reset usage endpoint is temporarily unavailable.
+		return quota, result, nil
 	}
-	return quota, result, err
+	if err == nil {
+		updated.WeeklyResetPending = pending.Redeemed && (updated.Weekly == nil || updated.WeeklyResetDue())
+		err = pending.observeRecovery(path, updated)
+	}
+	return updated, result, err
 }

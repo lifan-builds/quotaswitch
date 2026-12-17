@@ -179,7 +179,7 @@ func (a *App) collectDash() (dashReport, error) {
 	}
 	routing, credits, creditsErr := pool.RoutingSummary(a.gatewayCodexHome(), nil)
 	if initial != nil {
-		credits = initial
+		credits, creditsErr = initial, nil
 	}
 	if creditsErr != nil {
 		return report, creditsErr

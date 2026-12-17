@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,7 +54,7 @@ func newDashEnv(t *testing.T) (*testEnv, *codex.Store) {
 }
 
 func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
-	for _, kind := range []string{"absent", "empty"} {
+	for _, kind := range []string{"absent", "empty", "late"} {
 		t.Run(kind, func(t *testing.T) {
 			env := newTestEnv(t, false)
 			store := codex.NewStore(t.TempDir(), t.TempDir())
@@ -63,7 +64,7 @@ func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if kind == "empty" {
+			if kind != "absent" {
 				must(store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{}}))
 			}
 			key := "fixture"
@@ -76,6 +77,21 @@ func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
 				app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
 				app.GatewayListenAddr = closedGatewayAddr(t)
 				app.GatewaySettingsPath = filepath.Join(env.dir, "settings")
+				if kind == "late" && step == 1 {
+					// The first credit snapshot has succeeded when routing imports
+					// the first seat. Fail only the later routing ledger read.
+					var once sync.Once
+					app.Now = func() time.Time {
+						if data, err := store.Load(); err == nil && len(data.Accounts) != 0 {
+							once.Do(func() {
+								if err := os.WriteFile(store.CreditLedgerPath(), []byte("{"), 0600); err != nil {
+									t.Error(err)
+								}
+							})
+						}
+						return testNow
+					}
+				}
 				code := app.Run([]string{"dash", "--json"})
 				doc := decodeTestEnvelope(t, out)
 				if step == 0 {
@@ -90,8 +106,13 @@ func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
 				must(json.Unmarshal(doc.Data, &report))
 				data, err := store.Load()
 				must(err)
+				primary, background := "api_credits_only", "promo_credits_first"
+				if kind == "late" && step == 1 {
+					must(os.Remove(store.CreditLedgerPath()))
+					primary, background = "unavailable", "unavailable"
+				}
 				if code != 0 || len(report.CreditGrants) != step-1 || report.Codex.APICredits.Orgs != step-1 || len(data.Accounts) != 1 || data.ActiveAccountID == nil ||
-					report.Routing.Primary.Mode != "api_credits_only" || report.Routing.Background.Mode != "promo_credits_first" {
+					report.Routing.Primary.Mode != primary || report.Routing.Background.Mode != background {
 					t.Fatalf("unexpected cold dashboard frame %d", step)
 				}
 			}

@@ -1324,12 +1324,12 @@ func (a *App) cmdCodexPendingReset(args []string) int {
 	}
 	switch result.State {
 	case "unbound":
-		fmt.Fprintf(a.Out, "The previous reset outcome for %s is unknown. Retirement sends no request and pauses manual and automatic resets for this seat for at least seven days, until approximately %s if confirmed now.\n", result.Account, result.ProposedUntil.Format(time.RFC3339))
+		fmt.Fprintf(a.Out, "The previous reset outcome for %s is unknown. Retirement sends no request and pauses manual and automatic resets for this seat for at least seven days, until approximately %s if confirmed now.\n", result.Account, result.ProposedUntil.Format(time.RFC3339Nano))
 		fmt.Fprintf(a.Out, "To retire only this request, repeat the command with --retire %s\n", result.Confirmation)
 	case "retired":
-		fmt.Fprintf(a.Out, "The previous reset outcome for %s remains unknown. Manual and automatic resets for this seat are paused until %s.\n", result.Account, result.HoldUntil.Format(time.RFC3339))
+		fmt.Fprintf(a.Out, "The previous reset outcome for %s remains unknown. Manual and automatic resets for this seat are paused until %s.\n", result.Account, result.HoldUntil.Format(time.RFC3339Nano))
 	case "hold_elapsed":
-		fmt.Fprintf(a.Out, "The reset hold for %s ended at %s. The previous outcome remains unknown.\n", result.Account, result.HoldUntil.Format(time.RFC3339))
+		fmt.Fprintf(a.Out, "The reset hold for %s ended at %s. The previous outcome remains unknown.\n", result.Account, result.HoldUntil.Format(time.RFC3339Nano))
 	case "retry_pending":
 		fmt.Fprintf(a.Out, "Reset outcome for %s is unknown. Automatic retry uses the original request.\n", result.Account)
 	case "workspace_changed":
@@ -1433,23 +1433,19 @@ func (a *App) cmdCodexReset(args []string) int {
 		return 0
 	}
 
-	res, err := a.CodexUsage.ConsumeResetCredit(ctx, store, *target, creditID, activeRunning)
-	if err != nil {
+	postSnap, res, err := a.CodexUsage.ConsumeResetCredit(ctx, store, *target, snap, creditID, activeRunning)
+	if err != nil && !res.Redeemed() {
 		if errors.Is(err, codex.ErrResetPending) || errors.Is(err, codex.ErrResetHeld) {
 			return a.failCode("reset_failed", "Inspect this seat with `quotaswitch codex reset-pending <seat>`.", "%v", err)
 		}
 		return a.failCode("reset_failed", "", "could not redeem reset credit on %s: %v", target.DisplayName(), err)
 	}
-	postSnap := snap
-	if refreshed, pErr := a.CodexUsage.FetchUsageWithResets(ctx, store, *target, activeRunning); pErr == nil {
-		postSnap = refreshed
-	}
 	exitCode := 0
-	if !res.Redeemed() {
+	if !res.Redeemed() || err != nil {
 		exitCode = 1
 	}
 	if a.JSON {
-		return a.emitJSONExit(exitCode, map[string]any{
+		payload := map[string]any{
 			"provider":      "codex",
 			"redeemed":      res.Redeemed(),
 			"outcome":       res.Outcome,
@@ -1457,10 +1453,17 @@ func (a *App) cmdCodexReset(args []string) int {
 			"windows_reset": res.WindowsReset,
 			"account":       target,
 			"usage":         postSnap,
-		})
+		}
+		if err != nil {
+			payload["errors"] = []ErrorDoc{{Code: "reset_state_error", Message: err.Error()}}
+		}
+		return a.emitJSONExit(exitCode, payload)
 	}
 	if res.Redeemed() {
 		fmt.Fprintf(a.Out, "Redeemed reset credit %s on %s (%s; %d%% min remaining).\n", res.CreditID, target.DisplayName(), res.Outcome, postSnap.MinRemainingPercent())
+		if err != nil {
+			return a.failCode("reset_state_error", "", "could not save the reset state: %v", err)
+		}
 		return 0
 	}
 	fmt.Fprintf(a.Err, "Reset credit not redeemed on %s: %s.\n", target.DisplayName(), res.Outcome)
