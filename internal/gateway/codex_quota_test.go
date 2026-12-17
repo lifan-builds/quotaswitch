@@ -268,6 +268,57 @@ func TestNativeWeeklyQuotaRecovery(t *testing.T) {
 	}
 }
 
+func TestNativeQuotaWorkspaceOverlap(t *testing.T) {
+	for _, first := range []int{0, 1} {
+		t.Run(fmt.Sprintf("first=%d", first), func(t *testing.T) {
+			started := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+			resume := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+			s := nativeResetTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				i := 0
+				if r.Header.Get("ChatGPT-Account-Id") == "second" {
+					i = 1
+				}
+				close(started[i])
+				select {
+				case <-resume[i]:
+				case <-r.Context().Done():
+					return
+				}
+				fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":18000}}}`, 10+i*90)
+			})
+			done := [2]chan int{make(chan int, 1), make(chan int, 1)}
+			for i, workspace := range []string{"first", "second"} {
+				acct := codex.StoredAccount{ID: "acc-1", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "test-token-1", AccountID: &workspace}}
+				go func() {
+					q, err := s.nativeQuota(t.Context(), buildCodexCandidate(acct, true))
+					if err != nil {
+						t.Error(err)
+					}
+					done[i] <- q.MinRemainingPercent()
+				}()
+				select {
+				case <-started[i]:
+				case <-time.After(3 * time.Second):
+					close(resume[0])
+					close(resume[1])
+					t.Fatal("a replacement workspace shared another quota check")
+				}
+			}
+			for _, i := range []int{first, 1 - first} {
+				close(resume[i])
+				if got := <-done[i]; got != 90-i*90 {
+					t.Errorf("lookup %d returned %d", i, got)
+				}
+			}
+			pct, ok := s.Pool.SeatHeadroom(BackendCodex, "acc-1")
+			t.Logf("OVERLAP first=%d cached=%t pct=%d", first, ok, pct)
+			if !ok || pct != 0 {
+				t.Error("earlier workspace displaced the replacement denial")
+			}
+		})
+	}
+}
+
 func TestNativeQuotaConcurrentDenialDuringCheck(t *testing.T) {
 	started, resume := make(chan struct{}), make(chan struct{})
 	s := nativeResetTestServer(t, func(w http.ResponseWriter, r *http.Request) {

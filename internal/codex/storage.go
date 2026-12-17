@@ -360,6 +360,21 @@ func (a StoredAccount) workspaceID(claims IDTokenClaims) string {
 	return claims.ChatGPTAccountID
 }
 
+// SeatDigest binds quota observations and reset operations to the provider
+// identity. A local slot can outlive its workspace.
+func (a StoredAccount) SeatDigest() string {
+	claims := ParseIDTokenClaims(a.AuthData.IDToken)
+	subject := claims.Sub
+	if subject == "" {
+		subject = claims.Email
+	}
+	workspace := a.workspaceID(claims)
+	if workspace == "" && subject == "" {
+		subject = a.AuthData.AccessToken
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(workspace+"\x00"+subject)))
+}
+
 // CheckSelection keeps the starting sign-in distinct from the target seat.
 // A concurrent sign-in to the intended target already satisfies the selection.
 func (s *Store) CheckSelection(current *AccountsStore, target StoredAccount) error {

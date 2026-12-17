@@ -426,9 +426,9 @@ func (p *Pool) preferAgyPrimary(acctFilter, authPref string) bool {
 	if len(agyCands) == 0 {
 		return false
 	}
-	cPct, hasC := p.SeatHeadroom(BackendCodex, codexCands[0].ID)
+	c, hasC := p.codexHeadroom(codexCands[0].Account)
 	aPct, hasA := p.SeatHeadroom(BackendAgy, agyCands[0].ID)
-	return hasA && (!hasC || aPct > cPct)
+	return hasA && (!hasC || aPct > c.remainingPct)
 }
 
 func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSummary, *CreditsReport, error) {
@@ -450,7 +450,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 	primaryCodex, fastCodex := primaryAndFastCodex(LoadCodexModelEntries(codexHome))
 	codexOAuth, _ := p.CodexCandidatesForTier("", "oauth", TierPrimary)
 	for _, seat := range codexOAuth {
-		if pct, known := p.SeatHeadroom(BackendCodex, seat.ID); !known || pct > 0 {
+		if e, known := p.codexHeadroom(seat.Account); !known || e.remainingPct > 0 {
 			out.OAuthCandidates++
 		}
 	}
@@ -462,8 +462,8 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 	// Determine primary interactive seat target (highest headroom across Codex & Antigravity).
 	bestCodexPct, hasCodexPct := -1, false
 	if len(codexOAuth) > 0 {
-		if pct, ok := p.SeatHeadroom(BackendCodex, codexOAuth[0].ID); ok {
-			bestCodexPct, hasCodexPct = pct, true
+		if e, ok := p.codexHeadroom(codexOAuth[0].Account); ok {
+			bestCodexPct, hasCodexPct = e.remainingPct, true
 		}
 	}
 	bestAgyPct, hasAgyPct := -1, false

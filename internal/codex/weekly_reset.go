@@ -26,21 +26,6 @@ var (
 	ErrResetMismatch = errors.New("the pending reset or workspace changed. Check reset-pending again")
 )
 
-// A local ID can outlive its workspace. Bind an in-flight redemption to
-// stable provider identity, independent of credential and alias changes.
-func resetSeatDigest(a StoredAccount) string {
-	claims := ParseIDTokenClaims(a.AuthData.IDToken)
-	subject := claims.Sub
-	if subject == "" {
-		subject = claims.Email
-	}
-	workspace := a.workspaceID(claims)
-	if workspace == "" && subject == "" {
-		subject = a.AuthData.AccessToken
-	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(workspace+"\x00"+subject)))
-}
-
 // An ambiguous attempt may have taken effect against a different limit
 // from the one selected when the operation was first created.
 type resetAttempt struct {
@@ -57,36 +42,43 @@ type resetHistory struct {
 	ShortObservedEnd  *time.Time `json:"short_observed_end,omitempty"`
 }
 
+func (h *resetHistory) record(end *time.Time, short bool) {
+	last := &h.WeeklyObservedEnd
+	if short {
+		last = &h.ShortObservedEnd
+	}
+	if end != nil && (*last == nil || end.After(**last)) {
+		*last = end
+	}
+}
+
 // An observed end orders quota samples independently of the operation's
 // outcome. Even an unknown period can retain a verified healthy end.
 func (r *weeklyRedemption) observe(q QuotaSnapshot, now time.Time) bool {
 	before := r.resetHistory
-	record := func(w *Window, short bool, last **time.Time) {
-		if r.current(w, short, now) && w.UsedPercent < 99 && w.ResetsAt != nil && (*last == nil || w.ResetsAt.After(**last)) {
-			*last = w.ResetsAt
-		}
+	if w := q.Weekly; r.current(w, false, now) && w.UsedPercent < 99 {
+		r.record(w.ResetsAt, false)
 	}
-	record(q.Weekly, false, &r.WeeklyObservedEnd)
-	record(q.FiveHour, true, &r.ShortObservedEnd)
+	if w := q.FiveHour; r.current(w, true, now) && w.UsedPercent < 99 {
+		r.record(w.ResetsAt, true)
+	}
 	return before != r.resetHistory
+}
+
+func (w *Window) endsBefore(end *time.Time) bool {
+	return w != nil && w.ResetsAt != nil && end != nil && w.ResetsAt.Before(*end)
 }
 
 // Only an actual end of the same confirmed limit orders samples. A
 // fallback hold or an unresolved attempt does not date a usage window.
 func (r weeklyRedemption) older(w *Window, short bool) bool {
-	if w == nil || w.ResetsAt == nil {
-		return false
-	}
-	if r.Redeemed && !r.PeriodUnknown && r.Short == short && r.WindowEnd != nil && w.ResetsAt.Before(*r.WindowEnd) {
+	if r.Redeemed && !r.PeriodUnknown && r.Short == short && w.endsBefore(r.WindowEnd) {
 		return true
 	}
-	last := r.WeeklyObservedEnd
 	if short {
-		last = r.ShortObservedEnd
-	} else if r.LegacyWeeklyEnd != nil && w.ResetsAt.Before(*r.LegacyWeeklyEnd) {
-		return true
+		return w.endsBefore(r.ShortObservedEnd)
 	}
-	return last != nil && w.ResetsAt.Before(*last)
+	return w.endsBefore(r.WeeklyObservedEnd) || w.endsBefore(r.LegacyWeeklyEnd)
 }
 
 func (r weeklyRedemption) current(w *Window, short bool, now time.Time) bool {
@@ -226,7 +218,7 @@ func (s *Store) PendingReset(sample StoredAccount, confirmation string, clock fu
 		status.State, status.Outcome, status.HoldUntil = "redeemed", "confirmed", pending.deadline()
 		status.PeriodElapsed = !now.Before(*status.HoldUntil)
 		status.PeriodUnknown = pending.PeriodUnknown
-	case pending.Seat != resetSeatDigest(*account):
+	case pending.Seat != account.SeatDigest():
 		status.State, status.Outcome = "workspace_changed", "unknown"
 	default:
 		status.State, status.Outcome, status.Confirmation = "retry_pending", "unknown", code
@@ -253,7 +245,7 @@ func (r weeklyRedemption) confirmation(a StoredAccount) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(append(raw, []byte("\x00"+a.ID+"\x00"+resetSeatDigest(a))...))
+	sum := sha256.Sum256(append(raw, []byte("\x00"+a.ID+"\x00"+a.SeatDigest())...))
 	return fmt.Sprintf("%x", sum[:16]), nil
 }
 
@@ -266,7 +258,7 @@ func (s *Store) resetRecord(a StoredAccount) (weeklyRedemption, error) {
 	if err != nil || r.Seat == "" {
 		return r, err
 	}
-	seat := resetSeatDigest(a)
+	seat := a.SeatDigest()
 	if r.Seat == seat {
 		return r, nil
 	}
@@ -336,6 +328,11 @@ func (r weeklyRedemption) deadline() *time.Time {
 // Keep the completed operation as a revision even with no reset_at. A
 // concurrent caller can then detect a full send/recovery between its reads.
 func (r weeklyRedemption) completed() weeklyRedemption {
+	// A healthy undated reading can recover a limit, but cannot erase a
+	// confirmed end or turn an inferred hold into an observed window.
+	if r.Redeemed && !r.PeriodUnknown {
+		r.record(r.WindowEnd, r.Short)
+	}
 	return weeklyRedemption{path: r.path, Seat: r.Seat, Previous: r.RequestID, resetHistory: r.resetHistory}
 }
 
@@ -367,7 +364,7 @@ func (r weeklyRedemption) decide(store *Store, account StoredAccount, q *QuotaSn
 		if err != nil {
 			return r, err
 		}
-		if r.RequestID == "" || r.Redeemed || r.Seat != resetSeatDigest(account) || code != plan.retry {
+		if r.RequestID == "" || r.Redeemed || r.Seat != account.SeatDigest() || code != plan.retry {
 			return r, ErrResetMismatch
 		}
 		return r, nil
@@ -386,8 +383,7 @@ func (r weeklyRedemption) decide(store *Store, account StoredAccount, q *QuotaSn
 	observed := plan.automatic && r.Seat != "" && r.observedOperation() != "" && r.observe(plan.Quota, now)
 	limit := q.resetLimit()
 	w := r.period(*q)
-	stale := r.older(limit, limit == q.FiveHour) ||
-		r.WindowEnd != nil && w != nil && w.ResetsAt != nil && w.ResetsAt.Before(*r.WindowEnd)
+	stale := r.older(limit, limit == q.FiveHour) || w.endsBefore(r.WindowEnd)
 	if r.RequestID == "" || r.Redeemed {
 		// A stale limit cannot resolve the receipt or authorize a send.
 		// The independently measured other limit may still advance.
@@ -425,7 +421,7 @@ func (r weeklyRedemption) decide(store *Store, account StoredAccount, q *QuotaSn
 	if r.Seat == "" && r.WindowEnd != nil && !now.Before(*r.WindowEnd) && w != nil && w.ResetsAt != nil && w.ResetsAt.After(now) {
 		return weeklyRedemption{path: r.path, resetHistory: r.resetHistory}, nil
 	}
-	if r.Seat != resetSeatDigest(account) {
+	if r.Seat != account.SeatDigest() {
 		return r, ErrResetUnbound
 	}
 	if r.Short || (!plan.automatic && plan.CreditID != r.CreditID) {
@@ -513,7 +509,7 @@ func (s *Store) saveObservation(account StoredAccount, current weeklyRedemption)
 	}
 	defer release()
 	data, err := s.Load()
-	if err != nil || data.MatchSeat(account) == nil || current.Seat != resetSeatDigest(account) {
+	if err != nil || data.MatchSeat(account) == nil || current.Seat != account.SeatDigest() {
 		return err
 	}
 	return current.save(current.path)
@@ -555,7 +551,11 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 		}
 		now := c.now()
 		expired := quota.Weekly != nil && quota.Weekly.ResetsAt != nil && !quota.Weekly.ResetsAt.After(now)
-		if observeOnly || expired || err != nil {
+		// A companion limit cannot make regressing headroom authoritative.
+		// Compare the reads even if no receipt can accept observations yet.
+		regressed := plan.Quota.Weekly != nil && quota.Weekly.endsBefore(plan.Quota.Weekly.ResetsAt) ||
+			!quota.WeeklyResetDue() && plan.Quota.FiveHour != nil && quota.FiveHour.endsBefore(plan.Quota.FiveHour.ResetsAt)
+		if observeOnly || expired || regressed || err != nil {
 			// The other limit may still advance on an expired or overtaken
 			// sample. Merge evidence only, never recover or spend from it.
 			op := prior.observedOperation()
@@ -565,7 +565,7 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 					quota.ResetHistoryError = store.saveObservation(account, prior)
 				}
 			}
-			quota.WeeklyResetPending = overtaken && quota.WeeklyResetDue() || prior.waitingForReset(quota, c.now())
+			quota.WeeklyResetPending = regressed || overtaken && quota.WeeklyResetDue() || prior.waitingForReset(quota, c.now())
 			return quota, nil, err
 		}
 	}
@@ -621,7 +621,7 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 	}
 	if pending.RequestID == "" {
 		pending = weeklyRedemption{
-			path: pending.path, Seat: resetSeatDigest(account), resetHistory: pending.resetHistory,
+			path: pending.path, Seat: account.SeatDigest(), resetHistory: pending.resetHistory,
 			RequestID: newRedeemRequestID(), CreditID: pending.CreditID,
 			Short: quota.FiveHour != nil && quota.resetLimit() == quota.FiveHour,
 		}
@@ -631,7 +631,7 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 			pending.observe(plan.Quota, checked)
 		}
 		pending.observe(quota, checked)
-	} else if pending.Seat != resetSeatDigest(account) {
+	} else if pending.Seat != account.SeatDigest() {
 		return quota, nil, ErrResetUnbound
 	}
 	// A crash, lost reply or failed confirmation write must not make this

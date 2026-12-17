@@ -47,6 +47,7 @@ type AgyCandidate struct {
 }
 
 type seatHeadroomEntry struct {
+	owner            string
 	remainingPct     int
 	hasFiveHour      *bool
 	updatedAt        time.Time
@@ -71,7 +72,7 @@ type Pool struct {
 	preferredAgy      string
 	cooldownUntil     map[string]time.Time
 	seatHeadroom      map[string]seatHeadroomEntry
-	quotaChecks       sync.Map
+	quotaChecks       map[string]*nativeQuotaCheck
 	projectCache      map[string]string
 	apiKeyRoundRobin  atomic.Uint64
 	codexRefreshLocks sync.Map
@@ -187,6 +188,16 @@ func (p *Pool) updateSeatHeadroom(provider, id string, e seatHeadroomEntry) {
 	}
 	key := p.cooldownKey(provider, id)
 	prev := p.seatHeadroom[key]
+	if e.owner == "" {
+		e.owner = prev.owner
+	} else {
+		checking := p.quotaChecks[id]
+		if (checking != nil && checking.owner != e.owner) || (prev.owner != "" && prev.owner != e.owner) {
+			// A slow response from the former workspace cannot replace a
+			// newer observation after the slot was rebound.
+			return
+		}
+	}
 	e.updatedAt = p.now()
 	if prev.retryAt.After(e.updatedAt) && !e.retryAt.After(prev.retryAt) {
 		return
@@ -246,9 +257,8 @@ type seatRank struct {
 	tier, score int
 }
 
-func (p *Pool) rankSeat(provider, id string, index int, active bool) (seatRank, bool) {
+func rankSeat(provider string, index int, active bool, e seatHeadroomEntry, known bool) (seatRank, bool) {
 	r := seatRank{index: index, active: active, tier: 1, score: 50}
-	e, known := p.seatHeadroomEntry(provider, id)
 	if known {
 		r.score = e.remainingPct
 		if provider == BackendCodex {
@@ -513,7 +523,8 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 		idx := oauthAccts[(startIdx+offset)%len(oauthAccts)]
 		acct := &data.Accounts[idx]
 		active := data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID
-		rank, eligible := p.rankSeat(BackendCodex, acct.ID, idx, active)
+		e, known := p.codexHeadroom(*acct)
+		rank, eligible := rankSeat(BackendCodex, idx, active, e, known)
 		if !eligible {
 			exhaustedOAuth = true
 			continue
@@ -749,7 +760,8 @@ func (p *Pool) AgyCandidatesForTier(accountFilter, tier string) ([]AgyCandidate,
 		if p.isCoolingDown(BackendAgy, cand.ID, now) {
 			cooling = append(cooling, cand)
 		} else {
-			rank, _ := p.rankSeat(BackendAgy, cand.ID, idx, cand.Active)
+			e, known := p.seatHeadroomEntry(BackendAgy, cand.ID)
+			rank, _ := rankSeat(BackendAgy, idx, cand.Active, e, known)
 			ready = append(ready, rank)
 		}
 	}

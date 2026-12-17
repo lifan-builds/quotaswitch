@@ -21,9 +21,25 @@ var (
 	errQuotaUnavailable = errors.New("could not verify included subscription quota")
 )
 
-func (p *Pool) codexQuotaBlocked(id string, canCheckReset bool) bool {
-	e, ok := p.seatHeadroomEntry(BackendCodex, id)
-	return ok && e.quotaBlocked(canCheckReset)
+// A sign-in can reuse a local slot. Only the workspace that supplied
+// a quota reading can inherit its ranking, reserve or cached refusal.
+func (p *Pool) codexHeadroom(account codex.StoredAccount) (seatHeadroomEntry, bool) {
+	e, ok := p.seatHeadroomEntry(BackendCodex, account.ID)
+	if !ok || e.owner == "" || e.owner == account.SeatDigest() {
+		return e, ok
+	}
+	p.mu.Lock()
+	key := p.cooldownKey(BackendCodex, account.ID)
+	if p.seatHeadroom[key].owner == e.owner {
+		delete(p.seatHeadroom, key)
+	}
+	p.mu.Unlock()
+	return seatHeadroomEntry{}, false
+}
+
+func (p *Pool) codexQuotaBlocked(account codex.StoredAccount, canCheckReset bool) bool {
+	e, ok := p.seatHeadroomEntry(BackendCodex, account.ID)
+	return ok && e.quotaBlocked(canCheckReset) && (e.owner == "" || e.owner == account.SeatDigest())
 }
 
 func (e seatHeadroomEntry) quotaBlocked(canCheckReset bool) bool {
@@ -32,9 +48,9 @@ func (e seatHeadroomEntry) quotaBlocked(canCheckReset bool) bool {
 
 // The sampler never redeems a banked weekly reset. Leave that check to the
 // native request, unless a separate exhausted five-hour window blocks it.
-func (p *Pool) observeCodexQuota(id string, q codex.QuotaSnapshot, checkedReset bool) {
+func (p *Pool) observeCodexQuota(id, owner string, q codex.QuotaSnapshot, checkedReset bool) {
 	five := q.HasFiveHourWindow()
-	e := seatHeadroomEntry{remainingPct: q.MinRemainingPercent(), hasFiveHour: &five}
+	e := seatHeadroomEntry{owner: owner, remainingPct: q.MinRemainingPercent(), hasFiveHour: &five}
 	if q.IncludedLimitReached || q.WeeklyResetPending {
 		e.remainingPct = 0
 	}
@@ -66,6 +82,7 @@ func (p *Pool) observeCodexQuota(id string, q codex.QuotaSnapshot, checkedReset 
 // Share only overlapping live checks. A previous positive reading never
 // authorizes a new native request when the usage service is unavailable.
 type nativeQuotaCheck struct {
+	owner string
 	done  chan struct{}
 	quota codex.QuotaSnapshot
 	err   error
@@ -73,11 +90,11 @@ type nativeQuotaCheck struct {
 
 func (s *Server) nativeQuota(ctx context.Context, cand CodexCandidate) (codex.QuotaSnapshot, error) {
 	p := s.Pool
+	owner := cand.Account.SeatDigest()
 	for {
-		check := &nativeQuotaCheck{done: make(chan struct{})}
-		actual, waiting := p.quotaChecks.LoadOrStore(cand.ID, check)
-		if waiting {
-			other := actual.(*nativeQuotaCheck)
+		p.mu.Lock()
+		if other := p.quotaChecks[cand.ID]; other != nil && other.owner == owner {
+			p.mu.Unlock()
 			select {
 			case <-ctx.Done():
 				return codex.QuotaSnapshot{}, ctx.Err()
@@ -88,9 +105,21 @@ func (s *Server) nativeQuota(ctx context.Context, cand CodexCandidate) (codex.Qu
 				return other.quota, other.err
 			}
 		}
-		defer close(check.done)
-		defer p.quotaChecks.Delete(cand.ID)
-		if p.codexQuotaBlocked(cand.ID, true) {
+		if p.quotaChecks == nil {
+			p.quotaChecks = make(map[string]*nativeQuotaCheck)
+		}
+		check := &nativeQuotaCheck{owner: owner, done: make(chan struct{})}
+		p.quotaChecks[cand.ID] = check
+		p.mu.Unlock()
+		defer func() {
+			p.mu.Lock()
+			if p.quotaChecks[cand.ID] == check {
+				delete(p.quotaChecks, cand.ID)
+			}
+			p.mu.Unlock()
+			close(check.done)
+		}()
+		if p.codexQuotaBlocked(cand.Account, true) {
 			check.err = errNoIncludedQuota
 			return check.quota, check.err
 		}
@@ -106,7 +135,7 @@ func (s *Server) nativeQuota(ctx context.Context, cand CodexCandidate) (codex.Qu
 		if ctx.Err() != nil {
 			check.err = ctx.Err()
 		} else if check.err == nil {
-			p.observeCodexQuota(cand.ID, check.quota, true)
+			p.observeCodexQuota(cand.ID, owner, check.quota, true)
 		} else {
 			p.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, check.err, false)
 		}

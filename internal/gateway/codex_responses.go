@@ -65,7 +65,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 		cand := cfg.candidates[i]
 		// Selection is a snapshot. Another request can exhaust a seat while
 		// this request is trying an earlier candidate.
-		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.ID, cfg.native) {
+		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
 			continue
 		}
 		if err := s.Pool.EnsureCodexToken(ctx, &cand, false); err != nil {
@@ -109,7 +109,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 
 		resetAttempted := false
 	retryAfterReset:
-		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.ID, cfg.native) {
+		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
 			continue
 		}
 		if cfg.native && capture != nil {
@@ -129,7 +129,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			if requestCanceled(ctx, refreshErr) {
 				return true, 0, ctx.Err()
 			}
-			if refreshErr == nil && !s.Pool.codexQuotaBlocked(cand.ID, cfg.native) {
+			if refreshErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
 				resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
 			}
 		}
@@ -224,7 +224,11 @@ func (s *Server) coolCodexCandidate(cand CodexCandidate, status int, err error) 
 	if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(err.Error()) {
 		s.Pool.MarkAPIKeyExhausted(cand.Account)
 	} else if cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, err.Error()) {
-		s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, seatHeadroomEntry{retryAt: codexRetryAt(s.Pool.now(), err)})
+		entry := seatHeadroomEntry{retryAt: codexRetryAt(s.Pool.now(), err)}
+		if cand.Account.ID != "" {
+			entry.owner = cand.Account.SeatDigest()
+		}
+		s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, entry)
 		return
 	}
 	s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, err.Error()))
@@ -428,7 +432,7 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 			case eventType == "codex.rate_limits":
 				if s.Pool != nil && cand.AuthMode != codex.AuthModeAPIKey {
 					if rem, ok := extractCodexStreamHeadroom(event); ok {
-						s.Pool.UpdateSeatHeadroom(BackendCodex, cand.ID, rem)
+						s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, seatHeadroomEntry{owner: cand.Account.SeatDigest(), remainingPct: rem})
 					}
 				}
 			case eventType == "error", eventType == "response.failed", eventType == "response.incomplete", event["error"] != nil:
