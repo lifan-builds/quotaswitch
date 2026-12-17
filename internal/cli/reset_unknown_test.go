@@ -97,3 +97,45 @@ func TestResetUnknownRegressingRead(t *testing.T) {
 		}
 	}
 }
+
+// The initial and locked preflight can disagree about the other limit
+// even before this workspace has its first receipt.
+func TestResetFirstObservation(t *testing.T) {
+	for _, order := range []string{"later-first", "older-first"} {
+		t.Run(order, func(t *testing.T) {
+			f := newResetFixture(t)
+			short, week := f.now.Add(5*time.Hour), f.now.Add(6*24*time.Hour)
+			var reads atomic.Int32
+			original := f.url
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.Path, "/usage") {
+					f.respond(w, r)
+					return
+				}
+				n := reads.Add(1)
+				if n > 2 {
+					fmt.Fprintf(w, `{"rate_limit":{"secondary_window":{"limit_window_seconds":604800,"used_percent":10,"reset_at":%d}}}`, week.Unix())
+					return
+				}
+				end := short
+				if (n == 1) == (order == "older-first") {
+					end = f.now.Add(time.Hour)
+				}
+				fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"limit_window_seconds":18000,"used_percent":10,"reset_at":%d},"secondary_window":{"limit_window_seconds":604800,"used_percent":100,"reset_at":%d}}}`, end.Unix(), week.Unix())
+			}))
+			defer srv.Close()
+			f.url = srv.URL
+			if f.run("rotate").code != 0 {
+				t.Fatal("initial weekly reset failed")
+			}
+			f.url = original
+			f.check("first-week", 1)
+			gotShort, gotWeek := f.observedEnds()
+			t.Logf("FIRST reads=%d newest_short=%t newest_week=%t", reads.Load(), gotShort.Equal(short), gotWeek.Equal(week))
+			if reads.Load() != 3 || !gotShort.Equal(short) || !gotWeek.Equal(week) {
+				t.Error("initial weekly operation lost an observed limit")
+			}
+			f.checkObservationEligibility("short", short)
+		})
+	}
+}

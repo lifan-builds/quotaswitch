@@ -461,12 +461,16 @@ func (c *UsageClient) PrepareManualReset(ctx context.Context, store *Store, acco
 
 // A failed history lookup blocks redemption, but a healthy measurement
 // remains usable whether the first read or the locked reread failed.
-func (q QuotaSnapshot) historyReadFailed(err error) (QuotaSnapshot, *ConsumeResetResult, error) {
-	if !q.WeeklyResetDue() && (q.Weekly != nil || q.FiveHour != nil) && !q.Exhausted() {
-		q.ResetHistoryError = err
-		return q, nil, nil
+func (h resetHistory) historyReadFailed(q QuotaSnapshot, now time.Time, err error) (QuotaSnapshot, *ConsumeResetResult, error) {
+	if q.WeeklyResetDue() || q.resetLimit() == nil || q.Exhausted() {
+		return q, nil, err
 	}
-	return q, nil, err
+	if h.freshLimit(q, now) == nil {
+		q.WeeklyResetPending = true
+	} else {
+		q.ResetHistoryError = err
+	}
+	return q, nil, nil
 }
 
 func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store, account StoredAccount, activeRunning bool) (QuotaSnapshot, *ConsumeResetResult, error) {
@@ -476,9 +480,13 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		return q, nil, err
 	}
 	if readErr != nil {
-		return q.historyReadFailed(readErr)
+		return resetHistory{}.historyReadFailed(q, c.now(), readErr)
 	}
-	if !q.WeeklyResetDue() && before.RequestID == "" && (before.Seat == "" || !before.observe(q, c.now())) {
+	now := c.now()
+	if !q.WeeklyResetDue() && before.RequestID == "" && (before.Seat == "" || !before.observe(q, now)) {
+		// Even a completed receipt can be followed by a stale short-only
+		// sample. Do not let it restore positive native headroom.
+		q.WeeklyResetPending = before.waitingForReset(q, now)
 		return q, nil, nil
 	}
 	return c.ConsumeResetCredit(ctx, store, account, ResetPlan{Quota: q, before: before, automatic: true}, activeRunning)
@@ -521,7 +529,7 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 	}
 	if err != nil {
 		if plan.automatic {
-			return quota.historyReadFailed(err)
+			return plan.before.historyReadFailed(quota, c.now(), err)
 		}
 		return quota, nil, err
 	}
@@ -599,7 +607,8 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 	// The durable request identifies what to retry. Only a window still
 	// current when an attempt finishes can bound an earlier acceptance.
 	previous := pending.Attempt
-	if plan.automatic && pending.freshLimit(quota, c.now()) == nil {
+	checked := c.now()
+	if plan.automatic && pending.freshLimit(quota, checked) == nil {
 		return quota, nil, nil
 	}
 	if pending.RequestID == "" {
@@ -608,7 +617,12 @@ func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, acco
 			RequestID: newRedeemRequestID(), CreditID: pending.CreditID,
 			Short: quota.FiveHour != nil && quota.resetLimit() == quota.FiveHour,
 		}
-		pending.observe(quota, c.now())
+		// The first operation has no saved history to merge into until
+		// it is bound here. Both reads can advance the other limit.
+		if plan.automatic {
+			pending.observe(plan.Quota, checked)
+		}
+		pending.observe(quota, checked)
 	} else if pending.Seat != resetSeatDigest(account) {
 		return quota, nil, ErrResetUnbound
 	}

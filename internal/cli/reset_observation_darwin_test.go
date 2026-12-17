@@ -13,11 +13,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/gateway"
 	"golang.org/x/sys/unix"
 )
 
@@ -207,5 +209,123 @@ func testResetHistoryFailure(t *testing.T, reread bool) {
 				}
 			}
 		})
+	}
+}
+
+func TestResetNativeReceiptDenied(t *testing.T) {
+	for _, access := range []string{"readable", "denied"} {
+		for _, kind := range []string{"future", "exact", "expired", "undated", "older"} {
+			t.Run(access+"/"+kind, func(t *testing.T) {
+				f := newResetFixture(t)
+				f.retryAfterMiss("short")
+				f.healthy = true
+				latest := f.now.Add(5 * time.Hour)
+				switch kind {
+				case "future":
+					f.end = f.now.Add(time.Second)
+				case "exact":
+					f.end = f.now
+				case "expired":
+					f.end = f.now.Add(-time.Second)
+				case "older":
+					// A failed recheck leaves a confirmed unknown period with
+					// an independent, verified five-hour observation.
+					var n atomic.Int32
+					seed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						if n.Add(1) == 1 {
+							fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"limit_window_seconds":18000,"used_percent":5,"reset_at":%d}}}`, latest.Unix())
+							return
+						}
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					}))
+					defer seed.Close()
+					original := f.url
+					f.url = seed.URL
+					f.run("rotate")
+					f.url = original
+					if n.Load() != 2 {
+						t.Fatal("expected failed locked check")
+					}
+					short, _ := f.observedEnds()
+					if !short.Equal(latest) {
+						t.Fatal("missing earlier observation")
+					}
+					f.end = f.now.Add(time.Hour)
+				}
+				before, err := os.ReadFile(f.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var reads, forwards, warnings atomic.Int32
+				deny := access == "denied"
+				f.before = func(who, method string, _ int) {
+					if who == "native" && method == "usage" && reads.Add(1) == 1 && deny {
+						if err := os.Chmod(f.path, 0); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+				up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					forwards.Add(1)
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{}}\n\n")
+				}))
+				defer up.Close()
+				s := f.native()
+				check := func(step string, allow, cached bool) {
+					t.Helper()
+					s.CodexResponsesURL = up.URL
+					s.Logf = func(format string, _ ...any) {
+						if strings.Contains(format, "reset_history_update_failed") {
+							warnings.Add(1)
+						}
+					}
+					r, u, w := reads.Load(), forwards.Load(), warnings.Load()
+					code := f.route(s)
+					left, hit := s.Pool.SeatHeadroom(gateway.BackendCodex, "slot")
+					got, sent, warned := reads.Load()-r, forwards.Load()-u, warnings.Load()-w
+					t.Logf("FRESH %s code=%d cached=%t headroom=%d reads=%d forwarded=%d warnings=%d", step, code, hit, left, got, sent, warned)
+					if !hit || (got == 0) != cached || allow && (code != 200 || left <= 0 || sent != 1) || !allow && (code != 429 || left != 0 || sent != 0) {
+						t.Error("incorrect native route or cache")
+					}
+					if allow && (warned == 1) != (deny && step != "restored") {
+						t.Error("incorrect history warning")
+					}
+				}
+				allow := kind == "future" || kind == "undated"
+				check("first", allow, false)
+				check("repeat", allow, !allow)
+				if kind == "future" {
+					// A cached positive check must not outlive the actual limit.
+					f.now = f.end
+					check("crossed", false, false)
+					check("crossed-repeat", false, true)
+					allow = false
+				}
+				if deny {
+					if _, e := os.ReadFile(f.path); !os.IsPermission(e) {
+						t.Fatal("receipt should be unreadable")
+					}
+					if kind != "older" {
+						s = f.native()
+						check("reopen", allow, false)
+					}
+					if err := os.Chmod(f.path, 0600); err != nil {
+						t.Fatal(err)
+					}
+					after, err := os.ReadFile(f.path)
+					if err != nil || string(before) != string(after) {
+						t.Fatal("receipt changed under read denial")
+					}
+				}
+				f.now = f.now.Add(11 * time.Minute)
+				f.end = f.now.Add(5 * time.Hour)
+				check("restored", true, false)
+				if f.run("reset-pending", "slot").state != "none" {
+					t.Error("current quota did not recover receipt")
+				}
+				f.check("fresh-repeat", 1)
+			})
+		}
 	}
 }
