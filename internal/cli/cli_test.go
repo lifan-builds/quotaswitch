@@ -1363,6 +1363,7 @@ func TestRenderAccountTableGroupsSameEmail(t *testing.T) {
 }
 
 func TestRenderAccountTableInteractiveHighlight(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
 	env := newTestEnv(t, false)
 	app, out, _ := env.app("")
 	app.Width = 100
@@ -1408,6 +1409,14 @@ func TestRenderAccountTableInteractiveHighlight(t *testing.T) {
 	}
 	if !strings.HasPrefix(noColorLines[2], "> 02") {
 		t.Errorf("selected row 2 should have plain cursor prefix: %q", noColorLines[2])
+	}
+
+	out.Reset()
+	app.NoColor = false
+	t.Setenv("NO_COLOR", "1")
+	app.renderAccountTable(rows, testNow, 1, "\n")
+	if got := out.String(); got != noColorOutput {
+		t.Errorf("NO_COLOR=1 output = %q, want %q", got, noColorOutput)
 	}
 }
 

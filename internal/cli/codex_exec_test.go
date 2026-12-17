@@ -196,11 +196,13 @@ printf '{"status":"completed","summary":"ran %s","commands_run":["sh"],"data":"o
 	if err := os.WriteFile(preDirty, []byte("#!/bin/sh\necho local\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(preDirty, 0o755); err != nil {
+	if err := os.WriteFile(preUntracked, []byte("#!/bin/sh\necho keep-me\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(preUntracked, []byte("#!/bin/sh\necho keep-me\n"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, path := range []string{preDirty, preUntracked} {
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	env := newTestEnv(t, false)

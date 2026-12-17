@@ -199,6 +199,7 @@ func TestDashTextAndWatchRepaint(t *testing.T) {
 }
 
 func TestDashCreditExpiryWarningThresholds(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
 	env := newTestEnv(t, true)
 	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), filepath.Join(env.dir, "codex-home"))
 	expSoon := testNow.Add(91*time.Hour + 30*time.Minute).UTC()   // 3d 19h (<5d)
