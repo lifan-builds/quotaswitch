@@ -303,6 +303,41 @@ func (s *Store) ReadLiveAuth() (*AuthDotJson, error) {
 	return &auth, nil
 }
 
+// ByID resolves a stored identity without interpreting a numeric ID as a position.
+func (data *AccountsStore) ByID(id string) *StoredAccount {
+	for i := range data.Accounts {
+		if data.Accounts[i].ID == id {
+			return &data.Accounts[i]
+		}
+	}
+	return nil
+}
+
+// ActivateAccount commits the latest credentials for the selected ID under the
+// same lock as roster changes and single-use token refreshes.
+func (s *Store) ActivateAccount(id string, now time.Time) (StoredAccount, error) {
+	unlock, err := s.lockAccounts()
+	if err != nil {
+		return StoredAccount{}, err
+	}
+	defer unlock()
+	data, err := s.Load()
+	if err != nil {
+		return StoredAccount{}, err
+	}
+	target := data.ByID(id)
+	if target == nil {
+		return StoredAccount{}, ErrNotFound
+	}
+	ts := now.UTC()
+	target.LastUsedAt = &ts
+	data.ActiveAccountID = &id
+	if err := s.WriteLiveAuth(*target, now); err != nil {
+		return StoredAccount{}, &os.PathError{Op: "could not write", Path: s.LiveAuthPath(), Err: err}
+	}
+	return *target, s.saveAccounts(data)
+}
+
 func (s *Store) WriteLiveAuth(account StoredAccount, now time.Time) error {
 	var doc AuthDotJson
 	switch account.AuthMode {

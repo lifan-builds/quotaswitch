@@ -104,7 +104,8 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		return quota, nil, nil
 	}
 
-	if pending.RequestID == "" {
+	newRequest := pending.RequestID == ""
+	if newRequest {
 		credits, err := c.FetchResetCredits(ctx, account)
 		if err != nil || !credits.HasAvailable(c.now()) {
 			return quota, nil, err
@@ -114,6 +115,18 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 		if next := credits.NextExpiringCredit(c.now()); next != nil {
 			pending.CreditID = next.ID
 		}
+	}
+	// A seat may have disappeared while the quota and credit requests ran.
+	current, err := store.Load()
+	if err != nil {
+		return quota, nil, err
+	}
+	seat := current.ByID(account.ID)
+	if seat == nil {
+		return quota, nil, ErrNotFound
+	}
+	account = *seat
+	if newRequest {
 		if err := pending.save(path); err != nil {
 			return quota, nil, err
 		}

@@ -43,6 +43,9 @@ func TestAutoResetRequiresCurrentWeeklyWindow(t *testing.T) {
 
 	store := NewStore(t.TempDir(), t.TempDir())
 	account := StoredAccount{ID: "seat", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccessToken: "test-token"}}
+	if err := store.Save(&AccountsStore{Accounts: []StoredAccount{account}}); err != nil {
+		t.Fatal(err)
+	}
 	firstEnd := now.Add(time.Hour)
 	for _, step := range []struct {
 		name     string
@@ -116,6 +119,9 @@ func TestAutoResetRetriesLostResponseWithSameRedemption(t *testing.T) {
 
 	storeDir, codexDir := t.TempDir(), t.TempDir()
 	account := StoredAccount{ID: "seat", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccessToken: "test-token"}}
+	if err := NewStore(storeDir, codexDir).Save(&AccountsStore{Accounts: []StoredAccount{account}}); err != nil {
+		t.Fatal(err)
+	}
 	fetch := func() (QuotaSnapshot, *ConsumeResetResult, error) {
 		client := NewUsageClient()
 		client.Now = func() time.Time { return now }
