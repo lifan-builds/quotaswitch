@@ -99,9 +99,11 @@ func (r *ResetCredits) NextExpiringCredit(now time.Time) *ResetCredit {
 }
 
 type ConsumeResetResult struct {
-	Outcome      string `json:"outcome"`
-	CreditID     string `json:"credit_id,omitempty"`
-	WindowsReset int64  `json:"windows_reset,omitempty"`
+	UsageError      error  `json:"-"`
+	CreditSelection string `json:"-"`
+	Outcome         string `json:"outcome"`
+	CreditID        string `json:"credit_id,omitempty"`
+	WindowsReset    int64  `json:"windows_reset,omitempty"`
 }
 
 func (r *ConsumeResetResult) Redeemed() bool {

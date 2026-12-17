@@ -133,6 +133,9 @@ func TestCodexLegacyResetRetirement(t *testing.T) {
 			text := run("offline", 0, "reset-pending", "a")
 			var status codex.ResetStatus
 			must(json.Unmarshal([]byte(run("offline", 0, "reset-pending", "a", "--json")), &status))
+			if !status.WorkspaceUnknown || !strings.Contains(text, "does not identify the original workspace") {
+				t.Fatal("legacy workspace was not identified as unknown")
+			}
 			if status.Outcome != "unknown" || status.State != "unbound" || status.Scope != "manual_and_automatic" || status.Confirmation == "" || !status.ProposedUntil.Equal(end) || !strings.Contains(text, "unknown") || !strings.Contains(text, status.Confirmation) || !strings.Contains(text, end.Format(time.RFC3339Nano)) {
 				t.Fatal("missing preview details")
 			}

@@ -334,7 +334,9 @@ var commandSpecs = []CommandSpec{
 			"relaunches Codex Desktop, and auto-continues quota-stopped sessions via `codex queue`.\n\n" +
 			"Inspect `codex reset-pending <seat>` offline. A bound pending request can\n" +
 			"be retried with `codex reset <seat> --retry <confirmation>`. This can\n" +
-			"spend the original credit if the first attempt did not succeed.\n" +
+			"spend a credit if the first attempt did not succeed. A named request\n" +
+			"reuses its recorded credit. If the original request named no credit,\n" +
+			"the provider selects one when the request takes effect.\n" +
 			"For an unbound or undated legacy reset, repeat the inspection with the\n" +
 			"displayed --retire confirmation. The recorded outcome stays the same.\n" +
 			"Retirement spends nothing. Resets pause for seven days or until the recorded\n" +
@@ -343,7 +345,7 @@ var commandSpecs = []CommandSpec{
 		Options: []OptionSpec{
 			{Flag: "--no-activate", Description: "Save a login without changing live auth or the active account"},
 			{Flag: "--retire <confirmation>", Description: "Inspect reset-pending first. Retire one legacy request offline and pause this seat’s manual and automatic resets for at least seven days."},
-			{Flag: "--retry <confirmation>", Description: "Retry the pending operation for the same workspace and original credit only."},
+			{Flag: "--retry <confirmation>", Description: "Retry the same workspace and request, preserving any recorded credit choice."},
 			{Flag: "--relaunch", Description: "Gracefully quit and reopen Codex Desktop when switching/rotating"},
 			{Flag: "--close-desktop", Description: "Gracefully close running Codex processes before switching"},
 			{Flag: "--no-auto-continue", Description: "Do not auto-continue interrupted Codex sessions"},

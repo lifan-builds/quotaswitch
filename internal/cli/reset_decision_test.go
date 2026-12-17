@@ -21,6 +21,8 @@ import (
 )
 
 type resetFixture struct {
+	countOnly, failed         bool
+	targets                   []bool
 	t                         *testing.T
 	store                     *codex.Store
 	now                       time.Time
@@ -76,7 +78,9 @@ func (f *resetFixture) respond(w http.ResponseWriter, r *http.Request) {
 			f.t.Error(err)
 		}
 		id, c := req["redeem_request_id"], req["credit_id"]
-		if id == "" || c == "" {
+		_, targeted := req["credit_id"]
+		f.targets = append(f.targets, targeted)
+		if id == "" || (c == "" && !f.countOnly) {
 			f.t.Error("empty operation")
 		}
 		f.attempts++
@@ -87,7 +91,11 @@ func (f *resetFixture) respond(w http.ResponseWriter, r *http.Request) {
 			f.t.Error("credit or workspace changed")
 		}
 		f.ops[id] = key
-		if n == 1 && (f.outcome == "reject" || f.outcome == "reject_http" || f.outcome == "uncertain") {
+		debited := f.debits[key]
+		priorMiss := strings.HasPrefix(f.outcome, "delayed") && n == 1
+		if priorMiss {
+			outcome = "unknown"
+		} else if n == 1 && (f.outcome == "reject" || f.outcome == "reject_http" || f.outcome == "uncertain") {
 			outcome = "no_credit"
 			if f.outcome == "uncertain" {
 				outcome = "unknown"
@@ -96,7 +104,7 @@ func (f *resetFixture) respond(w http.ResponseWriter, r *http.Request) {
 			f.debits[key] = true
 			outcome = "reset"
 		}
-		if retry {
+		if retry && debited {
 			outcome = "already_redeemed"
 		}
 	}
@@ -112,6 +120,16 @@ func (f *resetFixture) respond(w http.ResponseWriter, r *http.Request) {
 	}
 	switch method {
 	case "usage":
+		if f.outcome == "delayed-failed" && n == 2 {
+			f.mu.Lock()
+			fail := !f.failed
+			f.failed = true
+			f.mu.Unlock()
+			if fail {
+				http.Error(w, "unavailable", 503)
+				return
+			}
+		}
 		used := 100
 		if healthy {
 			used = 0
@@ -120,15 +138,30 @@ func (f *resetFixture) respond(w http.ResponseWriter, r *http.Request) {
 		if f.dated {
 			at = fmt.Sprintf(`,"reset_at":%d`, f.now.Add(time.Hour).Unix())
 		}
+		if f.outcome == "stale" {
+			at = fmt.Sprintf(`,"reset_at":%d`, f.now.Add(-time.Second).Unix())
+		}
+		if f.shape == "absent" {
+			fmt.Fprint(w, `{"rate_limit":{}}`)
+			return
+		}
+		if f.shape == "weekly-only" {
+			fmt.Fprintf(w, `{"rate_limit":{"secondary_window":{"used_percent":%d,"limit_window_seconds":604800%s}}}`, used, at)
+			return
+		}
 		if f.shape == "short" {
 			fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":%d,"limit_window_seconds":18000%s}}}`, used, at)
 			return
 		}
 		fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000},"secondary_window":{"used_percent":%d,"limit_window_seconds":604800%s}}}`, used, at)
 	case "credits":
+		if f.countOnly && n == 0 {
+			fmt.Fprint(w, `{"available_count":1}`)
+			return
+		}
 		fmt.Fprintf(w, `{"available_count":1,"credits":[{"id":%q,"status":"available","is_supported_by_plan":true}]}`, credit)
 	case "credits/consume":
-		if n == 1 && f.outcome == "lost" {
+		if n == 1 && (f.outcome == "lost" || strings.HasPrefix(f.outcome, "delayed")) {
 			conn, _, err := w.(http.Hijacker).Hijack()
 			if err != nil {
 				f.t.Error(err)
@@ -140,7 +173,7 @@ func (f *resetFixture) respond(w http.ResponseWriter, r *http.Request) {
 		if n == 1 && f.outcome == "reject_http" {
 			w.WriteHeader(http.StatusConflict)
 		}
-		if n == 1 && f.outcome == "write" {
+		if n == 1 && f.outcome == "write" || n == 2 && f.outcome == "delayed-write" {
 			raw, err := os.ReadFile(f.path)
 			var pending struct {
 				RequestID string `json:"request_id"`
@@ -174,7 +207,7 @@ func (f *resetFixture) command(who string, args ...string) func() resetResult {
 	if args[0] == "rotate" {
 		args = append(args, "--no-auto-continue")
 	}
-	a, out, _ := newTestEnv(f.t, false).app("")
+	a, out, stderr := newTestEnv(f.t, false).app("")
 	a.CodexStore = codex.NewStore(f.store.SwitcherDir, f.store.CodexHome)
 	a.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
 	a.Now = func() time.Time { return f.now }
@@ -183,6 +216,10 @@ func (f *resetFixture) command(who string, args ...string) func() resetResult {
 	a.CodexUsage.OAuth = codex.OAuthConfig{Issuer: f.url, ClientID: "test"}
 	a.CodexUsage.UsageURL, a.CodexUsage.ResetCreditsURL = f.url+"/"+who+"/usage", f.url+"/"+who+"/credits"
 	return func() resetResult {
+		if who == "text" {
+			code := a.Run(append([]string{"codex"}, args...))
+			return resetResult{code: code, body: out.String() + stderr.String()}
+		}
 		code := a.Run(append(append([]string{"codex"}, args...), "--json"))
 		var doc struct {
 			Data struct{ State, Confirmation, Outcome string }
@@ -478,5 +515,261 @@ func TestResetRejectionAndUncertainty(t *testing.T) {
 				t.Fatal("deliberate new operation blocked")
 			}
 		})
+	}
+}
+
+func TestResetRetryMeasurement(t *testing.T) {
+	for _, format := range []string{"text", "json"} {
+		for _, outcome := range []string{"delayed-write", "delayed-failed", "delayed", "delayed-healthy"} {
+			t.Run(format+"/"+outcome, func(t *testing.T) {
+				f := newResetFixture(t)
+				f.shape, f.outcome = "short", outcome
+				f.run("reset")
+				status := f.run("reset-pending", "slot")
+				f.mu.Lock()
+				f.healthy = outcome == "delayed-healthy"
+				f.mu.Unlock()
+				res := f.command(format, "reset", "slot", "--retry", status.confirm)()
+				if err := os.Chmod(f.store.SwitcherDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				f.check("explicit retry", 1)
+				denied, failed := outcome == "delayed-write", outcome == "delayed-failed"
+				unknown := denied || failed
+				if (res.code == 1) != denied {
+					t.Error("unexpected exit")
+				}
+				if format == "text" {
+					missing := strings.Contains(res.body, "usage unavailable")
+					t.Logf("READING text exit=%d unknown=%t min_zero=%t save_error=%t usage_error=%t", res.code, missing, strings.Contains(res.body, " 0% min"), strings.Contains(res.body, "could not save"), strings.Contains(res.body, "503"))
+					if strings.Count(res.body, "Redeemed reset credit") != 1 || missing != unknown || strings.Contains(res.body, "% min remaining") == unknown ||
+						strings.Contains(res.body, " 0% min") != (outcome == "delayed") || strings.Contains(res.body, " 100% min") != f.healthy || strings.Contains(res.body, "could not save") != denied || strings.Contains(res.body, "503") != failed {
+						t.Fatal("text misrepresented usage or error")
+					}
+					return
+				}
+				var doc struct {
+					Data struct {
+						Redeemed   bool
+						Usage      json.RawMessage
+						UsageError string `json:"usage_error"`
+						Errors     []struct{ Code string }
+					}
+				}
+				if err := json.Unmarshal([]byte(res.body), &doc); err != nil {
+					t.Fatal(err)
+				}
+				data := doc.Data
+				missing := string(data.Usage) == "null"
+				saveErr := len(data.Errors) == 1 && data.Errors[0].Code == "reset_state_error"
+				t.Logf("READING json exit=%d redeemed=%t null=%t save_error=%t usage_error=%t", res.code, data.Redeemed, missing, saveErr, strings.Contains(data.UsageError, "503"))
+				if !data.Redeemed || missing != unknown || saveErr != denied || strings.Contains(data.UsageError, "503") != failed {
+					t.Fatal("JSON misrepresented usage or error")
+				}
+				if !unknown {
+					var snap codex.QuotaSnapshot
+					if json.Unmarshal(data.Usage, &snap) != nil || snap.FiveHour == nil || snap.FiveHour.RemainingPercent != map[bool]int{true: 100, false: 0}[f.healthy] {
+						t.Fatal("real measurement lost")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestResetDelayedConfirmation(t *testing.T) {
+	for _, kind := range []string{"weekly", "short"} {
+		for _, retry := range []string{"explicit", "automatic"} {
+			if kind == "short" && retry == "automatic" {
+				continue
+			}
+			for _, outcome := range []string{"delayed", "delayed-missing", "delayed-failed", "delayed-write", "lost"} {
+				t.Run(kind+"/"+retry+"/"+outcome, func(t *testing.T) {
+					f := newResetFixture(t)
+					f.shape = kind
+					f.outcome = outcome
+					f.dated = true
+					command := "rotate"
+					duration := 7 * 24 * time.Hour
+					if kind == "short" || retry == "explicit" {
+						command = "reset"
+					}
+					if kind == "short" {
+						duration = 5 * time.Hour
+					}
+					f.run(command)
+					want := 0
+					if outcome == "lost" {
+						want = 1
+					}
+					f.mu.Lock()
+					wrong := f.attempts != 1 || len(f.ops) != 1 || len(f.debits) != want
+					f.mu.Unlock()
+					if wrong {
+						t.Fatal("wrong first outcome")
+					}
+					old := f.now.Add(time.Hour)
+					f.now = old.Add(time.Minute)
+					f.dated = outcome != "delayed-missing"
+					status := f.run("reset-pending", "slot")
+					if status.confirm == "" {
+						t.Fatal("no bound operation")
+					}
+					var result resetResult
+					if retry == "automatic" {
+						result = f.run("rotate")
+					} else {
+						result = f.run("reset", "slot", "--retry", status.confirm)
+					}
+					if err := os.Chmod(f.store.SwitcherDir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					f.check("effective", 1)
+					if f.attempts != 2 {
+						t.Fatal("not a retry")
+					}
+					if outcome == "delayed-write" {
+						if result.code != 1 {
+							t.Error("write failure hidden")
+						}
+						status = f.run("reset-pending", "slot")
+						if status.confirm == "" {
+							t.Fatal("lost pending operation")
+						}
+						f.run("reset", "slot", "--retry", status.confirm)
+						f.check("restored", 1)
+					}
+					raw, err := os.ReadFile(f.path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var receipt struct {
+						WindowEnd   *time.Time `json:"window_end"`
+						ConfirmedAt *time.Time `json:"confirmed_at"`
+						Redeemed    bool
+					}
+					if err := json.Unmarshal(raw, &receipt); err != nil {
+						t.Fatal(err)
+					}
+					t.Logf("RECEIPT first=%s retry=%s reply=%s confirmed=%t old_end=%t confirmation_time=%t", outcome, retry, result.outcome, receipt.Redeemed, receipt.WindowEnd != nil && receipt.WindowEnd.Equal(old), receipt.ConfirmedAt != nil)
+					if !receipt.Redeemed {
+						t.Fatal("no confirmed receipt")
+					}
+					f.dated = true
+					if outcome == "lost" {
+						f.run(command)
+						f.check("earlier-success-new-period", 2)
+						return
+					}
+					if receipt.WindowEnd != nil && !receipt.WindowEnd.After(f.now) || receipt.WindowEnd == nil && receipt.ConfirmedAt == nil {
+						t.Error("no protection in actual period")
+					}
+					f.run(command)
+					f.run("reset-pending", "slot")
+					f.run(command)
+					f.check("reopened", 1)
+					f.now = f.now.Add(duration + time.Minute)
+					f.run(command)
+					f.check("subsequent", 2)
+				})
+			}
+		}
+	}
+}
+
+func TestResetPeriodReplacement(t *testing.T) {
+	for _, kind := range []string{"weekly-only", "short"} {
+		for _, dated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/end=%t", kind, dated), func(t *testing.T) {
+				f := newResetFixture(t)
+				f.shape = kind
+				f.dated = true
+				initial, next, later := "rotate", "reset", "short"
+				if kind == "short" {
+					initial, next, later = "reset", "rotate", "weekly-only"
+				}
+				f.run(initial)
+				f.check("original", 1)
+				f.shape = later
+				f.now = f.now.Add(time.Hour - time.Nanosecond)
+				f.run(next)
+				f.check("before", 1)
+				f.now = f.now.Add(time.Nanosecond)
+				status := f.run("reset-pending", "slot")
+				elapsed := strings.Contains(status.body, `"period_elapsed": true`)
+				t.Logf("REPLACEMENT after deadline state=%s outcome=%s elapsed=%t", status.state, status.outcome, elapsed)
+				if status.state != "redeemed" || !elapsed || !strings.Contains(f.command("text", "reset-pending", "slot")().body, "ended at") {
+					t.Error("status did not distinguish an elapsed deadline")
+				}
+				f.shape = "absent"
+				f.run(next)
+				f.check("absent", 1)
+				f.shape = later
+				f.outcome = "stale"
+				f.run(next)
+				f.check("stale", 1)
+				f.outcome = ""
+				f.dated = dated
+				if next == "reset" {
+					f.run("rotate")
+					f.check("short-only-auto", 1)
+				}
+				f.run(next)
+				f.check("later", 2)
+				f.run(next)
+				f.check("reopen", 2)
+			})
+		}
+	}
+}
+
+func TestResetCreditTargetOnRetry(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		for _, action := range []string{"rotate", "reset"} {
+			for _, loss := range []string{"lost", "delayed"} {
+				t.Run(fmt.Sprintf("named=%t/%s/%s", named, action, loss), func(t *testing.T) {
+					f := newResetFixture(t)
+					f.countOnly = !named
+					f.outcome = loss
+					f.dated = true
+					f.run(action)
+					raw, err := os.ReadFile(f.path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var marker map[string]any
+					if json.Unmarshal(raw, &marker) != nil || (marker["credit_id"] != nil) != named {
+						t.Fatal("incorrect credit binding")
+					}
+					status := f.run("reset-pending", "slot")
+					var doc struct {
+						Data struct {
+							Selection string `json:"credit_selection"`
+							MaySpend  bool   `json:"may_spend"`
+						}
+					}
+					if err := json.Unmarshal([]byte(status.body), &doc); err != nil {
+						t.Fatal(err)
+					}
+					expect := "provider"
+					if named {
+						expect = "recorded"
+					}
+					if !doc.Data.MaySpend || doc.Data.Selection != expect {
+						t.Error("missing credit selection or possible spend in preview")
+					}
+					if action == "rotate" {
+						f.run("rotate")
+					} else {
+						f.run("reset", "slot", "--retry", status.confirm)
+					}
+					t.Logf("TARGET named=%t stored=%t wire=%v attempts=%d operations=%d debits=%d preview=%s may_spend=%t", named, marker["credit_id"] != nil, f.targets, f.attempts, len(f.ops), len(f.debits), doc.Data.Selection, doc.Data.MaySpend)
+					if f.attempts != 2 || len(f.targets) != 2 || f.targets[0] != named || f.targets[1] != named {
+						t.Fatal("retry changed credit targeting")
+					}
+					f.check("exact", 1)
+				})
+			}
+		}
 	}
 }
