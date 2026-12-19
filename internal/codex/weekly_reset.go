@@ -65,8 +65,13 @@ func (r *weeklyRedemption) observe(q QuotaSnapshot, now time.Time) bool {
 	return before != r.resetHistory
 }
 
+// WHAM derives reset_at from a rounded remaining duration, so one window's
+// end drifts by a second between reads. A genuinely older window ends a
+// whole period earlier.
+const resetEndJitter = time.Minute
+
 func (w *Window) endsBefore(end *time.Time) bool {
-	return w != nil && w.ResetsAt != nil && end != nil && w.ResetsAt.Before(*end)
+	return w != nil && w.ResetsAt != nil && end != nil && w.ResetsAt.Before(end.Add(-resetEndJitter))
 }
 
 // Only an actual end of the same confirmed limit orders samples. A

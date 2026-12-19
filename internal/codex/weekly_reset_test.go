@@ -21,6 +21,28 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
+// A weekly-only plan has no five-hour window to fall back on. A one-second
+// earlier reset_at for the same window must not hold its healthy quota.
+func TestWeeklyOnlyQuotaToleratesResetAtJitter(t *testing.T) {
+	now := time.Date(2026, 12, 19, 1, 25, 0, 0, time.UTC)
+	observed := time.Date(2026, 12, 24, 23, 43, 7, 0, time.UTC)
+	r := weeklyRedemption{resetHistory: resetHistory{WeeklyObservedEnd: &observed}}
+	for _, tc := range []struct {
+		end  time.Time
+		want bool
+	}{
+		{observed.Add(-time.Second), false},
+		{observed, false},
+		{observed.Add(-time.Hour), true},
+	} {
+		end := tc.end
+		q := QuotaSnapshot{Weekly: &Window{RemainingPercent: 95, UsedPercent: 5, ResetsAt: &end, WindowSeconds: 604800}}
+		if got := r.waitingForReset(q, now); got != tc.want {
+			t.Fatalf("waitingForReset(end=%s) = %v, want %v", end, got, tc.want)
+		}
+	}
+}
+
 func TestAutoResetRequiresCurrentWeeklyWindow(t *testing.T) {
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	recoveredEnd := now.Add(7 * 24 * time.Hour)
