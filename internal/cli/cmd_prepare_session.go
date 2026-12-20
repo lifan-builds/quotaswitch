@@ -224,16 +224,19 @@ func chooseSession(rows []accountRow, active, bucket string, now time.Time) (*ac
 			}
 		}
 	}
-	if current == nil || ultra == nil || (!isPaidAgySessionPlan(current.Plan) && current.Plan != "Free") {
+	if current == nil {
 		return nil, unknown
 	}
-	if current.Plan == "Free" && bestUltra < 25 {
+	if current.Plan == "Free" && (ultra == nil || bestUltra < 25) {
 		if min(*live.Five, *live.Weekly) > 0 {
 			live.Decision = "hold_free"
 			return current, live
 		}
 		live.Decision = "pause"
 		return nil, live
+	}
+	if ultra == nil || (!isPaidAgySessionPlan(current.Plan) && current.Plan != "Free") {
+		return nil, unknown
 	}
 	if bestUltra < usage.LowHeadroomPercent && bestFree >= 20 {
 		fallback.Decision = "rotate_free"

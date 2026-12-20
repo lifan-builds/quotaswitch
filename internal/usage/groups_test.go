@@ -208,6 +208,7 @@ func TestModelWindowProvenance(t *testing.T) {
 		warnings                     []string
 	}{
 		{"low vs full", DefaultModel, other + "," + gemini, "gemini-4", 86, 5, []string{LowWeekly}},
+		{"unversioned neon", "gemini-4-neon-high", other + "," + strings.Replace(gemini, "Gemini 4 Neon, Gemini 4 Carbon", "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen", 1), "gemini-4", 86, 5, []string{LowWeekly}},
 		{"matching healthy", "claude-opus", gemini + "," + other, "3p", 100, 100, nil},
 		{"low boundary", DefaultModel, strings.Replace(gemini, "0.05", "0.09", 1), "gemini-4", 86, 9, []string{LowWeekly}},
 		{"healthy boundary", DefaultModel, strings.Replace(gemini, "0.05", "0.10", 1), "gemini-4", 86, 10, nil},

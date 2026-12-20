@@ -66,6 +66,25 @@ func TestPrepareSessionBucketAndHysteresis(t *testing.T) {
 	}
 }
 
+func TestPrepareSessionActiveFreeWithoutPaidQuota(t *testing.T) {
+	for _, tc := range []struct {
+		remaining int
+		want      string
+	}{
+		{98, "hold_free"},
+		{0, "pause"},
+	} {
+		rows := []accountRow{
+			sessionRow("active", "Free", sessionGroups(tc.remaining, 100), "gemini-4-neon"),
+			{ID: "other", Plan: "Free", UsageError: "forbidden"},
+		}
+		target, d := chooseSession(rows, "active", "gemini", testNow)
+		if d.Decision != tc.want || (tc.remaining > 0 && target != &rows[0]) || (tc.remaining == 0 && target != nil) {
+			t.Fatalf("remaining %d: got %s, want %s", tc.remaining, d.Decision, tc.want)
+		}
+	}
+}
+
 func sessionFixture(t *testing.T) (*testEnv, *mapFullUsageProvider) {
 	t.Helper()
 	env := newTestEnv(t, true)

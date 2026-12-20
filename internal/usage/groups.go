@@ -116,7 +116,8 @@ var modelSeparators = strings.NewReplacer(" ", "-", "_", "-")
 func modelGroup(model string) string {
 	s := modelSeparators.Replace(strings.ToLower(strings.TrimSpace(model)))
 	switch {
-	case strings.Contains(s, "gemini-4-neon"), strings.Contains(s, "gemini-4-carbon"), strings.Contains(s, "gemini-4-hydrogen"):
+	case strings.Contains(s, "gemini-4-neon"), strings.Contains(s, "gemini-4-carbon"), strings.Contains(s, "gemini-4-hydrogen"),
+		strings.Contains(s, "gemini-neon"), strings.Contains(s, "gemini-carbon"), strings.Contains(s, "gemini-helium"), strings.Contains(s, "gemini-hydrogen"):
 		return "gemini-4"
 	case strings.Contains(s, "argon"):
 		return "gemini-4-argon"
