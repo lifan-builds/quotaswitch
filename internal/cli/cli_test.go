@@ -103,16 +103,15 @@ func (e *testEnv) app(input string) (*App, *bytes.Buffer, *bytes.Buffer) {
 		},
 	}
 	return &App{
-		In:              strings.NewReader(input),
-		Out:             out,
-		Err:             errOut,
-		Store:           store,
-		Storage:         &agy.Storage{Service: "test", User: "test", FilePath: e.tokenPath, NoKeyring: true, Backup: store.Backups},
-		Desktop:         deskMgr,
-		DevinConfigPath: filepath.Join(e.dir, "devin", "config.json"),
-		Now:             func() time.Time { return testNow },
-		TTY:             false,
-		OutTTY:          false,
+		In:      strings.NewReader(input),
+		Out:     out,
+		Err:     errOut,
+		Store:   store,
+		Storage: &agy.Storage{Service: "test", User: "test", FilePath: e.tokenPath, NoKeyring: true, Backup: store.Backups},
+		Desktop: deskMgr,
+		Now:     func() time.Time { return testNow },
+		TTY:     false,
+		OutTTY:  false,
 	}, out, errOut
 }
 
@@ -125,6 +124,22 @@ func addSecondAccount(t *testing.T, env *testEnv, email, subject, refresh, alias
 	app, _, errOut := env.app("")
 	if code := app.Run([]string{"import", path, "--alias", alias}); code != 0 {
 		t.Fatalf("import %s exit = %d, stderr = %s", alias, code, errOut)
+	}
+}
+
+func TestAllProviderReports(t *testing.T) {
+	env, store := newDashEnv(t)
+	for _, command := range []string{"list", "usage"} {
+		app, out, stderr := env.app("")
+		app.CodexStore = store
+		if code := app.Run([]string{command, "--provider=all", "--json"}); code != 0 {
+			t.Fatalf("%s exit=%d stderr=%s", command, code, stderr)
+		}
+		doc := decodeTestEnvelope(t, out)
+		var rows map[string][]accountRow
+		if err := json.Unmarshal(doc.Data, &rows); err != nil || len(rows) != 2 || len(rows["agy"]) != 1 || len(rows["codex"]) != 1 {
+			t.Errorf("unexpected %s providers: %s (%v)", command, doc.Data, err)
+		}
 	}
 }
 

@@ -16,7 +16,7 @@ import (
 
 func (a *App) cmdList(args []string) int {
 	fs := a.newFlagSet("list")
-	provider := fs.String("provider", "agy", "provider to list: agy, codex, devin, or all")
+	provider := fs.String("provider", "agy", "provider to list: agy, codex, or all")
 	activeOnly := fs.Bool("active", false, "only show the active account")
 	noSync := fs.Bool("no-sync", false, "do not refresh the stored snapshot of the live account")
 	noUsage := fs.Bool("no-usage", false, "do not look up plan and quota")
@@ -45,26 +45,13 @@ func (a *App) cmdList(args []string) int {
 			fwd = append(fwd, "--no-usage")
 		}
 		return a.cmdCodexList(fwd)
-	case "devin":
-		if *live {
-			return a.usageFor("list", "list --live is currently supported for --provider=agy")
-		}
-		st := a.fetchDevinStatus(!*noUsage)
-		if a.JSON {
-			return a.okJSON(map[string]any{
-				"provider": "devin",
-				"devin":    st,
-			})
-		}
-		a.renderDevinUsageText(st)
-		return 0
 	case "all":
 		if *live {
 			return a.usageFor("list", "list --live is currently supported for --provider=agy")
 		}
 		return a.cmdListAllProviders(*activeOnly, *noSync, *noUsage)
 	default:
-		return a.usageFor("list", "provider must be 'agy', 'codex', 'devin', or 'all'")
+		return a.usageFor("list", "provider must be 'agy', 'codex', or 'all'")
 	}
 	if *live {
 		if *activeOnly {

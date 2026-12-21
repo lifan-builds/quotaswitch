@@ -7,6 +7,6 @@
 - Showcase: https://clifan.com/quotaswitch/
 
 ## Key Capabilities
-- Tracks live per-account model quotas across Antigravity, OpenAI Codex, and separately metered Devin Max subscriptions from a single CLI (`quotaswitch`).
-- Silently rotates active credentials on quota exhaustion, routes Orca worker launches across Gemini -> pooled Codex OAuth -> native Devin (`prepare-session`), and exposes a local OpenAI-compatible `:18455/v1` gateway.
+- Tracks live per-account model quotas across Antigravity and OpenAI Codex from a single CLI (`quotaswitch`).
+- Silently rotates active credentials on quota exhaustion, routes Orca worker launches between Gemini and pooled Codex OAuth by work type (`prepare-session`), and exposes a local OpenAI-compatible `:18455/v1` gateway.
 - Includes scope-enforced worker execution (`codex exec`) and default-on background auto-update (`DISABLE_AUTOUPDATER=1` to opt out).

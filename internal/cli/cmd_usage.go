@@ -22,7 +22,7 @@ const usageGroupWorkers = 8
 
 func (a *App) cmdUsage(args []string) int {
 	fs := a.newFlagSet("usage")
-	provider := fs.String("provider", "agy", "provider to inspect: agy, codex, devin, or all")
+	provider := fs.String("provider", "agy", "provider to inspect: agy, codex, or all")
 	model := fs.String("model", "", "Antigravity model to sample")
 	all := fs.Bool("all", false, "show every stored account")
 	if ok, code := a.parseFlags(fs, args); !ok {
@@ -49,23 +49,13 @@ func (a *App) cmdUsage(args []string) int {
 			fwd = append(fwd, fs.Arg(0))
 		}
 		return a.cmdCodexUsage(fwd)
-	case "devin":
-		if fs.NArg() > 0 {
-			return a.usageFor("usage", "usage --provider=devin takes no account query")
-		}
-		st := a.fetchDevinStatus(true)
-		if a.JSON {
-			return a.okJSON(st)
-		}
-		a.renderDevinUsageText(st)
-		return 0
 	case "all":
 		if fs.NArg() > 0 {
 			return a.usageFor("usage", "usage --provider=all takes no account query")
 		}
 		return a.cmdUsageAllProviders()
 	default:
-		return a.usageFor("usage", "provider must be 'agy', 'codex', 'devin', or 'all'")
+		return a.usageFor("usage", "provider must be 'agy', 'codex', or 'all'")
 	}
 	if *all {
 		return a.cmdUsageAll(*model)
@@ -423,12 +413,10 @@ func (a *App) cmdUsageAllProviders() int {
 			codexRows = a.buildCodexAccountRows(a.CodexStore, data, now, true)
 		}
 	}
-	devinStatus := a.fetchDevinStatus(true)
 	if a.JSON {
 		return a.okJSON(map[string]any{
 			"agy":   agyRows,
 			"codex": codexRows,
-			"devin": devinStatus,
 		})
 	}
 	fmt.Fprintln(a.Out, "=== Antigravity (agy) ===")
@@ -443,7 +431,5 @@ func (a *App) cmdUsageAllProviders() int {
 	} else {
 		a.renderAccountRows(codexRows, now)
 	}
-	fmt.Fprintln(a.Out, "\n=== Devin (devin) ===")
-	a.renderDevinUsageText(devinStatus)
 	return 0
 }

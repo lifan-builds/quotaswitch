@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
-	"github.com/lifan-builds/quotaswitch/internal/devin"
 	"github.com/lifan-builds/quotaswitch/internal/gateway"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
@@ -27,7 +26,6 @@ type dashReport struct {
 	AntigravityAlerts []string                      `json:"antigravity_alerts,omitempty"`
 	CodexSeats        []accountRow                  `json:"codex_seats"`
 	Codex             codexSummary                  `json:"codex"`
-	Devin             *devin.Status                 `json:"devin,omitempty"`
 	CreditGrants      []gateway.AccountCreditStatus `json:"credit_grants"`
 	Routing           gateway.RoutingSummary        `json:"routing"`
 	Gateway           gatewayStatus                 `json:"gateway"`
@@ -49,9 +47,6 @@ func (a *App) cmdDash(args []string) int {
 	interval := a.liveInterval()
 	if cache, ok := a.Usage.(*usage.Cache); ok {
 		cache.SetTTL(interval / 2)
-	}
-	if dCache, ok := a.Devin.(*devin.Cache); ok {
-		dCache.SetTTL(interval / 2)
 	}
 	var prev []string
 	for {
@@ -111,14 +106,6 @@ func (a *App) collectDash() (dashReport, error) {
 	}
 	var wg sync.WaitGroup
 	wg.Add(3)
-	if a.Devin != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			st := a.fetchDevinStatus(true)
-			report.Devin = &st
-		}()
-	}
 	go func() {
 		defer wg.Done()
 		report.Antigravity, agyErr = a.agyAccountRows(true)
@@ -297,13 +284,6 @@ func (a *App) dashLines(r dashReport) []string {
 	}
 	if len(r.CodexSeats) > 0 {
 		a.renderDashSeats(&buf, width, r.CodexSeats, now)
-	}
-
-	if r.Devin != nil {
-		section("Devin", a.dashDevinSummary(*r.Devin, now))
-		if r.Devin.Authenticated || r.Devin.Account != "" || r.Devin.Plan != "" || r.Devin.Daily != nil || r.Devin.Weekly != nil {
-			a.renderDevinTable(&buf, width, *r.Devin, now)
-		}
 	}
 
 	c := r.Codex.APICredits
