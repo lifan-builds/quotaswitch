@@ -330,7 +330,7 @@ func RouterModelEntries() []ModelEntry {
 		{
 			ModelID:            ModelProfileAuto,
 			DisplayName:        "QuotaSwitch Smart Router (Auto)",
-			Description:        "Routes primary interactive turns to highest-headroom OAuth seats and X-Quotaswitch-Tier=background/subagent/batch traffic to expiring promo credits first",
+			Description:        "Uses credits at risk within 14 days for primary turns and prefers promotional credits for background work",
 			Provider:           "quotaswitch",
 			MaxTokens:          500000,
 			MaxOutputTokens:    65536,
@@ -342,7 +342,7 @@ func RouterModelEntries() []ModelEntry {
 		{
 			ModelID:            ModelProfilePrimary,
 			DisplayName:        "QuotaSwitch Smart Router (Primary)",
-			Description:        "Routes interactive architecture, coding, and review requests to the highest-headroom primary OAuth seat",
+			Description:        "Prefers the highest-headroom OAuth seat unless credits are at risk within 14 days",
 			Provider:           "quotaswitch",
 			MaxTokens:          500000,
 			MaxOutputTokens:    65536,
@@ -417,6 +417,11 @@ func (p *Pool) preferAgyPrimary(acctFilter, authPref string) bool {
 	normAuth, err := normalizeAuthPref(authPref)
 	if err != nil || normAuth != "auto" {
 		return false
+	}
+	if acctFilter == "" {
+		if report, err := p.CreditsSummary(); err == nil && len(report.primaryCredits) > 0 {
+			return false
+		}
 	}
 	codexCands, _ := p.CodexCandidatesForTier(acctFilter, "oauth", TierPrimary)
 	agyCands, _ := p.AgyCandidatesForTier(acctFilter, TierPrimary)
@@ -515,6 +520,9 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 			if st.Expired || st.CoolingDown || st.depleted() {
 				continue
 			}
+			if len(credits.primaryCredits) > 0 && st.ID != credits.primaryCredits[0] {
+				continue
+			}
 			activeCredit = st
 			break
 		}
@@ -544,10 +552,14 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 			Model:    DefaultAPIKeyBackgroundModel,
 			Detail:   detail,
 		}
-		if out.Primary.Mode == "unavailable" {
+		if out.Primary.Mode == "unavailable" || len(credits.primaryCredits) > 0 {
+			mode := "api_credits_only"
+			if len(credits.primaryCredits) > 0 {
+				mode = "expiring_credits_first"
+			}
 			out.Primary = RoutingTierTarget{
 				Tier:     TierPrimary,
-				Mode:     "api_credits_only",
+				Mode:     mode,
 				Provider: "openai-api-key",
 				Account:  name,
 				Model:    DefaultAPIKeyPrimaryModel,

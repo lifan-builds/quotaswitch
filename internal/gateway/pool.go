@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -543,6 +544,18 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 			out = append(out, buildCodexCandidate(data.Accounts[rank.index], rank.active))
 		}
 	}
+	if normAuth == "auto" && !apiFirst && ledger != nil && len(readyAPI) > 0 {
+		promoted := p.creditForecast(data.Accounts, ledger, now).primaryCredits
+		rest := readyAPI[:0]
+		for _, cand := range readyAPI {
+			if slices.Contains(promoted, cand.ID) {
+				out = append(out, cand)
+			} else {
+				rest = append(rest, cand)
+			}
+		}
+		readyAPI = rest
+	}
 	if !apiFirst {
 		appendOAuth()
 	}
@@ -921,7 +934,7 @@ func isQuotaHardExhausted(errMsg string) bool {
 		strings.Contains(lower, "exceeded your current quota")
 }
 
-func isOAuthUnsupportedModelError(status int, errMsg string) bool {
+func isUnsupportedModelError(status int, errMsg string) bool {
 	if status != http.StatusBadRequest && status != http.StatusNotFound {
 		return false
 	}

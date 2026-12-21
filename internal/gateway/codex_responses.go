@@ -147,7 +147,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			if capture != nil && status == http.StatusTooManyRequests {
 				capture.upstream429++
 			}
-			if cand.AuthMode != codex.AuthModeAPIKey && isOAuthUnsupportedModelError(status, doErr.Error()) {
+			if isUnsupportedModelError(status, doErr.Error()) {
 				continue
 			}
 			if shouldFailoverStatus(status, doErr.Error()) {
@@ -201,7 +201,8 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			s.Pool.markHealthy(BackendCodex, cand.ID, cfg.decision.Tier != TierBackground && cand.AuthMode != codex.AuthModeAPIKey)
 		}
 		if !cfg.native {
-			usedFallback := cfg.promoFallback || (cfg.decision.Tier == TierBackground && cand.AuthMode != codex.AuthModeAPIKey && cfg.hadAPIKeyConfigured)
+			creditFirst := cfg.candidates[0].AuthMode == codex.AuthModeAPIKey
+			usedFallback := cfg.promoFallback || (cand.AuthMode != codex.AuthModeAPIKey && (creditFirst || cfg.hadAPIKeyConfigured))
 			s.Stats.Record(cfg.decision.Tier, authHeaderValue(cand.AuthMode), usedFallback)
 		}
 		if cand.AuthMode == codex.AuthModeAPIKey {

@@ -5,6 +5,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -227,22 +228,11 @@ func mergeLiveRoutingStats(dst *gateway.RoutingSummary, health map[string]any) {
 	if !ok {
 		return
 	}
-	readInt64 := func(k string) int64 {
-		switch v := rm[k].(type) {
-		case float64:
-			return int64(v)
-		case int64:
-			return v
-		case int:
-			return int64(v)
-		default:
-			return 0
-		}
+	// Use live targets so transient gateway cooldowns are visible.
+	live := *dst
+	if raw, err := json.Marshal(rm); err == nil && json.Unmarshal(raw, &live) == nil {
+		*dst = live
 	}
-	dst.PrimaryRequests = readInt64("primary_requests")
-	dst.BackgroundRequests = readInt64("background_requests")
-	dst.PromoCreditRequests = readInt64("promo_credit_requests")
-	dst.PromoFallbackRequests = readInt64("promo_fallback_requests")
 }
 
 func (a *App) dashLines(r dashReport) []string {
@@ -686,6 +676,9 @@ func (a *App) dashRoutingLine(rt gateway.RoutingSummary) string {
 	if rt.Primary.Account != "" {
 		prim = fmt.Sprintf("primary -> %s (%s)", shortRouteAccount(rt.Primary.Account), rt.Primary.Model)
 	}
+	if rt.Primary.Mode == "expiring_credits_first" {
+		prim = fmt.Sprintf("primary -> %s (credits %s)", shortRouteAccount(rt.Primary.Account), rt.Primary.Model)
+	}
 	bg := "bg -> none"
 	if rt.Background.Account != "" {
 		mode := "flash"
@@ -698,7 +691,7 @@ func (a *App) dashRoutingLine(rt gateway.RoutingSummary) string {
 }
 
 func (a *App) dashTrafficLine(rt gateway.RoutingSummary) string {
-	return fmt.Sprintf("primary=%d · background=%d (promo=%d, fallback=%d)",
+	return fmt.Sprintf("primary=%d · background=%d · total promo=%d, fallback=%d",
 		rt.PrimaryRequests, rt.BackgroundRequests, rt.PromoCreditRequests, rt.PromoFallbackRequests)
 }
 

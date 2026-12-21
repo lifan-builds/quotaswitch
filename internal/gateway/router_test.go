@@ -275,9 +275,8 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 		t.Fatalf("invalid tier status=%d body=%s", badRec.Code, badRec.Body.String())
 	}
 
-	// 2. Primary interactive request picks highest-headroom primary OAuth seat (oauth-secondary @ 96% > oauth-primary @ 72%)
-	// and never touches promo API credits.
-	primRec := doReq("/v1/chat/completions", `{"model":"quotaswitch/primary","messages":[{"role":"user","content":"design architecture"}]}`, nil)
+	// An explicit OAuth pin still picks the highest-headroom seat.
+	primRec := doReq("/v1/chat/completions", `{"model":"quotaswitch/primary","messages":[{"role":"user","content":"design architecture"}]}`, map[string]string{HeaderAuth: "oauth"})
 	if primRec.Code != http.StatusOK {
 		t.Fatalf("primary chat status=%d body=%s", primRec.Code, primRec.Body.String())
 	}
@@ -288,6 +287,12 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 		t.Fatalf("primary model=%q service_tier=%q, want gpt-6.2-sol / priority", lastCodexModel, lastCodexServiceTier)
 	}
 
+	pool.UpdateSeatHeadroom(BackendCodex, activeOAuthID, 0)
+	pool.UpdateSeatHeadroom(BackendCodex, "oauth-secondary", 3)
+	primary := doReq("/v1/chat/completions", `{"model":"quotaswitch/primary","messages":[{"role":"user","content":"design"}]}`, nil)
+	if primary.Code != 200 || primary.Header().Get(HeaderAccount) != "promo-soon" || lastCodexModel != DefaultAPIKeyPrimaryModel {
+		t.Fatalf("at-risk primary: %d %v %s", primary.Code, primary.Header(), lastCodexModel)
+	}
 	// 3. Antigravity interactive Opus request also picks highest-headroom Antigravity seat (agy-secondary @ 90% > agy-primary @ 65%).
 	opusRec := doReq("/v1/chat/completions", `{"model":"claude-opus-5-5-high","messages":[{"role":"user","content":"review diff"}]}`, nil)
 	if opusRec.Code != http.StatusOK {
@@ -309,16 +314,16 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 		t.Fatalf("bgRec1 upstream model=%q service_tier=%q, want gpt-5.4-mini with empty service_tier", lastCodexModel, lastCodexServiceTier)
 	}
 
-	// 5. /v1/responses with X-Quotaswitch-Tier: batch also drains promo-soon first, and when promo-soon exhausts mid-flight, fails over to promo-later!
+	// A primary Responses request rolls over to the next grant on insufficient_quota.
 	mu.Lock()
 	soonExhausted = true
 	mu.Unlock()
-	respRec := doReq("/v1/responses", `{"model":"quotaswitch/batch","input":"classify item"}`, map[string]string{HeaderTier: "batch"})
+	respRec := doReq("/v1/responses", `{"model":"gpt-6.2-sol","input":"classify item"}`, nil)
 	if respRec.Code != http.StatusOK {
-		t.Fatalf("batch /v1/responses status=%d body=%s", respRec.Code, respRec.Body.String())
+		t.Fatalf("primary /v1/responses status=%d body=%s", respRec.Code, respRec.Body.String())
 	}
-	if respRec.Header().Get("X-Quotaswitch-Account-ID") != "promo-later" || respRec.Header().Get(HeaderAuth) != "api_key" || respRec.Header().Get(HeaderTier) != TierBackground {
-		t.Fatalf("batch /v1/responses headers: id=%q auth=%q tier=%q", respRec.Header().Get("X-Quotaswitch-Account-ID"), respRec.Header().Get(HeaderAuth), respRec.Header().Get(HeaderTier))
+	if respRec.Header().Get("X-Quotaswitch-Account-ID") != "promo-later" || respRec.Header().Get(HeaderAuth) != "api_key" || respRec.Header().Get(HeaderTier) != TierPrimary || lastCodexModel != DefaultAPIKeyPrimaryModel {
+		t.Fatalf("primary /v1/responses headers: id=%q auth=%q tier=%q", respRec.Header().Get("X-Quotaswitch-Account-ID"), respRec.Header().Get(HeaderAuth), respRec.Header().Get(HeaderTier))
 	}
 
 	// 6. Now promo-later ALSO exhausts mid-flight -> background requests automatically fall back to Flash/mini secondary OAuth seats!
@@ -326,7 +331,11 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	laterExhausted = true
 	mu.Unlock()
 
-	// 6a. quotaswitch/background falls back from promo-later (429) -> codex-secondary (non-active OAuth seat) with fast model gpt-6-astra!
+	fallback := doReq("/v1/responses", `{"model":"gpt-6.2-sol","input":"continue"}`, nil)
+	if fallback.Code != 200 || fallback.Header().Get(HeaderAuth) != "oauth" || lastCodexModel != "gpt-6.2-sol" {
+		t.Fatalf("primary fallback: %d %v %s", fallback.Code, fallback.Header(), lastCodexModel)
+	}
+	// Background now uses the secondary seat.
 	fbCodexRec := doReq("/v1/chat/completions", `{"model":"quotaswitch/background","messages":[{"role":"user","content":"run lint triage"}]}`, nil)
 	if fbCodexRec.Code != http.StatusOK {
 		t.Fatalf("fallback codex status=%d body=%s", fbCodexRec.Code, fbCodexRec.Body.String())
@@ -359,7 +368,7 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	if rt.AutopilotState != "flash_mini_fallback" {
 		t.Fatalf("AutopilotState = %q, want flash_mini_fallback after promo exhaustion", rt.AutopilotState)
 	}
-	if rt.PrimaryRequests != 2 || rt.BackgroundRequests != 4 || rt.PromoCreditRequests != 2 || rt.PromoFallbackRequests != 2 {
+	if rt.PrimaryRequests != 5 || rt.BackgroundRequests != 3 || rt.PromoCreditRequests != 3 || rt.PromoFallbackRequests != 3 {
 		t.Fatalf("unexpected router stats: %+v", rt)
 	}
 
@@ -779,4 +788,48 @@ func ioReadAll(r *http.Request) ([]byte, error) {
 		}
 	}
 	return []byte(buf.String()), nil
+}
+
+func TestPrimaryCreditWindow(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name    string
+		expires time.Duration
+		used    float64
+		want    string
+	}{
+		{"idle at boundary", 14 * 24 * time.Hour, 0, "promo"},
+		{"outside window", 14*24*time.Hour + time.Second, 0, "seat"},
+		{"no expiry", 0, 0, "seat"},
+		{"on track", 2 * 24 * time.Hour, 10, "seat"},
+		{"shortfall", 2 * 24 * time.Hour, 1, "promo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := codex.NewStore(t.TempDir(), t.TempDir())
+			key := "fixture"
+			api := codex.StoredAccount{ID: "promo", Name: "promo", CreatedAt: now.Add(-24 * time.Hour), AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Type: codex.AuthModeAPIKey, Key: &key}}
+			if tc.expires != 0 {
+				end := now.Add(tc.expires)
+				api.SubscriptionExpiresAt = &end
+			}
+			seat := codex.StoredAccount{ID: "seat", Name: "seat", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{Type: codex.AuthModeChatGPT, AccessToken: "fixture"}}
+			if err := store.Save(&codex.AccountsStore{Version: 1, Accounts: []codex.StoredAccount{seat, api}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CalibrateCredit(api, CreditCalibrationHelper(30, tc.used, nil), now); err != nil {
+				t.Fatal(err)
+			}
+			pool := NewPool(store, nil, nil, nil)
+			pool.Now = func() time.Time { return now }
+			pool.UpdateSeatHeadroom(BackendCodex, "seat", 4)
+			c, err := pool.CodexCandidatesForTier("", "auto", TierPrimary)
+			if err != nil || len(c) != 2 || c[0].ID != tc.want {
+				t.Fatalf("want %s first, err=%v", tc.want, err)
+			}
+			rt, _, err := pool.RoutingSummary(store.CodexHome, nil)
+			if err != nil || rt.Primary.Account != tc.want {
+				t.Fatalf("summary %+v err=%v", rt.Primary, err)
+			}
+		})
+	}
 }

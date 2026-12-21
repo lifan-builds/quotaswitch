@@ -56,6 +56,7 @@ func (s AccountCreditStatus) depleted() bool {
 }
 
 type CreditsReport struct {
+	primaryCredits         []string
 	Accounts               []AccountCreditStatus `json:"accounts"`
 	TotalGrantUSD          float64               `json:"total_grant_usd"`
 	TotalUsedUSD           float64               `json:"total_used_usd"`
@@ -109,8 +110,12 @@ func (p *Pool) CreditsSummary() (*CreditsReport, error) {
 		return nil, err
 	}
 
+	return p.creditForecast(data.Accounts, ledger, now), nil
+}
+
+func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.CreditLedger, now time.Time) *CreditsReport {
 	var apiAccts []codex.StoredAccount
-	for _, acct := range data.Accounts {
+	for _, acct := range accounts {
 		if acct.AuthMode == codex.AuthModeAPIKey {
 			apiAccts = append(apiAccts, acct)
 		}
@@ -224,7 +229,7 @@ func (p *Pool) CreditsSummary() (*CreditsReport, error) {
 			rawTotalBurn += ledger.Trailing24hBurnRateUSDPerDay(acct, now)
 		}
 		out.TotalUsedUSD += used
-		if !expired && !entry.Exhausted && !cooling {
+		if !expired && !st.depleted() && !cooling {
 			out.ActivePoolAccounts++
 		}
 	}
@@ -250,7 +255,9 @@ func (p *Pool) CreditsSummary() (*CreditsReport, error) {
 	prevHours := 0.0
 	unspent := 0.0
 	burnPerHour := rawTotalBurn / 24.0
-	for _, st := range out.Accounts {
+	// Include earlier grants needed to reach a shortfall at a later deadline.
+	var ready []string
+	for i, st := range out.Accounts {
 		if st.ExpiresAt == nil || st.Expired || st.depleted() || st.rawRemainingUSD <= 0 {
 			continue
 		}
@@ -262,15 +269,23 @@ func (p *Pool) CreditsSummary() (*CreditsReport, error) {
 		}
 		availHours += hours - prevHours
 		prevHours = hours
+		key := apiAccts[i].AuthData.Key
+		eligible := hours <= 14*24 && !st.CoolingDown && key != nil && strings.TrimSpace(*key) != ""
+		if eligible {
+			ready = append(ready, st.ID)
+		}
 		budget := burnPerHour * availHours
 		if burnPerHour > 0 && budget >= st.rawRemainingUSD {
 			availHours -= st.rawRemainingUSD / burnPerHour
 		} else {
 			unspent += st.rawRemainingUSD - budget
+			if eligible && roundCents(unspent) > 0 {
+				out.primaryCredits = ready
+			}
 			availHours = 0
 		}
 	}
 	out.RequiredBurnUSDPerDay = roundCents(maxReqPerDay)
 	out.ProjectedUnspentUSD = roundCents(math.Max(0, unspent))
-	return out, nil
+	return out
 }

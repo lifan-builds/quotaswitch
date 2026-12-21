@@ -116,7 +116,7 @@ The shared `/v1/responses` route can also send standard Responses JSON to the Op
 
 The `:18455` gateway classifies requests into `primary` (interactive architecture, coding, review) and `background` (subagents, batch jobs, summarization, cheap/Flash/mini tasks) via `X-Quotaswitch-Tier` (`primary` | `background` | `subagent` | `batch` | `cheap` | `auto`), `X-Quotaswitch-Task`, or the `quotaswitch/{auto,primary,background}` model profiles:
 
-- **`primary`:** Routes to the highest-headroom primary OAuth seat first, keeping promotional API credits untouched unless every OAuth seat is unavailable.
+- **`primary`:** Automatic routing prefers the highest-headroom OAuth seat unless the pooled burn forecast shows unused credits expiring within 14 days. In that case it uses the earliest eligible grants in order, then falls back to OAuth. Primary profiles and Codex-only model names use `gpt-5.4` on API keys.
 - **`background`:** Drains soonest-expiring OpenAI promotional API credits first (`gpt-5.4-mini`, round-robined within a 24h expiry bucket), then automatically falls back to secondary Flash/mini OAuth seats (`gpt-6-astra` / `gemini-3.8-flash-low`) before touching active primary Opus/Pro/Neon seats.
 - Inspect live tier targets and counters via `GET /v1/routing` (or `/healthz`) and `quotaswitch dash`. Every routed response emits `X-Quotaswitch-{Provider,Account,Account-ID,Auth,Tier,Model}`.
 

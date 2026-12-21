@@ -257,7 +257,7 @@ func writeCodexPoolError(w http.ResponseWriter, status int, err error) {
 	if err == nil {
 		err = errors.New("all Codex accounts exhausted or unavailable")
 	}
-	if isOAuthUnsupportedModelError(status, err.Error()) {
+	if isUnsupportedModelError(status, err.Error()) {
 		writeOpenAIError(w, status, "model_not_found", err.Error())
 		return
 	}
