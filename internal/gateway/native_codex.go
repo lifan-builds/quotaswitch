@@ -100,6 +100,7 @@ func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request,
 	}
 	resp, err := doFetch(activeToken, acctID)
 	if err == nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		s.Pool.alertAuth(BackendCodex, "active", resp.StatusCode, nil)
 		if cands, cErr := s.Pool.CodexCandidatesWithMode("", "oauth"); cErr == nil {
 			for i := range cands {
 				cand := cands[i]
@@ -119,6 +120,7 @@ func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request,
 					w.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
 					break
 				}
+				s.Pool.alertCodex(cand, nextResp.StatusCode, nil)
 				_ = nextResp.Body.Close()
 			}
 		}

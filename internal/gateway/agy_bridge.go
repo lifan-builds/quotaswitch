@@ -511,7 +511,7 @@ func (s *Server) tryAgyChatCompletions(
 			return true, http.StatusBadRequest, err
 		}
 
-		resp, status, doErr := s.doAgyStreamRequest(ctx, accessToken, rawBody)
+		resp, status, doErr := s.doAgyStreamRequest(ctx, cand.Alias, accessToken, rawBody)
 		if cand.Alias != "" && healthClass(doErr) == "refresh_failed" {
 			s.Pool.observeSeat(cand.Alias, BackendAgy, doErr, false)
 			lastStatus, lastErr = status, errors.New("OAuth seat refresh failed")
@@ -525,7 +525,7 @@ func (s *Server) tryAgyChatCompletions(
 			if refreshErr == nil {
 				payload["project"] = proj2
 				if raw2, mErr := json.Marshal(payload); mErr == nil {
-					resp, status, doErr = s.doAgyStreamRequest(ctx, tok2, raw2)
+					resp, status, doErr = s.doAgyStreamRequest(ctx, cand.Alias, tok2, raw2)
 				}
 			}
 		}
@@ -568,6 +568,7 @@ func (s *Server) tryAgyChatCompletions(
 			var retryable bool
 			lastStatus, retryable = agyStreamFailureStatus(streamErr)
 			lastErr = streamErr
+			s.Pool.alertAuth(BackendAgy, cand.Alias, lastStatus, streamErr)
 			if cand.Alias != "" && healthClass(streamErr) == "refresh_failed" {
 				s.Pool.observeSeat(cand.Alias, BackendAgy, streamErr, false)
 			}
@@ -598,7 +599,7 @@ func (s *Server) tryAgyChatCompletions(
 	return false, lastStatus, lastErr
 }
 
-func (s *Server) doAgyStreamRequest(ctx context.Context, accessToken string, rawBody []byte) (*http.Response, int, error) {
+func (s *Server) doAgyStreamRequest(ctx context.Context, alias, accessToken string, rawBody []byte) (*http.Response, int, error) {
 	base := strings.TrimRight(strings.TrimSpace(s.AgyEndpoint), "/")
 	if base == "" {
 		base = DefaultAgyEndpoint
@@ -631,7 +632,9 @@ func (s *Server) doAgyStreamRequest(ctx context.Context, accessToken string, raw
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return nil, resp.StatusCode, fmt.Errorf("Antigravity CloudCode HTTP %d: %s", resp.StatusCode, msg)
+		failure := fmt.Errorf("Antigravity CloudCode HTTP %d: %s", resp.StatusCode, msg)
+		s.Pool.alertAuth(BackendAgy, alias, resp.StatusCode, failure)
+		return nil, resp.StatusCode, failure
 	}
 	return resp, resp.StatusCode, nil
 }

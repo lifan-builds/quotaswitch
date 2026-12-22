@@ -180,6 +180,9 @@ func healthClass(err error) string {
 }
 
 func (p *Pool) observeSeat(alias, bucket string, err error, retry bool) {
+	if err != nil {
+		p.alertAuth(bucket, alias, 0, err)
+	}
 	e := HealthEvent{Alias: alias, Bucket: bucket, At: p.now().UTC(), Class: healthClass(err), State: "failed"}
 	if err == nil {
 		e.State = "recovered"

@@ -71,6 +71,7 @@ func (p *Pool) FetchAgyModelEntries(ctx context.Context, endpoint string, client
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Errorf("fetchAvailableModels HTTP %d", resp.StatusCode)
+			p.alertAuth(BackendAgy, cand.Alias, resp.StatusCode, lastErr)
 			continue
 		}
 		var parsed fetchModelsResponse

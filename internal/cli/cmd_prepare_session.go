@@ -46,6 +46,7 @@ type sessionPoolAttempt struct {
 }
 
 type sessionDecision struct {
+	*SessionRouting
 	Sample       *usage.Sample        `json:"sample,omitempty"`
 	Alias        string               `json:"account_alias"`
 	Bucket       string               `json:"bucket"`
@@ -253,6 +254,7 @@ func (a *App) sessionResult(d sessionDecision, code int) int {
 		}
 	}
 	fmt.Fprintf(a.Out, "%s %s %s %s\n", d.Decision, target, d.Alias, d.Lease)
+	d.printRouting(a.Out)
 	renderSample(a.Out, "", d.Sample)
 	return code
 }
@@ -264,10 +266,25 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 	effortFlag := fs.String("effort", "", "")
 	autoFlag := fs.Bool("auto", false, "")
 	workFlag := fs.String("work", "", "")
+	category := fs.String("category", "", "")
+	complexity := fs.String("complexity", "", "")
 	session := fs.String("session", "", "")
 	readonly := fs.Bool("readonly", false, "")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
+	}
+
+	var routing *SessionRouting
+	if *category != "" || *complexity != "" {
+		if *complexity == "" {
+			*complexity = "medium"
+		}
+		switch *complexity {
+		case "low", "medium", "high":
+		default:
+			return a.usageFor("prepare-session", "complexity must be low, medium, or high")
+		}
+		routing = &SessionRouting{Category: *category, Complexity: *complexity, Reason: "explicit_pin"}
 	}
 
 	pos := fs.Args()
@@ -278,7 +295,7 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 
 	switch action {
 	case "confirm", "rollback":
-		if len(pos) != 2 || *readonly || *model != "" || *agentFlag != "" || *effortFlag != "" || *autoFlag || *workFlag != "" {
+		if len(pos) != 2 || routing != nil || *readonly || *model != "" || *agentFlag != "" || *effortFlag != "" || *autoFlag || *workFlag != "" {
 			return a.usageFor("prepare-session", "expected confirm or rollback and a lease ID")
 		}
 		return a.finishAgySessionLease(action, pos[1], *session, running)
@@ -289,7 +306,7 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 		if len(pos) < 3 || pos[1] != "--" {
 			return a.usageFor("prepare-session", "expected `prepare-session launch [options] -- <orca command...>`")
 		}
-		return a.cmdPrepareSessionLaunch(*autoFlag, *agentFlag, *model, *effortFlag, *workFlag, *session, pos[2:], running)
+		return a.cmdPrepareSessionLaunch(*autoFlag, *agentFlag, *model, *effortFlag, *workFlag, *session, routing, pos[2:], running)
 	case "":
 	default:
 		return a.usageFor("prepare-session", "expected confirm, rollback, or launch")
@@ -299,7 +316,7 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 	if !ok {
 		return a.usageFor("prepare-session", "agent must be antigravity or codex")
 	}
-	work, ok := normalizeWorkKind(*workFlag)
+	work, ok := normalizeWorkKind(routing.workKind(*workFlag))
 	if !ok {
 		return a.usageFor("prepare-session", "work must be coding, creative, research, coordination, or hard")
 	}
@@ -309,12 +326,12 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 	if *autoFlag && (agent != "" || trimmedModel != "") {
 		return a.usageFor("prepare-session", "cannot combine --auto with an explicit --agent or --model pin")
 	}
-	if trimmedEffort != "" && trimmedModel == "" && agent == "" && !*autoFlag {
+	if trimmedEffort != "" && trimmedModel == "" && agent == "" && !*autoFlag && routing == nil {
 		return a.usageFor("prepare-session", "--effort requires --model, --agent, or --auto")
 	}
 
-	if *autoFlag || (*workFlag != "" && agent == "" && trimmedModel == "") {
-		d, fatal, ok := a.prepareAutoSession(work, trimmedEffort, *session, *readonly, running)
+	if *autoFlag || ((*workFlag != "" || routing != nil) && agent == "" && trimmedModel == "") {
+		d, fatal, ok := a.prepareAutoSession(work, trimmedEffort, *session, routing, *readonly, running)
 		if fatal != 0 {
 			return fatal
 		}
@@ -332,11 +349,8 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 		if !strings.HasPrefix(strings.ToLower(chosenModel), "gpt-") {
 			return a.usageFor("prepare-session", "codex requires a GPT model ID")
 		}
-		chosenEffort := trimmedEffort
-		if chosenEffort == "" {
-			chosenEffort = defaultOrcaCodexEffort
-		}
-		d, ok := a.chooseCodexSession(chosenModel, chosenEffort, "codex_oauth")
+		d, ok := a.chooseCodexSession(chosenModel, routing.codexEffort(trimmedEffort), "codex_oauth")
+		d.SessionRouting = routing
 		if !ok {
 			return a.sessionResult(d, 1)
 		}
@@ -351,7 +365,11 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 	if bucket == "" {
 		return a.usageFor("prepare-session", "specify a Gemini, Claude or GPT model ID or use --auto")
 	}
-	d, code, ok := a.acquireAgySession(bucket, agent, chosenModel, trimmedEffort, *session, *readonly, running)
+	if routing != nil && agent == "" {
+		agent = "antigravity"
+	}
+	d, code, ok := a.acquireAgySession(bucket, agent, chosenModel, trimmedEffort, *session, *readonly, false, running)
+	d.SessionRouting = routing
 	if code != 0 {
 		return code
 	}
@@ -420,7 +438,7 @@ func (a *App) completeAgyLease(action, leaseID, session string, running func() i
 	return d, 0, 0
 }
 
-func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session string, readonly bool, running func() int) (sessionDecision, int, bool) {
+func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session string, readonly, preferHealthy bool, running func() int) (sessionDecision, int, bool) {
 	path := filepath.Join(a.Store.Dir, "session.json")
 	var unlock func()
 	var err error
@@ -470,6 +488,10 @@ func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session st
 		d.OrcaArgs = orcaArgsForSelection("antigravity", model, chosenEffort)
 	}
 	if target == nil {
+		return d, 0, false
+	}
+	if preferHealthy && d.lowHeadroom() {
+		d.Decision = "low_headroom"
 		return d, 0, false
 	}
 	if readonly {
@@ -674,9 +696,9 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 	return d, true
 }
 
-func (a *App) prepareAutoSession(work, effort, session string, readonly bool, running func() int) (sessionDecision, int, bool) {
-	// Neon tops out at high.
-	codexEffort, geminiEffort := defaultOrcaCodexEffort, defaultOrcaEffort
+func (a *App) prepareAutoSession(work, effort, session string, routing *SessionRouting, readonly bool, running func() int) (sessionDecision, int, bool) {
+	// Automatic Gemini routing caps effort at high.
+	codexEffort, geminiEffort := routing.codexEffort(""), defaultOrcaEffort
 	switch effort {
 	case "low", "medium", "high":
 		codexEffort, geminiEffort = effort, effort
@@ -686,11 +708,13 @@ func (a *App) prepareAutoSession(work, effort, session string, readonly bool, ru
 	gemini := sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true}
 	codexPool := sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: work == "coding" || work == "hard"}
 	pools := []sessionPoolAttempt{gemini, codexPool}
-	if work == "coding" {
+	codexFirst, geminiModel := routing.preference(work, a.now())
+	if codexFirst {
 		pools[0], pools[1] = codexPool, gemini
 	}
 
-	for i := range pools {
+	for i := 0; i < len(pools); i++ {
+		preferHealthy := routing != nil && i == 0 && pools[1].Eligible
 		attempt := &pools[i]
 		if !attempt.Eligible {
 			attempt.Reason = "ineligible_for_" + work
@@ -704,9 +728,13 @@ func (a *App) prepareAutoSession(work, effort, session string, readonly bool, ru
 				decision = "fallback_codex"
 			}
 			d, ready = a.chooseCodexSession(defaultOrcaCodexModel, codexEffort, decision)
+			if ready && preferHealthy && d.lowHeadroom() {
+				d.Decision = "low_headroom"
+				ready = false
+			}
 		} else {
 			var fatal int
-			d, fatal, ready = a.acquireAgySession(attempt.Pool, attempt.Agent, defaultOrcaGeminiModel, geminiEffort, session, readonly, running)
+			d, fatal, ready = a.acquireAgySession(attempt.Pool, attempt.Agent, geminiModel, geminiEffort, session, readonly, preferHealthy, running)
 			if fatal != 0 {
 				return d, fatal, false
 			}
@@ -716,14 +744,22 @@ func (a *App) prepareAutoSession(work, effort, session string, readonly bool, ru
 		}
 		if !ready {
 			attempt.Reason = d.Decision
+			if preferHealthy && d.Decision == "low_headroom" {
+				// Keep a usable low seat as a last resort without taking its lease yet.
+				pools = append(pools, sessionPoolAttempt{Pool: attempt.Pool, Agent: attempt.Agent, Eligible: true})
+			}
+			if routing != nil {
+				routing.Reason += " " + attempt.Pool + "=" + d.Decision
+			}
 			continue
 		}
 		attempt.Available = true
 		d.Work = work
+		d.SessionRouting = routing
 		d.Fallback = pools[:i+1]
 		return d, 0, true
 	}
-	return sessionDecision{Bucket: "auto", Decision: "pause", Work: work, Fallback: pools}, 0, false
+	return sessionDecision{SessionRouting: routing, Bucket: "auto", Decision: "pause", Work: work, Fallback: pools}, 0, false
 }
 
 type parsedOrcaLaunchArgs struct {
@@ -795,7 +831,7 @@ func inspectOrcaLaunchArgs(orcaArgs []string) (parsedOrcaLaunchArgs, string) {
 	return out, ""
 }
 
-func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effortFlag, workFlag, session string, orcaArgs []string, running func() int) int {
+func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effortFlag, workFlag, session string, routing *SessionRouting, orcaArgs []string, running func() int) int {
 	inspected, errMsg := inspectOrcaLaunchArgs(orcaArgs)
 	if errMsg != "" {
 		return a.usageFor("prepare-session", "%s", errMsg)
@@ -834,7 +870,7 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 	}
 	mergedEffort = strings.ToLower(mergedEffort)
 
-	work, ok := normalizeWorkKind(workFlag)
+	work, ok := normalizeWorkKind(routing.workKind(workFlag))
 	if !ok {
 		return a.usageFor("prepare-session", "work must be coding, creative, research, coordination, or hard")
 	}
@@ -867,11 +903,7 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 		if !strings.HasPrefix(strings.ToLower(chosenModel), "gpt-") {
 			return a.usageFor("prepare-session", "codex requires a GPT model ID")
 		}
-		chosenEffort := mergedEffort
-		if chosenEffort == "" {
-			chosenEffort = defaultOrcaCodexEffort
-		}
-		decision, ready = a.chooseCodexSession(chosenModel, chosenEffort, "codex_oauth")
+		decision, ready = a.chooseCodexSession(chosenModel, routing.codexEffort(mergedEffort), "codex_oauth")
 	case agent == "antigravity" || mergedModel != "":
 		chosenModel := mergedModel
 		if chosenModel == "" {
@@ -881,10 +913,11 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 		if bucket == "" {
 			return a.usageFor("prepare-session", "expected a Gemini, Claude or GPT model ID")
 		}
-		decision, fatal, ready = a.acquireAgySession(bucket, "antigravity", chosenModel, mergedEffort, session, false, running)
+		decision, fatal, ready = a.acquireAgySession(bucket, "antigravity", chosenModel, mergedEffort, session, false, false, running)
 	default:
-		decision, fatal, ready = a.prepareAutoSession(work, mergedEffort, session, false, running)
+		decision, fatal, ready = a.prepareAutoSession(work, mergedEffort, session, routing, false, running)
 	}
+	decision.SessionRouting = routing
 	if fatal != 0 {
 		return fatal
 	}
@@ -960,6 +993,7 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 		}
 		return a.emitJSONExit(0, decision)
 	}
+	decision.printRouting(a.Err)
 	if stdout != "" {
 		fmt.Fprint(a.Out, stdout)
 		if !strings.HasSuffix(stdout, "\n") {

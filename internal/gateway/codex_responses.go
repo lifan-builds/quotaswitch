@@ -174,6 +174,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", candModel, i+1, lastStatus, outcome.committed, fmt.Sprintf("%T", outcome.err))
 			}
 			lastErr = outcome.err
+			s.Pool.alertCodex(cand, lastStatus, outcome.err)
 			if cand.AuthMode == codex.AuthModeChatGPT && healthClass(outcome.err) == "refresh_failed" {
 				s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, outcome.err, false)
 			}
@@ -660,6 +661,7 @@ func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandi
 				failure.resetsAt, failure.resetsIn = payload.Error.At, payload.Error.In
 			}
 		}
+		s.Pool.alertCodex(cand, resp.StatusCode, failure)
 		return nil, resp.StatusCode, failure
 	}
 	return resp, resp.StatusCode, nil

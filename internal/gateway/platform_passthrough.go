@@ -141,6 +141,7 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 			}
 			lastStatus = resp.StatusCode
 			lastErr = fmt.Errorf("OpenAI Platform HTTP %d: %s", resp.StatusCode, errMsg)
+			s.Pool.alertCodex(cand, lastStatus, lastErr)
 			s.logf("platform method=%s path=%q candidate=%d status=%d", r.Method, upPath, i+1, resp.StatusCode)
 			if isQuotaHardExhausted(errMsg) {
 				s.Pool.MarkAPIKeyExhausted(cand.Account)

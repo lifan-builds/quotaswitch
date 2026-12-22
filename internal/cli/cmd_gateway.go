@@ -106,6 +106,7 @@ func (a *App) cmdGatewayServe(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	srv.Pool.StartAuthAlerts(ctx)
 	go func() {
 		syncOnce := func() {
 			a.maybeNotifyUpdate()

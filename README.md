@@ -73,6 +73,12 @@ On timeout, `codex exec` exits with code 124 and prints the last available assis
 
 To let QuotaSwitch choose a model, run `quotaswitch prepare-session --auto --work coding --session job-42 --readonly --json` to preview the selection. Coding tries Codex first. Use `--model` to pin a specific model.
 
+To adjust effort for a task, preview `quotaswitch prepare-session --auto --category coding_implementation --complexity medium --readonly --json`. Low, medium and high complexity select medium, high and xhigh Codex effort. A category alone defaults to medium complexity. An explicit `--effort` takes priority. Orca receives the Gemini model and effort separately.
+
+With a fresh `skill-loop export-routing-scores` file, coding, repair and browser work favor Codex. Low-complexity writing and releases favor Hydrogen when it matches or beats Neon. Research and general assistance use the better score. Explicit `--work` eligibility still applies. QuotaSwitch looks for five samples per model at the requested complexity, then uses the weighted category mean. Missing, invalid or older-than-seven-day scores fall back to work preferences. Override `~/.local/state/quotaswitch/routing-scores.json` with `QUOTASWITCH_ROUTING_SCORES`.
+
+The gateway publishes the latest upstream authentication failure or pool-wide headroom below 10% to `~/.local/state/quotaswitch/events/auth-alert.json` (override with `QUOTASWITCH_AUTH_ALERT`). It suppresses repeats for 30 minutes per pool and reason. A null `remaining_pct` means the auth error supplied no quota reading.
+
 ## Quick start
 
 ```shell

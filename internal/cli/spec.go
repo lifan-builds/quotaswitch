@@ -118,8 +118,8 @@ var commandSpecs = []CommandSpec{
 		Usage: []string{
 			"quotaswitch prepare-session --model <id> [--session <id>] [--readonly] [--json]",
 			"quotaswitch prepare-session --agent <antigravity|codex> [--model <id>] [--effort <level>] [--work <kind>] [--session <id>] [--readonly] [--json]",
-			"quotaswitch prepare-session --auto [--work <coding|creative|research|coordination|hard>] [--session <id>] [--readonly] [--json]",
-			"quotaswitch prepare-session launch [--auto | --agent <id> | --model <id>] [--effort <level>] [--work <kind>] [--session <id>] [--json] -- <orca command...>",
+			"quotaswitch prepare-session --auto [--work <coding|creative|research|coordination|hard>] [--category <name>] [--complexity low|medium|high] [--session <id>] [--readonly] [--json]",
+			"quotaswitch prepare-session launch [--auto | --agent <id> | --model <id>] [--effort <level>] [--work <kind>] [--category <name>] [--complexity low|medium|high] [--session <id>] [--json] -- <orca command...>",
 			"quotaswitch prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]",
 		},
 		Description: "Check subscription quota before starting an Antigravity or pooled Codex OAuth session.\n" +
@@ -131,6 +131,8 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--agent <id>", Description: "Pin the Orca agent to antigravity or codex"},
 			{Flag: "--effort <level>", Description: "Reasoning effort for Antigravity (default high) or Codex (default xhigh)"},
 			{Flag: "--auto", Description: "Choose an eligible subscription by work type and available quota"},
+			{Flag: "--category <name>", Description: "Use skill-loop scores for a task category, e.g. coding_implementation or writing_voice"},
+			{Flag: "--complexity <level>", Description: "Low, medium (default with category), or high selects medium, high, or xhigh Codex effort"},
 			{Flag: "--work <kind>", Description: "Work routing for --auto: coding (default), creative, research, coordination, or hard"},
 			{Flag: "--session <id>", Description: "Bind the launch lease and single-execution guard to a session"},
 			{Flag: "--readonly", Description: "Preview the selection without switching, reserving a seat, or launching"},

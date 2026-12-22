@@ -58,6 +58,8 @@ type seatHeadroomEntry struct {
 
 type Pool struct {
 	health     healthTracker
+	alerts     chan authAlert
+	alertSeats map[string]map[string]string
 	CodexStore *codex.Store
 	CodexOAuth codex.OAuthConfig
 	AgyStore   *registry.Store
@@ -207,6 +209,9 @@ func (p *Pool) updateSeatHeadroom(provider, id string, e seatHeadroomEntry) {
 		e.hasFiveHour = prev.hasFiveHour
 	}
 	p.seatHeadroom[key] = e
+	if p.alerts != nil && e.remainingPct < usage.LowHeadroomPercent {
+		p.queueAlert(authAlert{Pool: provider, Reason: "low_headroom", Action: "rotate"})
+	}
 }
 
 func (p *Pool) seatHeadroomEntry(provider, id string) (seatHeadroomEntry, bool) {
@@ -297,26 +302,35 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 	if p.CodexStore != nil && codexUsage != nil {
 		data := new(codex.AccountsStore)
 		if _, err := p.CodexStore.SyncActiveFromLiveAuth(data, p.now()); err == nil {
+			seats := map[string]string{}
 			codexRunning := p.CodexRunning != nil && p.CodexRunning()
 			for _, acct := range data.Accounts {
-				if acct.AuthMode != codex.AuthModeChatGPT || ctx.Err() != nil {
+				if acct.AuthMode != codex.AuthModeChatGPT {
+					continue
+				}
+				seats[acct.ID] = registry.SafeAlias(acct.Name, acct.ID)
+				if ctx.Err() != nil {
 					continue
 				}
 				active := data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID
 				p.sampleCodex(ctx, codexUsage, acct, active && codexRunning)
 			}
+			p.setAlertSeats(BackendCodex, seats)
 		}
 	}
 	if p.health.dir != "" {
 		if report, err := p.CreditsSummary(); err == nil {
 			p.observeCredits(report)
+			p.alertCredits(report)
 		}
 	}
 	if p.AgyStore != nil && p.AgyUsage != nil {
 		if reg, err := p.AgyStore.Load(); err == nil {
+			seats := map[string]string{}
 			for _, acct := range reg.Accounts {
+				seats[acct.ID] = registry.SafeAlias(acct.Alias, acct.ID)
 				if ctx.Err() != nil {
-					break
+					continue
 				}
 				raw, lErr := p.AgyStore.LoadToken(acct.ID)
 				if lErr != nil {
@@ -356,6 +370,7 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 					}
 				}
 			}
+			p.setAlertSeats(BackendAgy, seats)
 		}
 	}
 }
@@ -825,7 +840,13 @@ func (p *Pool) ResolveAgySession(ctx context.Context, cand *AgyCandidate, forceR
 	if cand == nil || cand.Token == nil {
 		return "", "", usage.ErrMissingAuth
 	}
-	if cand.Alias != "" {
+	if cand.Alias == "" {
+		defer func() {
+			if result != nil {
+				p.alertAuth(BackendAgy, "active", 0, result)
+			}
+		}()
+	} else {
 		if p.health.auth(cand.Alias, BackendAgy).State != "" {
 			return "", "", errors.New("OAuth seat is isolated")
 		}
