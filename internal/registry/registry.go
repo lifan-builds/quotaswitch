@@ -520,7 +520,7 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 type SaveOptions struct {
 	Activate       bool
 	SelectIfEmpty  bool
-	CaptureDesktop func(string) error
+	CaptureDesktop func(string, func() error) error
 }
 
 // SaveAccount captures the profile under its resolved account ID before
@@ -605,24 +605,25 @@ func (s *Store) SaveAccount(raw []byte, alias string, opts SaveOptions) (UpsertR
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		return UpsertResult{}, readErr
 	}
-	if err := s.SaveToken(account.ID, raw); err != nil {
-		return UpsertResult{}, err
+	save := func() error {
+		if err := s.SaveToken(account.ID, raw); err != nil {
+			return err
+		}
+		if err := s.saveLocked(reg); err != nil {
+			if readErr == nil {
+				return errors.Join(err, backup.WriteFileAtomic(path, previous, 0o600))
+			}
+			return errors.Join(err, os.Remove(path))
+		}
+		return nil
 	}
 	if opts.CaptureDesktop != nil {
-		if err = opts.CaptureDesktop(s.DesktopProfilePath(account.ID)); err != nil {
-			err = fmt.Errorf("%w: %v", ErrDesktopSnapshot, err)
-		} else {
-			account.HasDesktop = true
+		account.HasDesktop = true
+		if err := opts.CaptureDesktop(s.DesktopProfilePath(account.ID), save); err != nil {
+			return UpsertResult{}, fmt.Errorf("%w: %w", ErrDesktopSnapshot, err)
 		}
-	}
-	if err == nil {
-		err = s.saveLocked(reg)
-	}
-	if err != nil {
-		if readErr == nil {
-			return UpsertResult{}, errors.Join(err, backup.WriteFileAtomic(path, previous, 0o600))
-		}
-		return UpsertResult{}, errors.Join(err, os.Remove(path))
+	} else if err := save(); err != nil {
+		return UpsertResult{}, err
 	}
 	return UpsertResult{Account: *account, Created: created}, nil
 }

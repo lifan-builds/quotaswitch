@@ -2985,6 +2985,39 @@ func TestEveryCommandHasHelp(t *testing.T) {
 	}
 }
 
+func TestFailedRegistrySaveKeepsPriorDesktopSnapshot(t *testing.T) {
+	env := newTestEnv(t, true)
+	app, _, _ := env.app("")
+	if err := os.MkdirAll(app.Desktop.ConfigDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cookies := filepath.Join(app.Desktop.ConfigDir, "Cookies")
+	if err := os.WriteFile(cookies, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code := app.Run([]string{"add", "--target=desktop"}); code != 0 {
+		t.Fatal("first capture failed")
+	}
+	reg, err := app.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cookies, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(app.Store.Backups.Dir, ".snapshots.lock"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	app, _, _ = env.app("")
+	if code := app.Run([]string{"add", "--target=desktop", "--alias=update"}); code == 0 {
+		t.Fatal("expected a registry error")
+	}
+	path := filepath.Join(app.Store.DesktopProfilePath(reg.Active), "Cookies")
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != "old" {
+		t.Fatalf("lost old desktop snapshot: %v", err)
+	}
+}
+
 func TestFailedDesktopOperationPreservesRegistry(t *testing.T) {
 	for _, failure := range []string{"missing profile", "snapshot failure", "running process"} {
 		t.Run(failure, func(t *testing.T) {

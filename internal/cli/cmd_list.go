@@ -262,17 +262,17 @@ func (a *App) cmdAdd(args []string) int {
 	if _, err := agy.ParseTokenFile(read.Raw); err != nil {
 		return a.failCode("credential_error", "Sign in with agy again, or use `quotaswitch login`.", "the live agy credential is invalid")
 	}
-	var capture func(string) error
+	var capture func(string, func() error) error
 	if *target == "desktop" || *target == "all" {
 		if a.Desktop != nil && desktop.HasProfile(a.Desktop.ConfigDir) {
-			capture = a.Desktop.Snapshot
+			capture = a.Desktop.Capture
 		} else if *target == "desktop" {
 			return a.failCode("desktop_profile_not_found", "Log in to Antigravity Desktop first.", "no active Antigravity Desktop profile found")
 		}
 	}
 	result, err := a.Store.SaveAccount(read.Raw, *alias, registry.SaveOptions{Activate: true, CaptureDesktop: capture})
 	if err != nil {
-		if errors.Is(err, registry.ErrDesktopSnapshot) {
+		if errors.Is(err, registry.ErrDesktopSnapshot) && !errors.Is(err, registry.ErrBackup) {
 			return a.failCode("desktop_snapshot_failed", "Check desktop profile permissions or use --target=cli.", "could not save the desktop profile")
 		}
 		return a.registryFailure(err, "could not save the live agy credential")

@@ -142,7 +142,12 @@ func HasProfile(dir string) bool {
 
 // Snapshot copies the selected session files from ConfigDir into destDir.
 func (m *Manager) Snapshot(destDir string) error {
-	return copyProfile(m.ConfigDir, destDir)
+	return m.Capture(destDir, nil)
+}
+
+// Capture retains the previous profile until its account metadata is saved.
+func (m *Manager) Capture(destDir string, save func() error) error {
+	return copyProfile(m.ConfigDir, destDir, save)
 }
 
 // Restore backs up the current profile before restoring the selected files.
@@ -155,12 +160,12 @@ func (m *Manager) Restore(srcDir string) error {
 			return fmt.Errorf("desktop profile backup: %w", err)
 		}
 	}
-	return copyProfile(srcDir, m.ConfigDir)
+	return copyProfile(srcDir, m.ConfigDir, nil)
 }
 
 // Stage the complete profile before replacing any old files. Replace whole
 // LevelDB directories so an earlier generation cannot leak into this one.
-func copyProfile(src, dst string) error {
+func copyProfile(src, dst string, save func() error) error {
 	if !HasProfile(src) {
 		return ErrNoProfile
 	}
@@ -231,6 +236,11 @@ func copyProfile(src, dst string) error {
 		}
 		replaced = append(replaced, name)
 		if err := os.Rename(filepath.Join(stage, name), current); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return rollback(err)
+		}
+	}
+	if save != nil {
+		if err := save(); err != nil {
 			return rollback(err)
 		}
 	}
