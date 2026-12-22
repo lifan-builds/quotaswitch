@@ -149,6 +149,96 @@ func TestHealMirrorFailedWriteKeepsSource(t *testing.T) {
 	}
 }
 
+func TestWriteFailedActivationPreservesSelectedSlot(t *testing.T) {
+	for _, failure := range []string{"create flag", "missing flag path", "remove flag", "file", "keyring"} {
+		t.Run(failure, func(t *testing.T) {
+			s := mirrorFixture(t)
+			old := []byte(`{"token":{"refresh_token":"old"}}`)
+			next := []byte(`{"unified":true,"token":{"refresh_token":"next"}}`)
+			if failure == "remove flag" {
+				old, next = next, old
+				dir := t.TempDir()
+				s.UnifiedFlagPath = filepath.Join(dir, "selected")
+				if err := os.WriteFile(s.UnifiedFlagPath, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0500); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(dir, 0700)
+				if err := os.WriteFile(filepath.Join(dir, "probe"), nil, 0600); err == nil {
+					t.Skip("cannot simulate a read-only directory")
+				}
+			}
+			path, user := s.FilePath, s.User
+			if failure == "remove flag" {
+				path, user = s.UnifiedFilePath, s.UnifiedUser
+			}
+			if err := os.WriteFile(path, old, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := keyring.Set(s.Service, user, string(old)); err != nil {
+				t.Fatal(err)
+			}
+			switch failure {
+			case "create flag":
+				if err := os.WriteFile(s.UnifiedFilePath, []byte("previous file"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := keyring.Set(s.Service, s.UnifiedUser, "previous key"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(s.UnifiedFlagPath, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "missing flag path":
+				s.UnifiedFlagPath = ""
+			case "file":
+				if err := os.Mkdir(s.UnifiedFilePath, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "keyring":
+				keyring.MockInitWithError(errors.New("unavailable"))
+			}
+			if report := s.Write(next); report.OK() || report.Error() == nil {
+				t.Errorf("reported successful activation: %+v", report)
+			}
+			if failure == "create flag" {
+				if got, err := os.ReadFile(s.UnifiedFilePath); err != nil || string(got) != "previous file" {
+					t.Errorf("failed to restore target file: %v", err)
+				}
+				if got, err := keyring.Get(s.Service, s.UnifiedUser); err != nil || got != "previous key" {
+					t.Errorf("failed to restore target key: %v", err)
+				}
+			}
+			if got, err := s.Read(); err != nil || got.Unified != (failure == "remove flag") || !bytes.Equal(got.Raw, old) {
+				t.Errorf("lost previously selected credential: %v", err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, old) {
+				t.Errorf("lost original file: %v", err)
+			}
+			if failure != "keyring" {
+				if got, err := keyring.Get(s.Service, user); err != nil || got != string(old) {
+					t.Errorf("lost original keyring: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestWriteKeyringOnly(t *testing.T) {
+	s := mirrorFixture(t)
+	s.FilePath = ""
+	raw := []byte(`{"token":{"refresh_token":"selected"}}`)
+	if r := s.Write(raw); !r.OK() || r.Error() != nil || len(r.Written) != 1 || r.Written[0] != SourceKeyring {
+		t.Fatalf("keyring only: %+v", r)
+	}
+	s.NoKeyring = true
+	if r := s.Write(raw); r.OK() || r.Error() == nil {
+		t.Fatal("no destination should fail")
+	}
+}
+
 func TestFileStorageRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nested", "antigravity-oauth-token")

@@ -290,8 +290,8 @@ func (a *App) restartAntigravityLanguageServer(noRelaunch, noAutoContinue bool, 
 	_ = exec.Command("pkill", "-x", "language_server").Run()
 	time.Sleep(400 * time.Millisecond)
 	if a.Storage != nil {
-		if res, err := a.Storage.Read(); err == nil && len(res.Raw) > 0 {
-			_ = a.Storage.Write(res.Raw)
+		if _, _, err := a.Storage.HealMirror(); err != nil {
+			a.warn("could not heal credential mirror: %v", err)
 		}
 	}
 	var resumed []string

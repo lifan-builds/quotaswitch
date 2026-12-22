@@ -283,80 +283,99 @@ type WriteReport struct {
 	Errors  []error
 }
 
-func (r WriteReport) OK() bool { return len(r.Written) > 0 }
+func (r WriteReport) OK() bool { return len(r.Written) > 0 && len(r.Errors) == 0 }
 
-func (r WriteReport) Error() error {
-	if len(r.Errors) == 0 {
-		return nil
-	}
-	return errors.Join(r.Errors...)
-}
+func (r WriteReport) Error() error { return errors.Join(r.Errors...) }
 
 func (s *Storage) Write(raw []byte) WriteReport {
 	tf, err := ParseTokenFile(raw)
 	if err != nil {
 		return WriteReport{Errors: []error{err}}
 	}
+	report := WriteReport{Unified: tf.Unified && s.unifiedConfigured()}
+	user, path := s.User, s.FilePath
+	if report.Unified {
+		if s.UnifiedFlagPath == "" {
+			return WriteReport{Errors: []error{errors.New("unified flag path is missing")}}
+		}
+		user, path = s.unifiedUser(), s.unifiedFilePath()
+	}
+	useKeyring := s.KeyringAvailable() && user != ""
+	if !useKeyring && path == "" {
+		return WriteReport{Errors: []error{errors.New("no credential storage configured")}}
+	}
 	if err := s.snapshotCurrentExcept(raw); err != nil {
 		return WriteReport{Errors: []error{fmt.Errorf("%w: %v", ErrBackup, err)}}
 	}
 
-	if tf.Unified && s.unifiedConfigured() {
-		report := WriteReport{Unified: true}
-		if s.KeyringAvailable() {
-			if err := s.writeKeyringFor(s.unifiedUser(), raw); err != nil {
-				report.Errors = append(report.Errors, fmt.Errorf("keyring: %w", err))
-			} else {
-				report.Written = append(report.Written, SourceKeyring)
-			}
-		}
-		if uPath := s.unifiedFilePath(); uPath != "" {
-			if err := backup.WriteFileAtomic(uPath, raw, 0o600); err != nil {
-				report.Errors = append(report.Errors, fmt.Errorf("file: %w", err))
-			} else {
-				report.Written = append(report.Written, SourceFile)
-			}
-		}
-		if report.OK() {
-			if s.UnifiedFlagPath != "" {
-				if err := backup.WriteFileAtomic(s.UnifiedFlagPath, []byte{}, 0o600); err != nil {
-					report.Errors = append(report.Errors, fmt.Errorf("unified flag: %w", err))
-				}
-			}
-			s.cleanCrossAccountLegacy(tf)
-		}
-		return report
+	// Publish the selector last. Until then a failed write must leave the old
+	// selection usable and restore any copies already replaced in the target.
+	oldKey, keyErr := s.readKeyringFor(user)
+	if keyErr != nil && !errors.Is(keyErr, ErrNoCredentials) {
+		return WriteReport{Errors: []error{fmt.Errorf("read keyring: %w", keyErr)}}
 	}
-
-	var report WriteReport
-	if s.KeyringAvailable() {
-		if err := s.writeKeyringFor(s.User, raw); err != nil {
-			report.Errors = append(report.Errors, fmt.Errorf("keyring: %w", err))
-		} else {
-			report.Written = append(report.Written, SourceKeyring)
-		}
+	oldFile, fileErr := s.readFileAt(path)
+	if fileErr != nil && !errors.Is(fileErr, ErrNoCredentials) {
+		return WriteReport{Errors: []error{fmt.Errorf("read file: %w", fileErr)}}
 	}
-	if err := backup.WriteFileAtomic(s.FilePath, raw, 0o600); err != nil {
-		report.Errors = append(report.Errors, fmt.Errorf("file: %w", err))
-	} else {
+	if path != "" {
+		if err := backup.WriteFileAtomic(path, raw, 0o600); err != nil {
+			return WriteReport{Errors: []error{fmt.Errorf("file: %w", err)}}
+		}
 		report.Written = append(report.Written, SourceFile)
 	}
-	if report.OK() && s.unifiedConfigured() {
-		s.clearUnifiedSlot()
+	rollback := func(cause error) WriteReport {
+		var restoreErr error
+		if path != "" {
+			if fileErr == nil {
+				restoreErr = backup.WriteFileAtomic(path, oldFile, 0o600)
+			} else {
+				restoreErr = os.Remove(path)
+			}
+		}
+		return WriteReport{Errors: []error{errors.Join(cause, restoreErr)}}
+	}
+	if useKeyring {
+		if err := s.writeKeyringFor(user, raw); err != nil {
+			return rollback(fmt.Errorf("keyring: %w", err))
+		}
+		report.Written = append(report.Written, SourceKeyring)
+	}
+	if !s.unifiedConfigured() {
+		return report
+	}
+	if report.Unified {
+		if !s.UnifiedFlagActive() {
+			err = backup.WriteFileAtomic(s.UnifiedFlagPath, nil, 0o600)
+		}
+	} else if s.UnifiedFlagActive() {
+		err = os.Remove(s.UnifiedFlagPath)
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+	}
+	if err != nil {
+		var restoreErr error
+		if useKeyring {
+			if keyErr == nil {
+				restoreErr = s.writeKeyringFor(user, oldKey)
+			} else {
+				restoreErr = s.deleteKeyringFor(user)
+			}
+		}
+		return rollback(errors.Join(fmt.Errorf("unified flag: %w", err), restoreErr))
+	}
+	if report.Unified {
+		s.cleanCrossAccountLegacy(tf)
+	} else {
+		if useKeyring {
+			_ = s.deleteKeyringFor(s.unifiedUser())
+		}
+		if uPath := s.unifiedFilePath(); uPath != "" {
+			_ = os.Remove(uPath)
+		}
 	}
 	return report
-}
-
-func (s *Storage) clearUnifiedSlot() {
-	if s.UnifiedFlagPath != "" {
-		_ = os.Remove(s.UnifiedFlagPath)
-	}
-	if s.KeyringAvailable() {
-		_ = s.deleteKeyringFor(s.unifiedUser())
-	}
-	if uPath := s.unifiedFilePath(); uPath != "" {
-		_ = os.Remove(uPath)
-	}
 }
 
 func (s *Storage) cleanCrossAccountLegacy(target *TokenFile) {
