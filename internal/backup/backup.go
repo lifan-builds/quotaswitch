@@ -11,8 +11,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/filelock"
 )
 
 const Retention = 5
@@ -63,6 +66,11 @@ func (s *Store) Snapshot(kind Kind, raw []byte) error {
 			return err
 		}
 	}
+	unlock, err := filelock.Acquire(filepath.Join(s.Dir, ".snapshots.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	existing, err := s.Managed(kind)
 	if err != nil {
 		return err
@@ -84,12 +92,26 @@ func (s *Store) Snapshot(kind Kind, raw []byte) error {
 
 	stamp := s.now().UTC().Format("20060102T150405.000000000Z")
 	base := fmt.Sprintf("%s-%s", kind, stamp)
-	path := filepath.Join(s.Dir, base+".json")
-	for i := 1; ; i++ {
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+	// Pruning can leave gaps at the beginning of the sequence. Reusing one
+	// would make the newest snapshot the first candidate for removal.
+	next := 0
+	for _, path := range existing {
+		if name, n := snapshotSequence(path); name == base {
+			next = n + 1
 			break
 		}
-		path = filepath.Join(s.Dir, fmt.Sprintf("%s-%d.json", base, i))
+	}
+	path := filepath.Join(s.Dir, base+".json")
+	for {
+		if next > 0 {
+			path = filepath.Join(s.Dir, fmt.Sprintf("%s-%d.json", base, next))
+		}
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			break
+		} else if err != nil {
+			return err
+		}
+		next++
 	}
 	if err := WriteFileAtomic(path, encoded, 0o600); err != nil {
 		return err
@@ -127,6 +149,16 @@ func (s *Store) EncryptAll() error {
 	return nil
 }
 
+func snapshotSequence(path string) (string, int) {
+	name := strings.TrimSuffix(filepath.Base(path), ".json")
+	stamp, suffix, ok := strings.Cut(name, "Z-")
+	if !ok {
+		return name, 0
+	}
+	n, _ := strconv.Atoi(suffix)
+	return stamp + "Z", n
+}
+
 // Managed returns managed backup paths for a kind, newest first.
 func (s *Store) Managed(kind Kind) ([]string, error) {
 	entries, err := os.ReadDir(s.Dir)
@@ -144,7 +176,14 @@ func (s *Store) Managed(kind Kind) ([]string, error) {
 		}
 		paths = append(paths, filepath.Join(s.Dir, entry.Name()))
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(paths)))
+	sort.Slice(paths, func(i, j int) bool {
+		a, x := snapshotSequence(paths[i])
+		b, y := snapshotSequence(paths[j])
+		if a == b {
+			return x > y
+		}
+		return a > b
+	})
 	return paths, nil
 }
 

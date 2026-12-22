@@ -95,6 +95,49 @@ func TestSnapshotDedupesIdentical(t *testing.T) {
 	}
 }
 
+func TestSnapshotSameTimestampKeepsNewest(t *testing.T) {
+	store := New(t.TempDir())
+	store.Now = func() time.Time { return time.Unix(100, 0) }
+	for i := range 14 {
+		if err := store.Snapshot(Active, []byte(fmt.Sprint(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths, err := store.Managed(Active)
+	if err != nil || len(paths) != Retention {
+		t.Fatalf("managed = %d, %v", len(paths), err)
+	}
+	for i, path := range paths {
+		if got, err := os.ReadFile(path); err != nil || string(got) != fmt.Sprint(13-i) {
+			t.Errorf("position %d = %s, want %d (%v)", i, got, 13-i, err)
+		}
+	}
+}
+
+func TestConcurrentSnapshotsSameTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	start := make(chan struct{})
+	done := make(chan error, Retention)
+	for i := range Retention {
+		go func() {
+			store := New(dir)
+			store.Now = func() time.Time { return time.Unix(100, 0) }
+			<-start
+			done <- store.Snapshot(Registry, []byte(fmt.Sprint(i)))
+		}()
+	}
+	close(start)
+	for range Retention {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	paths, err := New(dir).Managed(Registry)
+	if err != nil || len(paths) != Retention {
+		t.Fatalf("got %d of %d snapshots (%v)", len(paths), Retention, err)
+	}
+}
+
 func addOldBackup(t *testing.T, store *Store, kind Kind, payload string) {
 	t.Helper()
 	path := filepath.Join(store.Dir, fmt.Sprintf("%s-20250101T000000.000000000Z.json", kind))
