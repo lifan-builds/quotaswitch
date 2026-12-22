@@ -383,6 +383,62 @@ func TestSwitchAmbiguousNonTTY(t *testing.T) {
 	}
 }
 
+type confirmationReader func()
+
+func (confirm confirmationReader) Read(p []byte) (int, error) {
+	confirm()
+	return copy(p, "y\n"), io.EOF
+}
+
+func TestRemovePreservesConcurrentAddDuringPrompt(t *testing.T) {
+	env := newTestEnv(t, true)
+	app, _, stderr := env.app("")
+	if _, err := app.Store.Upsert(env.raw, "first", true); err != nil {
+		t.Fatal(err)
+	}
+	app.TTY = true
+	app.In = confirmationReader(func() {
+		addSecondAccount(t, env, "later@example.com", "second", "later", "second")
+	})
+	if code := app.Run([]string{"remove", "--all"}); code != 0 {
+		t.Fatalf("remove failed: %s", stderr)
+	}
+	reg, err := app.Store.Load()
+	if err != nil || len(reg.Accounts) != 1 || reg.Accounts[0].Alias != "second" {
+		t.Fatalf("lost account added during confirmation: %+v, %v", reg, err)
+	}
+}
+
+func TestRemovePreservesSnapshotsOnRegistryFailure(t *testing.T) {
+	env := newTestEnv(t, true)
+	app, _, _ := env.app("")
+	result, err := app.Store.Upsert(env.raw, "first", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(app.Store.Backups.Dir, ".snapshots.lock"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if code := app.Run([]string{"remove", "--all", "--yes"}); code == 0 {
+		t.Fatal("expected removal to fail")
+	}
+	if got, err := app.Store.LoadToken(result.Account.ID); err != nil || !bytes.Equal(got, env.raw) {
+		t.Fatalf("lost snapshot: %v", err)
+	}
+}
+
+func TestRemoveLogoutKeepsUnrelatedCredential(t *testing.T) {
+	env := newTestEnv(t, true)
+	addSecondAccount(t, env, "other@example.com", "second", "later", "second")
+	app, _, stderr := env.app("")
+	if code := app.Run([]string{"remove", "second", "--yes", "--logout"}); code != 0 {
+		t.Fatalf("remove failed: %s", stderr)
+	}
+	if got, err := os.ReadFile(env.tokenPath); err != nil || !bytes.Equal(got, env.raw) {
+		t.Fatalf("unrelated live credential removed: %v", err)
+	}
+}
+
 func TestRemoveClearsPrevious(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")

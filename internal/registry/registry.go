@@ -20,6 +20,7 @@ import (
 
 	"github.com/lifan-builds/quotaswitch/internal/agy"
 	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/lifan-builds/quotaswitch/internal/filelock"
 )
 
 const Version = 2
@@ -75,6 +76,7 @@ type Config struct {
 }
 
 type Registry struct {
+	loaded     []byte    // Original document for detecting stale saves after interactive commands.
 	Version    int       `json:"version"`
 	Active     string    `json:"active,omitempty"`
 	Previous   string    `json:"previous,omitempty"`
@@ -128,9 +130,13 @@ func NewStore(dir string) *Store {
 }
 
 func (s *Store) Load() (*Registry, error) {
+	return s.load(true)
+}
+
+func (s *Store) load(persistMigration bool) (*Registry, error) {
 	raw, err := os.ReadFile(s.Registry)
 	if errors.Is(err, os.ErrNotExist) {
-		return &Registry{Version: Version, Config: &Config{SnapshotEncryption: snapshotEncryption}}, nil
+		return &Registry{loaded: []byte{}, Version: Version, Config: &Config{SnapshotEncryption: snapshotEncryption}}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read registry: %w", err)
@@ -172,7 +178,8 @@ func (s *Store) Load() (*Registry, error) {
 		reg.Previous = ""
 	}
 	reg.SortAccounts()
-	if originalVersion < Version {
+	reg.loaded = raw
+	if persistMigration && originalVersion < Version {
 		if err := s.Save(&reg); err != nil {
 			return nil, fmt.Errorf("persist registry migration: %w", err)
 		}
@@ -211,12 +218,25 @@ func migrateRegistry(reg *Registry) error {
 	return nil
 }
 
+func (s *Store) lock() (func(), error) {
+	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create registry directory: %w", err)
+	}
+	return filelock.Acquire(s.Registry + ".lock")
+}
+
 func (s *Store) Save(reg *Registry) error {
-	if err := migrateRegistry(reg); err != nil {
+	unlock, err := s.lock()
+	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
-		return fmt.Errorf("create registry directory: %w", err)
+	defer unlock()
+	return s.saveLocked(reg)
+}
+
+func (s *Store) saveLocked(reg *Registry) error {
+	if err := migrateRegistry(reg); err != nil {
+		return err
 	}
 	if err := os.Chmod(s.Dir, 0o700); err != nil {
 		return fmt.Errorf("harden registry directory: %w", err)
@@ -228,21 +248,26 @@ func (s *Store) Save(reg *Registry) error {
 	raw = append(raw, '\n')
 
 	existing, readErr := os.ReadFile(s.Registry)
-	switch {
-	case readErr == nil:
-		if bytes.Equal(existing, raw) {
-			return os.Chmod(s.Registry, 0o600)
-		}
-		if s.Backups != nil {
-			if err := s.Backups.Snapshot(backup.Registry, existing); err != nil {
-				return fmt.Errorf("%w: %v", ErrBackup, err)
-			}
-		}
-	case errors.Is(readErr, os.ErrNotExist):
-	default:
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		return fmt.Errorf("read registry for backup: %w", readErr)
 	}
-	return backup.WriteFileAtomic(s.Registry, raw, 0o600)
+	if bytes.Equal(existing, raw) {
+		reg.loaded = raw
+		return os.Chmod(s.Registry, 0o600)
+	}
+	if reg.loaded != nil && !bytes.Equal(existing, reg.loaded) {
+		return errors.New("registry changed since it was loaded, retry the command")
+	}
+	if s.Backups != nil && readErr == nil {
+		if err := s.Backups.Snapshot(backup.Registry, existing); err != nil {
+			return fmt.Errorf("%w: %v", ErrBackup, err)
+		}
+	}
+	if err := backup.WriteFileAtomic(s.Registry, raw, 0o600); err != nil {
+		return err
+	}
+	reg.loaded = raw
+	return nil
 }
 
 func (s *Store) AccountTokenPath(id string) (string, error) {
@@ -333,8 +358,36 @@ func (s *Store) DeleteToken(id string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("delete account %s: %w", id, err)
 	}
-	_ = os.RemoveAll(s.DesktopProfilePath(id))
-	return nil
+	return os.RemoveAll(s.DesktopProfilePath(id))
+}
+
+// RemoveAccounts applies the confirmed selection to the latest registry. Keep
+// snapshots until the registry no longer references them.
+func (s *Store) RemoveAccounts(selected []Account) ([]Account, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	reg, err := s.load(false)
+	if err != nil {
+		return nil, err
+	}
+	removed := make([]Account, 0, len(selected))
+	for _, account := range selected {
+		if reg.Remove(account.ID) {
+			removed = append(removed, account)
+		}
+	}
+	if err := s.saveLocked(reg); err != nil {
+		return nil, err
+	}
+	for _, account := range removed {
+		if err := s.DeleteToken(account.ID); err != nil {
+			return removed, err
+		}
+	}
+	return removed, nil
 }
 
 type CleanReport struct {
@@ -362,7 +415,12 @@ func (s *Store) Clean(dryRun bool) (CleanReport, error) {
 		return report, err
 	}
 
-	reg, err := s.Load()
+	unlock, err := s.lock()
+	if err != nil {
+		return report, err
+	}
+	defer unlock()
+	reg, err := s.load(false)
 	if err != nil {
 		return report, err
 	}
@@ -462,7 +520,12 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 	claims, _ := tf.Claims()
 	fingerprint := tf.Fingerprint()
 	id := accountID(claims.Subject, fingerprint)
-	reg, err := s.Load()
+	unlock, err := s.lock()
+	if err != nil {
+		return UpsertResult{}, err
+	}
+	defer unlock()
+	reg, err := s.load(false)
 	if err != nil {
 		return UpsertResult{}, err
 	}
@@ -530,11 +593,22 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 		reg.Active = account.ID
 	}
 
+	path, err := s.AccountTokenPath(account.ID)
+	if err != nil {
+		return UpsertResult{}, err
+	}
+	previous, readErr := os.ReadFile(path)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return UpsertResult{}, readErr
+	}
 	if err := s.SaveToken(account.ID, raw); err != nil {
 		return UpsertResult{}, err
 	}
-	if err := s.Save(reg); err != nil {
-		return UpsertResult{}, err
+	if err := s.saveLocked(reg); err != nil {
+		if readErr == nil {
+			return UpsertResult{}, errors.Join(err, backup.WriteFileAtomic(path, previous, 0o600))
+		}
+		return UpsertResult{}, errors.Join(err, os.Remove(path))
 	}
 	return UpsertResult{Account: *account, Created: created}, nil
 }

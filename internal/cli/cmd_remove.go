@@ -105,13 +105,9 @@ func (a *App) cmdRemove(args []string) int {
 		}
 	}
 
-	var current *agy.TokenFile
-	var currentRaw []byte
 	var matched *registry.Account
 	if read, err := a.Storage.Read(); err == nil {
-		currentRaw = read.Raw
-		current, _ = agy.ParseTokenFile(read.Raw)
-		matched, _ = reg.Match(currentRaw)
+		matched, _ = reg.Match(read.Raw)
 	} else if !errors.Is(err, agy.ErrNoCredentials) {
 		a.warn("%v", err)
 	}
@@ -123,24 +119,23 @@ func (a *App) cmdRemove(args []string) int {
 	if matched != nil && !*logout && removeIDs[matched.ID] {
 		a.warn("agy is still signed in to %s; the live credential was kept (use --logout to remove it)", matched.DisplayName())
 	}
-	if *logout && current != nil && (matched == nil || removeIDs[matched.ID]) {
+	removeCurrent := *logout && matched != nil && removeIDs[matched.ID]
+	if removeCurrent {
 		if err := a.Storage.SnapshotCurrent(); err != nil {
 			return a.failCode("backup_error", "Check the backup directory permissions.", "could not back up the current agy credential")
 		}
 	}
 
-	for _, account := range selected {
-		if err := a.Store.DeleteToken(account.ID); err != nil {
-			return a.errorDoc(1, ErrorDoc{
-				Code:    "state_uncertain",
-				Message: fmt.Sprintf("could not remove the stored credential for %s", account.DisplayName()),
-				Hint:    "Some snapshots may have been deleted; run `quotaswitch list` and `quotaswitch import` to reconcile.",
-			})
+	removed, err := a.Store.RemoveAccounts(selected)
+	if err != nil {
+		if len(removed) != 0 {
+			return a.failCode("state_uncertain", "Run `quotaswitch clean` to remove leftover snapshots.", "registry updated but some snapshots could not be removed")
 		}
+		return a.registryFailure(err, "could not update the account registry")
 	}
 
 	loggedOut := false
-	if *logout && current != nil && (matched == nil || removeIDs[matched.ID]) {
+	if removeCurrent {
 		if err := a.Storage.Delete(); err != nil {
 			if errors.Is(err, agy.ErrBackup) {
 				a.warn("could not back up the live agy credential before logout: %v", err)
@@ -153,24 +148,6 @@ func (a *App) cmdRemove(args []string) int {
 				fmt.Fprintln(a.Out, "Removed the live agy credential.")
 			}
 		}
-	}
-
-	removed := make([]registry.Account, 0, len(selected))
-	for _, account := range selected {
-		if reg.Remove(account.ID) {
-			removed = append(removed, account)
-		}
-	}
-	if err := a.Store.Save(reg); err != nil {
-		message := "the snapshots were removed but the registry could not be updated"
-		if errors.Is(err, registry.ErrBackup) {
-			message = "the snapshots were removed but the registry could not be backed up"
-		}
-		return a.errorDoc(1, ErrorDoc{
-			Code:    "state_uncertain",
-			Message: message,
-			Hint:    "Run `quotaswitch list` to verify the stored accounts.",
-		})
 	}
 
 	if a.JSON {

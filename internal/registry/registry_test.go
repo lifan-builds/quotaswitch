@@ -73,6 +73,80 @@ func TestMatchConflictingSubjects(t *testing.T) {
 	}
 }
 
+func TestConcurrentUpsertAndClean(t *testing.T) {
+	s := NewStore(t.TempDir())
+	const count = 8
+	start, done := make(chan struct{}), make(chan error, count*2)
+	for i := range count {
+		id := fmt.Sprint(i)
+		raw := testToken(t, id+"@example.com", id, id, time.Now())
+		go func() {
+			<-start
+			_, err := NewStore(s.Dir).Upsert(raw, "", true)
+			done <- err
+		}()
+		go func() {
+			<-start
+			_, err := NewStore(s.Dir).Clean(false)
+			done <- err
+		}()
+	}
+	close(start)
+	for range cap(done) {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	reg, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reg.Accounts) != count {
+		t.Fatalf("expected %d accounts, found %d", count, len(reg.Accounts))
+	}
+	for _, account := range reg.Accounts {
+		if _, err := s.LoadToken(account.ID); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestStaleRegistrySavePreservesNewAccounts(t *testing.T) {
+	s := NewStore(t.TempDir())
+	reg, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Upsert(testToken(t, "a@example.com", "a", "a", time.Now()), "", true); err != nil {
+		t.Fatal(err)
+	}
+	reg.Config.LiveIntervalSeconds = 60
+	if err := s.Save(reg); err == nil {
+		t.Error("saved stale registry")
+	}
+	if current, err := s.Load(); err != nil || len(current.Accounts) != 1 {
+		t.Fatalf("lost new account: %v", err)
+	}
+}
+
+func TestUpsertPreservesTokenOnRegistryFailure(t *testing.T) {
+	s := NewStore(t.TempDir())
+	old := testToken(t, "a@example.com", "a", "old", time.Now())
+	first, err := s.Upsert(old, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(s.Backups.Dir, ".snapshots.lock"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Upsert(testToken(t, "a@example.com", "a", "new", time.Now()), "new", true); err == nil {
+		t.Fatal("expected a backup error")
+	}
+	if got, err := s.LoadToken(first.Account.ID); err != nil || string(got) != string(old) {
+		t.Fatalf("lost previous snapshot: %v", err)
+	}
+}
+
 func TestUpsertCreateAndDedupe(t *testing.T) {
 	store := NewStore(t.TempDir())
 	expiry := time.Now().Add(time.Hour)
