@@ -26,6 +26,7 @@ import (
 const Version = 2
 
 var ErrBackup = errors.New("registry backup failed")
+var ErrDesktopSnapshot = errors.New("desktop snapshot failed")
 
 const snapshotEncryption = "aes-gcm-v1"
 
@@ -513,6 +514,12 @@ func AccountFromRaw(raw []byte) (Account, error) {
 // Upsert adds or refreshes an account from a raw agy credential document.
 // When activate is true the account becomes the active account.
 func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, error) {
+	return s.UpsertWithDesktop(raw, alias, activate, nil)
+}
+
+// UpsertWithDesktop captures the profile under its resolved account ID before
+// publishing HasDesktop or the active account in the registry.
+func (s *Store) UpsertWithDesktop(raw []byte, alias string, activate bool, capture func(string) error) (UpsertResult, error) {
 	tf, err := agy.ParseTokenFile(raw)
 	if err != nil {
 		return UpsertResult{}, err
@@ -547,9 +554,9 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 		if existingRaw, err := s.LoadToken(reg.Accounts[index].ID); err == nil {
 			if existingTF, err := agy.ParseTokenFile(existingRaw); err == nil && existingTF.IDToken != "" {
 				tf.IDToken = existingTF.IDToken
-				var doc map[string]any
+				var doc map[string]json.RawMessage
 				if err := json.Unmarshal(raw, &doc); err == nil {
-					doc["id_token"] = existingTF.IDToken
+					doc["id_token"], _ = json.Marshal(existingTF.IDToken)
 					if mergedRaw, err := json.Marshal(doc); err == nil {
 						raw = mergedRaw
 					}
@@ -604,7 +611,17 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 	if err := s.SaveToken(account.ID, raw); err != nil {
 		return UpsertResult{}, err
 	}
-	if err := s.saveLocked(reg); err != nil {
+	if capture != nil {
+		if err = capture(s.DesktopProfilePath(account.ID)); err != nil {
+			err = fmt.Errorf("%w: %v", ErrDesktopSnapshot, err)
+		} else {
+			account.HasDesktop = true
+		}
+	}
+	if err == nil {
+		err = s.saveLocked(reg)
+	}
+	if err != nil {
 		if readErr == nil {
 			return UpsertResult{}, errors.Join(err, backup.WriteFileAtomic(path, previous, 0o600))
 		}

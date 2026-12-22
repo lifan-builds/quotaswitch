@@ -262,32 +262,22 @@ func (a *App) cmdAdd(args []string) int {
 	if _, err := agy.ParseTokenFile(read.Raw); err != nil {
 		return a.failCode("credential_error", "Sign in with agy again, or use `quotaswitch login`.", "the live agy credential is invalid")
 	}
-	result, err := a.Store.Upsert(read.Raw, *alias, true)
-	if err != nil {
-		return a.registryFailure(err, "could not save the live agy credential")
-	}
-
-	desktopCaptured := false
-	if a.Desktop != nil && (*target == "all" || *target == "desktop") {
-		if desktop.HasProfile(a.Desktop.ConfigDir) {
-			deskDest := a.Store.DesktopProfilePath(result.Account.ID)
-			if err := a.Desktop.Snapshot(deskDest); err == nil {
-				desktopCaptured = true
-				result.Account.HasDesktop = true
-				if reg, err := a.Store.Load(); err == nil {
-					for i := range reg.Accounts {
-						if reg.Accounts[i].ID == result.Account.ID {
-							reg.Accounts[i].HasDesktop = true
-							break
-						}
-					}
-					_ = a.Store.Save(reg)
-				}
-			}
+	var capture func(string) error
+	if *target == "desktop" || *target == "all" {
+		if a.Desktop != nil && desktop.HasProfile(a.Desktop.ConfigDir) {
+			capture = a.Desktop.Snapshot
 		} else if *target == "desktop" {
 			return a.failCode("desktop_profile_not_found", "Log in to Antigravity Desktop first.", "no active Antigravity Desktop profile found")
 		}
 	}
+	result, err := a.Store.UpsertWithDesktop(read.Raw, *alias, true, capture)
+	if err != nil {
+		if errors.Is(err, registry.ErrDesktopSnapshot) {
+			return a.failCode("desktop_snapshot_failed", "Check desktop profile permissions or use --target=cli.", "could not save the desktop profile")
+		}
+		return a.registryFailure(err, "could not save the live agy credential")
+	}
+	desktopCaptured := capture != nil
 
 	if a.JSON {
 		return a.okJSON(map[string]any{

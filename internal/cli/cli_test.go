@@ -2985,6 +2985,51 @@ func TestEveryCommandHasHelp(t *testing.T) {
 	}
 }
 
+func TestFailedDesktopOperationPreservesRegistry(t *testing.T) {
+	for _, failure := range []string{"missing profile", "snapshot failure", "running process"} {
+		t.Run(failure, func(t *testing.T) {
+			env := newTestEnv(t, true)
+			app, _, _ := env.app("")
+			addSecondAccount(t, env, "two@example.com", "two", "two", "two")
+			args := []string{"add", "--target=desktop"}
+			switch failure {
+			case "snapshot failure":
+				if err := os.MkdirAll(filepath.Join(app.Desktop.ConfigDir, "Cookies"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "running process":
+				if _, err := app.Store.Upsert(env.raw, "first", true); err != nil {
+					t.Fatal(err)
+				}
+				reg, err := app.Store.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				dir := app.Store.DesktopProfilePath(reg.Resolve("two")[0].ID)
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "Cookies"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				app.Desktop.Ops.FindProcesses = func() ([]int, error) { return []int{99}, nil }
+				app.Desktop.Ops.KillProcess = func(int) error { return os.ErrPermission }
+				args = []string{"switch", "two", "--target=desktop", "--close-desktop"}
+			}
+			before, err := os.ReadFile(app.Store.Registry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if code := app.Run(args); code == 0 {
+				t.Error("reported success")
+			}
+			if after, err := os.ReadFile(app.Store.Registry); err != nil || !bytes.Equal(before, after) {
+				t.Errorf("registry changed: %v", err)
+			}
+		})
+	}
+}
+
 func TestSwitchDesktopTargetAndRelaunch(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, _ := env.app("")

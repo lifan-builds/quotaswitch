@@ -298,7 +298,9 @@ func (a *App) switchAccount(reg *registry.Registry, account *registry.Account, o
 			}
 			// Antigravity Hub: language_server reads the keyring token only at startup.
 			// Restart it so Electron respawns it on the new account and reloads the window.
-			writeDesktopUserScope(a.Desktop.ConfigDir, account.Subject)
+			if cliSwitched {
+				writeDesktopUserScope(a.Desktop.ConfigDir, account.Subject)
+			}
 			if a.Desktop.Ops == nil {
 				if (opts.Relaunch || !opts.NoRelaunch) && cliSwitched {
 					if raw, err := a.Store.LoadToken(account.ID); err == nil {
@@ -356,6 +358,9 @@ func (a *App) switchAccount(reg *registry.Registry, account *registry.Account, o
 		}
 	}
 
+	if !cliSwitched && !desktopSwitched {
+		return nil, a.failCode("switch_failed", "Check the stored credential and close Antigravity Desktop before retrying.", "could not switch to %s", account.DisplayName())
+	}
 	for i := range reg.Accounts {
 		if reg.Accounts[i].ID == account.ID {
 			reg.Accounts[i].LastUsedAt = now.UTC()
