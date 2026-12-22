@@ -462,12 +462,6 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 	claims, _ := tf.Claims()
 	fingerprint := tf.Fingerprint()
 	id := accountID(claims.Subject, fingerprint)
-	if alias != "" {
-		if err := ValidateAlias(alias); err != nil {
-			return UpsertResult{}, err
-		}
-	}
-
 	reg, err := s.Load()
 	if err != nil {
 		return UpsertResult{}, err
@@ -503,15 +497,9 @@ func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, e
 	account := &reg.Accounts[index]
 
 	if alias != "" {
-		for i := range reg.Accounts {
-			if i == index {
-				continue
-			}
-			if strings.EqualFold(reg.Accounts[i].Alias, alias) {
-				return UpsertResult{}, fmt.Errorf("alias %q is already used by %s", alias, reg.Accounts[i].DisplayName())
-			}
+		if err := reg.SetAlias(account.ID, alias); err != nil {
+			return UpsertResult{}, err
 		}
-		account.Alias = strings.TrimSpace(alias)
 	}
 	if claims.Email != "" {
 		account.Email = claims.Email
@@ -578,6 +566,9 @@ func (r *Registry) Match(raw []byte) (*Account, error) {
 	if claims.Email != "" {
 		var match *Account
 		for i := range r.Accounts {
+			if claims.Subject != "" && r.Accounts[i].Subject != "" {
+				continue // No stored subject matched above.
+			}
 			if strings.EqualFold(r.Accounts[i].Email, claims.Email) {
 				if match != nil {
 					return nil, nil

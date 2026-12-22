@@ -42,6 +42,37 @@ func testToken(t *testing.T, email, subject, refresh string, expiry time.Time) [
 	return raw
 }
 
+func TestUpsertRejectsPaddedDuplicateAlias(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if _, err := s.Upsert(testToken(t, "a@example.com", "a", "a", time.Now()), "work", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Upsert(testToken(t, "b@example.com", "b", "b", time.Now()), " WoRk ", true); err == nil {
+		t.Error("accepted duplicate alias")
+	}
+	if reg, err := s.Load(); err != nil || len(reg.Accounts) != 1 {
+		t.Fatalf("saved invalid registry: %v", err)
+	}
+}
+
+func TestMatchConflictingSubjects(t *testing.T) {
+	s := NewStore(t.TempDir())
+	first, err := s.Upsert(testToken(t, "a@example.com", "a", "old", time.Now()), "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reg.Match(testToken(t, "a@example.com", "b", "new", time.Now())); err != nil || got != nil {
+		t.Errorf("matched a different subject: %v, %v", got, err)
+	}
+	if got, err := reg.Match(testToken(t, "a@example.com", "", "new", time.Now())); err != nil || got == nil || got.ID != first.Account.ID {
+		t.Errorf("missing email fallback: %v, %v", got, err)
+	}
+}
+
 func TestUpsertCreateAndDedupe(t *testing.T) {
 	store := NewStore(t.TempDir())
 	expiry := time.Now().Add(time.Hour)
