@@ -131,11 +131,22 @@ func (s *Storage) unifiedFilePath() string {
 // UnifiedFlagActive reports whether ~/.gemini/antigravity-unified-session exists,
 // selecting agy 1.5.30+'s unified credential slot.
 func (s *Storage) UnifiedFlagActive() bool {
+	active, _ := s.unifiedFlag()
+	return active
+}
+
+func (s *Storage) unifiedFlag() (bool, error) {
 	if s.UnifiedFlagPath == "" {
-		return false
+		return false, nil
 	}
 	info, err := os.Stat(s.UnifiedFlagPath)
-	return err == nil && !info.IsDir()
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read unified flag: %w", err)
+	}
+	return !info.IsDir(), nil
 }
 
 type Source string
@@ -152,7 +163,10 @@ type ReadResult struct {
 }
 
 func (s *Storage) Read() (ReadResult, error) {
-	unified := s.UnifiedFlagActive()
+	unified, err := s.unifiedFlag()
+	if err != nil {
+		return ReadResult{}, err
+	}
 	var keyringRaw, fileRaw []byte
 	var keyringErr, fileErr error
 	if unified {
@@ -216,7 +230,11 @@ func (s *Storage) InspectMirror() MirrorInspection {
 // Repair only the missing or stale copy in the slot we inspected. The document's
 // optional unified field is a hint for explicit switches, not a slot selector here.
 func (s *Storage) inspectMirror() (MirrorInspection, func() error) {
-	info := MirrorInspection{ActiveSlot: "legacy", UnifiedActive: s.UnifiedFlagActive()}
+	unified, err := s.unifiedFlag()
+	if err != nil {
+		return MirrorInspection{ActiveSlot: "unknown", State: "session flag unreadable"}, func() error { return err }
+	}
+	info := MirrorInspection{ActiveSlot: "legacy", UnifiedActive: unified}
 	user, path := s.User, s.FilePath
 	if info.UnifiedActive {
 		info.ActiveSlot = "unified"
@@ -239,7 +257,7 @@ func (s *Storage) inspectMirror() (MirrorInspection, func() error) {
 		info.NeedsHeal = path != ""
 	case fileErr == nil:
 		info.State = "file only (keyring unavailable or empty)"
-		info.NeedsHeal = s.KeyringAvailable()
+		info.NeedsHeal = s.KeyringAvailable() && user != ""
 		info.InSync = !info.NeedsHeal
 	default:
 		info.State = "no credentials"
@@ -247,22 +265,21 @@ func (s *Storage) inspectMirror() (MirrorInspection, func() error) {
 	if !info.NeedsHeal {
 		return info, nil
 	}
-	if keyErr != nil {
-		return info, func() error {
-			if keyReadErr != nil && !errors.Is(keyReadErr, ErrNoCredentials) {
-				return fmt.Errorf("read keyring: %w", keyReadErr)
-			}
-			return s.writeKeyringFor(user, fileRaw)
-		}
-	}
 	return info, func() error {
-		if fileReadErr != nil && !errors.Is(fileReadErr, ErrNoCredentials) {
-			return fmt.Errorf("read file: %w", fileReadErr)
+		displaced, readErr := fileRaw, fileReadErr
+		if keyErr != nil {
+			displaced, readErr = keyRaw, keyReadErr
 		}
-		if s.Backup != nil && len(fileRaw) > 0 {
-			if err := s.Backup.Snapshot(backup.Active, fileRaw); err != nil {
+		if readErr != nil && !errors.Is(readErr, ErrNoCredentials) {
+			return fmt.Errorf("read mirror: %w", readErr)
+		}
+		if s.Backup != nil && len(displaced) > 0 {
+			if err := s.Backup.Snapshot(backup.Active, displaced); err != nil {
 				return fmt.Errorf("%w: %v", ErrBackup, err)
 			}
+		}
+		if keyErr != nil {
+			return s.writeKeyringFor(user, fileRaw)
 		}
 		return backup.WriteFileAtomic(path, keyRaw, 0o600)
 	}
@@ -304,6 +321,10 @@ func (s *Storage) Write(raw []byte) WriteReport {
 	if !useKeyring && path == "" {
 		return WriteReport{Errors: []error{errors.New("no credential storage configured")}}
 	}
+	wasUnified, err := s.unifiedFlag()
+	if err != nil {
+		return WriteReport{Errors: []error{err}}
+	}
 	if err := s.snapshotCurrentExcept(raw); err != nil {
 		return WriteReport{Errors: []error{fmt.Errorf("%w: %v", ErrBackup, err)}}
 	}
@@ -344,11 +365,9 @@ func (s *Storage) Write(raw []byte) WriteReport {
 	if !s.unifiedConfigured() {
 		return report
 	}
-	if report.Unified {
-		if !s.UnifiedFlagActive() {
-			err = backup.WriteFileAtomic(s.UnifiedFlagPath, nil, 0o600)
-		}
-	} else if s.UnifiedFlagActive() {
+	if report.Unified && !wasUnified {
+		err = backup.WriteFileAtomic(s.UnifiedFlagPath, nil, 0o600)
+	} else if !report.Unified && wasUnified {
 		err = os.Remove(s.UnifiedFlagPath)
 		if errors.Is(err, os.ErrNotExist) {
 			err = nil
@@ -400,11 +419,18 @@ func (s *Storage) snapshotCurrentExcept(newRaw []byte) error {
 	if s.Backup == nil {
 		return nil
 	}
-	keyringRaw, fileRaw, _, _ := s.ReadBoth()
+	keyringRaw, fileRaw, keyErr, fileErr := s.ReadBoth()
 	candidates := [][]byte{keyringRaw, fileRaw}
+	readErrors := []error{keyErr, fileErr}
 	if s.unifiedConfigured() {
-		uKeyRaw, uFileRaw, _, _ := s.ReadUnifiedBoth()
+		uKeyRaw, uFileRaw, uKeyErr, uFileErr := s.ReadUnifiedBoth()
 		candidates = append(candidates, uKeyRaw, uFileRaw)
+		readErrors = append(readErrors, uKeyErr, uFileErr)
+	}
+	for _, err := range readErrors {
+		if err != nil && !errors.Is(err, ErrNoCredentials) {
+			return err
+		}
 	}
 	seen := make([][]byte, 0, len(candidates))
 	for _, current := range candidates {

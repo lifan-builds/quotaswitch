@@ -226,6 +226,48 @@ func TestWriteFailedActivationPreservesSelectedSlot(t *testing.T) {
 	}
 }
 
+func TestHealMirrorKeepsFileWhenKeyringIsUnreadable(t *testing.T) {
+	s := mirrorFixture(t)
+	keyring.MockInitWithError(os.ErrPermission)
+	raw := []byte(`{"token":{"refresh_token":"selected"}}`)
+	if err := os.WriteFile(s.FilePath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := s.HealMirror(); ok || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("inaccessible keyring: %v, %v", ok, err)
+	}
+	if got, err := os.ReadFile(s.FilePath); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("lost file: %v", err)
+	}
+}
+
+func TestUnreadableSelectorPreservesBothSlots(t *testing.T) {
+	s := mirrorFixture(t)
+	s.UnifiedFlagPath = filepath.Join(s.FilePath, "flag")
+	legacy := []byte(`{"token":{"refresh_token":"legacy"}}`)
+	unified := []byte(`{"token":{"refresh_token":"unified"}}`)
+	if err := os.WriteFile(s.FilePath, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.UnifiedFilePath, unified, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.UnifiedFlagPath); errors.Is(err, os.ErrNotExist) {
+		t.Skip("OS reports invalid directory as absent")
+	}
+	if healed, _, err := s.HealMirror(); healed || err == nil {
+		t.Error("repaired a slot without knowing the selection")
+	}
+	if report := s.Write([]byte(`{"token":{"refresh_token":"replacement"}}`)); report.OK() || report.Error() == nil {
+		t.Error("switch succeeded with unreadable selector")
+	}
+	for path, want := range map[string][]byte{s.FilePath: legacy, s.UnifiedFilePath: unified} {
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("lost %s: %v", path, err)
+		}
+	}
+}
+
 func TestWriteKeyringOnly(t *testing.T) {
 	s := mirrorFixture(t)
 	s.FilePath = ""

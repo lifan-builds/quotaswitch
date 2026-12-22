@@ -138,7 +138,7 @@ func (a *App) cmdStatus(args []string) int {
 				"email":       current.Email(),
 				"source":      string(currentSource),
 				"slot":        mirrorInfo.ActiveSlot,
-				"unified":     currentUnified || current.Unified,
+				"unified":     currentUnified,
 				"auth_method": current.AuthMethod,
 				"has_refresh": current.HasRefreshToken(),
 				"stored":      matched != nil,
