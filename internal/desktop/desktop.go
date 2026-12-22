@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -139,94 +140,101 @@ func HasProfile(dir string) bool {
 	return false
 }
 
-// Snapshot copies the whitelisted session files from ConfigDir into destDir.
+// Snapshot copies the selected session files from ConfigDir into destDir.
 func (m *Manager) Snapshot(destDir string) error {
-	if !HasProfile(m.ConfigDir) {
-		return ErrNoProfile
-	}
-	if err := os.MkdirAll(destDir, 0o700); err != nil {
-		return fmt.Errorf("create snapshot directory: %w", err)
-	}
-	if err := os.Chmod(destDir, 0o700); err != nil {
-		return err
-	}
-
-	for _, file := range AuthFiles {
-		srcPath := filepath.Join(m.ConfigDir, file)
-		if _, err := os.Stat(srcPath); err != nil {
-			continue
-		}
-		data, err := os.ReadFile(srcPath)
-		if err != nil {
-			return fmt.Errorf("read %s: %w", file, err)
-		}
-		destPath := filepath.Join(destDir, file)
-		if err := backup.WriteFileAtomic(destPath, data, 0o600); err != nil {
-			return fmt.Errorf("write %s snapshot: %w", file, err)
-		}
-	}
-
-	for _, dir := range AuthDirs {
-		srcSub := filepath.Join(m.ConfigDir, dir)
-		if _, err := os.Stat(srcSub); err != nil {
-			continue
-		}
-		destSub := filepath.Join(destDir, dir)
-		if err := copyDir(srcSub, destSub); err != nil {
-			return fmt.Errorf("copy %s: %w", dir, err)
-		}
-	}
-	return nil
+	return copyProfile(m.ConfigDir, destDir)
 }
 
-// Restore restores the session profile from srcDir into ConfigDir, backing up the current profile first.
+// Restore backs up the current profile before restoring the selected files.
 func (m *Manager) Restore(srcDir string) error {
 	if !HasProfile(srcDir) {
 		return fmt.Errorf("source %s: %w", srcDir, ErrNoProfile)
 	}
-
 	if m.BackupDir != "" && HasProfile(m.ConfigDir) {
 		if err := m.backupLive(); err != nil {
 			return fmt.Errorf("desktop profile backup: %w", err)
 		}
 	}
+	return copyProfile(srcDir, m.ConfigDir)
+}
 
-	if err := os.MkdirAll(m.ConfigDir, 0o700); err != nil {
-		return fmt.Errorf("ensure config dir: %w", err)
+// Stage the complete profile before replacing any old files. Replace whole
+// LevelDB directories so an earlier generation cannot leak into this one.
+func copyProfile(src, dst string) error {
+	if !HasProfile(src) {
+		return ErrNoProfile
 	}
-	if err := os.Chmod(m.ConfigDir, 0o700); err != nil {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return err
 	}
-
-	for _, file := range AuthFiles {
-		srcPath := filepath.Join(srcDir, file)
-		destPath := filepath.Join(m.ConfigDir, file)
-		if _, err := os.Stat(srcPath); errors.Is(err, os.ErrNotExist) {
-			_ = os.Remove(destPath)
+	if err := os.Chmod(dst, 0o700); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(dst, ".profile-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	for _, name := range AuthFiles {
+		data, err := os.ReadFile(filepath.Join(src, name))
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		data, err := os.ReadFile(srcPath)
 		if err != nil {
-			return fmt.Errorf("read %s: %w", file, err)
+			return fmt.Errorf("read %s: %w", name, err)
 		}
-		if err := backup.WriteFileAtomic(destPath, data, 0o600); err != nil {
-			return fmt.Errorf("restore %s: %w", file, err)
+		if err := backup.WriteFileAtomic(filepath.Join(stage, name), data, 0o600); err != nil {
+			return err
 		}
 	}
-
-	for _, dir := range AuthDirs {
-		srcSub := filepath.Join(srcDir, dir)
-		destSub := filepath.Join(m.ConfigDir, dir)
-		if _, err := os.Stat(srcSub); errors.Is(err, os.ErrNotExist) {
-			_ = os.RemoveAll(destSub)
+	for _, name := range AuthDirs {
+		dir := filepath.Join(src, name)
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 			continue
+		} else if err != nil {
+			return err
 		}
-		_ = os.RemoveAll(destSub)
-		if err := copyDir(srcSub, destSub); err != nil {
-			return fmt.Errorf("restore %s: %w", dir, err)
+		if err := copyDir(dir, filepath.Join(stage, name)); err != nil {
+			return fmt.Errorf("copy %s: %w", name, err)
 		}
 	}
-	return nil
+	if !HasProfile(stage) {
+		return ErrNoProfile
+	}
+	previous, err := os.MkdirTemp(dst, ".previous-*")
+	if err != nil {
+		return err
+	}
+	var replaced []string
+	rollback := func(cause error) error {
+		var failures []error
+		for _, name := range replaced {
+			current := filepath.Join(dst, name)
+			if err := os.RemoveAll(current); err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			if err := os.Rename(filepath.Join(previous, name), current); err != nil && !errors.Is(err, os.ErrNotExist) {
+				failures = append(failures, err)
+			}
+		}
+		if len(failures) == 0 {
+			_ = os.Remove(previous)
+			return cause
+		}
+		return errors.Join(cause, fmt.Errorf("recover previous profile from %s: %w", previous, errors.Join(failures...)))
+	}
+	for _, name := range slices.Concat(AuthFiles, AuthDirs) {
+		current := filepath.Join(dst, name)
+		if err := os.Rename(current, filepath.Join(previous, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return rollback(err)
+		}
+		replaced = append(replaced, name)
+		if err := os.Rename(filepath.Join(stage, name), current); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return rollback(err)
+		}
+	}
+	return os.RemoveAll(previous)
 }
 
 func (m *Manager) backupLive() error {
@@ -239,15 +247,13 @@ func (m *Manager) backupLive() error {
 	}
 
 	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
-	target := filepath.Join(backupBase, fmt.Sprintf("desktop-%s", stamp))
-	for i := 1; ; i++ {
-		if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		target = filepath.Join(backupBase, fmt.Sprintf("desktop-%s-%d", stamp, i))
+	target, err := os.MkdirTemp(backupBase, "desktop-"+stamp+"-")
+	if err != nil {
+		return err
 	}
 
 	if err := m.Snapshot(target); err != nil {
+		_ = os.RemoveAll(target)
 		return err
 	}
 	m.pruneBackups(backupBase, DesktopRetention)

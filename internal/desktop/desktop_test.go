@@ -45,6 +45,88 @@ func TestHasProfile(t *testing.T) {
 	}
 }
 
+func TestSnapshotReplacesOnlyManagedFiles(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	m := NewManager(src, "", "")
+	for _, dir := range []string{src, dst} {
+		if err := os.MkdirAll(filepath.Join(dir, "Local Storage", "leveldb"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{filepath.Join(src, "Cookies"), filepath.Join(dst, "Cookies-journal"),
+		filepath.Join(dst, "Local Storage", "leveldb", "old.log"), filepath.Join(dst, "notes.txt")} {
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Snapshot(dst); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"Cookies-journal", filepath.Join("Local Storage", "leveldb", "old.log")} {
+		if _, err := os.Stat(filepath.Join(dst, path)); !os.IsNotExist(err) {
+			t.Errorf("stale %s survived: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dst, "notes.txt")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProfileCopyFailurePreservesPriorData(t *testing.T) {
+	for _, op := range []string{"snapshot", "restore"} {
+		t.Run(op, func(t *testing.T) {
+			src, dst := t.TempDir(), t.TempDir()
+			if err := os.WriteFile(filepath.Join(src, "Cookies"), []byte("new"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(src, "Preferences"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dst, "Cookies"), []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if op == "snapshot" {
+				err = NewManager(src, "", "").Snapshot(dst)
+			} else {
+				err = NewManager(dst, "", "").Restore(src)
+			}
+			if err == nil {
+				t.Fatal("expected a copy failure")
+			}
+			if got, err := os.ReadFile(filepath.Join(dst, "Cookies")); err != nil || string(got) != "old" {
+				t.Fatalf("previous data lost: %v", err)
+			}
+		})
+	}
+}
+
+func TestConcurrentDesktopBackups(t *testing.T) {
+	m := NewManager(t.TempDir(), "", t.TempDir())
+	if err := os.WriteFile(filepath.Join(m.ConfigDir, "Cookies"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, DesktopRetention)
+	for range DesktopRetention {
+		go func() { done <- m.backupLive() }()
+	}
+	for range DesktopRetention {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	base := filepath.Join(m.BackupDir, "desktop")
+	entries, err := os.ReadDir(base)
+	if err != nil || len(entries) != DesktopRetention {
+		t.Fatalf("got %d backups: %v", len(entries), err)
+	}
+	for _, entry := range entries {
+		if !HasProfile(filepath.Join(base, entry.Name())) {
+			t.Errorf("incomplete backup %s", entry.Name())
+		}
+	}
+}
+
 func TestSnapshotRestoreAndBackup(t *testing.T) {
 	configDir := t.TempDir()
 	snapDir := t.TempDir()
