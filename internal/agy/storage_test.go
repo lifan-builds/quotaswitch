@@ -14,7 +14,140 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/zalando/go-keyring"
 )
+
+func mirrorFixture(t *testing.T) *Storage {
+	t.Helper()
+	if os.Getenv("AGY_AUTH_KEYRING_TEST") == "1" {
+		t.Skip("mock keyring replaces the process-wide provider")
+	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	keyring.MockInit()
+	dir := t.TempDir()
+	return &Storage{
+		Service: "fixture", User: "legacy", UnifiedUser: "unified",
+		FilePath: filepath.Join(dir, "legacy"), UnifiedFilePath: filepath.Join(dir, "unified"),
+		UnifiedFlagPath: filepath.Join(dir, "selected"), Backup: backup.New(filepath.Join(dir, "backups")),
+	}
+}
+
+func TestHealMirrorKeepsSelectedSlot(t *testing.T) {
+	for _, slot := range []string{"legacy", "unified"} {
+		for _, source := range []Source{SourceKeyring, SourceFile} {
+			t.Run(slot+"/"+string(source), func(t *testing.T) {
+				s := mirrorFixture(t)
+				active, inactive := s.FilePath, s.UnifiedFilePath
+				user, other := s.User, s.UnifiedUser
+				raw := []byte(`{"unified":true,"token":{"refresh_token":"selected"},"extra":1234567890123456789}`)
+				if slot == "unified" {
+					active, inactive = inactive, active
+					user, other = other, user
+					raw = []byte(`{"token":{"refresh_token":"selected"},"extra":1234567890123456789}`)
+					if err := os.WriteFile(s.UnifiedFlagPath, []byte("sentinel"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				spare := []byte(`{"token":{"refresh_token":"inactive"}}`)
+				if err := keyring.Set(s.Service, other, string(spare)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(inactive, spare, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if source == SourceFile {
+					if err := os.WriteFile(active, raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := keyring.Set(s.Service, user, string(raw)); err != nil {
+					t.Fatal(err)
+				}
+				if ok, state, err := s.HealMirror(); !ok || state == "" || err != nil {
+					t.Fatalf("heal = %v, %q, %v", ok, state, err)
+				}
+				if info := s.InspectMirror(); info.ActiveSlot != slot || !info.InSync {
+					t.Errorf("after repair: %+v", info)
+				}
+				for path, want := range map[string][]byte{active: raw, inactive: spare} {
+					if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+						t.Errorf("unexpected file %s: %v", path, err)
+					}
+				}
+				for name, want := range map[string][]byte{user: raw, other: spare} {
+					if got, err := keyring.Get(s.Service, name); err != nil || got != string(want) {
+						t.Errorf("unexpected keyring %s: %v", name, err)
+					}
+				}
+				if slot == "unified" {
+					if flag, err := os.ReadFile(s.UnifiedFlagPath); err != nil || string(flag) != "sentinel" {
+						t.Errorf("flag changed: %v", err)
+					}
+				}
+				if ok, _, err := s.HealMirror(); ok || err != nil {
+					t.Fatalf("second repair = %v, %v", ok, err)
+				}
+			})
+		}
+	}
+}
+
+func TestHealMirrorBacksUpOnlyDisplacedFile(t *testing.T) {
+	s := mirrorFixture(t)
+	key := []byte(`{"token":{"refresh_token":"from-keyring"}}`)
+	file := []byte(`{"token":{"refresh_token":"from-file"}}`)
+	if err := keyring.Set(s.Service, s.User, string(key)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.FilePath, file, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.UnifiedFilePath, []byte(`{"token":{"refresh_token":"other"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.Backup.Dir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := s.HealMirror(); ok || !errors.Is(err, ErrBackup) {
+		t.Fatalf("blocked backup: %v, %v", ok, err)
+	}
+	if got, err := os.ReadFile(s.FilePath); err != nil || !bytes.Equal(got, file) {
+		t.Fatal("file changed after failed backup")
+	}
+	s.Backup.Dir += "-working"
+	if ok, _, err := s.HealMirror(); !ok || err != nil {
+		t.Fatalf("heal = %v, %v", ok, err)
+	}
+	paths, err := s.Backup.Managed(backup.Active)
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("backup count = %d, %v", len(paths), err)
+	}
+	if got, err := os.ReadFile(paths[0]); err != nil || !bytes.Equal(got, file) {
+		t.Fatal("missing displaced file backup")
+	}
+	if got, err := os.ReadFile(s.FilePath); err != nil || !bytes.Equal(got, key) {
+		t.Fatal("keyring did not take precedence")
+	}
+}
+
+func TestHealMirrorFailedWriteKeepsSource(t *testing.T) {
+	s := mirrorFixture(t)
+	raw := []byte(`{"token":{"refresh_token":"selected"}}`)
+	if err := os.WriteFile(s.UnifiedFlagPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(s.UnifiedFilePath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := keyring.Set(s.Service, s.UnifiedUser, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, err := s.HealMirror(); ok || err == nil {
+		t.Errorf("blocked mirror: %v, %v", ok, err)
+	}
+	if got, err := s.Read(); err != nil || !got.Unified || !bytes.Equal(got.Raw, raw) {
+		t.Fatalf("lost selected credential: %v", err)
+	}
+}
 
 func TestFileStorageRoundTrip(t *testing.T) {
 	dir := t.TempDir()

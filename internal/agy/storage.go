@@ -209,14 +209,21 @@ type MirrorInspection struct {
 }
 
 func (s *Storage) InspectMirror() MirrorInspection {
+	info, _ := s.inspectMirror()
+	return info
+}
+
+// Repair only the missing or stale copy in the slot we inspected. The document's
+// optional unified field is a hint for explicit switches, not a slot selector here.
+func (s *Storage) inspectMirror() (MirrorInspection, func() error) {
 	info := MirrorInspection{ActiveSlot: "legacy", UnifiedActive: s.UnifiedFlagActive()}
 	user, path := s.User, s.FilePath
 	if info.UnifiedActive {
 		info.ActiveSlot = "unified"
 		user, path = s.unifiedUser(), s.unifiedFilePath()
 	}
-	keyRaw, _ := s.readKeyringFor(user)
-	fileRaw, _ := s.readFileAt(path)
+	keyRaw, keyReadErr := s.readKeyringFor(user)
+	fileRaw, fileReadErr := s.readFileAt(path)
 	key, keyErr := ParseTokenFile(keyRaw)
 	file, fileErr := ParseTokenFile(fileRaw)
 	switch {
@@ -237,19 +244,36 @@ func (s *Storage) InspectMirror() MirrorInspection {
 	default:
 		info.State = "no credentials"
 	}
-	return info
+	if !info.NeedsHeal {
+		return info, nil
+	}
+	if keyErr != nil {
+		return info, func() error {
+			if keyReadErr != nil && !errors.Is(keyReadErr, ErrNoCredentials) {
+				return fmt.Errorf("read keyring: %w", keyReadErr)
+			}
+			return s.writeKeyringFor(user, fileRaw)
+		}
+	}
+	return info, func() error {
+		if fileReadErr != nil && !errors.Is(fileReadErr, ErrNoCredentials) {
+			return fmt.Errorf("read file: %w", fileReadErr)
+		}
+		if s.Backup != nil && len(fileRaw) > 0 {
+			if err := s.Backup.Snapshot(backup.Active, fileRaw); err != nil {
+				return fmt.Errorf("%w: %v", ErrBackup, err)
+			}
+		}
+		return backup.WriteFileAtomic(path, keyRaw, 0o600)
+	}
 }
 
 func (s *Storage) HealMirror() (bool, string, error) {
-	mirror := s.InspectMirror()
-	if !mirror.NeedsHeal {
+	mirror, repair := s.inspectMirror()
+	if repair == nil {
 		return false, "", nil
 	}
-	current, err := s.Read()
-	if err != nil {
-		return false, "", err
-	}
-	err = s.Write(current.Raw).Error()
+	err := repair()
 	return err == nil, mirror.State, err
 }
 
