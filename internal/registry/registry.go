@@ -514,12 +514,18 @@ func AccountFromRaw(raw []byte) (Account, error) {
 // Upsert adds or refreshes an account from a raw agy credential document.
 // When activate is true the account becomes the active account.
 func (s *Store) Upsert(raw []byte, alias string, activate bool) (UpsertResult, error) {
-	return s.UpsertWithDesktop(raw, alias, activate, nil)
+	return s.SaveAccount(raw, alias, SaveOptions{Activate: activate, SelectIfEmpty: true})
 }
 
-// UpsertWithDesktop captures the profile under its resolved account ID before
+type SaveOptions struct {
+	Activate       bool
+	SelectIfEmpty  bool
+	CaptureDesktop func(string) error
+}
+
+// SaveAccount captures the profile under its resolved account ID before
 // publishing HasDesktop or the active account in the registry.
-func (s *Store) UpsertWithDesktop(raw []byte, alias string, activate bool, capture func(string) error) (UpsertResult, error) {
+func (s *Store) SaveAccount(raw []byte, alias string, opts SaveOptions) (UpsertResult, error) {
 	tf, err := agy.ParseTokenFile(raw)
 	if err != nil {
 		return UpsertResult{}, err
@@ -536,8 +542,6 @@ func (s *Store) UpsertWithDesktop(raw []byte, alias string, activate bool, captu
 	if err != nil {
 		return UpsertResult{}, err
 	}
-	previousActive := reg.Active
-
 	index := findAccountIndex(reg, id, claims.Subject, fingerprint, claims.Email)
 	now := time.Now().UTC()
 	created := index < 0
@@ -583,21 +587,14 @@ func (s *Store) UpsertWithDesktop(raw []byte, alias string, activate bool, captu
 	if fingerprint != "" {
 		account.Fingerprint = fingerprint
 	}
-	if created || account.LastUsedAt.IsZero() || (activate && previousActive != account.ID) {
+	if created || account.LastUsedAt.IsZero() {
 		account.LastUsedAt = now
 	}
 	if account.AddedAt.IsZero() {
 		account.AddedAt = now
 	}
-	if activate || reg.Active == "" {
-		if previousActive != "" && previousActive != account.ID {
-			reg.Previous = previousActive
-			reg.SwitchedAt = now
-		}
-		if reg.Previous == account.ID {
-			reg.Previous = ""
-		}
-		reg.Active = account.ID
+	if opts.Activate || (opts.SelectIfEmpty && reg.Active == "") {
+		reg.activate(account, now)
 	}
 
 	path, err := s.AccountTokenPath(account.ID)
@@ -611,8 +608,8 @@ func (s *Store) UpsertWithDesktop(raw []byte, alias string, activate bool, captu
 	if err := s.SaveToken(account.ID, raw); err != nil {
 		return UpsertResult{}, err
 	}
-	if capture != nil {
-		if err = capture(s.DesktopProfilePath(account.ID)); err != nil {
+	if opts.CaptureDesktop != nil {
+		if err = opts.CaptureDesktop(s.DesktopProfilePath(account.ID)); err != nil {
 			err = fmt.Errorf("%w: %v", ErrDesktopSnapshot, err)
 		} else {
 			account.HasDesktop = true
@@ -628,6 +625,40 @@ func (s *Store) UpsertWithDesktop(raw []byte, alias string, activate bool, captu
 		return UpsertResult{}, errors.Join(err, os.Remove(path))
 	}
 	return UpsertResult{Account: *account, Created: created}, nil
+}
+
+func (r *Registry) activate(account *Account, now time.Time) {
+	if r.Active == account.ID {
+		return
+	}
+	if r.Active != "" {
+		r.Previous = r.Active
+		r.SwitchedAt = now
+	}
+	if r.Previous == account.ID {
+		r.Previous = ""
+	}
+	account.LastUsedAt = now
+	r.Active = account.ID
+}
+
+// Activate records an already completed credential write.
+func (s *Store) Activate(id string) error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	reg, err := s.load(false)
+	if err != nil {
+		return err
+	}
+	account := reg.FindByID(id)
+	if account == nil {
+		return fmt.Errorf("account %s is no longer stored", id)
+	}
+	reg.activate(account, time.Now().UTC())
+	return s.saveLocked(reg)
 }
 
 // Match finds the stored account that corresponds to a live credential

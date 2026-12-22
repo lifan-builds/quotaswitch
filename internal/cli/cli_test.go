@@ -3030,6 +3030,41 @@ func TestFailedDesktopOperationPreservesRegistry(t *testing.T) {
 	}
 }
 
+func TestFailedImportActivationKeepsPriorSelection(t *testing.T) {
+	env := newTestEnv(t, true)
+	app, _, _ := env.app("")
+	first, err := app.Store.Upsert(env.raw, "first", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Storage.UnifiedFlagPath = env.dir
+	path := filepath.Join(env.dir, "new.json")
+	if err := os.WriteFile(path, []byte(`{"unified":true,"token":{"refresh_token":"other"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code := app.Run([]string{"import", path, "--activate"}); code == 0 {
+		t.Fatal("reported success")
+	}
+	reg, err := app.Store.Load()
+	if err != nil || reg.Active != first.Account.ID || len(reg.Accounts) != 2 {
+		t.Fatalf("active selection or saved import lost: %v", err)
+	}
+}
+
+func TestFailedFirstImportDoesNotSelectAccount(t *testing.T) {
+	env := newTestEnv(t, false)
+	app, _, _ := env.app("")
+	app.Storage.FilePath = env.dir
+	path := writeTestToken(t, env.dir, "other.json", "other@example.com", "other", "new")
+	if code := app.Run([]string{"import", path, "--activate"}); code == 0 {
+		t.Fatal("expected failed activation")
+	}
+	reg, err := app.Store.Load()
+	if err != nil || reg.Active != "" || len(reg.Accounts) != 1 {
+		t.Fatalf("failed activation changed selection or lost snapshot: %v", err)
+	}
+}
+
 func TestSwitchDesktopTargetAndRelaunch(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, _ := env.app("")

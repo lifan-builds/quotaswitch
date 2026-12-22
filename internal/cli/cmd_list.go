@@ -270,7 +270,7 @@ func (a *App) cmdAdd(args []string) int {
 			return a.failCode("desktop_profile_not_found", "Log in to Antigravity Desktop first.", "no active Antigravity Desktop profile found")
 		}
 	}
-	result, err := a.Store.UpsertWithDesktop(read.Raw, *alias, true, capture)
+	result, err := a.Store.SaveAccount(read.Raw, *alias, registry.SaveOptions{Activate: true, CaptureDesktop: capture})
 	if err != nil {
 		if errors.Is(err, registry.ErrDesktopSnapshot) {
 			return a.failCode("desktop_snapshot_failed", "Check desktop profile permissions or use --target=cli.", "could not save the desktop profile")

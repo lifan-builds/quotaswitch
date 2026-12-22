@@ -267,9 +267,6 @@ func (a *App) switchAccount(reg *registry.Registry, account *registry.Account, o
 					}
 					return nil, a.failCode("credential_write_failed", "Run `quotaswitch status` to check keyring and file-mirror access.", "could not write the agy credential")
 				}
-				if err := report.Error(); err != nil {
-					warnings = append(warnings, err.Error())
-				}
 				cliSwitched = true
 				written = sourceNames(report.Written)
 			}

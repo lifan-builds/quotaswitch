@@ -116,7 +116,7 @@ func (a *App) loginOAuth(alias, authMethod string, noBrowser, activate bool) int
 	if err != nil {
 		return a.failCode("oauth_error", "Try signing in again.", "could not prepare the credential document")
 	}
-	result, err := a.Store.Upsert(raw, alias, activate)
+	result, err := a.Store.SaveAccount(raw, alias, registry.SaveOptions{})
 	if err != nil {
 		return a.registryFailure(err, "could not save the logged-in account")
 	}
@@ -124,19 +124,9 @@ func (a *App) loginOAuth(alias, authMethod string, noBrowser, activate bool) int
 		fmt.Fprintf(a.Out, "Added account %s [%s].\n", result.Account.DisplayName(), result.Account.ID)
 		return 0
 	}
-	report := a.Storage.Write(raw)
-	if !report.OK() {
-		if errors.Is(report.Error(), agy.ErrBackup) {
-			return a.failCode("backup_error", fmt.Sprintf("The account is saved; fix backup permissions and run `quotaswitch switch %s`.", result.Account.ID), "could not back up the current agy credential")
-		}
-		return a.errorDoc(1, ErrorDoc{
-			Code:    "state_uncertain",
-			Message: "the account was saved, but the agy credential could not be written",
-			Hint:    fmt.Sprintf("Run `quotaswitch switch %s` after fixing credential storage.", result.Account.ID),
-		})
-	}
-	if err := report.Error(); err != nil {
-		warnings = append(warnings, err.Error())
+	report, exit := a.activateSavedAccount(raw, result.Account.ID)
+	if exit != 0 {
+		return exit
 	}
 	if result.Account.Email == "" {
 		warnings = append(warnings, "the ID token did not include an email address")
@@ -200,25 +190,15 @@ func (a *App) loginViaAgy(alias, agyPath string) int {
 		return a.failCode("credential_error", "Your previous active account was not changed. Sign in again with agy.", "the isolated agy credential is invalid")
 	}
 
-	result, err := a.Store.Upsert(raw, alias, true)
+	result, err := a.Store.SaveAccount(raw, alias, registry.SaveOptions{})
 	if err != nil {
 		return a.registryFailure(err, "could not save the new account")
 	}
-	report := a.Storage.Write(raw)
-	if !report.OK() {
-		if errors.Is(report.Error(), agy.ErrBackup) {
-			return a.failCode("backup_error", fmt.Sprintf("The account is saved; fix backup permissions and run `quotaswitch switch %s`.", result.Account.ID), "could not back up the current agy credential")
-		}
-		return a.errorDoc(1, ErrorDoc{
-			Code:    "state_uncertain",
-			Message: "the account was saved, but the agy credential could not be written",
-			Hint:    fmt.Sprintf("Run `quotaswitch switch %s` after fixing credential storage.", result.Account.ID),
-		})
+	report, code := a.activateSavedAccount(raw, result.Account.ID)
+	if code != 0 {
+		return code
 	}
 	var warnings []string
-	if err := report.Error(); err != nil {
-		warnings = append(warnings, err.Error())
-	}
 	if runErr != nil {
 		warnings = append(warnings, "agy exited with an error; imported the credential it left behind")
 	}
@@ -281,6 +261,20 @@ func (a *App) existingRefreshToken(tokenFile agy.TokenFile) string {
 		return old.Token.RefreshToken
 	}
 	return ""
+}
+
+func (a *App) activateSavedAccount(raw []byte, id string) (agy.WriteReport, int) {
+	report := a.Storage.Write(raw)
+	if !report.OK() {
+		if errors.Is(report.Error(), agy.ErrBackup) {
+			return report, a.failCode("backup_error", fmt.Sprintf("The account is saved. Fix backup permissions and run `quotaswitch switch %s`.", id), "could not back up the current agy credential")
+		}
+		return report, a.failCode("state_uncertain", fmt.Sprintf("Run `quotaswitch switch %s` after fixing credential storage.", id), "the account was saved but its credential could not be activated")
+	}
+	if err := a.Store.Activate(id); err != nil {
+		return report, a.failCode("state_uncertain", "Run `quotaswitch list` to verify the active account.", "the credential was written but the registry could not be updated")
+	}
+	return report, 0
 }
 
 func (a *App) finishLogin(result registry.UpsertResult, report agy.WriteReport, warnings []string) int {

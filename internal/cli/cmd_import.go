@@ -99,12 +99,10 @@ func (a *App) cmdImport(args []string) int {
 		}
 
 		aliasValue := ""
-		activateValue := false
 		if !fromDirectory {
 			aliasValue = *alias
-			activateValue = *activate
 		}
-		result, err := a.Store.Upsert(plain, aliasValue, activateValue)
+		result, err := a.Store.SaveAccount(plain, aliasValue, registry.SaveOptions{SelectIfEmpty: !*activate})
 		if err != nil {
 			if errors.Is(err, registry.ErrBackup) {
 				return a.failCode("backup_error", "Check the backup directory permissions.", "could not back up the account registry")
@@ -130,16 +128,8 @@ func (a *App) cmdImport(args []string) int {
 	summarizeImport(&report)
 
 	if *activate && !fromDirectory && singleRaw != nil && len(report.Imported) == 1 {
-		writeReport := a.Storage.Write(singleRaw)
-		if !writeReport.OK() {
-			if errors.Is(writeReport.Error(), agy.ErrBackup) {
-				return a.failCode("backup_error", fmt.Sprintf("The account is imported; fix backup permissions and run `quotaswitch switch %s`.", report.Imported[0].ID), "could not back up the current agy credential")
-			}
-			return a.errorDoc(1, ErrorDoc{
-				Code:    "state_uncertain",
-				Message: "imported the account but could not write the agy credential",
-				Hint:    fmt.Sprintf("Run `quotaswitch switch %s` after fixing credential storage.", report.Imported[0].ID),
-			})
+		if _, code := a.activateSavedAccount(singleRaw, report.Imported[0].ID); code != 0 {
+			return code
 		}
 		report.Activated = true
 	}
