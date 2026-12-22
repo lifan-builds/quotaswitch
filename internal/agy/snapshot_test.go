@@ -80,3 +80,32 @@ func TestSnapshotVaultPlaintextAndMissingKey(t *testing.T) {
 		t.Fatal("corrupt ciphertext succeeded")
 	}
 }
+
+func TestSnapshotVaultConcurrentCreationAfterInterruptedLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "encryption.key")
+	if err := os.Mkdir(path+".lock", 0700); err != nil {
+		t.Fatal(err)
+	}
+	vault := NewSnapshotVault(path)
+	type result struct {
+		raw []byte
+		err error
+	}
+	results := make(chan result, 5)
+	for range cap(results) {
+		go func() {
+			raw, err := vault.Encode([]byte("fixture"))
+			results <- result{raw, err}
+		}()
+	}
+	for range cap(results) {
+		got := <-results
+		if got.err != nil {
+			t.Error(got.err)
+			continue
+		}
+		if raw, err := vault.Decode(got.raw); err != nil || string(raw) != "fixture" {
+			t.Errorf("cannot read snapshot with the persisted key: %v", err)
+		}
+	}
+}

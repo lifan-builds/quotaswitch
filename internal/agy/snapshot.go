@@ -14,9 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/lifan-builds/quotaswitch/internal/filelock"
 )
 
 const (
@@ -119,40 +119,25 @@ func (v *SnapshotVault) loadKey(create bool) ([]byte, error) {
 	if err := os.MkdirAll(filepath.Dir(v.KeyPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create key directory: %w", err)
 	}
-	lockPath := v.KeyPath + ".lock"
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if err := os.Mkdir(lockPath, 0o700); err == nil {
-			defer os.Remove(lockPath)
-			if raw, err := os.ReadFile(v.KeyPath); err == nil {
-				key, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-				if decodeErr != nil || len(key) != snapshotKeyLen {
-					return nil, fmt.Errorf("%w: invalid key file", ErrSnapshotKey)
-				}
-				return key, nil
-			}
-			key := make([]byte, snapshotKeyLen)
-			if _, err := rand.Read(key); err != nil {
-				return nil, fmt.Errorf("generate snapshot key: %w", err)
-			}
-			encoded := []byte(base64.StdEncoding.EncodeToString(key))
-			if err := backup.WriteFileAtomic(v.KeyPath, encoded, 0o600); err != nil {
-				return nil, fmt.Errorf("write snapshot key: %w", err)
-			}
-			return key, nil
-		} else if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("lock snapshot key: %w", err)
-		}
-		if raw, err := os.ReadFile(v.KeyPath); err == nil {
-			key, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-			if decodeErr != nil || len(key) != snapshotKeyLen {
-				return nil, fmt.Errorf("%w: invalid key file", ErrSnapshotKey)
-			}
-			return key, nil
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("%w: key creation is locked", ErrSnapshotKey)
-		}
-		time.Sleep(10 * time.Millisecond)
+	// A process exit releases this lock, including after an interrupted first
+	// write. Use a distinct path from the old directory lock.
+	unlock, err := filelock.Acquire(v.KeyPath + ".lck")
+	if err != nil {
+		return nil, fmt.Errorf("lock snapshot key: %w", err)
 	}
+	defer unlock()
+	if _, err := os.Stat(v.KeyPath); err == nil {
+		return v.loadKey(false)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat snapshot key: %w", err)
+	}
+	key := make([]byte, snapshotKeyLen)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate snapshot key: %w", err)
+	}
+	encoded := []byte(base64.StdEncoding.EncodeToString(key))
+	if err := backup.WriteFileAtomic(v.KeyPath, encoded, 0o600); err != nil {
+		return nil, fmt.Errorf("write snapshot key: %w", err)
+	}
+	return key, nil
 }
