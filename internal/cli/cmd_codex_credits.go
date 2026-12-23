@@ -89,10 +89,11 @@ func (a *App) cmdCodexCredits(args []string) int {
 		{Header: "GRANT", Min: 7, Max: 10, Priority: 1, Right: true, Required: true},
 		{Header: "USED", Min: 7, Max: 10, Priority: 2, Right: true, Required: true},
 		{Header: "REMAINING", Min: 9, Max: 12, Priority: 3, Right: true, Required: true},
-		{Header: "LEFT%", Min: 5, Max: 6, Priority: 4, Right: true},
-		{Header: "CALLS", Min: 5, Max: 9, Priority: 5, Right: true},
-		{Header: "EXPIRES", Min: 10, Max: 16, Priority: 6},
-		{Header: "SOURCE", Min: 7, Max: 12, Priority: 7},
+		{Header: "USABLE", Min: 7, Max: 10, Priority: 4, Right: true},
+		{Header: "LEFT%", Min: 5, Max: 6, Priority: 5, Right: true},
+		{Header: "CALLS", Min: 5, Max: 9, Priority: 6, Right: true},
+		{Header: "EXPIRES", Min: 10, Max: 16, Priority: 7},
+		{Header: "SOURCE", Min: 7, Max: 14, Priority: 8},
 	}
 
 	tableRows := make([]tableRow, 0, len(report.Accounts))
@@ -113,10 +114,16 @@ func (a *App) cmdCodexCredits(args []string) int {
 			src = "expired"
 		case st.Exhausted:
 			src = a.red("exhausted")
+		case st.AtSafetyFloor:
+			src = a.yellow("safety-floor")
 		case st.LastSyncedAt != nil:
 			src = a.green("admin-api")
 		case st.GrantUSD > 0:
 			src = "metered"
+		}
+		usableStr := fmt.Sprintf("$%.2f", st.UsableUSD)
+		if st.AtSafetyFloor {
+			usableStr = a.yellow(usableStr)
 		}
 		pctStr := "-"
 		if st.GrantUSD > 0 {
@@ -135,6 +142,7 @@ func (a *App) cmdCodexCredits(args []string) int {
 				fmt.Sprintf("$%.2f", st.GrantUSD),
 				fmt.Sprintf("$%.2f", st.UsedUSD),
 				fmt.Sprintf("$%.2f", st.RemainingUSD),
+				usableStr,
 				pctStr,
 				strconv.FormatInt(st.Requests, 10),
 				expStr,
@@ -146,11 +154,13 @@ func (a *App) cmdCodexCredits(args []string) int {
 	a.renderTable(a.Out, a.tableWidth(), columns, tableRows, "\n")
 	fmt.Fprintf(
 		a.Out,
-		"\nPool Total: $%.2f / $%.2f remaining (%d%%, $%.2f used) across %d active API-key org(s).\n",
+		"\nPool Total: $%.2f / $%.2f remaining (%d%%, $%.2f used, $%.2f usable above $%.2f/org safety floor) across %d active API-key org(s).\n",
 		report.TotalRemainingUSD,
 		report.TotalGrantUSD,
 		report.RemainingPercent,
 		report.TotalUsedUSD,
+		report.TotalUsableUSD,
+		report.SafetyFloorUSD,
 		report.ActivePoolAccounts,
 	)
 	return 0
@@ -274,6 +284,8 @@ func (a *App) applyCodexCreditCalibration(
 	}
 
 	rem := entry.RemainingUSD(now, target.SubscriptionExpiresAt)
+	usable := entry.UsableUSD(now, target.SubscriptionExpiresAt)
+	floor := entry.SafetyFloorUSD()
 	if a.JSON {
 		payload := map[string]any{
 			"account":           target.DisplayName(),
@@ -281,6 +293,8 @@ func (a *App) applyCodexCreditCalibration(
 			"grant_usd":         entry.GrantUSD,
 			"used_usd":          entry.UsedUSD(),
 			"remaining_usd":     rem,
+			"usable_usd":        usable,
+			"safety_floor_usd":  floor,
 			"remaining_percent": entry.RemainingPercent(now, target.SubscriptionExpiresAt),
 			"exhausted":         entry.Exhausted,
 			"has_admin_key":     target.AuthData.AdminKey != nil && strings.TrimSpace(*target.AuthData.AdminKey) != "",
@@ -293,12 +307,14 @@ func (a *App) applyCodexCreditCalibration(
 
 	fmt.Fprintf(
 		a.Out,
-		"Updated credits for %s: $%.2f / $%.2f remaining (%d%%, $%.2f used).\n",
+		"Updated credits for %s: $%.2f / $%.2f remaining (%d%%, $%.2f used, $%.2f usable above $%.2f floor).\n",
 		target.DisplayName(),
 		rem,
 		entry.GrantUSD,
 		entry.RemainingPercent(now, target.SubscriptionExpiresAt),
 		entry.UsedUSD(),
+		usable,
+		floor,
 	)
 	return 0
 }

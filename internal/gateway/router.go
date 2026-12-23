@@ -31,7 +31,6 @@ const (
 	ModelProfileBackground = "quotaswitch/background"
 
 	DefaultCodexModel = "gpt-6.3-astra"
-	CreditDrain       = "expiring_credits_first"
 	CreditFallback    = "api_credit_fallback"
 
 	DefaultAPIKeyPrimaryModel    = "gpt-5.4"
@@ -179,45 +178,73 @@ func PlanChatRoutes(decision RouteDecision, acctFilter, authPref string) ([]rout
 	pinned := strings.TrimSpace(acctFilter) != ""
 
 	if decision.Tier == TierBackground && decision.Explicit {
-		var steps []routeStep
-		if normAuth != "oauth" {
-			steps = append(steps, routeStep{
+		if normAuth == "api_key" {
+			return []routeStep{{
 				Backend:    BackendCodex,
 				AcctFilter: acctFilter,
 				AuthPref:   "api_key",
 				Tier:       TierBackground,
-			})
-			if normAuth == "api_key" {
+			}}, nil
+		}
+		if normAuth == "credits_first" {
+			steps := []routeStep{{
+				Backend:    BackendCodex,
+				AcctFilter: acctFilter,
+				AuthPref:   "api_key",
+				Tier:       TierBackground,
+			}}
+			if isAgyFamilyModel(decision.RequestedModel) {
+				steps = append(steps, routeStep{
+					Backend:       BackendAgy,
+					AcctFilter:    acctFilter,
+					AuthPref:      "oauth",
+					Tier:          TierBackground,
+					PromoFallback: true,
+				})
+				if !pinned {
+					steps = append(steps, routeStep{
+						Backend:       BackendCodex,
+						AcctFilter:    "",
+						AuthPref:      "oauth",
+						Tier:          TierBackground,
+						PromoFallback: true,
+					})
+				}
 				return steps, nil
 			}
-		}
-		promoFallback := normAuth != "oauth"
-		if isAgyFamilyModel(decision.RequestedModel) {
 			steps = append(steps, routeStep{
-				Backend:       BackendAgy,
+				Backend:       BackendCodex,
 				AcctFilter:    acctFilter,
 				AuthPref:      "oauth",
 				Tier:          TierBackground,
-				PromoFallback: promoFallback,
+				PromoFallback: true,
 			})
+			return steps, nil
+		}
+		// Strict subscription-first: OAuth seats first, API credits fallback only when OAuth exhausted.
+		if isAgyFamilyModel(decision.RequestedModel) {
+			steps := []routeStep{{
+				Backend:    BackendAgy,
+				AcctFilter: acctFilter,
+				AuthPref:   "oauth",
+				Tier:       TierBackground,
+			}}
 			if !pinned {
 				steps = append(steps, routeStep{
-					Backend:       BackendCodex,
-					AcctFilter:    "",
-					AuthPref:      "oauth",
-					Tier:          TierBackground,
-					PromoFallback: promoFallback,
+					Backend:    BackendCodex,
+					AcctFilter: "",
+					AuthPref:   normAuth,
+					Tier:       TierBackground,
 				})
 			}
 			return steps, nil
 		}
-		steps = append(steps, routeStep{
-			Backend:       BackendCodex,
-			AcctFilter:    acctFilter,
-			AuthPref:      "oauth",
-			Tier:          TierBackground,
-			PromoFallback: promoFallback,
-		})
+		steps := []routeStep{{
+			Backend:    BackendCodex,
+			AcctFilter: acctFilter,
+			AuthPref:   normAuth,
+			Tier:       TierBackground,
+		}}
 		if !pinned && normAuth == "auto" {
 			steps = append(steps, routeStep{
 				Backend:       BackendAgy,
@@ -336,7 +363,7 @@ func RouterModelEntries() []ModelEntry {
 		{
 			ModelID:            ModelProfileAuto,
 			DisplayName:        "QuotaSwitch Smart Router (Auto)",
-			Description:        "Uses credits at risk within 14 days for primary turns and prefers promotional credits for background work",
+			Description:        "Strict subscription-first routing: OAuth seats first, falling back to API credits above the safety floor only when OAuth is exhausted",
 			Provider:           "quotaswitch",
 			MaxTokens:          500000,
 			MaxOutputTokens:    65536,
@@ -348,7 +375,7 @@ func RouterModelEntries() []ModelEntry {
 		{
 			ModelID:            ModelProfilePrimary,
 			DisplayName:        "QuotaSwitch Smart Router (Primary)",
-			Description:        "Prefers the highest-headroom OAuth seat unless credits are at risk within 14 days",
+			Description:        "Prefers the highest-headroom OAuth seat; falls back to API credits above the safety floor only when OAuth is exhausted",
 			Provider:           "quotaswitch",
 			MaxTokens:          500000,
 			MaxOutputTokens:    65536,
@@ -359,8 +386,8 @@ func RouterModelEntries() []ModelEntry {
 		},
 		{
 			ModelID:            ModelProfileBackground,
-			DisplayName:        "QuotaSwitch Credit-Expiry Autopilot (Background)",
-			Description:        "Drains soonest-expiring promo API credits first, falling back to Flash/mini secondary seats before primary OAuth seats",
+			DisplayName:        "QuotaSwitch Smart Router (Background)",
+			Description:        "Uses secondary OAuth seats first, falling back to API credits above the safety floor only when OAuth seats are exhausted",
 			Provider:           "quotaswitch",
 			MaxTokens:          272000,
 			MaxOutputTokens:    65536,
@@ -405,11 +432,13 @@ type RoutingTierTarget struct {
 }
 
 type CodexCreditTarget struct {
-	Account      string     `json:"account"`
-	Mode         string     `json:"mode"`
-	Model        string     `json:"model"`
-	RemainingUSD float64    `json:"remaining_usd"`
-	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+	Account        string     `json:"account"`
+	Mode           string     `json:"mode"`
+	Model          string     `json:"model"`
+	RemainingUSD   float64    `json:"remaining_usd"`
+	UsableUSD      float64    `json:"usable_usd"`
+	SafetyFloorUSD float64    `json:"safety_floor_usd"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 }
 
 type RoutingSummary struct {
@@ -432,11 +461,6 @@ func (p *Pool) preferAgyPrimary(acctFilter, authPref string) bool {
 	normAuth, err := normalizeAuthPref(authPref)
 	if err != nil || normAuth != "auto" {
 		return false
-	}
-	if acctFilter == "" {
-		if report, err := p.CreditsSummary(); err == nil && len(report.primaryCredits) > 0 {
-			return false
-		}
 	}
 	codexCands, _ := p.CodexCandidatesForTier(acctFilter, "oauth", TierPrimary)
 	agyCands, _ := p.AgyCandidatesForTier(acctFilter, TierPrimary)
@@ -531,70 +555,48 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 
 	// Candidate reconciliation above may have imported a live API key into an empty store.
 	credits, creditsErr := p.CreditsSummary()
-	var activeCredit *AccountCreditStatus
+	var activePrimaryCredit, activeBackgroundCredit *AccountCreditStatus
 	if credits != nil {
 		for i := range credits.Accounts {
 			st := &credits.Accounts[i]
-			if !st.hasKey || st.Expired || st.CoolingDown || st.depleted() {
-				continue
+			if activeBackgroundCredit == nil && st.spendable(creditReserveBackgroundUSD) {
+				activeBackgroundCredit = st
 			}
-			if activeCredit == nil {
-				activeCredit = st
+			if activePrimaryCredit == nil && st.spendable(creditReservePrimaryUSD) {
+				activePrimaryCredit = st
 			}
-			if st.rawRemainingUSD > 0 {
-				mode := CreditFallback
-				if len(credits.primaryCredits) > 0 {
-					mode = CreditDrain
-					activeCredit = st
-				}
+			if out.CodexCredit == nil && st.rawGrantUSD > 0 && st.spendable(creditReservePrimaryUSD) {
 				out.CodexCredit = &CodexCreditTarget{
-					Account: registry.SafeAlias(st.Alias, st.ID), Mode: mode, Model: DefaultCodexModel,
-					RemainingUSD: st.RemainingUSD, ExpiresAt: st.ExpiresAt,
+					Account:        registry.SafeAlias(st.Alias, st.ID),
+					Mode:           CreditFallback,
+					Model:          DefaultCodexModel,
+					RemainingUSD:   st.RemainingUSD,
+					UsableUSD:      st.UsableUSD,
+					SafetyFloorUSD: st.SafetyFloorUSD,
+					ExpiresAt:      st.ExpiresAt,
 				}
-				break
 			}
 		}
 	}
 
+	creditLabel := func(st *AccountCreditStatus) (string, string) {
+		name := st.Alias
+		if name == "" {
+			name = st.Email
+		}
+		if name == "" {
+			name = st.ID
+		}
+		detail := fmt.Sprintf("$%.2f left ($%.2f usable)", st.RemainingUSD, st.UsableUSD)
+		if st.DaysUntilExpiry != nil {
+			detail = fmt.Sprintf("$%.2f left ($%.2f usable) · %.1fd", st.RemainingUSD, st.UsableUSD, *st.DaysUntilExpiry)
+		}
+		return name, detail
+	}
+
+	// Strict subscription-first: OAuth seats lead for both primary and background.
+	// API credits are used only when OAuth seats are exhausted.
 	switch {
-	case activeCredit != nil:
-		name := activeCredit.Alias
-		if name == "" {
-			name = activeCredit.Email
-		}
-		if name == "" {
-			name = activeCredit.ID
-		}
-		detail := fmt.Sprintf("$%.2f left", activeCredit.RemainingUSD)
-		if activeCredit.DaysUntilExpiry != nil {
-			detail = fmt.Sprintf("$%.2f left · %.1fd", activeCredit.RemainingUSD, *activeCredit.DaysUntilExpiry)
-		}
-		out.AutopilotState = "promo_credits_ready"
-		if len(credits.primaryCredits) > 0 {
-			out.AutopilotState = "draining_expiring_credits"
-		}
-		out.Background = RoutingTierTarget{
-			Tier:     TierBackground,
-			Mode:     "promo_credits_first",
-			Provider: "openai-api-key",
-			Account:  name,
-			Model:    DefaultAPIKeyBackgroundModel,
-			Detail:   detail,
-		}
-		if out.Primary.Mode == "unavailable" || len(credits.primaryCredits) > 0 {
-			mode := "api_credits_only"
-			if len(credits.primaryCredits) > 0 {
-				mode = CreditDrain
-			}
-			out.Primary = RoutingTierTarget{
-				Tier:     TierPrimary,
-				Mode:     mode,
-				Provider: "openai-api-key",
-				Account:  name,
-				Model:    DefaultAPIKeyPrimaryModel,
-				Detail:   detail,
-			}
-		}
 	case len(codexOAuth) > 0:
 		cand := codexOAuth[0]
 		// Background demotes the active seat only among ready candidates.
@@ -605,10 +607,14 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		if cand.Active {
 			detail = "shared seat"
 		}
-		out.AutopilotState = "flash_mini_fallback"
+		if activeBackgroundCredit != nil {
+			out.AutopilotState = "oauth_first_credit_fallback"
+		} else {
+			out.AutopilotState = "oauth_only"
+		}
 		out.Background = RoutingTierTarget{
 			Tier:     TierBackground,
-			Mode:     "flash_mini_fallback",
+			Mode:     "oauth_first",
 			Provider: BackendCodex,
 			Account:  cand.DisplayName,
 			Model:    fastCodex,
@@ -624,13 +630,39 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		if cand.Active {
 			detail = "Flash bucket"
 		}
-		out.AutopilotState = "flash_mini_fallback"
+		if activeBackgroundCredit != nil {
+			out.AutopilotState = "oauth_first_credit_fallback"
+		} else {
+			out.AutopilotState = "oauth_only"
+		}
 		out.Background = RoutingTierTarget{
 			Tier:     TierBackground,
-			Mode:     "flash_mini_fallback",
+			Mode:     "oauth_first",
 			Provider: BackendAgy,
 			Account:  cand.DisplayName,
 			Model:    DefaultAgyFlashModel,
+			Detail:   detail,
+		}
+	case activeBackgroundCredit != nil:
+		name, detail := creditLabel(activeBackgroundCredit)
+		out.AutopilotState = CreditFallback
+		out.Background = RoutingTierTarget{
+			Tier:     TierBackground,
+			Mode:     CreditFallback,
+			Provider: "openai-api-key",
+			Account:  name,
+			Model:    DefaultAPIKeyBackgroundModel,
+			Detail:   detail,
+		}
+	}
+	if out.Primary.Mode == "unavailable" && activePrimaryCredit != nil {
+		name, detail := creditLabel(activePrimaryCredit)
+		out.Primary = RoutingTierTarget{
+			Tier:     TierPrimary,
+			Mode:     "api_credits_only",
+			Provider: "openai-api-key",
+			Account:  name,
+			Model:    DefaultAPIKeyPrimaryModel,
 			Detail:   detail,
 		}
 	}

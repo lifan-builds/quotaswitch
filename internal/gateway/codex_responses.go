@@ -56,6 +56,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	ctx := r.Context()
 	var lastStatus int
 	var lastErr error
+	var skippedAPIForCredit bool
 	capture, _ := w.(*statusCaptureWriter)
 	initial := len(cfg.candidates)
 	for i := 0; i < len(cfg.candidates); i++ {
@@ -68,167 +69,181 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
 			continue
 		}
-		if cand.AuthMode == codex.AuthModeAPIKey && s.Pool.codexCreditBlocked(cand.Account, cfg.native) {
-			continue
-		}
-		if err := s.Pool.EnsureCodexToken(ctx, &cand, false); err != nil {
-			if requestCanceled(ctx, err) {
-				return true, 0, ctx.Err()
-			}
-			if cfg.logAttempt {
-				s.logf("attempt model=%q candidate=%d status=token_unavailable", cfg.oauthModel, i+1)
-			}
-			lastErr = err
-			s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
-			continue
-		}
-		if cfg.native && cand.AuthMode == codex.AuthModeChatGPT {
-			if status, err := s.verifyNativeCodexQuota(ctx, cand, cfg.apiModel != ""); err != nil {
-				if requestCanceled(ctx, err) {
-					return true, 0, ctx.Err()
-				}
-				if capture != nil {
-					capture.quotaSkips++
-				}
-				// Retry one failed metadata read after trying the other seats.
-				// No inference request has been sent on this candidate.
-				if len(cfg.candidates) == initial && transientQuotaCheck(err) {
-					cfg.candidates = append(cfg.candidates, cand)
-					continue
-				}
-				if lastErr == nil || status != http.StatusTooManyRequests {
-					lastStatus, lastErr = status, err
-				}
-				continue
-			}
-		}
-
 		rawBody := cfg.oauthBody
 		candModel := cfg.oauthModel
+		var creditRes *creditReservation
 		if cand.AuthMode == codex.AuthModeAPIKey {
 			rawBody = cfg.apiBody
 			candModel = cfg.apiModel
+			var ok bool
+			creditRes, ok = s.Pool.reserveAPIKeyCredit(cand.Account, creditReserveForModel(candModel, cfg.decision.Tier), cfg.native)
+			if !ok {
+				skippedAPIForCredit = true
+				continue
+			}
 		}
 
-		resetAttempted := false
-	retryAfterReset:
-		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
-			continue
-		}
-		if cfg.native && capture != nil {
-			capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
-		}
-		resp, status, doErr := s.doCodexResponsesRequest(r, cand, rawBody)
-		if cfg.logAttempt {
-			s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
-		}
-		if cand.AuthMode == codex.AuthModeChatGPT && healthClass(doErr) == "refresh_failed" {
-			s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, doErr, false)
-			lastStatus, lastErr = status, errors.New("OAuth seat refresh failed")
-			continue
-		}
-		if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
-			refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
-			if requestCanceled(ctx, refreshErr) {
-				return true, 0, ctx.Err()
+		done, handled, retStatus, retErr := func() (bool, bool, int, error) {
+			defer creditRes.Release()
+			if err := s.Pool.EnsureCodexToken(ctx, &cand, false); err != nil {
+				if requestCanceled(ctx, err) {
+					return true, true, 0, ctx.Err()
+				}
+				if cfg.logAttempt {
+					s.logf("attempt model=%q candidate=%d status=token_unavailable", cfg.oauthModel, i+1)
+				}
+				lastErr = err
+				s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
+				return false, false, 0, nil
 			}
-			if refreshErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
-				resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
-			}
-		}
-		if doErr != nil {
-			if requestCanceled(ctx, doErr) {
-				return true, 0, ctx.Err()
-			}
-			if !cfg.native && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, doErr.Error()) {
-				resetAttempted = true
-				if s.tryRedeemCodexReset(ctx, &cand) {
-					goto retryAfterReset
+			if cfg.native && cand.AuthMode == codex.AuthModeChatGPT {
+				if status, err := s.verifyNativeCodexQuota(ctx, cand, cfg.apiModel != ""); err != nil {
+					if requestCanceled(ctx, err) {
+						return true, true, 0, ctx.Err()
+					}
+					if capture != nil {
+						capture.quotaSkips++
+					}
+					// Retry one failed metadata read after trying the other seats.
+					// No inference request has been sent on this candidate.
+					if len(cfg.candidates) == initial && transientQuotaCheck(err) {
+						cfg.candidates = append(cfg.candidates, cand)
+						return false, false, 0, nil
+					}
+					if lastErr == nil || status != http.StatusTooManyRequests {
+						lastStatus, lastErr = status, err
+					}
+					return false, false, 0, nil
 				}
 			}
-			lastStatus, lastErr = status, doErr
-			if capture != nil && status == http.StatusTooManyRequests {
-				capture.upstream429++
-			}
-			if isUnsupportedModelError(status, doErr.Error()) {
-				continue
-			}
-			if shouldFailoverStatus(status, doErr.Error()) {
-				s.coolCodexCandidate(cand, status, doErr)
-				continue
-			}
-			writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", doErr.Error())
-			return true, status, doErr
-		}
-		if ctx.Err() != nil {
-			_ = resp.Body.Close()
-			return true, 0, ctx.Err()
-		}
 
-		outcome := cfg.handleResponse(resp, cand, candModel, i+1 < len(cfg.candidates))
-		_ = resp.Body.Close()
-		if outcome.err != nil {
-			if cand.AuthMode == codex.AuthModeAPIKey && outcome.usage != nil &&
-				(outcome.usage.PromptTokens > 0 || outcome.usage.CompletionTokens > 0 || outcome.usage.TotalTokens > 0) {
+			resetAttempted := false
+		retryAfterReset:
+			if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
+				return false, false, 0, nil
+			}
+			if cfg.native && capture != nil {
+				capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
+			}
+			resp, status, doErr := s.doCodexResponsesRequest(r, cand, rawBody)
+			if cfg.logAttempt {
+				s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
+			}
+			if cand.AuthMode == codex.AuthModeChatGPT && healthClass(doErr) == "refresh_failed" {
+				s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, doErr, false)
+				lastStatus, lastErr = status, errors.New("OAuth seat refresh failed")
+				return false, false, 0, nil
+			}
+			if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
+				refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
+				if requestCanceled(ctx, refreshErr) {
+					return true, true, 0, ctx.Err()
+				}
+				if refreshErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
+					resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
+				}
+			}
+			if doErr != nil {
+				if requestCanceled(ctx, doErr) {
+					return true, true, 0, ctx.Err()
+				}
+				if !cfg.native && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, doErr.Error()) {
+					resetAttempted = true
+					if s.tryRedeemCodexReset(ctx, &cand) {
+						goto retryAfterReset
+					}
+				}
+				lastStatus, lastErr = status, doErr
+				if capture != nil && status == http.StatusTooManyRequests {
+					capture.upstream429++
+				}
+				if isUnsupportedModelError(status, doErr.Error()) {
+					return false, false, 0, nil
+				}
+				if shouldFailoverStatus(status, doErr.Error()) {
+					s.coolCodexCandidate(cand, status, doErr)
+					return false, false, 0, nil
+				}
+				writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", doErr.Error())
+				return true, true, status, doErr
+			}
+			if ctx.Err() != nil {
+				_ = resp.Body.Close()
+				return true, true, 0, ctx.Err()
+			}
+
+			outcome := cfg.handleResponse(resp, cand, candModel, i+1 < len(cfg.candidates))
+			_ = resp.Body.Close()
+			if outcome.err != nil {
+				if cand.AuthMode == codex.AuthModeAPIKey && outcome.usage != nil &&
+					(outcome.usage.PromptTokens > 0 || outcome.usage.CompletionTokens > 0 || outcome.usage.TotalTokens > 0) {
+					meterModel := ""
+					if cfg.meterAPIModel {
+						meterModel = candModel
+					}
+					s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
+				}
+				if requestCanceled(ctx, outcome.err) || errors.Is(outcome.err, errDownstreamWrite) {
+					return true, true, 0, outcome.err
+				}
+				var retryable bool
+				lastStatus, retryable = codexStreamFailureStatus(outcome.err)
+				if cfg.logAttempt {
+					s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", candModel, i+1, lastStatus, outcome.committed, fmt.Sprintf("%T", outcome.err))
+				}
+				lastErr = outcome.err
+				s.Pool.alertCodex(cand, lastStatus, outcome.err)
+				if cand.AuthMode == codex.AuthModeChatGPT && healthClass(outcome.err) == "refresh_failed" {
+					s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, outcome.err, false)
+				}
+				if !cfg.native && !outcome.committed && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(lastStatus, outcome.err.Error()) {
+					resetAttempted = true
+					if s.tryRedeemCodexReset(ctx, &cand) {
+						goto retryAfterReset
+					}
+				}
+				if (retryable && !isUnsupportedModelError(lastStatus, outcome.err.Error())) || lastStatus == http.StatusTooManyRequests {
+					s.coolCodexCandidate(cand, lastStatus, outcome.err)
+				}
+				if outcome.committed {
+					return true, true, lastStatus, outcome.err
+				}
+				clearQuotaswitchRouteHeaders(w)
+				if retryable {
+					return false, false, 0, nil
+				}
+				writeOpenAIError(w, lastStatus, "upstream_error", outcome.err.Error())
+				return true, true, lastStatus, outcome.err
+			}
+
+			if outcome.complete {
+				s.Pool.markHealthy(BackendCodex, cand.ID, cfg.decision.Tier != TierBackground && cand.AuthMode != codex.AuthModeAPIKey)
+			}
+			creditFirst := cfg.candidates[0].AuthMode == codex.AuthModeAPIKey
+			if !cfg.native || cand.AuthMode == codex.AuthModeAPIKey || creditFirst {
+				usedFallback := cfg.promoFallback || (cand.AuthMode != codex.AuthModeAPIKey && (creditFirst || cfg.hadAPIKeyConfigured))
+				s.Stats.Record(cfg.decision.Tier, authHeaderValue(cand.AuthMode), usedFallback)
+			}
+			if cand.AuthMode == codex.AuthModeAPIKey {
 				meterModel := ""
 				if cfg.meterAPIModel {
 					meterModel = candModel
 				}
-				s.recordAPIKeyTokenUsage(cand.Account, meterModel, outcome.usage)
+				s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
 			}
-			if requestCanceled(ctx, outcome.err) || errors.Is(outcome.err, errDownstreamWrite) {
-				return true, 0, outcome.err
-			}
-			var retryable bool
-			lastStatus, retryable = codexStreamFailureStatus(outcome.err)
-			if cfg.logAttempt {
-				s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", candModel, i+1, lastStatus, outcome.committed, fmt.Sprintf("%T", outcome.err))
-			}
-			lastErr = outcome.err
-			s.Pool.alertCodex(cand, lastStatus, outcome.err)
-			if cand.AuthMode == codex.AuthModeChatGPT && healthClass(outcome.err) == "refresh_failed" {
-				s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, outcome.err, false)
-			}
-			if !cfg.native && !outcome.committed && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(lastStatus, outcome.err.Error()) {
-				resetAttempted = true
-				if s.tryRedeemCodexReset(ctx, &cand) {
-					goto retryAfterReset
-				}
-			}
-			if (retryable && !isUnsupportedModelError(lastStatus, outcome.err.Error())) || lastStatus == http.StatusTooManyRequests {
-				s.coolCodexCandidate(cand, lastStatus, outcome.err)
-			}
-			if outcome.committed {
-				return true, lastStatus, outcome.err
-			}
-			clearQuotaswitchRouteHeaders(w)
-			if retryable {
-				continue
-			}
-			writeOpenAIError(w, lastStatus, "upstream_error", outcome.err.Error())
-			return true, lastStatus, outcome.err
+			return true, true, http.StatusOK, nil
+		}()
+		if done {
+			return handled, retStatus, retErr
 		}
-
-		if outcome.complete {
-			s.Pool.markHealthy(BackendCodex, cand.ID, cfg.decision.Tier != TierBackground && cand.AuthMode != codex.AuthModeAPIKey)
-		}
-		creditFirst := cfg.candidates[0].AuthMode == codex.AuthModeAPIKey
-		if !cfg.native || cand.AuthMode == codex.AuthModeAPIKey || creditFirst {
-			usedFallback := cfg.promoFallback || (cand.AuthMode != codex.AuthModeAPIKey && (creditFirst || cfg.hadAPIKeyConfigured))
-			s.Stats.Record(cfg.decision.Tier, authHeaderValue(cand.AuthMode), usedFallback)
-		}
-		if cand.AuthMode == codex.AuthModeAPIKey {
-			meterModel := ""
-			if cfg.meterAPIModel {
-				meterModel = candModel
-			}
-			s.recordAPIKeyTokenUsage(cand.Account, meterModel, outcome.usage)
-		}
-		return true, http.StatusOK, nil
 	}
 
 	if lastErr == nil {
-		lastErr = errors.New("all Codex accounts exhausted or unavailable")
+		if skippedAPIForCredit {
+			lastStatus, lastErr = http.StatusTooManyRequests, ErrAPIKeyCreditsExhausted
+		} else {
+			lastErr = errors.New("all Codex accounts exhausted or unavailable")
+		}
 	}
 	return false, lastStatus, lastErr
 }
@@ -247,21 +262,26 @@ func (s *Server) coolCodexCandidate(cand CodexCandidate, status int, err error) 
 	s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, err.Error()))
 }
 
-func (s *Server) recordAPIKeyTokenUsage(acct codex.StoredAccount, model string, usage *ChatCompletionUsage) {
+func (s *Server) completeAPIKeyTokenUsage(res *creditReservation, acct codex.StoredAccount, model string, usage *ChatCompletionUsage) {
 	var inTok, cachedTok, outTok int
 	if usage != nil {
 		inTok = usage.PromptTokens
 		cachedTok = usage.CachedTokens
 		outTok = usage.CompletionTokens
 	}
-	s.Pool.RecordAPIKeyUsage(acct, codex.CreditCallDelta{
+	delta := codex.CreditCallDelta{
 		Model:        model,
 		CostUSD:      codex.EstimateTokenCostUSD(model, inTok, cachedTok, outTok, false),
 		Requests:     1,
 		InputTokens:  int64(inTok),
 		CachedTokens: int64(cachedTok),
 		OutputTokens: int64(outTok),
-	})
+	}
+	if res != nil {
+		res.Complete(delta)
+		return
+	}
+	s.Pool.RecordAPIKeyUsage(acct, delta)
 }
 
 func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.Request) {

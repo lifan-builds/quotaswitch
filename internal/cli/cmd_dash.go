@@ -281,6 +281,9 @@ func (a *App) dashLines(r dashReport) []string {
 	if e := c.EarliestExpiry; e != nil {
 		detail += fmt.Sprintf(" · next expiry %s %s", e.Name, humanUntil(e.ExpiresAt, now))
 	}
+	if c.Orgs > 0 && c.SafetyFloorUSD > 0 {
+		detail += fmt.Sprintf(" · $%.2f usable ($%.0f/org floor)", c.TotalUsableUSD, c.SafetyFloorUSD)
+	}
 	section("API credits", detail)
 	if forecast := a.dashCreditForecastLine(c); forecast != "" {
 		fmt.Fprintln(&buf, forecast)
@@ -593,6 +596,8 @@ func (a *App) dashGrantForecastCell(g gateway.AccountCreditStatus) string {
 	switch g.ForecastStatus {
 	case "expired", "exhausted":
 		return a.dim("-")
+	case "safety_floor":
+		return a.yellow("at floor")
 	case "on_track":
 		if g.DepletesInDays != nil {
 			return a.green(fmt.Sprintf("0 in %.1fd", *g.DepletesInDays))
@@ -617,6 +622,7 @@ func (a *App) renderDashCredits(buf *bytes.Buffer, width int, grants []gateway.A
 	columns := []tableColumn{
 		{Header: "ORG", Min: 10, Max: 32, Required: true, Flex: true},
 		{Header: "LEFT", Min: 7, Max: 10, Right: true, Required: true},
+		{Header: "USABLE", Min: 7, Max: 10, Right: true, Priority: 2},
 		{Header: "GRANT", Min: 7, Max: 10, Right: true, Priority: 3},
 		{Header: "BURN", Min: 8, Max: 10, Right: true, Priority: 1},
 		{Header: "EXPIRES", Min: 10, Max: 10, Priority: 2},
@@ -630,9 +636,14 @@ func (a *App) renderDashCredits(buf *bytes.Buffer, width int, grants []gateway.A
 			name = g.Email
 		}
 		left := fmt.Sprintf("$%.2f", g.RemainingUSD)
+		usable := fmt.Sprintf("$%.2f", g.UsableUSD)
 		switch {
 		case g.Expired || g.Exhausted:
 			left = a.dim(left)
+			usable = a.dim(usable)
+		case g.AtSafetyFloor:
+			left = a.yellow(left)
+			usable = a.yellow(usable)
 		case g.RemainingPercent <= 20:
 			left = a.red(left)
 		}
@@ -650,6 +661,8 @@ func (a *App) renderDashCredits(buf *bytes.Buffer, width int, grants []gateway.A
 				in = a.dim("expired")
 			case g.Exhausted:
 				in = a.dim("exhausted")
+			case g.AtSafetyFloor:
+				in = a.yellow("floor")
 			case g.RemainingUSD > 0 && until <= creditExpiryCriticalWindow:
 				name = a.bold(a.red(name))
 				expires = a.red(expires)
@@ -661,8 +674,10 @@ func (a *App) renderDashCredits(buf *bytes.Buffer, width int, grants []gateway.A
 			}
 		} else if g.Exhausted && !g.Expired {
 			in = a.dim("exhausted")
+		} else if g.AtSafetyFloor {
+			in = a.yellow("floor")
 		}
-		table[i] = tableRow{Cells: []string{name, left, fmt.Sprintf("$%.2f", g.GrantUSD), burn, expires, in, a.dashGrantForecastCell(g)}}
+		table[i] = tableRow{Cells: []string{name, left, usable, fmt.Sprintf("$%.2f", g.GrantUSD), burn, expires, in, a.dashGrantForecastCell(g)}}
 	}
 	a.renderTable(buf, width, columns, table, "\n")
 }
@@ -678,9 +693,6 @@ func codexRouteLine(rt gateway.RoutingSummary) string {
 	credit := rt.CodexCredit
 	if credit != nil {
 		target := fmt.Sprintf("%s (%s)", credit.Account, credit.Model)
-		if credit.Mode == gateway.CreditDrain {
-			return "drain expiring credits -> " + target
-		}
 		if rt.OAuthCandidates == 0 {
 			return "OAuth exhausted -> " + target
 		}
@@ -703,7 +715,7 @@ func (a *App) dashRoutingLine(rt gateway.RoutingSummary) string {
 	bg := "bg -> none"
 	if rt.Background.Account != "" {
 		mode := "flash"
-		if rt.Background.Mode == "promo_credits_first" {
+		if rt.Background.Provider == "openai-api-key" {
 			mode = "credits"
 		}
 		bg = fmt.Sprintf("bg -> %s (%s %s)", shortRouteAccount(rt.Background.Account), mode, rt.Background.Model)

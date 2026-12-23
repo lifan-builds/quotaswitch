@@ -23,7 +23,13 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/filelock"
 )
 
-const DefaultOpenAIBaseURL = "https://api.openai.com"
+const (
+	DefaultOpenAIBaseURL = "https://api.openai.com"
+	// CreditSafetyFloorUSD is the hard minimum remaining balance kept per tracked
+	// API-key credit org so metering drift and concurrent in-flight calls never
+	// cross past free grants into paid out-of-pocket overage.
+	CreditSafetyFloorUSD = 3.00
+)
 
 var creditLedgerMu sync.Mutex
 
@@ -121,6 +127,29 @@ func (e CreditEntry) RemainingUSD(now time.Time, expiresAt *time.Time) float64 {
 		return 0
 	}
 	return rem
+}
+
+func CreditSafetyFloorForGrant(grantUSD float64) float64 {
+	if grantUSD <= 0 {
+		return 0
+	}
+	return math.Min(grantUSD, CreditSafetyFloorUSD)
+}
+
+func (e CreditEntry) SafetyFloorUSD() float64 {
+	return CreditSafetyFloorForGrant(e.GrantUSD)
+}
+
+func (e CreditEntry) UsableUSD(now time.Time, expiresAt *time.Time) float64 {
+	rem := e.RemainingUSD(now, expiresAt)
+	if e.GrantUSD <= 0 {
+		return rem
+	}
+	usable := rem - e.SafetyFloorUSD()
+	if usable <= 0 {
+		return 0
+	}
+	return usable
 }
 
 func (e CreditEntry) RemainingPercent(now time.Time, expiresAt *time.Time) int {

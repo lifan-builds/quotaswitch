@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -539,9 +540,14 @@ func TestPlanChatRoutesAndBackgroundAuthValidationAndServedModel(t *testing.T) {
 	if _, err := PlanChatRoutes(RouteDecision{Tier: TierBackground, Explicit: true}, "", "bogus"); err == nil {
 		t.Fatal("PlanChatRoutes accepted invalid authPref")
 	}
+	// Strict subscription-first: default background Agy route tries Agy OAuth first, then Codex (OAuth -> API fallback).
 	steps, err := PlanChatRoutes(RouteDecision{Tier: TierBackground, Explicit: true, RequestedModel: "claude-opus-5-5-high"}, "", "")
-	if err != nil || len(steps) != 3 || steps[0].Backend != BackendCodex || steps[0].AuthPref != "api_key" || steps[1].Backend != BackendAgy || steps[2].Backend != BackendCodex || steps[2].AuthPref != "oauth" {
+	if err != nil || len(steps) != 2 || steps[0].Backend != BackendAgy || steps[0].AuthPref != "oauth" || steps[1].Backend != BackendCodex || steps[1].AuthPref != "auto" {
 		t.Fatalf("unexpected background Agy plan: %+v err=%v", steps, err)
+	}
+	stepsCreditsFirst, err := PlanChatRoutes(RouteDecision{Tier: TierBackground, Explicit: true, RequestedModel: "claude-opus-5-5-high"}, "", "credits_first")
+	if err != nil || len(stepsCreditsFirst) != 3 || stepsCreditsFirst[0].Backend != BackendCodex || stepsCreditsFirst[0].AuthPref != "api_key" || stepsCreditsFirst[1].Backend != BackendAgy || stepsCreditsFirst[2].Backend != BackendCodex || stepsCreditsFirst[2].AuthPref != "oauth" {
+		t.Fatalf("unexpected explicit credits_first background Agy plan: %+v err=%v", stepsCreditsFirst, err)
 	}
 	stepsAPIOnly, err := PlanChatRoutes(RouteDecision{Tier: TierBackground, Explicit: true, ProfileModel: true}, "", "credits")
 	if err != nil || len(stepsAPIOnly) != 1 || stepsAPIOnly[0].AuthPref != "api_key" {
@@ -725,15 +731,29 @@ func TestCreditsSummaryRawBurnAndExpiredBurnAndUnroundedRoutingAlignment(t *test
 		t.Fatalf("TotalBurnRateUSDPerDay without recently-expired = %.4f, want 0.01 (raw sum, not $0.01-floored sum 0.02)", rep1.TotalBurnRateUSDPerDay)
 	}
 
-	// Verify unrounded RemainingUSD ($0.002 left on a1 after $9.996 baseline + $0.002 metered = $9.998 -> rounds to $0.00)
-	// aligns between CodexCandidatesForTier and RoutingSummary!
+	// Sub-cent remaining ($0.002 left on a1 out of $10) is well below the $3.00 safety floor:
+	// both CodexCandidatesForTier and RoutingSummary must fail closed and refuse it.
+	if cands, err := pool.CodexCandidatesForTier("", "api_key", TierBackground); !errors.Is(err, ErrAPIKeyCreditsExhausted) || len(cands) != 0 {
+		t.Fatalf("expected safety-floor block on $0.002 remaining, got cands=%+v err=%v", cands, err)
+	}
+	rtBlocked, _, _ := pool.RoutingSummary(filepath.Join(dir, "codex"), nil)
+	if rtBlocked.Background.Mode != "unavailable" || rtBlocked.CodexCredit != nil {
+		t.Fatalf("expected unavailable routing at safety floor, got %+v", rtBlocked)
+	}
+
+	// Just above safety floor ($3.20 left -> $0.20 usable >= $0.15 background reserve):
+	// CodexCandidatesForTier(TierBackground) and RoutingSummary.Background must stay aligned.
+	uFloor := 6.80
+	if _, err := store.CalibrateCredit(acct1, codex.CreditCalibration{GrantUSD: &g10, UsedUSD: &uFloor, ResetMetered: false}, now); err != nil {
+		t.Fatal(err)
+	}
 	cands, err := pool.CodexCandidatesForTier("", "api_key", TierBackground)
 	if err != nil || len(cands) != 1 || cands[0].ID != "a1" {
 		t.Fatalf("CodexCandidatesForTier = %+v, err=%v; want [a1]", cands, err)
 	}
 	rt, _, _ := pool.RoutingSummary(filepath.Join(dir, "codex"), nil)
-	if rt.Background.Mode != "promo_credits_first" || rt.Background.Account != "a1" {
-		t.Fatalf("RoutingSummary diverged from CodexCandidatesForTier on sub-cent remaining: %+v", rt.Background)
+	if rt.Background.Mode != CreditFallback || rt.Background.Account != "a1" {
+		t.Fatalf("RoutingSummary diverged from CodexCandidatesForTier above safety floor: %+v", rt.Background)
 	}
 
 	// Now add $12 over 12h ($24/day) trailing burn on recently-expired acctRec -> aggregate burn must include $24/day!

@@ -4,12 +4,81 @@
 package gateway
 
 import (
+	"maps"
 	"math"
 	"strings"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
+
+const (
+	// Per-request in-flight budget reservations (USD) held atomically while an
+	// API-key request is active, then reconciled against actual metered usage.
+	creditReservePrimaryUSD    = 0.50
+	creditReserveBackgroundUSD = 0.15
+	creditReserveImageUSD      = 0.25
+	creditReservePlatformUSD   = 0.05
+)
+
+func creditReserveForTier(tier string) float64 {
+	if strings.EqualFold(strings.TrimSpace(tier), TierBackground) {
+		return creditReserveBackgroundUSD
+	}
+	return creditReservePrimaryUSD
+}
+
+func creditReserveForModel(model, tier string) float64 {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(m, "mini") || strings.Contains(m, "nano") || strings.EqualFold(strings.TrimSpace(tier), TierBackground) {
+		return creditReserveBackgroundUSD
+	}
+	return creditReservePrimaryUSD
+}
+
+type creditReservation struct {
+	pool        *Pool
+	acct        codex.StoredAccount
+	reservedUSD float64
+	released    bool
+}
+
+func (r *creditReservation) Complete(delta codex.CreditCallDelta) {
+	if r == nil || r.pool == nil {
+		return
+	}
+	r.pool.creditMu.Lock()
+	defer r.pool.creditMu.Unlock()
+	if r.pool.CodexStore != nil && r.acct.AuthMode == codex.AuthModeAPIKey {
+		_ = r.pool.CodexStore.RecordCreditCall(r.acct, delta, r.pool.now())
+	}
+	r.releaseLocked()
+}
+
+func (r *creditReservation) Release() {
+	if r == nil || r.pool == nil {
+		return
+	}
+	r.pool.creditMu.Lock()
+	defer r.pool.creditMu.Unlock()
+	r.releaseLocked()
+}
+
+func (r *creditReservation) releaseLocked() {
+	if r.released {
+		return
+	}
+	r.released = true
+	if r.reservedUSD <= 0 || r.pool.inFlightCredit == nil {
+		return
+	}
+	rem := r.pool.inFlightCredit[r.acct.ID] - r.reservedUSD
+	if rem <= 1e-9 {
+		delete(r.pool.inFlightCredit, r.acct.ID)
+	} else {
+		r.pool.inFlightCredit[r.acct.ID] = rem
+	}
+}
 
 type AccountCreditStatus struct {
 	ID                    string     `json:"id"`
@@ -20,6 +89,10 @@ type AccountCreditStatus struct {
 	MeteredUSD            float64    `json:"metered_usd"`
 	UsedUSD               float64    `json:"used_usd"`
 	RemainingUSD          float64    `json:"remaining_usd"`
+	SafetyFloorUSD        float64    `json:"safety_floor_usd"`
+	InFlightUSD           float64    `json:"in_flight_usd,omitempty"`
+	UsableUSD             float64    `json:"usable_usd"`
+	AtSafetyFloor         bool       `json:"at_safety_floor,omitempty"`
 	RemainingPercent      int        `json:"remaining_percent"`
 	BurnRateUSDPerDay     float64    `json:"burn_rate_usd_per_day"`
 	DaysUntilExpiry       *float64   `json:"days_until_expiry,omitempty"`
@@ -46,6 +119,7 @@ type AccountCreditStatus struct {
 	hasKey          bool
 	rawGrantUSD     float64
 	rawRemainingUSD float64
+	rawUsableUSD    float64
 }
 
 func (s AccountCreditStatus) depleted() bool {
@@ -56,12 +130,24 @@ func (s AccountCreditStatus) depleted() bool {
 	return s.Exhausted || (grant > 0 && rem <= 0)
 }
 
+func (s AccountCreditStatus) spendable(minReserveUSD float64) bool {
+	if !s.hasKey || s.Expired || s.CoolingDown || s.depleted() || s.AtSafetyFloor {
+		return false
+	}
+	if s.rawGrantUSD <= 0 {
+		return true
+	}
+	return s.rawUsableUSD > 0 && s.rawUsableUSD+1e-9 >= minReserveUSD
+}
+
 type CreditsReport struct {
-	primaryCredits         []string
 	Accounts               []AccountCreditStatus `json:"accounts"`
+	SafetyFloorUSD         float64               `json:"safety_floor_usd"`
 	TotalGrantUSD          float64               `json:"total_grant_usd"`
 	TotalUsedUSD           float64               `json:"total_used_usd"`
 	TotalRemainingUSD      float64               `json:"total_remaining_usd"`
+	TotalUsableUSD         float64               `json:"total_usable_usd"`
+	TotalInFlightUSD       float64               `json:"total_in_flight_usd,omitempty"`
 	RemainingPercent       int                   `json:"remaining_percent"`
 	TotalBurnRateUSDPerDay float64               `json:"total_burn_rate_usd_per_day"`
 	RequiredBurnUSDPerDay  float64               `json:"required_burn_usd_per_day,omitempty"`
@@ -83,10 +169,22 @@ func roundMicroUSD(v float64) float64 {
 	return math.Round(v*1_000_000) / 1_000_000
 }
 
+func (p *Pool) snapshotCreditState() (*codex.CreditLedger, map[string]float64, error) {
+	p.creditMu.Lock()
+	defer p.creditMu.Unlock()
+	ledger, err := p.CodexStore.LoadCreditLedger()
+	if err != nil {
+		return nil, nil, err
+	}
+	return ledger, maps.Clone(p.inFlightCredit), nil
+}
+
 func (p *Pool) RecordAPIKeyUsage(acct codex.StoredAccount, delta codex.CreditCallDelta) {
 	if p == nil || p.CodexStore == nil || acct.AuthMode != codex.AuthModeAPIKey {
 		return
 	}
+	p.creditMu.Lock()
+	defer p.creditMu.Unlock()
 	_ = p.CodexStore.RecordCreditCall(acct, delta, p.now())
 }
 
@@ -94,52 +192,91 @@ func (p *Pool) MarkAPIKeyExhausted(acct codex.StoredAccount) {
 	if p == nil || p.CodexStore == nil || acct.AuthMode != codex.AuthModeAPIKey {
 		return
 	}
+	p.creditMu.Lock()
+	defer p.creditMu.Unlock()
 	_ = p.CodexStore.MarkCreditExhausted(acct, p.now())
 }
 
-func (p *Pool) codexCreditBlocked(acct codex.StoredAccount, native bool) bool {
-	if p == nil || acct.AuthMode != codex.AuthModeAPIKey {
-		return false
-	}
-	now := p.now()
+func (p *Pool) creditBudgetBlockedLocked(acct codex.StoredAccount, native bool, reserveUSD float64, now time.Time) (bool, codex.CreditEntry) {
 	if acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now) {
-		return true
+		return true, codex.CreditEntry{}
 	}
 	if native && p.isCoolingDown(BackendCodex, acct.ID, now) {
-		return true
+		return true, codex.CreditEntry{}
 	}
 	if p.CodexStore == nil {
-		return false
+		return false, codex.CreditEntry{}
 	}
 	ledger, err := p.CodexStore.LoadCreditLedger()
 	if err != nil {
-		return native
+		return native, codex.CreditEntry{}
 	}
 	entry, _ := ledger.Lookup(acct)
-	if entry.Exhausted || (entry.GrantUSD > 0 && entry.RemainingUSD(now, acct.SubscriptionExpiresAt) <= 0) {
-		return true
+	if entry.Exhausted {
+		return true, entry
 	}
-	return native && entry.GrantUSD <= 0
+	if entry.GrantUSD <= 0 {
+		return native, entry
+	}
+	usable := entry.UsableUSD(now, acct.SubscriptionExpiresAt) - p.inFlightCredit[acct.ID]
+	if usable <= 0 || usable+1e-9 < reserveUSD {
+		return true, entry
+	}
+	return false, entry
+}
+
+func (p *Pool) codexCreditBlocked(acct codex.StoredAccount, native bool, reserveUSD float64) bool {
+	if p == nil || acct.AuthMode != codex.AuthModeAPIKey {
+		return false
+	}
+	p.creditMu.Lock()
+	defer p.creditMu.Unlock()
+	blocked, _ := p.creditBudgetBlockedLocked(acct, native, reserveUSD, p.now())
+	return blocked
+}
+
+// reserveAPIKeyCredit atomically verifies that an API-key org is above its
+// zero-overage safety floor after accounting for all active in-flight spend,
+// and reserves reserveUSD until Complete or Release is called.
+func (p *Pool) reserveAPIKeyCredit(acct codex.StoredAccount, reserveUSD float64, native bool) (*creditReservation, bool) {
+	if p == nil || acct.AuthMode != codex.AuthModeAPIKey {
+		return nil, true
+	}
+	p.creditMu.Lock()
+	defer p.creditMu.Unlock()
+	blocked, entry := p.creditBudgetBlockedLocked(acct, native, reserveUSD, p.now())
+	if blocked {
+		return nil, false
+	}
+	res := &creditReservation{pool: p, acct: acct}
+	if entry.GrantUSD > 0 && reserveUSD > 0 {
+		if p.inFlightCredit == nil {
+			p.inFlightCredit = make(map[string]float64)
+		}
+		p.inFlightCredit[acct.ID] += reserveUSD
+		res.reservedUSD = reserveUSD
+	}
+	return res, true
 }
 
 func (p *Pool) CreditsSummary() (*CreditsReport, error) {
 	now := p.now()
 	if p == nil || p.CodexStore == nil {
-		return &CreditsReport{Accounts: []AccountCreditStatus{}, UpdatedAt: now.UTC()}, nil
+		return &CreditsReport{Accounts: []AccountCreditStatus{}, SafetyFloorUSD: codex.CreditSafetyFloorUSD, UpdatedAt: now.UTC()}, nil
 	}
 	data, err := p.CodexStore.Load()
 	if err != nil {
 		return nil, err
 	}
-	ledger, err := p.CodexStore.LoadCreditLedger()
+	ledger, inFlight, err := p.snapshotCreditState()
 	if err != nil {
 		return nil, err
 	}
 
-	return p.creditForecast(data.Accounts, ledger, now), nil
+	return p.creditForecast(data.Accounts, ledger, inFlight, now), nil
 }
 
-func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.CreditLedger, now time.Time) *CreditsReport {
+func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.CreditLedger, inFlight map[string]float64, now time.Time) *CreditsReport {
 	var apiAccts []codex.StoredAccount
 	for _, acct := range accounts {
 		if acct.AuthMode == codex.AuthModeAPIKey {
@@ -149,15 +286,26 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 	sortAPIKeyAccountsByExpiry(apiAccts)
 
 	out := &CreditsReport{
-		Accounts:  make([]AccountCreditStatus, 0, len(apiAccts)),
-		UpdatedAt: now.UTC(),
+		Accounts:       make([]AccountCreditStatus, 0, len(apiAccts)),
+		SafetyFloorUSD: codex.CreditSafetyFloorUSD,
+		UpdatedAt:      now.UTC(),
 	}
 	var rawTotalBurn float64
+	var rawTotalUsable float64
+	var rawTotalInFlight float64
 	for _, acct := range apiAccts {
 		entry, ok := ledger.Lookup(acct)
 		expired := acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now)
 		used := entry.UsedUSD()
 		rem := entry.RemainingUSD(now, acct.SubscriptionExpiresAt)
+		floor := entry.SafetyFloorUSD()
+		reserved := inFlight[acct.ID]
+		usableNoInFlight := entry.UsableUSD(now, acct.SubscriptionExpiresAt)
+		rawUsable := usableNoInFlight - reserved
+		if rawUsable < 0 {
+			rawUsable = 0
+		}
+		atFloor := !expired && !entry.Exhausted && entry.GrantUSD > 0 && rem > 0 && usableNoInFlight <= 0
 		pct := entry.RemainingPercent(now, acct.SubscriptionExpiresAt)
 		cooling := p.isCoolingDown(BackendCodex, acct.ID, now)
 		rawBurn := ledger.BurnRateUSDPerDay(acct, now)
@@ -182,6 +330,10 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 			MeteredUSD:        roundMicroUSD(entry.MeteredUSD),
 			UsedUSD:           roundCents(used),
 			RemainingUSD:      roundCents(rem),
+			SafetyFloorUSD:    roundCents(floor),
+			InFlightUSD:       roundCents(reserved),
+			UsableUSD:         roundCents(rawUsable),
+			AtSafetyFloor:     atFloor,
 			RemainingPercent:  pct,
 			BurnRateUSDPerDay: burn,
 			Requests:          entry.Requests,
@@ -202,6 +354,7 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 			hasKey:            acct.AuthData.Key != nil && strings.TrimSpace(*acct.AuthData.Key) != "",
 			rawGrantUSD:       entry.GrantUSD,
 			rawRemainingUSD:   rem,
+			rawUsableUSD:      rawUsable,
 		}
 		switch {
 		case expired:
@@ -214,6 +367,12 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 				st.DaysUntilExpiry = &d
 			}
 			st.ForecastStatus = "exhausted"
+		case atFloor:
+			if acct.SubscriptionExpiresAt != nil {
+				d := roundTenths(math.Max(0, acct.SubscriptionExpiresAt.Sub(now).Hours()/24.0))
+				st.DaysUntilExpiry = &d
+			}
+			st.ForecastStatus = "safety_floor"
 		default:
 			if acct.SubscriptionExpiresAt != nil {
 				rawDays := math.Max(0, acct.SubscriptionExpiresAt.Sub(now).Hours()/24.0)
@@ -251,18 +410,22 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 		out.TotalGrantUSD += entry.GrantUSD
 		if !expired {
 			out.TotalRemainingUSD += rem
+			rawTotalUsable += rawUsable
+			rawTotalInFlight += reserved
 			rawTotalBurn += rawBurn
 		} else {
 			rawTotalBurn += ledger.Trailing24hBurnRateUSDPerDay(acct, now)
 		}
 		out.TotalUsedUSD += used
-		if st.hasKey && !expired && !st.depleted() && !cooling {
+		if st.spendable(creditReservePlatformUSD) {
 			out.ActivePoolAccounts++
 		}
 	}
 	out.TotalGrantUSD = roundCents(out.TotalGrantUSD)
 	out.TotalUsedUSD = roundCents(out.TotalUsedUSD)
 	out.TotalRemainingUSD = roundCents(out.TotalRemainingUSD)
+	out.TotalUsableUSD = roundCents(rawTotalUsable)
+	out.TotalInFlightUSD = roundCents(rawTotalInFlight)
 	out.TotalBurnRateUSDPerDay = roundCents(rawTotalBurn)
 	if rawTotalBurn > 0 && out.TotalBurnRateUSDPerDay == 0 {
 		out.TotalBurnRateUSDPerDay = 0.01
@@ -282,8 +445,6 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 	prevHours := 0.0
 	unspent := 0.0
 	burnPerHour := rawTotalBurn / 24.0
-	// Include earlier grants needed to reach a shortfall at a later deadline.
-	var ready []string
 	for _, st := range out.Accounts {
 		if st.ExpiresAt == nil || st.Expired || st.depleted() || st.rawRemainingUSD <= 0 {
 			continue
@@ -296,18 +457,11 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 		}
 		availHours += hours - prevHours
 		prevHours = hours
-		eligible := hours <= 14*24 && !st.CoolingDown && st.hasKey
-		if eligible {
-			ready = append(ready, st.ID)
-		}
 		budget := burnPerHour * availHours
 		if burnPerHour > 0 && budget >= st.rawRemainingUSD {
 			availHours -= st.rawRemainingUSD / burnPerHour
 		} else {
 			unspent += st.rawRemainingUSD - budget
-			if eligible && roundCents(unspent) > 0 {
-				out.primaryCredits = ready
-			}
 			availHours = 0
 		}
 	}

@@ -11,12 +11,16 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
+
+const exhaustedCodexQuota = `{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000}}}`
 
 func nativeCreditServer(t *testing.T, days int, quota string) *Server {
 	t.Helper()
@@ -44,6 +48,7 @@ func nativeCreditServer(t *testing.T, days int, quota string) *Server {
 		{"unknown", now.Add(time.Hour), 0, 0},
 		{"expired", now, 100, 0},
 		{"spent", now.Add(2 * time.Hour), 10, 10},
+		{"at-floor", now.Add(90 * time.Minute), 40, 37.50},
 		{"missing-key", now.Add(3 * time.Hour), 10, 0},
 		{"first", first, 9.55, 0},
 	} {
@@ -70,11 +75,11 @@ func TestNativeCreditOrder(t *testing.T) {
 		name           string
 		days, headroom int
 		want           []string
-		mode           string
 	}{
-		{"drain", 7, 90, []string{"first", "later", "acc-1", "acc-2"}, CreditDrain},
-		{"normal", 21, 90, []string{"acc-1", "acc-2", "first", "later"}, CreditFallback},
-		{"exhausted", 21, 0, []string{"first", "later"}, CreditFallback},
+		// Strict subscription-first: even 2-day expiring credits never pre-empt healthy OAuth.
+		{"expiring soon stays OAuth first", 2, 90, []string{"acc-1", "acc-2", "first", "later"}},
+		{"normal", 21, 90, []string{"acc-1", "acc-2", "first", "later"}},
+		{"exhausted falls back soonest-expiring first", 21, 0, []string{"first", "later"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := nativeCreditServer(t, tc.days, availableWeeklyQuota)
@@ -106,21 +111,20 @@ func TestNativeCreditOrder(t *testing.T) {
 					}
 					break
 				}
-				if rt.CodexCredit == nil || rt.CodexCredit.Account != alias || rt.CodexCredit.Mode != tc.mode || rt.CodexCredit.Model != "gpt-6.3-astra" {
+				if rt.CodexCredit == nil || rt.CodexCredit.Account != alias || rt.CodexCredit.Mode != CreditFallback || rt.CodexCredit.Model != "gpt-6.3-astra" {
 					t.Fatalf("credit target %+v", rt.CodexCredit)
 				}
 				p.MarkCooldown(BackendCodex, alias, time.Hour)
 			}
 			candidates, _ := p.codexCandidates("", nativePoolAuth, TierPrimary)
 			if _, hasAPI := candidateModes(candidates); hasAPI {
-				t.Fatal("all grants cooling, unavailable or spent")
+				t.Fatal("all grants cooling, at safety floor, unavailable or spent")
 			}
 		})
 	}
 }
 
 func TestNativeCreditRequests(t *testing.T) {
-	const exhausted = `{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000}}}`
 	for _, tc := range []struct {
 		name         string
 		days         int
@@ -129,14 +133,13 @@ func TestNativeCreditRequests(t *testing.T) {
 		want         []string
 		wantModel    string
 	}{
-		{"drain zstd", 7, availableWeeklyQuota, "gpt-6.3-astra", 0, []string{"fixture-first"}, "gpt-6.3-astra"},
-		{"reserve", 21, nearWeeklyLimit, "gpt-6.3-astra", 0, []string{"fixture-first"}, "gpt-6.3-astra"},
-		{"live exhaustion", 21, exhausted, "gpt-5.4", 0, []string{"fixture-first"}, "gpt-5.4"},
-		{"exhausted key", 7, availableWeeklyQuota, "gpt-6.3-astra", 429, []string{"fixture-first", "fixture-later"}, "gpt-6.3-astra"},
-		{"unhealthy key", 7, availableWeeklyQuota, "gpt-5.3-codex", 401, []string{"fixture-first", "fixture-later"}, "gpt-5.4"},
-		{"both keys fail", 7, availableWeeklyQuota, "gpt-6.3-astra", 503, []string{"fixture-first", "fixture-later", "test-token-1"}, "gpt-6.3-astra"},
-		{"OAuth first", 21, availableWeeklyQuota, "gpt-6.3-astra", 0, []string{"test-token-1"}, "gpt-6.3-astra"},
-		{"OAuth 429", 21, availableWeeklyQuota, "gpt-6.3-astra", 429, []string{"test-token-1", "test-token-2", "fixture-first"}, "gpt-6.3-astra"},
+		{"expiring credits never preempt healthy OAuth", 2, availableWeeklyQuota, "gpt-6.3-astra", 0, []string{"test-token-1"}, "gpt-6.3-astra"},
+		{"reserve fallback zstd", 2, nearWeeklyLimit, "gpt-6.3-astra", 0, []string{"fixture-first"}, "gpt-6.3-astra"},
+		{"live exhaustion fallback", 21, exhaustedCodexQuota, "gpt-5.4", 0, []string{"fixture-first"}, "gpt-5.4"},
+		{"exhausted key failover", 2, exhaustedCodexQuota, "gpt-6.3-astra", 429, []string{"fixture-first", "fixture-later"}, "gpt-6.3-astra"},
+		{"unhealthy key failover", 2, exhaustedCodexQuota, "gpt-5.3-codex", 401, []string{"fixture-first", "fixture-later"}, "gpt-5.4"},
+		{"OAuth first normal", 21, availableWeeklyQuota, "gpt-6.3-astra", 0, []string{"test-token-1"}, "gpt-6.3-astra"},
+		{"OAuth 429 falls back to API credits", 21, availableWeeklyQuota, "gpt-6.3-astra", 429, []string{"test-token-1", "test-token-2", "fixture-first"}, "gpt-6.3-astra"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := nativeCreditServer(t, tc.days, tc.quota)
@@ -225,6 +228,7 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 		firstStatus    int
 		firstBody      string
 		mutate         func(s *Server, data *codex.AccountsStore)
+		wantStatus     int
 		wantCalls      []string
 		wantServed     string
 		wantFirstExh   bool
@@ -240,19 +244,20 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 			mutate: func(s *Server, data *codex.AccountsStore) {
 				s.Pool.MarkAPIKeyExhausted(*data.ByID("later"))
 			},
-			wantCalls:     []string{"fixture-first", "test-token-1"},
-			wantServed:    "account 1",
+			wantStatus:    503,
+			wantCalls:     []string{"fixture-first"},
 			wantFirstCool: true,
 		},
 		{
-			name:        "midflight depleted grant skipped",
+			name:        "midflight grant at safety floor skipped",
 			firstStatus: 503,
 			firstBody:   "unavailable",
 			mutate: func(s *Server, data *codex.AccountsStore) {
-				s.Pool.RecordAPIKeyUsage(*data.ByID("later"), codex.CreditCallDelta{CostUSD: 90.82})
+				// Leave exactly $3.00 (at the safety floor) on later ($90.82 grant).
+				s.Pool.RecordAPIKeyUsage(*data.ByID("later"), codex.CreditCallDelta{CostUSD: 87.82})
 			},
-			wantCalls:     []string{"fixture-first", "test-token-1"},
-			wantServed:    "account 1",
+			wantStatus:    503,
+			wantCalls:     []string{"fixture-first"},
 			wantFirstCool: true,
 		},
 		{
@@ -263,14 +268,26 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 				exp := data.ByID("later").SubscriptionExpiresAt.Add(time.Second)
 				s.Pool.Now = func() time.Time { return exp }
 			},
-			wantCalls:     []string{"fixture-first", "test-token-1"},
-			wantServed:    "account 1",
+			wantStatus:    503,
+			wantCalls:     []string{"fixture-first"},
 			wantFirstCool: true,
 		},
 		{
 			name:           "http 400 billing hard limit fails over and marks exhausted",
 			firstStatus:    400,
 			firstBody:      `{"error":{"code":"billing_hard_limit_reached","message":"Billing hard limit has been reached."}}`,
+			wantStatus:     200,
+			wantCalls:      []string{"fixture-first", "fixture-later"},
+			wantServed:     "later",
+			wantFirstExh:   true,
+			wantFirstCool:  true,
+			wantLaterInTok: 2,
+		},
+		{
+			name:           "http 429 insufficient quota fails over and marks exhausted",
+			firstStatus:    429,
+			firstBody:      `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota."}}`,
+			wantStatus:     200,
 			wantCalls:      []string{"fixture-first", "fixture-later"},
 			wantServed:     "later",
 			wantFirstExh:   true,
@@ -281,6 +298,18 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 			name:           "sse billing hard limit fails over and marks exhausted",
 			firstStatus:    200,
 			firstBody:      "data: " + `{"type":"response.failed","response":{"error":{"code":"billing_hard_limit_reached","message":"Billing hard limit has been reached."}}}` + "\n\n",
+			wantStatus:     200,
+			wantCalls:      []string{"fixture-first", "fixture-later"},
+			wantServed:     "later",
+			wantFirstExh:   true,
+			wantFirstCool:  true,
+			wantLaterInTok: 2,
+		},
+		{
+			name:           "sse insufficient quota fails over and marks exhausted",
+			firstStatus:    200,
+			firstBody:      "data: " + `{"type":"response.failed","response":{"error":{"code":"insufficient_quota","message":"You exceeded your current quota."}}}` + "\n\n",
+			wantStatus:     200,
 			wantCalls:      []string{"fixture-first", "fixture-later"},
 			wantServed:     "later",
 			wantFirstExh:   true,
@@ -291,6 +320,7 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 			name:           "sse model_not_found fails over without cooling or metering",
 			firstStatus:    200,
 			firstBody:      "data: " + `{"type":"response.failed","response":{"error":{"code":"model_not_found","message":"model does not exist"}}}` + "\n\n",
+			wantStatus:     200,
 			wantCalls:      []string{"fixture-first", "fixture-later"},
 			wantServed:     "later",
 			wantFirstCool:  false,
@@ -300,6 +330,7 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 			name:           "sse retryable failure meters reported usage once",
 			firstStatus:    200,
 			firstBody:      "data: " + `{"type":"response.failed","response":{"error":{"code":"server_error","message":"unavailable"},"usage":{"input_tokens":1000,"output_tokens":10}}}` + "\n\n",
+			wantStatus:     200,
 			wantCalls:      []string{"fixture-first", "fixture-later"},
 			wantServed:     "later",
 			wantFirstCool:  true,
@@ -309,7 +340,7 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := nativeCreditServer(t, 7, availableWeeklyQuota)
+			s := nativeCreditServer(t, 7, exhaustedCodexQuota)
 			data, err := s.Pool.CodexStore.Load()
 			if err != nil {
 				t.Fatal(err)
@@ -339,8 +370,11 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer test-token-1")
 			rec := httptest.NewRecorder()
 			s.ServeHTTP(rec, r)
-			if rec.Code != 200 || !slices.Equal(calls, tc.wantCalls) || rec.Header().Get(HeaderAccount) != tc.wantServed || rec.Body.String() != completedCodexTestStream {
-				t.Fatalf("status=%d calls=%v served=%q body=%q", rec.Code, calls, rec.Header().Get(HeaderAccount), rec.Body.String())
+			if rec.Code != tc.wantStatus || !slices.Equal(calls, tc.wantCalls) {
+				t.Fatalf("status=%d (want %d) calls=%v (want %v) body=%q", rec.Code, tc.wantStatus, calls, tc.wantCalls, rec.Body.String())
+			}
+			if tc.wantStatus == 200 && (rec.Header().Get(HeaderAccount) != tc.wantServed || rec.Body.String() != completedCodexTestStream) {
+				t.Fatalf("served=%q body=%q", rec.Header().Get(HeaderAccount), rec.Body.String())
 			}
 			ledger, err := s.Pool.CodexStore.LoadCreditLedger()
 			if err != nil {
@@ -362,6 +396,316 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConcurrentInFlightCreditSafetyFloor(t *testing.T) {
+	t.Run("concurrent requests near floor cannot exceed usable headroom and fail over cleanly", func(t *testing.T) {
+		s := nativeCreditServer(t, 2, exhaustedCodexQuota)
+		now := s.Pool.now()
+		data, err := s.Pool.CodexStore.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Seed first org at $5.00 remaining ($2.00 usable above $3.00 floor -> max 4 concurrent $0.50 primary reservations).
+		if _, err := s.Pool.CodexStore.CalibrateCredit(*data.ByID("first"), CreditCalibrationHelper(40.0, 35.0, nil), now); err != nil {
+			t.Fatal(err)
+		}
+		// Exhaust both OAuth seats in pool headroom cache so all 10 goroutines race straight into API credits.
+		for _, id := range []string{"acc-1", "acc-2"} {
+			s.Pool.UpdateCodexSeatHeadroom(id, 0, true)
+		}
+
+		const workers = 10
+		const maxFirstConcurrent = 4 // floor($2.00 / $0.50)
+		var firstInFlight, firstPeak, firstTotal, laterTotal atomic.Int32
+		firstFilled := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var closeFilled sync.Once
+
+		// Heavy usage stream (~$0.48 per gpt-6.3-astra call: 60k uncached input * $8/M = $0.48).
+		heavyStream := "data: " + `{"type":"response.completed","response":{"id":"resp_heavy","usage":{"input_tokens":60000,"output_tokens":0}}}` + "\n\ndata: [DONE]\n\n"
+
+		s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			switch tok {
+			case "fixture-first":
+				cur := firstInFlight.Add(1)
+				for {
+					prev := firstPeak.Load()
+					if cur <= prev || firstPeak.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				firstTotal.Add(1)
+				if cur == maxFirstConcurrent {
+					closeFilled.Do(func() { close(firstFilled) })
+				}
+				<-releaseFirst
+				firstInFlight.Add(-1)
+			case "fixture-later":
+				laterTotal.Add(1)
+			default:
+				t.Errorf("unexpected token %q", tok)
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(heavyStream)),
+			}, nil
+		})
+
+		start := make(chan struct{})
+		codes := make([]int, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				r := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"test","store":false}`))
+				r.RemoteAddr = "127.0.0.1:5000"
+				r.Header.Set("Authorization", "Bearer test-token-1")
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, r)
+				codes[idx] = rec.Code
+			}(i)
+		}
+		close(start)
+
+		select {
+		case <-firstFilled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for first org in-flight slots to fill")
+		}
+		// Give the remaining 6 workers time to hit the reservation gate and fail over to later while first is held full.
+		deadline := time.Now().Add(5 * time.Second)
+		for laterTotal.Load() < workers-maxFirstConcurrent && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(releaseFirst)
+		wg.Wait()
+
+		for i, code := range codes {
+			if code != 200 {
+				t.Fatalf("worker %d status=%d, want 200", i, code)
+			}
+		}
+		if peak := firstPeak.Load(); peak > maxFirstConcurrent {
+			t.Fatalf("first org concurrent peak=%d, exceeded budget cap %d", peak, maxFirstConcurrent)
+		}
+		if got := firstTotal.Load(); got != maxFirstConcurrent {
+			t.Fatalf("first org total calls=%d, want %d (overflow must fail over to later)", got, maxFirstConcurrent)
+		}
+		if got := laterTotal.Load(); got != workers-maxFirstConcurrent {
+			t.Fatalf("later org total calls=%d, want %d", got, workers-maxFirstConcurrent)
+		}
+		report, err := s.Pool.CreditsSummary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalInFlightUSD != 0 {
+			t.Fatalf("leaked in-flight reservation: $%.2f", report.TotalInFlightUSD)
+		}
+		for _, acct := range report.Accounts {
+			if acct.ID == "first" {
+				// 4 calls * $0.48 = $1.92 spent -> $3.08 remaining ($0.08 usable < $0.50 primary reserve).
+				if acct.RemainingUSD < codex.CreditSafetyFloorUSD || acct.RemainingUSD <= 0 {
+					t.Fatalf("first org crossed safety floor: %+v", acct)
+				}
+			}
+		}
+	})
+
+	t.Run("single org near floor refuses overflow with 429 and never crosses zero", func(t *testing.T) {
+		s := nativeCreditServer(t, 2, exhaustedCodexQuota)
+		now := s.Pool.now()
+		data, err := s.Pool.CodexStore.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep only OAuth seats (exhausted) and first org with $4.00 remaining ($1.00 usable -> max 2 concurrent $0.50 calls).
+		data.Accounts = []codex.StoredAccount{*data.ByID("acc-1"), *data.ByID("first")}
+		if err := s.Pool.CodexStore.Save(data); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Pool.CodexStore.CalibrateCredit(*data.ByID("first"), CreditCalibrationHelper(40.0, 36.0, nil), now); err != nil {
+			t.Fatal(err)
+		}
+		s.Pool.UpdateCodexSeatHeadroom("acc-1", 0, true)
+
+		const workers = 10
+		const maxAdmitted = 2
+		var admitted atomic.Int32
+		filled := make(chan struct{})
+		release := make(chan struct{})
+		var closeFilled sync.Once
+		// Each admitted call costs $0.56 (70k uncached input on gpt-6.3-astra * $8/M = $0.56) -> 2 calls = $1.12 -> remaining $2.88 (> $0.00, below $3.00 floor).
+		heavyStream := "data: " + `{"type":"response.completed","response":{"id":"resp_heavy2","usage":{"input_tokens":70000,"output_tokens":0}}}` + "\n\ndata: [DONE]\n\n"
+
+		s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+			if admitted.Add(1) == maxAdmitted {
+				closeFilled.Do(func() { close(filled) })
+			}
+			<-release
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(heavyStream)),
+			}, nil
+		})
+
+		start := make(chan struct{})
+		codes := make([]int, workers)
+		bodies := make([]string, workers)
+		var rejected atomic.Int32
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				r := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"test","store":false}`))
+				r.RemoteAddr = "127.0.0.1:5000"
+				r.Header.Set("Authorization", "Bearer test-token-1")
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, r)
+				codes[idx] = rec.Code
+				bodies[idx] = rec.Body.String()
+				if rec.Code == http.StatusTooManyRequests {
+					rejected.Add(1)
+				}
+			}(i)
+		}
+		close(start)
+
+		select {
+		case <-filled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for admitted workers")
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for rejected.Load() < workers-maxAdmitted && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(release)
+		wg.Wait()
+
+		okCount, rejCount := 0, 0
+		for i, code := range codes {
+			switch code {
+			case 200:
+				okCount++
+			case http.StatusTooManyRequests:
+				rejCount++
+				if !strings.Contains(bodies[i], "credit_balance_exhausted") && !strings.Contains(bodies[i], "quota_exhausted") {
+					t.Fatalf("worker %d 429 body=%q, want credit_balance_exhausted or quota_exhausted", i, bodies[i])
+				}
+			default:
+				t.Fatalf("worker %d unexpected status=%d body=%q", i, code, bodies[i])
+			}
+		}
+		if okCount != maxAdmitted || rejCount != workers-maxAdmitted || admitted.Load() != maxAdmitted {
+			t.Fatalf("ok=%d rejected=%d upstream_hits=%d, want %d/%d/%d", okCount, rejCount, admitted.Load(), maxAdmitted, workers-maxAdmitted, maxAdmitted)
+		}
+
+		// Org is now at $2.88 remaining (below $3.00 safety floor, well above $0.00 overage).
+		report, err := s.Pool.CreditsSummary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Accounts) != 1 || report.Accounts[0].RemainingUSD <= 0 || report.Accounts[0].UsableUSD != 0 || !report.Accounts[0].AtSafetyFloor || report.ActivePoolAccounts != 0 {
+			t.Fatalf("unexpected post-burst credit state: %+v", report)
+		}
+		rt, _, err := s.Pool.RoutingSummary(s.CodexHome, nil)
+		if err != nil || rt.CodexCredit != nil {
+			t.Fatalf("expected CodexCredit=nil at safety floor, got %+v err=%v", rt.CodexCredit, err)
+		}
+		// Subsequent request fails closed immediately without hitting upstream.
+		rNext := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"test","store":false}`))
+		rNext.RemoteAddr = "127.0.0.1:5000"
+		rNext.Header.Set("Authorization", "Bearer test-token-1")
+		recNext := httptest.NewRecorder()
+		s.ServeHTTP(recNext, rNext)
+		if recNext.Code != http.StatusTooManyRequests || admitted.Load() != maxAdmitted {
+			t.Fatalf("post-floor request status=%d hits=%d, want 429 and no extra upstream hit", recNext.Code, admitted.Load())
+		}
+	})
+
+	t.Run("concurrent platform image calls near floor cannot race past reserve", func(t *testing.T) {
+		s := nativeCreditServer(t, 2, exhaustedCodexQuota)
+		now := s.Pool.now()
+		data, err := s.Pool.CodexStore.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data.Accounts = []codex.StoredAccount{*data.ByID("first")}
+		if err := s.Pool.CodexStore.Save(data); err != nil {
+			t.Fatal(err)
+		}
+		// $3.60 remaining -> $0.60 usable above $3.00 floor; each n=2 high image call costs $0.34 -> max 1 concurrent!
+		if _, err := s.Pool.CodexStore.CalibrateCredit(*data.ByID("first"), CreditCalibrationHelper(40.0, 36.40, nil), now); err != nil {
+			t.Fatal(err)
+		}
+
+		const workers = 8
+		var hits atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			once.Do(func() { close(entered) })
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"created":1,"data":[{"b64_json":"AA=="}]}`))
+		}))
+		defer upstream.Close()
+		s.OpenAIBaseURL = upstream.URL
+		s.HTTPClient = upstream.Client()
+
+		start := make(chan struct{})
+		codes := make([]int, workers)
+		var rejected atomic.Int32
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-1","quality":"high","n":2}`))
+				req.Header.Set("Authorization", "Bearer test")
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, req)
+				codes[idx] = rec.Code
+				if rec.Code == http.StatusTooManyRequests {
+					rejected.Add(1)
+				}
+			}(i)
+		}
+		close(start)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for admitted image worker")
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for rejected.Load() < workers-1 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(release)
+		wg.Wait()
+
+		if hits.Load() != 1 || rejected.Load() != workers-1 {
+			t.Fatalf("hits=%d rejected=%d codes=%v, want 1/%d", hits.Load(), rejected.Load(), codes, workers-1)
+		}
+		report, err := s.Pool.CreditsSummary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalInFlightUSD != 0 || report.Accounts[0].RemainingUSD < codex.CreditSafetyFloorUSD {
+			t.Fatalf("unexpected image post-burst credit state: %+v", report)
+		}
+	})
 }
 
 func TestChatCompletionsRetryMetering(t *testing.T) {

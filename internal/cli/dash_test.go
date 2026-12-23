@@ -106,7 +106,7 @@ func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
 				must(json.Unmarshal(doc.Data, &report))
 				data, err := store.Load()
 				must(err)
-				primary, background := "api_credits_only", "promo_credits_first"
+				primary, background := "api_credits_only", gateway.CreditFallback
 				if kind == "late" && step == 1 {
 					must(os.Remove(store.CreditLedgerPath()))
 					primary, background = "unavailable", "unavailable"
@@ -122,18 +122,20 @@ func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
 
 func TestCodexRoutingInDashAndStatus(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		seats int
-		days  int
-		want  string
+		name     string
+		seats    int
+		days     int
+		promoUSD float64
+		want     string
 	}{
-		{"drain", 85, 7, "drain expiring credits -> promo_org (gpt-6.3-astra)"},
-		{"standby", 85, 21, "OAuth first · credit fallback -> promo_org (gpt-6.3-astra)"},
-		{"fallback", 0, 21, "OAuth exhausted -> promo_org (gpt-6.3-astra)"},
+		{"expiring soon stays OAuth first", 85, 2, 9.55, "OAuth first · credit fallback -> promo_org (gpt-6.3-astra)"},
+		{"standby", 85, 21, 9.55, "OAuth first · credit fallback -> promo_org (gpt-6.3-astra)"},
+		{"fallback when OAuth exhausted", 0, 21, 9.55, "OAuth exhausted -> promo_org (gpt-6.3-astra)"},
+		{"safety floor stops fallback", 0, 2, 2.50, "no available seats or credits"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, _ := sessionFixture(t)
-			store, usage, addr := setupCodexPoolFixture(t, env, tc.seats, 9.55)
+			store, usage, addr := setupCodexPoolFixture(t, env, tc.seats, tc.promoUSD)
 			data, err := store.Load()
 			if err != nil {
 				t.Fatal(err)
@@ -424,11 +426,14 @@ func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
 	if len(d.CreditGrants) != 1 || d.CreditGrants[0].ForecastStatus != "at_risk" || d.CreditGrants[0].ProjectedUnspentUSD != 30 {
 		t.Fatalf("unexpected credit grant forecast: %+v", d.CreditGrants)
 	}
-	if d.Routing.Primary.Model != "gpt-5.4" || d.Routing.Primary.Mode != "expiring_credits_first" {
-		t.Fatalf("unexpected primary routing model: %+v", d.Routing.Primary)
+	if d.Routing.Primary.Model != gateway.DefaultAgyPrimaryModel || d.Routing.Primary.Mode != "oauth_headroom_first" {
+		t.Fatalf("unexpected primary routing model (strict subscription-first must prefer OAuth): %+v", d.Routing.Primary)
 	}
-	if d.Routing.AutopilotState != "draining_expiring_credits" || d.Routing.Background.Account != "promo-org" || d.Routing.Background.Mode != "promo_credits_first" {
+	if d.Routing.AutopilotState != "oauth_first_credit_fallback" || d.Routing.Background.Mode != "oauth_first" {
 		t.Fatalf("unexpected routing summary: %+v", d.Routing)
+	}
+	if d.Routing.CodexCredit == nil || d.Routing.CodexCredit.Account != "promo-org" || d.Routing.CodexCredit.Mode != gateway.CreditFallback || d.Routing.CodexCredit.UsableUSD != 35 || d.Routing.CodexCredit.SafetyFloorUSD != codex.CreditSafetyFloorUSD {
+		t.Fatalf("unexpected fallback codex credit summary: %+v", d.Routing.CodexCredit)
 	}
 	if d.Routing.PrimaryRequests != 7 || d.Routing.BackgroundRequests != 19 || d.Routing.PromoCreditRequests != 17 || d.Routing.PromoFallbackRequests != 2 {
 		t.Fatalf("unexpected live gateway routing stats: %+v", d.Routing)
@@ -438,7 +443,7 @@ func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
 	txtApp, txtOut, txtErr := env.app("")
 	txtApp.CodexStore = codexStore
 	txtApp.GatewaySettingsPath = settingsPath
-	txtApp.Width = 100
+	txtApp.Width = 120
 	var frame []string
 	if code := txtApp.dashOnce(&frame); code != 0 {
 		t.Fatalf("dashOnce frame 1 exit %d: %s", code, txtErr)
@@ -450,7 +455,8 @@ func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
 		"FORECAST",
 		"$4.00/d",
 		"2.0d · -$30",
-		"Routing  primary -> promo-org (credits gpt-5.4) · bg -> promo-org (credits gpt-5.4-mini)",
+		"$35.00 usable ($3/org floor)",
+		"Routing  primary -> primary-agy (gemini-4-neon-high) · bg -> primary-agy (flash gemini-3.8-flash-low)",
 		"Traffic  primary=7 · background=19 · total promo=17, fallback=2",
 	} {
 		if !strings.Contains(firstFrame, want) {

@@ -122,7 +122,7 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch prepare-session launch [--auto | --agent <id> | --model <id>] [--effort <level>] [--work <kind>] [--category <name>] [--complexity low|medium|high] [--session <id>] [--json] -- <orca command...>",
 			"quotaswitch prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]",
 		},
-		Description: "Codex uses tracked API credits at risk of expiry first, then OAuth, then remaining grants.\n" +
+		Description: "Codex uses OAuth subscription seats first and falls back to tracked API credits above the safety floor only when OAuth seats are exhausted.\n" +
 			"Hard work tries Gemini (gemini-4-neon high) then Codex (gpt-6.3-astra xhigh).\n" +
 			"Coding tries Codex then Gemini. Creative, research, and coordination use Gemini only.\n" +
 			"Codex keeps Astra on API credits. Launch runs Orca once and manages leases.",

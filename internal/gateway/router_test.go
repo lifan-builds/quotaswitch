@@ -287,13 +287,13 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 		t.Fatalf("primary model=%q service_tier=%q, want gpt-6.2-sol / priority", lastCodexModel, lastCodexServiceTier)
 	}
 
-	pool.UpdateSeatHeadroom(BackendCodex, activeOAuthID, 0)
-	pool.UpdateSeatHeadroom(BackendCodex, "oauth-secondary", 3)
-	primary := doReq("/v1/chat/completions", `{"model":"quotaswitch/primary","messages":[{"role":"user","content":"design"}]}`, nil)
-	if primary.Code != 200 || primary.Header().Get(HeaderAccount) != "promo-soon" || lastCodexModel != DefaultAPIKeyPrimaryModel {
-		t.Fatalf("at-risk primary: %d %v %s", primary.Code, primary.Header(), lastCodexModel)
+	// 2. Strict subscription-first: even with expiring promo credits (48h left), healthy OAuth seats lead for primary AND background!
+	primAutoRec := doReq("/v1/chat/completions", `{"model":"quotaswitch/primary","messages":[{"role":"user","content":"design architecture"}]}`, nil)
+	if primAutoRec.Code != http.StatusOK || primAutoRec.Header().Get(HeaderAccount) != "codex-secondary" || primAutoRec.Header().Get(HeaderAuth) != "oauth" || lastCodexModel != "gpt-6.2-sol" || lastCodexServiceTier != "priority" {
+		t.Fatalf("strict subscription-first primary: status=%d hdr=%v model=%q tier=%q", primAutoRec.Code, primAutoRec.Header(), lastCodexModel, lastCodexServiceTier)
 	}
-	// 3. Antigravity interactive Opus request also picks highest-headroom Antigravity seat (agy-secondary @ 90% > agy-primary @ 65%).
+
+	// 3. Antigravity interactive Opus request picks highest-headroom Antigravity seat (agy-secondary @ 90% > agy-primary @ 65%).
 	opusRec := doReq("/v1/chat/completions", `{"model":"claude-opus-5-5-high","messages":[{"role":"user","content":"review diff"}]}`, nil)
 	if opusRec.Code != http.StatusOK {
 		t.Fatalf("opus chat status=%d body=%s", opusRec.Code, opusRec.Body.String())
@@ -302,19 +302,26 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 		t.Fatalf("opus routed to account=%q model=%q", opusRec.Header().Get(HeaderAccount), lastAgyModel)
 	}
 
-	// 4. Background subagent request (even when caller passed claude-opus-5-5-high!) drains soonest-expiring promo API credit (promo-soon) first!
-	bgRec1 := doReq("/v1/chat/completions", `{"model":"claude-opus-5-5-high","messages":[{"role":"user","content":"summarize logs"}]}`, map[string]string{HeaderTask: "subagent"})
-	if bgRec1.Code != http.StatusOK {
-		t.Fatalf("bg subagent status=%d body=%s", bgRec1.Code, bgRec1.Body.String())
+	// 4. Background subagent requests also use OAuth first (never pre-empted by expiring API credits).
+	bgOAuthAgy := doReq("/v1/chat/completions", `{"model":"claude-opus-5-5-high","messages":[{"role":"user","content":"summarize logs"}]}`, map[string]string{HeaderTask: "subagent"})
+	if bgOAuthAgy.Code != http.StatusOK || !strings.Contains(bgOAuthAgy.Header().Get(HeaderAccount), "agy-secondary") || bgOAuthAgy.Header().Get(HeaderModel) != DefaultAgyFlashModel {
+		t.Fatalf("bgOAuthAgy: status=%d hdr=%v", bgOAuthAgy.Code, bgOAuthAgy.Header())
 	}
-	if bgRec1.Header().Get("X-Quotaswitch-Account-ID") != "promo-soon" || bgRec1.Header().Get(HeaderAuth) != "api_key" || bgRec1.Header().Get(HeaderTier) != TierBackground {
-		t.Fatalf("bgRec1 headers: id=%q auth=%q tier=%q", bgRec1.Header().Get("X-Quotaswitch-Account-ID"), bgRec1.Header().Get(HeaderAuth), bgRec1.Header().Get(HeaderTier))
-	}
-	if lastCodexModel != "gpt-5.4-mini" || lastCodexServiceTier != "" {
-		t.Fatalf("bgRec1 upstream model=%q service_tier=%q, want gpt-5.4-mini with empty service_tier", lastCodexModel, lastCodexServiceTier)
+	bgOAuthCodex := doReq("/v1/chat/completions", `{"model":"quotaswitch/background","messages":[{"role":"user","content":"run lint triage"}]}`, nil)
+	if bgOAuthCodex.Code != http.StatusOK || bgOAuthCodex.Header().Get(HeaderAccount) != "codex-secondary" || bgOAuthCodex.Header().Get(HeaderAuth) != "oauth" || bgOAuthCodex.Header().Get(HeaderModel) != "gpt-6-astra" {
+		t.Fatalf("bgOAuthCodex: status=%d hdr=%v", bgOAuthCodex.Code, bgOAuthCodex.Header())
 	}
 
-	// A primary Responses request rolls over to the next grant on insufficient_quota.
+	// 5. Once ALL Codex OAuth seats are exhausted (0% headroom), Codex primary & background fall back to soonest-expiring healthy API org (promo-soon)!
+	pool.UpdateSeatHeadroom(BackendCodex, activeOAuthID, 0)
+	pool.UpdateSeatHeadroom(BackendCodex, "oauth-secondary", 0)
+
+	bgFallback1 := doReq("/v1/chat/completions", `{"model":"quotaswitch/background","messages":[{"role":"user","content":"triage"}]}`, nil)
+	if bgFallback1.Code != http.StatusOK || bgFallback1.Header().Get("X-Quotaswitch-Account-ID") != "promo-soon" || bgFallback1.Header().Get(HeaderAuth) != "api_key" || lastCodexModel != "gpt-5.4-mini" || lastCodexServiceTier != "" {
+		t.Fatalf("bgFallback1: status=%d hdr=%v model=%q tier=%q", bgFallback1.Code, bgFallback1.Header(), lastCodexModel, lastCodexServiceTier)
+	}
+
+	// A primary /v1/responses request rolls over to promo-later when promo-soon hits insufficient_quota.
 	mu.Lock()
 	soonExhausted = true
 	mu.Unlock()
@@ -326,34 +333,17 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 		t.Fatalf("primary /v1/responses headers: id=%q auth=%q tier=%q", respRec.Header().Get("X-Quotaswitch-Account-ID"), respRec.Header().Get(HeaderAuth), respRec.Header().Get(HeaderTier))
 	}
 
-	// 6. Now promo-later ALSO exhausts mid-flight -> background requests automatically fall back to Flash/mini secondary OAuth seats!
+	// 6. Now promo-later ALSO exhausts -> background Codex falls back to Antigravity Flash OAuth!
 	mu.Lock()
 	laterExhausted = true
 	mu.Unlock()
 
-	fallback := doReq("/v1/responses", `{"model":"gpt-6.2-sol","input":"continue"}`, nil)
-	if fallback.Code != 200 || fallback.Header().Get(HeaderAuth) != "oauth" || lastCodexModel != "gpt-6.2-sol" {
-		t.Fatalf("primary fallback: %d %v %s", fallback.Code, fallback.Header(), lastCodexModel)
-	}
-	// Background now uses the secondary seat.
-	fbCodexRec := doReq("/v1/chat/completions", `{"model":"quotaswitch/background","messages":[{"role":"user","content":"run lint triage"}]}`, nil)
-	if fbCodexRec.Code != http.StatusOK {
-		t.Fatalf("fallback codex status=%d body=%s", fbCodexRec.Code, fbCodexRec.Body.String())
-	}
-	if fbCodexRec.Header().Get(HeaderAccount) != "codex-secondary" || fbCodexRec.Header().Get(HeaderAuth) != "oauth" || fbCodexRec.Header().Get(HeaderModel) != "gpt-6-astra" {
-		t.Fatalf("fallback codex headers: acct=%q auth=%q model=%q", fbCodexRec.Header().Get(HeaderAccount), fbCodexRec.Header().Get(HeaderAuth), fbCodexRec.Header().Get(HeaderModel))
+	fbAgyFromBg := doReq("/v1/chat/completions", `{"model":"quotaswitch/background","messages":[{"role":"user","content":"run lint triage"}]}`, nil)
+	if fbAgyFromBg.Code != http.StatusOK || fbAgyFromBg.Header().Get("X-Quotaswitch-Provider") != BackendAgy || fbAgyFromBg.Header().Get(HeaderModel) != DefaultAgyFlashModel {
+		t.Fatalf("fallback to Agy Flash: status=%d hdr=%v", fbAgyFromBg.Code, fbAgyFromBg.Header())
 	}
 
-	// 6b. claude-opus-5-5-high with X-Quotaswitch-Tier: background falls back to Antigravity Flash (gemini-3.8-flash-low) on secondary seat (agy-secondary), sparing both Opus and agy-primary!
-	fbAgyRec := doReq("/v1/chat/completions", `{"model":"claude-opus-5-5-high","messages":[{"role":"user","content":"extract tags"}]}`, map[string]string{HeaderTier: "background"})
-	if fbAgyRec.Code != http.StatusOK {
-		t.Fatalf("fallback agy status=%d body=%s", fbAgyRec.Code, fbAgyRec.Body.String())
-	}
-	if !strings.Contains(fbAgyRec.Header().Get(HeaderAccount), "agy-secondary") || fbAgyRec.Header().Get(HeaderModel) != DefaultAgyFlashModel || lastAgyModel != DefaultAgyFlashModel {
-		t.Fatalf("fallback agy headers: acct=%q headerModel=%q upstreamModel=%q", fbAgyRec.Header().Get(HeaderAccount), fbAgyRec.Header().Get(HeaderModel), lastAgyModel)
-	}
-
-	// 7. Verify /v1/routing and /healthz report live tier targets, fallback state, and counters!
+	// 7. Verify /v1/routing reports strict subscription-first state and counters!
 	rtReq := httptest.NewRequest(http.MethodGet, "/v1/routing", nil)
 	rtReq.Header.Set("Authorization", "Bearer router-secret")
 	rtRec := httptest.NewRecorder()
@@ -365,10 +355,10 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	if err := json.Unmarshal(rtRec.Body.Bytes(), &rt); err != nil {
 		t.Fatalf("decode /v1/routing: %v", err)
 	}
-	if rt.AutopilotState != "flash_mini_fallback" {
-		t.Fatalf("AutopilotState = %q, want flash_mini_fallback after promo exhaustion", rt.AutopilotState)
+	if rt.AutopilotState != "oauth_only" || rt.CodexCredit != nil {
+		t.Fatalf("AutopilotState = %q CodexCredit = %+v, want oauth_only / nil after promo exhaustion", rt.AutopilotState, rt.CodexCredit)
 	}
-	if rt.PrimaryRequests != 5 || rt.BackgroundRequests != 3 || rt.PromoCreditRequests != 3 || rt.PromoFallbackRequests != 3 {
+	if rt.PrimaryRequests != 4 || rt.BackgroundRequests != 4 || rt.PromoCreditRequests != 2 || rt.PromoFallbackRequests != 2 {
 		t.Fatalf("unexpected router stats: %+v", rt)
 	}
 
@@ -549,7 +539,7 @@ func TestFirstRoutingSummaryAfterLiveAPIKeyImport(t *testing.T) {
 			}
 			srv := NewServer(NewPool(store, nil, nil, nil), store.CodexHome, "fixture")
 			for i := range 3 {
-				primary, background := "api_credits_only", "promo_credits_first"
+				primary, background := "api_credits_only", CreditFallback
 				if i == 2 {
 					data, err := store.Load()
 					if err != nil {
@@ -790,19 +780,18 @@ func ioReadAll(r *http.Request) ([]byte, error) {
 	return []byte(buf.String()), nil
 }
 
-func TestPrimaryCreditWindow(t *testing.T) {
+func TestStrictSubscriptionFirstNeverPreemptsOAuthWithExpiringCredits(t *testing.T) {
 	now := time.Now().UTC()
 	for _, tc := range []struct {
 		name    string
 		expires time.Duration
 		used    float64
-		want    string
 	}{
-		{"idle at boundary", 14 * 24 * time.Hour, 0, "promo"},
-		{"outside window", 14*24*time.Hour + time.Second, 0, "seat"},
-		{"no expiry", 0, 0, "seat"},
-		{"on track", 2 * 24 * time.Hour, 10, "seat"},
-		{"shortfall", 2 * 24 * time.Hour, 1, "promo"},
+		{"expiring in 1h idle", time.Hour, 0},
+		{"expiring in 2d shortfall", 2 * 24 * time.Hour, 1},
+		{"expiring in 14d idle", 14 * 24 * time.Hour, 0},
+		{"outside window", 14*24*time.Hour + time.Second, 0},
+		{"no expiry", 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := codex.NewStore(t.TempDir(), t.TempDir())
@@ -822,13 +811,18 @@ func TestPrimaryCreditWindow(t *testing.T) {
 			pool := NewPool(store, nil, nil, nil)
 			pool.Now = func() time.Time { return now }
 			pool.UpdateSeatHeadroom(BackendCodex, "seat", 4)
-			c, err := pool.CodexCandidatesForTier("", "auto", TierPrimary)
-			if err != nil || len(c) != 2 || c[0].ID != tc.want {
-				t.Fatalf("want %s first, err=%v", tc.want, err)
+			for _, tier := range []string{TierPrimary, TierBackground} {
+				c, err := pool.CodexCandidatesForTier("", "auto", tier)
+				if err != nil || len(c) != 2 || c[0].ID != "seat" || c[1].ID != "promo" {
+					t.Fatalf("tier=%s want [seat promo], got %+v err=%v", tier, c, err)
+				}
 			}
 			rt, _, err := pool.RoutingSummary(store.CodexHome, nil)
-			if err != nil || rt.Primary.Account != tc.want {
-				t.Fatalf("summary %+v err=%v", rt.Primary, err)
+			if err != nil || rt.Primary.Account != "seat" || rt.Background.Account != "seat" || rt.AutopilotState != "oauth_first_credit_fallback" {
+				t.Fatalf("summary primary=%+v background=%+v state=%q err=%v", rt.Primary, rt.Background, rt.AutopilotState, err)
+			}
+			if rt.CodexCredit == nil || rt.CodexCredit.Account != "promo" || rt.CodexCredit.Mode != CreditFallback {
+				t.Fatalf("expected fallback credit target promo, got %+v", rt.CodexCredit)
 			}
 		})
 	}

@@ -602,3 +602,64 @@ func TestCreditBurnRateExact24HourlyBuckets(t *testing.T) {
 		t.Fatalf("Trailing24hBurnRateUSDPerDay = %.4f, want 24.0", got)
 	}
 }
+
+func TestCreditSafetyFloorAndUsableUSD(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	future := now.Add(48 * time.Hour)
+	past := now.Add(-time.Hour)
+
+	for _, tc := range []struct {
+		name      string
+		entry     CreditEntry
+		expires   *time.Time
+		wantFloor float64
+		wantRem   float64
+		wantUse   float64
+	}{
+		{"uncalibrated", CreditEntry{}, &future, 0, 0, 0},
+		{"grant below floor", CreditEntry{GrantUSD: 2.0}, &future, 2.0, 2.0, 0},
+		{"at exact floor", CreditEntry{GrantUSD: 40.0, BaselineUsedUSD: 37.0}, &future, 3.0, 3.0, 0},
+		{"below floor", CreditEntry{GrantUSD: 40.0, BaselineUsedUSD: 38.5}, &future, 3.0, 1.5, 0},
+		{"above floor", CreditEntry{GrantUSD: 40.0, BaselineUsedUSD: 35.0}, &future, 3.0, 5.0, 2.0},
+		{"exhausted flag", CreditEntry{GrantUSD: 40.0, Exhausted: true}, &future, 3.0, 0, 0},
+		{"expired", CreditEntry{GrantUSD: 40.0}, &past, 3.0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.entry.SafetyFloorUSD(); math.Abs(got-tc.wantFloor) > 1e-9 {
+				t.Fatalf("SafetyFloorUSD = %.2f, want %.2f", got, tc.wantFloor)
+			}
+			if got := tc.entry.RemainingUSD(now, tc.expires); math.Abs(got-tc.wantRem) > 1e-9 {
+				t.Fatalf("RemainingUSD = %.2f, want %.2f", got, tc.wantRem)
+			}
+			if got := tc.entry.UsableUSD(now, tc.expires); math.Abs(got-tc.wantUse) > 1e-9 {
+				t.Fatalf("UsableUSD = %.2f, want %.2f", got, tc.wantUse)
+			}
+		})
+	}
+
+	// Verify UsageClient marks an API-key org at/below safety floor as HasCredits=false.
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	key := "sk-floor-check"
+	acct := StoredAccount{
+		ID:                    "acct-floor",
+		Name:                  "api-floor",
+		SubscriptionExpiresAt: &future,
+		AuthMode:              AuthModeAPIKey,
+		AuthData:              AuthData{Type: AuthModeAPIKey, Key: &key},
+		CreatedAt:             now,
+	}
+	grant, used := 40.0, 37.50
+	if _, err := store.CalibrateCredit(acct, CreditCalibration{GrantUSD: &grant, UsedUSD: &used, ResetMetered: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	client := NewUsageClient()
+	client.Now = func() time.Time { return now }
+	snap, err := client.FetchUsage(context.Background(), store, acct, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.HasCredits {
+		t.Fatalf("expected HasCredits=false at $2.50 remaining (below $3.00 floor), got %+v", snap)
+	}
+}

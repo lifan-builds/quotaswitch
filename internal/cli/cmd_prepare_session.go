@@ -45,28 +45,30 @@ type sessionPoolAttempt struct {
 
 type sessionDecision struct {
 	*SessionRouting
-	Sample         *usage.Sample        `json:"sample,omitempty"`
-	Alias          string               `json:"account_alias"`
-	Bucket         string               `json:"bucket"`
-	Five           *int                 `json:"five_hour_pct"`
-	Weekly         *int                 `json:"weekly_pct"`
-	At             *time.Time           `json:"snapshot_at"`
-	ResetAt        *time.Time           `json:"reset_at,omitempty"`
-	Decision       string               `json:"decision"`
-	Lease          string               `json:"lease_id"`
-	Provider       string               `json:"provider,omitempty"`
-	Agent          string               `json:"agent,omitempty"`
-	Model          string               `json:"model,omitempty"`
-	RequestedModel string               `json:"requested_model,omitempty"`
-	CreditUSD      *float64             `json:"credit_remaining_usd,omitempty"`
-	CreditExpiry   *time.Time           `json:"credit_expires_at,omitempty"`
-	Effort         string               `json:"effort,omitempty"`
-	Work           string               `json:"work,omitempty"`
-	OrcaArgs       []string             `json:"orca_args,omitempty"`
-	Fallback       []sessionPoolAttempt `json:"fallback,omitempty"`
-	OrcaExitCode   *int                 `json:"orca_exit_code,omitempty"`
-	OrcaResult     any                  `json:"orca_result,omitempty"`
-	OrcaError      string               `json:"orca_error,omitempty"`
+	Sample          *usage.Sample        `json:"sample,omitempty"`
+	Alias           string               `json:"account_alias"`
+	Bucket          string               `json:"bucket"`
+	Five            *int                 `json:"five_hour_pct"`
+	Weekly          *int                 `json:"weekly_pct"`
+	At              *time.Time           `json:"snapshot_at"`
+	ResetAt         *time.Time           `json:"reset_at,omitempty"`
+	Decision        string               `json:"decision"`
+	Lease           string               `json:"lease_id"`
+	Provider        string               `json:"provider,omitempty"`
+	Agent           string               `json:"agent,omitempty"`
+	Model           string               `json:"model,omitempty"`
+	RequestedModel  string               `json:"requested_model,omitempty"`
+	CreditUSD       *float64             `json:"credit_remaining_usd,omitempty"`
+	CreditUsableUSD *float64             `json:"credit_usable_usd,omitempty"`
+	CreditFloorUSD  *float64             `json:"credit_safety_floor_usd,omitempty"`
+	CreditExpiry    *time.Time           `json:"credit_expires_at,omitempty"`
+	Effort          string               `json:"effort,omitempty"`
+	Work            string               `json:"work,omitempty"`
+	OrcaArgs        []string             `json:"orca_args,omitempty"`
+	Fallback        []sessionPoolAttempt `json:"fallback,omitempty"`
+	OrcaExitCode    *int                 `json:"orca_exit_code,omitempty"`
+	OrcaResult      any                  `json:"orca_result,omitempty"`
+	OrcaError       string               `json:"orca_error,omitempty"`
 }
 
 type sessionLease struct {
@@ -586,26 +588,23 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 		d.Decision = "gateway_unavailable"
 		return d, false
 	}
-	credit := routing.CodexCredit
-	if credit == nil || credit.Mode != gateway.CreditDrain {
-		d.Decision = "codex_exhausted"
-		if routing.OAuthCandidates > 0 {
-			d, ok = a.chooseOAuthSeat(d, successDecision)
-			if ok {
-				return d, true
-			}
+	// Strict subscription-first: always prefer healthy Codex OAuth seats over API credits.
+	d.Decision = "codex_exhausted"
+	if routing.OAuthCandidates > 0 {
+		d, ok = a.chooseOAuthSeat(d, successDecision)
+		if ok {
+			return d, true
 		}
-		if credit == nil {
-			return d, false
-		}
-		d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Reason: d.Decision})
 	}
+	credit := routing.CodexCredit
+	if credit == nil {
+		return d, false
+	}
+	d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Reason: d.Decision})
 	d.Bucket, d.Provider = "codex_api_credits", "openai-api-key"
 	d.Alias, d.CreditUSD, d.CreditExpiry = credit.Account, &credit.RemainingUSD, credit.ExpiresAt
+	d.CreditUsableUSD, d.CreditFloorUSD = &credit.UsableUSD, &credit.SafetyFloorUSD
 	d.Decision = "fallback_api_credits"
-	if credit.Mode == gateway.CreditDrain {
-		d.Decision = "drain_expiring_credits"
-	}
 	d.Model = gateway.RouteDecision{Tier: gateway.TierPrimary, RequestedModel: model}.APIKeyModel()
 	if d.Model != model {
 		d.RequestedModel = model

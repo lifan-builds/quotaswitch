@@ -108,14 +108,16 @@ func TestPrepareSessionCodexCredits(t *testing.T) {
 		expiry                             time.Duration
 		model, effort, wantModel, decision string
 	}{
-		{"drain with headroom", 93, 48 * time.Hour, "", "xhigh", "gpt-6.3-astra", "drain_expiring_credits"},
-		{"exhausted while draining", 0, 48 * time.Hour, "", "high", "gpt-6.3-astra", "drain_expiring_credits"},
+		// Strict subscription-first: even 48h-expiring credits never pre-empt healthy OAuth.
+		{"expiring soon stays OAuth first", 93, 48 * time.Hour, "", "xhigh", "gpt-6.3-astra", "primary_codex"},
+		{"exhausted falls back to expiring credits", 0, 48 * time.Hour, "", "high", "gpt-6.3-astra", "fallback_api_credits"},
 		{"OAuth first", 93, 21 * 24 * time.Hour, "", "high", "gpt-6.3-astra", "primary_codex"},
 		{"exhausted fallback", 0, 21 * 24 * time.Hour, "", "high", "gpt-6.3-astra", "fallback_api_credits"},
 		{"reserve fallback", 1, 21 * 24 * time.Hour, "", "high", "gpt-6.3-astra", "fallback_api_credits"},
-		{"explicit Astra", 0, 21 * 24 * time.Hour, "gpt-6.3-astra", "xhigh", "gpt-6.3-astra", "fallback_api_credits"},
-		{"explicit platform model", 88, 48 * time.Hour, "gpt-5.4", "medium", "gpt-5.4", "drain_expiring_credits"},
-		{"mapped pin", 88, 48 * time.Hour, "gpt-5.3-codex", "high", "gpt-5.4", "drain_expiring_credits"},
+		{"explicit Astra exhausted OAuth", 0, 21 * 24 * time.Hour, "gpt-6.3-astra", "xhigh", "gpt-6.3-astra", "fallback_api_credits"},
+		{"explicit platform model with healthy OAuth stays OAuth", 88, 48 * time.Hour, "gpt-5.4", "medium", "gpt-5.4", "codex_oauth"},
+		{"explicit platform model exhausted OAuth falls back", 0, 48 * time.Hour, "gpt-5.4", "medium", "gpt-5.4", "fallback_api_credits"},
+		{"mapped pin exhausted OAuth falls back", 0, 48 * time.Hour, "gpt-5.3-codex", "high", "gpt-5.4", "fallback_api_credits"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, provider := sessionFixture(t)
@@ -168,21 +170,21 @@ func TestPrepareSessionCodexCredits(t *testing.T) {
 				if launch && (len(calls) != 1 || !reflect.DeepEqual(calls[0], append([]string{"orchestration", "worker-start"}, wantArgs...))) || !launch && len(calls) > 0 {
 					t.Fatalf("launch=%t invocations=%v", launch, calls)
 				}
-				if tc.decision == "primary_codex" {
-					if d.Bucket != "codex_oauth" || d.Five == nil || *d.Five != 93 || d.CreditUSD != nil {
+				if tc.decision == "primary_codex" || tc.decision == "codex_oauth" {
+					if d.Bucket != "codex_oauth" || d.Five == nil || *d.Five != tc.oauth || d.CreditUSD != nil {
 						t.Fatalf("OAuth %+v", d)
 					}
 					continue
 				}
-				if d.Alias != "promo_org" || d.Bucket != "codex_api_credits" || d.Provider != "openai-api-key" || d.CreditUSD == nil || *d.CreditUSD != 9.55 || d.CreditExpiry == nil || !d.CreditExpiry.Equal(expires) || d.Five != nil || d.Weekly != nil || d.ResetAt != nil {
+				if d.Alias != "promo_org" || d.Bucket != "codex_api_credits" || d.Provider != "openai-api-key" || d.CreditUSD == nil || *d.CreditUSD != 9.55 || d.CreditUsableUSD == nil || *d.CreditUsableUSD != 6.55 || d.CreditFloorUSD == nil || *d.CreditFloorUSD != codex.CreditSafetyFloorUSD || d.CreditExpiry == nil || !d.CreditExpiry.Equal(expires) || d.Five != nil || d.Weekly != nil || d.ResetAt != nil {
 					t.Fatalf("wrong account or quota %+v", d)
 				}
 				if tc.wantModel != launchModel && d.RequestedModel != launchModel {
 					t.Fatalf("missing pin mapping %+v", d)
 				}
-				wantTrace := []sessionPoolAttempt{{Pool: "codex_api_credits", Agent: "codex", Eligible: true, Available: true}}
-				if tc.decision == "fallback_api_credits" {
-					wantTrace = append([]sessionPoolAttempt{{Pool: "codex_oauth", Agent: "codex", Eligible: true, Reason: "codex_exhausted"}}, wantTrace...)
+				wantTrace := []sessionPoolAttempt{
+					{Pool: "codex_oauth", Agent: "codex", Eligible: true, Reason: "codex_exhausted"},
+					{Pool: "codex_api_credits", Agent: "codex", Eligible: true, Available: true},
 				}
 				if !reflect.DeepEqual(d.Fallback, wantTrace) {
 					t.Fatalf("trace=%+v", d.Fallback)
@@ -193,20 +195,82 @@ func TestPrepareSessionCodexCredits(t *testing.T) {
 }
 
 func TestCodexCreditUnavailable(t *testing.T) {
-	env, provider := sessionFixture(t)
-	store, usage, _ := setupCodexPoolFixture(t, env, 0, 9.55)
-	data, err := store.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.MarkCreditExhausted(data.Accounts[1], testNow); err != nil {
-		t.Fatal(err)
-	}
-	app, out, stderr := env.app("")
-	app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
-	if code := app.Run([]string{"prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "fallback_gemini") {
-		t.Fatalf("empty pools exit=%d %s %s", code, out, stderr)
-	}
+	t.Run("exhausted API org falls back to Gemini", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		store, usage, _ := setupCodexPoolFixture(t, env, 0, 9.55)
+		data, err := store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.MarkCreditExhausted(data.Accounts[1], testNow); err != nil {
+			t.Fatal(err)
+		}
+		app, out, stderr := env.app("")
+		app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
+		if code := app.Run([]string{"prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "fallback_gemini") {
+			t.Fatalf("empty pools exit=%d %s %s", code, out, stderr)
+		}
+	})
+
+	t.Run("API org at safety floor falls back to Gemini", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		store, usage, _ := setupCodexPoolFixture(t, env, 0, 40.0)
+		data, err := store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Leave $2.90 remaining (below $3.00 safety floor).
+		grant, used := 40.0, 37.10
+		if _, err := store.CalibrateCredit(data.Accounts[1], codex.CreditCalibration{GrantUSD: &grant, UsedUSD: &used, ResetMetered: true}, testNow); err != nil {
+			t.Fatal(err)
+		}
+		app, out, stderr := env.app("")
+		app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
+		if code := app.Run([]string{"prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "fallback_gemini") {
+			t.Fatalf("safety-floor pool exit=%d %s %s", code, out, stderr)
+		}
+	})
+
+	t.Run("soonest org at safety floor skips to next healthy API org", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		store, usage, _ := setupCodexPoolFixture(t, env, 0, 40.0)
+		data, err := store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Put soonest org (promo_org) at $3.00 safety floor and add a later healthy org.
+		grant, used := 40.0, 37.00
+		if _, err := store.CalibrateCredit(data.Accounts[1], codex.CreditCalibration{GrantUSD: &grant, UsedUSD: &used, ResetMetered: true}, testNow); err != nil {
+			t.Fatal(err)
+		}
+		laterExp := testNow.Add(96 * time.Hour).UTC()
+		laterKey := "promo-api-later"
+		laterAcct := codex.StoredAccount{
+			ID:                    "api-promo-2",
+			Name:                  "promo_later",
+			SubscriptionExpiresAt: &laterExp,
+			AuthMode:              codex.AuthModeAPIKey,
+			AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &laterKey},
+			CreatedAt:             testNow,
+		}
+		data.Accounts = append(data.Accounts, laterAcct)
+		if err := store.Save(data); err != nil {
+			t.Fatal(err)
+		}
+		laterGrant, zero := 50.0, 0.0
+		if _, err := store.CalibrateCredit(laterAcct, codex.CreditCalibration{GrantUSD: &laterGrant, UsedUSD: &zero, ResetMetered: true}, testNow); err != nil {
+			t.Fatal(err)
+		}
+		app, out, stderr := env.app("")
+		app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
+		var resp struct{ Data sessionDecision }
+		if code := app.Run([]string{"prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
+			t.Fatalf("skip floor org exit=%d %s %s", code, out, stderr)
+		}
+		if resp.Data.Decision != "fallback_api_credits" || resp.Data.Alias != "promo_later" || resp.Data.CreditUsableUSD == nil || *resp.Data.CreditUsableUSD != 47.0 {
+			t.Fatalf("expected promo_later fallback with $47 usable, got %+v", resp.Data)
+		}
+	})
 }
 
 func TestPrepareSessionAutoWaterfall(t *testing.T) {

@@ -45,6 +45,8 @@ type apiCreditSummary struct {
 	Orgs                  int                `json:"orgs"`
 	ActiveOrgs            int                `json:"active_orgs"`
 	TotalRemainingUSD     float64            `json:"total_remaining_usd"`
+	TotalUsableUSD        float64            `json:"total_usable_usd"`
+	SafetyFloorUSD        float64            `json:"safety_floor_usd,omitempty"`
 	BurnRateUSDPerDay     float64            `json:"burn_rate_usd_per_day"`
 	RequiredBurnUSDPerDay float64            `json:"required_burn_usd_per_day,omitempty"`
 	DepletesInDays        *float64           `json:"depletes_in_days,omitempty"`
@@ -168,6 +170,8 @@ func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.
 	out.APICredits.Orgs = len(credits.Accounts)
 	out.APICredits.ActiveOrgs = credits.ActivePoolAccounts
 	out.APICredits.TotalRemainingUSD = credits.TotalRemainingUSD
+	out.APICredits.TotalUsableUSD = credits.TotalUsableUSD
+	out.APICredits.SafetyFloorUSD = credits.SafetyFloorUSD
 	out.APICredits.BurnRateUSDPerDay = credits.TotalBurnRateUSDPerDay
 	out.APICredits.RequiredBurnUSDPerDay = credits.RequiredBurnUSDPerDay
 	out.APICredits.DepletesInDays = credits.DepletesInDays

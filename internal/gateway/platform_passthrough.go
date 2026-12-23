@@ -90,116 +90,166 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 
 	var lastStatus int
 	var lastErr error
+	var skippedForCredit bool
+	reserveUSD := platformCreditReserve(r.Method, upPath, r.Header.Get("Content-Type"), bodyBytes)
 	for i := range candidates {
 		if r.Context().Err() != nil {
 			return
 		}
 		cand := candidates[i]
-		if acctFilter == "" && s.Pool.codexCreditBlocked(cand.Account, false) {
-			continue
-		}
-		var reqReader io.Reader
-		if len(bodyBytes) > 0 {
-			reqReader = bytes.NewReader(bodyBytes)
-		}
-		upReq, reqErr := http.NewRequestWithContext(r.Context(), r.Method, targetURL, reqReader)
-		if reqErr != nil {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", reqErr.Error())
-			return
-		}
-		for k, vals := range r.Header {
-			lk := strings.ToLower(k)
-			if lk == "authorization" || lk == "x-api-key" || lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "x-quotaswitch-") {
+		var creditRes *creditReservation
+		if acctFilter == "" {
+			if r.Method == http.MethodPost {
+				var ok bool
+				creditRes, ok = s.Pool.reserveAPIKeyCredit(cand.Account, reserveUSD, false)
+				if !ok {
+					skippedForCredit = true
+					continue
+				}
+			} else if s.Pool.codexCreditBlocked(cand.Account, false, 0) {
+				skippedForCredit = true
 				continue
 			}
-			for _, v := range vals {
-				upReq.Header.Add(k, v)
-			}
 		}
-		upReq.Header.Set("Authorization", "Bearer "+cand.APIKey)
 
-		resp, doErr := client.Do(upReq)
-		if doErr != nil {
-			if requestCanceled(r.Context(), doErr) {
-				return
+		handled := func() bool {
+			defer creditRes.Release()
+			var reqReader io.Reader
+			if len(bodyBytes) > 0 {
+				reqReader = bytes.NewReader(bodyBytes)
 			}
-			if creatingJob || acctFilter != "" {
-				setQuotaswitchHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name)
-				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", doErr.Error())
-				return
+			upReq, reqErr := http.NewRequestWithContext(r.Context(), r.Method, targetURL, reqReader)
+			if reqErr != nil {
+				writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", reqErr.Error())
+				return true
 			}
-			lastErr = doErr
-			s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
-			continue
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			errBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-			_ = resp.Body.Close()
-			if requestCanceled(r.Context(), readErr) {
-				return
+			for k, vals := range r.Header {
+				lk := strings.ToLower(k)
+				if lk == "authorization" || lk == "x-api-key" || lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "x-quotaswitch-") {
+					continue
+				}
+				for _, v := range vals {
+					upReq.Header.Add(k, v)
+				}
 			}
-			errMsg := strings.TrimSpace(string(errBytes))
-			if errMsg == "" {
-				errMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			upReq.Header.Set("Authorization", "Bearer "+cand.APIKey)
+
+			resp, doErr := client.Do(upReq)
+			if doErr != nil {
+				if requestCanceled(r.Context(), doErr) {
+					return true
+				}
+				if creatingJob || acctFilter != "" {
+					setQuotaswitchHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name)
+					writeOpenAIError(w, http.StatusBadGateway, "upstream_error", doErr.Error())
+					return true
+				}
+				lastErr = doErr
+				s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
+				return false
 			}
-			lastStatus = resp.StatusCode
-			lastErr = fmt.Errorf("OpenAI Platform HTTP %d: %s", resp.StatusCode, errMsg)
-			s.Pool.alertCodex(cand, lastStatus, lastErr)
-			s.logf("platform method=%s path=%q candidate=%d status=%d", r.Method, upPath, i+1, resp.StatusCode)
-			if isQuotaHardExhausted(errMsg) {
-				s.Pool.MarkAPIKeyExhausted(cand.Account)
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				errBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+				_ = resp.Body.Close()
+				if requestCanceled(r.Context(), readErr) {
+					return true
+				}
+				errMsg := strings.TrimSpace(string(errBytes))
+				if errMsg == "" {
+					errMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+				}
+				lastStatus = resp.StatusCode
+				lastErr = fmt.Errorf("OpenAI Platform HTTP %d: %s", resp.StatusCode, errMsg)
+				s.Pool.alertCodex(cand, lastStatus, lastErr)
+				s.logf("platform method=%s path=%q candidate=%d status=%d", r.Method, upPath, i+1, resp.StatusCode)
+				if isQuotaHardExhausted(errMsg) {
+					s.Pool.MarkAPIKeyExhausted(cand.Account)
+				}
+				retry := shouldFailoverStatus(resp.StatusCode, errMsg)
+				if creatingJob {
+					retry = resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+						resp.StatusCode == http.StatusTooManyRequests ||
+						(resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && isQuotaHardExhausted(errMsg))
+				}
+				if acctFilter == "" && retry {
+					s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(resp.StatusCode, errMsg))
+					return false
+				}
+				w.Header().Set("Content-Type", "application/json")
+				setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, "api_key", "", "")
+				w.WriteHeader(resp.StatusCode)
+				_, _ = w.Write(errBytes)
+				return true
 			}
-			retry := shouldFailoverStatus(resp.StatusCode, errMsg)
-			if creatingJob {
-				retry = resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
-					resp.StatusCode == http.StatusTooManyRequests ||
-					(resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && isQuotaHardExhausted(errMsg))
+
+			s.Pool.markHealthy(BackendCodex, cand.ID, false)
+			platTier := TierBackground
+			if d, dErr := ClassifyRequest("", r.Header.Get(HeaderTier), r.Header.Get(HeaderTask)); dErr == nil && d.Explicit {
+				platTier = d.Tier
 			}
-			if acctFilter == "" && retry {
-				s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(resp.StatusCode, errMsg))
-				continue
+			s.Stats.Record(platTier, "api_key", false)
+			defer resp.Body.Close()
+			for k, vals := range resp.Header {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
 			}
-			w.Header().Set("Content-Type", "application/json")
-			setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, "api_key", "", "")
+			setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, "api_key", platTier, "")
 			w.WriteHeader(resp.StatusCode)
-			_, _ = w.Write(errBytes)
+
+			if r.Method == http.MethodGet && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				copyPlatformEventStream(w, resp.Body)
+				return true
+			}
+			var embedBuf bytes.Buffer
+			var bodyReader io.Reader = resp.Body
+			if r.Method == http.MethodPost && strings.HasPrefix(upPath, "/v1/embeddings") {
+				bodyReader = io.TeeReader(resp.Body, &embedBuf)
+			}
+			_, _ = io.Copy(w, bodyReader)
+			if r.Method == http.MethodPost {
+				if delta, ok := buildPlatformCreditDelta(upPath, r.Header.Get("Content-Type"), bodyBytes, embedBuf.Bytes()); ok {
+					if creditRes != nil {
+						creditRes.Complete(delta)
+					} else {
+						s.Pool.RecordAPIKeyUsage(cand.Account, delta)
+					}
+				}
+			}
+			return true
+		}()
+		if handled {
 			return
 		}
-
-		s.Pool.markHealthy(BackendCodex, cand.ID, false)
-		platTier := TierBackground
-		if d, dErr := ClassifyRequest("", r.Header.Get(HeaderTier), r.Header.Get(HeaderTask)); dErr == nil && d.Explicit {
-			platTier = d.Tier
-		}
-		s.Stats.Record(platTier, "api_key", false)
-		defer resp.Body.Close()
-		for k, vals := range resp.Header {
-			for _, v := range vals {
-				w.Header().Add(k, v)
-			}
-		}
-		setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, "api_key", platTier, "")
-		w.WriteHeader(resp.StatusCode)
-
-		if r.Method == http.MethodGet && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-			copyPlatformEventStream(w, resp.Body)
-			return
-		}
-		var embedBuf bytes.Buffer
-		var bodyReader io.Reader = resp.Body
-		if r.Method == http.MethodPost && strings.HasPrefix(upPath, "/v1/embeddings") {
-			bodyReader = io.TeeReader(resp.Body, &embedBuf)
-		}
-		_, _ = io.Copy(w, bodyReader)
-		if r.Method == http.MethodPost {
-			if delta, ok := buildPlatformCreditDelta(upPath, r.Header.Get("Content-Type"), bodyBytes, embedBuf.Bytes()); ok {
-				s.Pool.RecordAPIKeyUsage(cand.Account, delta)
-			}
-		}
-		return
 	}
 
+	if lastErr == nil && skippedForCredit {
+		writeOpenAIError(w, http.StatusTooManyRequests, "credit_balance_exhausted", ErrAPIKeyCreditsExhausted.Error())
+		return
+	}
 	writeOpenAIError(w, nonZeroStatus(lastStatus, http.StatusTooManyRequests), "quota_exhausted", fmt.Sprintf("OpenAI API key pool exhausted: %v", lastErr))
+}
+
+func platformCreditReserve(method, upPath, contentType string, reqBody []byte) float64 {
+	if method != http.MethodPost {
+		return 0
+	}
+	switch {
+	case strings.HasPrefix(upPath, "/v1/images/generations"), strings.HasPrefix(upPath, "/v1/images/edits"):
+		reserve := creditReserveImageUSD
+		if delta, ok := buildPlatformCreditDelta(upPath, contentType, reqBody, nil); ok && delta.CostUSD > reserve {
+			reserve = delta.CostUSD
+		}
+		return reserve
+	case strings.HasPrefix(upPath, "/v1/audio/speech"):
+		reserve := creditReservePlatformUSD
+		if delta, ok := buildPlatformCreditDelta(upPath, contentType, reqBody, nil); ok && delta.CostUSD > reserve {
+			reserve = delta.CostUSD
+		}
+		return reserve
+	default:
+		return creditReservePlatformUSD
+	}
 }
 
 func copyPlatformEventStream(w http.ResponseWriter, body io.Reader) {

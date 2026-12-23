@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -77,6 +76,8 @@ type Pool struct {
 	seatHeadroom      map[string]seatHeadroomEntry
 	quotaChecks       map[string]*nativeQuotaCheck
 	projectCache      map[string]string
+	creditMu          sync.Mutex
+	inFlightCredit    map[string]float64
 	apiKeyRoundRobin  atomic.Uint64
 	codexRefreshLocks sync.Map
 }
@@ -86,15 +87,16 @@ func NewPool(codexStore *codex.Store, agyStore *registry.Store, agyStorage *agy.
 		agyUsage = usage.NewClient("gateway")
 	}
 	return &Pool{
-		CodexStore:    codexStore,
-		CodexOAuth:    codex.DefaultOAuthConfig(),
-		AgyStore:      agyStore,
-		AgyStorage:    agyStorage,
-		AgyUsage:      agyUsage,
-		Now:           time.Now,
-		cooldownUntil: make(map[string]time.Time),
-		seatHeadroom:  make(map[string]seatHeadroomEntry),
-		projectCache:  make(map[string]string),
+		CodexStore:     codexStore,
+		CodexOAuth:     codex.DefaultOAuthConfig(),
+		AgyStore:       agyStore,
+		AgyStorage:     agyStorage,
+		AgyUsage:       agyUsage,
+		Now:            time.Now,
+		cooldownUntil:  make(map[string]time.Time),
+		seatHeadroom:   make(map[string]seatHeadroomEntry),
+		projectCache:   make(map[string]string),
+		inFlightCredit: make(map[string]float64),
 	}
 }
 
@@ -444,12 +446,16 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 const nativePoolAuth = "native"
 
 func (p *Pool) codexCandidates(accountFilter, normAuth, tier string) ([]CodexCandidate, error) {
+	return p.codexCandidatesWithReserve(accountFilter, normAuth, tier, creditReserveForTier(tier))
+}
+
+func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, minReserveUSD float64) ([]CodexCandidate, error) {
 	native := normAuth == nativePoolAuth
 	var useAPI, useOAuth, apiFirst bool
 	switch normAuth {
 	case "auto", nativePoolAuth:
+		// Strict subscription-first: OAuth seats always precede API credits.
 		useAPI, useOAuth = true, true
-		apiFirst = strings.EqualFold(strings.TrimSpace(tier), TierBackground)
 	case "credits_first":
 		useAPI, useOAuth, apiFirst = true, true, true
 	case "api_key":
@@ -478,6 +484,7 @@ func (p *Pool) codexCandidates(accountFilter, normAuth, tier string) ([]CodexCan
 	}
 
 	var ledger *codex.CreditLedger
+	var inFlight map[string]float64
 	var apiAccts []codex.StoredAccount
 	oauthAccts := make([]int, 0, len(data.Accounts))
 	exhaustedAPICount := 0
@@ -495,16 +502,23 @@ func (p *Pool) codexCandidates(accountFilter, normAuth, tier string) ([]CodexCan
 				continue
 			}
 			if needLedger {
-				ledger, _ = p.CodexStore.LoadCreditLedger()
+				ledger, inFlight, _ = p.snapshotCreditState()
 				needLedger = false
 			}
 			entry, _ := ledger.Lookup(acct)
-			if entry.Exhausted || (entry.GrantUSD > 0 && entry.RemainingUSD(now, acct.SubscriptionExpiresAt) <= 0) {
+			if entry.Exhausted {
 				exhaustedAPICount++
 				continue
 			}
 			if native && entry.GrantUSD <= 0 {
 				continue
+			}
+			if entry.GrantUSD > 0 {
+				usable := entry.UsableUSD(now, acct.SubscriptionExpiresAt) - inFlight[acct.ID]
+				if usable <= 0 || usable+1e-9 < minReserveUSD {
+					exhaustedAPICount++
+					continue
+				}
 			}
 			apiAccts = append(apiAccts, acct)
 		} else if useOAuth && acct.AuthMode == codex.AuthModeChatGPT {
@@ -574,18 +588,6 @@ func (p *Pool) codexCandidates(accountFilter, normAuth, tier string) ([]CodexCan
 			out = append(out, buildCodexCandidate(data.Accounts[rank.index], rank.active))
 		}
 	}
-	if (native || normAuth == "auto") && !apiFirst && ledger != nil && len(readyAPI) > 0 {
-		promoted := p.creditForecast(data.Accounts, ledger, now).primaryCredits
-		rest := readyAPI[:0]
-		for _, cand := range readyAPI {
-			if slices.Contains(promoted, cand.ID) {
-				out = append(out, cand)
-			} else {
-				rest = append(rest, cand)
-			}
-		}
-		readyAPI = rest
-	}
 	if !apiFirst {
 		appendOAuth()
 	}
@@ -633,7 +635,7 @@ func (p *Pool) codexCandidates(accountFilter, normAuth, tier string) ([]CodexCan
 }
 
 func (p *Pool) OpenAIAPIKeyCandidates(accountFilter string) ([]CodexCandidate, error) {
-	return p.CodexCandidatesWithMode(accountFilter, "api_key")
+	return p.codexCandidatesWithReserve(accountFilter, "api_key", TierPrimary, creditReservePlatformUSD)
 }
 
 // EnsureCodexToken refreshes a Codex candidate's OAuth token if it is expired or Force is true.
