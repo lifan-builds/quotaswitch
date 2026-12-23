@@ -9,8 +9,10 @@ import (
 	"math"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/registry"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
@@ -27,6 +29,10 @@ const (
 	ModelProfileAuto       = "quotaswitch/auto"
 	ModelProfilePrimary    = "quotaswitch/primary"
 	ModelProfileBackground = "quotaswitch/background"
+
+	DefaultCodexModel = "gpt-6.3-astra"
+	CreditDrain       = "expiring_credits_first"
+	CreditFallback    = "api_credit_fallback"
 
 	DefaultAPIKeyPrimaryModel    = "gpt-5.4"
 	DefaultAPIKeyBackgroundModel = "gpt-5.4-mini"
@@ -269,11 +275,11 @@ func responseModelFor(reqModel string, d RouteDecision, servedModel string) stri
 	return reqModel
 }
 
-func openAIAPIKeyModelFor(d RouteDecision) string {
+func (d RouteDecision) APIKeyModel() string {
 	if !d.ProfileModel && d.RequestedModel != "" && !isAgyFamilyModel(d.RequestedModel) {
 		base, _ := splitCodexEffortSuffix(d.RequestedModel)
 		lower := strings.ToLower(base)
-		codexOnly := strings.HasPrefix(lower, "gpt-6") || strings.HasPrefix(lower, "gpt-5.6") ||
+		codexOnly := (strings.HasPrefix(lower, "gpt-6") && lower != DefaultCodexModel) || strings.HasPrefix(lower, "gpt-5.6") ||
 			strings.Contains(lower, "-codex") || lower == "codex"
 		if !codexOnly {
 			if d.Tier == TierBackground && d.Explicit && !isCheapOpenAIModel(lower) {
@@ -398,16 +404,25 @@ type RoutingTierTarget struct {
 	Detail   string `json:"detail,omitempty"`
 }
 
+type CodexCreditTarget struct {
+	Account      string     `json:"account"`
+	Mode         string     `json:"mode"`
+	Model        string     `json:"model"`
+	RemainingUSD float64    `json:"remaining_usd"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+}
+
 type RoutingSummary struct {
-	OAuthCandidates       int               `json:"oauth_candidates"`
-	HealthWriteFailed     bool              `json:"health_write_failed"`
-	AutopilotState        string            `json:"autopilot_state"`
-	Primary               RoutingTierTarget `json:"primary"`
-	Background            RoutingTierTarget `json:"background"`
-	PrimaryRequests       int64             `json:"primary_requests"`
-	BackgroundRequests    int64             `json:"background_requests"`
-	PromoCreditRequests   int64             `json:"promo_credit_requests"`
-	PromoFallbackRequests int64             `json:"promo_fallback_requests"`
+	CodexCredit           *CodexCreditTarget `json:"codex_credit"`
+	OAuthCandidates       int                `json:"oauth_candidates"`
+	HealthWriteFailed     bool               `json:"health_write_failed"`
+	AutopilotState        string             `json:"autopilot_state"`
+	Primary               RoutingTierTarget  `json:"primary"`
+	Background            RoutingTierTarget  `json:"background"`
+	PrimaryRequests       int64              `json:"primary_requests"`
+	BackgroundRequests    int64              `json:"background_requests"`
+	PromoCreditRequests   int64              `json:"promo_credit_requests"`
+	PromoFallbackRequests int64              `json:"promo_fallback_requests"`
 }
 
 func (p *Pool) preferAgyPrimary(acctFilter, authPref string) bool {
@@ -455,7 +470,10 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 	primaryCodex, fastCodex := primaryAndFastCodex(LoadCodexModelEntries(codexHome))
 	codexOAuth, _ := p.CodexCandidatesForTier("", "oauth", TierPrimary)
 	for _, seat := range codexOAuth {
-		if e, known := p.codexHeadroom(seat.Account); !known || e.remainingPct > 0 {
+		if p.isCoolingDown(BackendCodex, seat.ID, p.now()) {
+			continue
+		}
+		if e, known := p.codexHeadroom(seat.Account); !known || e.remainingPct > CodexSessionReservePct {
 			out.OAuthCandidates++
 		}
 	}
@@ -517,14 +535,24 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 	if credits != nil {
 		for i := range credits.Accounts {
 			st := &credits.Accounts[i]
-			if st.Expired || st.CoolingDown || st.depleted() {
+			if !st.hasKey || st.Expired || st.CoolingDown || st.depleted() {
 				continue
 			}
-			if len(credits.primaryCredits) > 0 && st.ID != credits.primaryCredits[0] {
-				continue
+			if activeCredit == nil {
+				activeCredit = st
 			}
-			activeCredit = st
-			break
+			if st.rawRemainingUSD > 0 {
+				mode := CreditFallback
+				if len(credits.primaryCredits) > 0 {
+					mode = CreditDrain
+					activeCredit = st
+				}
+				out.CodexCredit = &CodexCreditTarget{
+					Account: registry.SafeAlias(st.Alias, st.ID), Mode: mode, Model: DefaultCodexModel,
+					RemainingUSD: st.RemainingUSD, ExpiresAt: st.ExpiresAt,
+				}
+				break
+			}
 		}
 	}
 
@@ -539,10 +567,11 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		}
 		detail := fmt.Sprintf("$%.2f left", activeCredit.RemainingUSD)
 		if activeCredit.DaysUntilExpiry != nil {
-			out.AutopilotState = "draining_expiring_credits"
 			detail = fmt.Sprintf("$%.2f left · %.1fd", activeCredit.RemainingUSD, *activeCredit.DaysUntilExpiry)
-		} else {
-			out.AutopilotState = "promo_credits_ready"
+		}
+		out.AutopilotState = "promo_credits_ready"
+		if len(credits.primaryCredits) > 0 {
+			out.AutopilotState = "draining_expiring_credits"
 		}
 		out.Background = RoutingTierTarget{
 			Tier:     TierBackground,
@@ -555,7 +584,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		if out.Primary.Mode == "unavailable" || len(credits.primaryCredits) > 0 {
 			mode := "api_credits_only"
 			if len(credits.primaryCredits) > 0 {
-				mode = "expiring_credits_first"
+				mode = CreditDrain
 			}
 			out.Primary = RoutingTierTarget{
 				Tier:     TierPrimary,

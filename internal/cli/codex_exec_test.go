@@ -23,8 +23,11 @@ func TestResolveCodexExecModel(t *testing.T) {
 	if got := resolveCodexExecModel("", false); got != "gpt-6.3-astra" {
 		t.Fatalf("read-only OAuth default = %q, want gpt-6.3-astra", got)
 	}
-	if got := resolveCodexExecModel("gpt-6.3-astra", true); got != "gpt-5.4" {
-		t.Fatalf("API-key fallback for gpt-6.3-astra = %q, want gpt-5.4", got)
+	if got := resolveCodexExecModel("gpt-6.3-astra", true); got != "gpt-6.3-astra" {
+		t.Fatalf("API-key Astra pin = %q", got)
+	}
+	if got := resolveCodexExecModel("", true); got != "gpt-5.4" {
+		t.Fatalf("API-key default = %q, want gpt-5.4", got)
 	}
 	if got := resolveCodexExecModel("gpt-5.4-mini", true); got != "gpt-5.4-mini" {
 		t.Fatalf("explicit API-key model = %q, want gpt-5.4-mini", got)

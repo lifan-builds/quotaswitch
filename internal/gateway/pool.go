@@ -436,9 +436,18 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 	if err != nil {
 		return nil, err
 	}
+	return p.codexCandidates(accountFilter, normAuth, tier)
+}
+
+// Native Codex can spend tracked grants, never an uncalibrated pay-as-you-go key.
+// This policy is internal to the authenticated native route.
+const nativePoolAuth = "native"
+
+func (p *Pool) codexCandidates(accountFilter, normAuth, tier string) ([]CodexCandidate, error) {
+	native := normAuth == nativePoolAuth
 	var useAPI, useOAuth, apiFirst bool
 	switch normAuth {
-	case "auto":
+	case "auto", nativePoolAuth:
 		useAPI, useOAuth = true, true
 		apiFirst = strings.EqualFold(strings.TrimSpace(tier), TierBackground)
 	case "credits_first":
@@ -489,8 +498,12 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 				ledger, _ = p.CodexStore.LoadCreditLedger()
 				needLedger = false
 			}
-			if entry, ok := ledger.Lookup(acct); ok && (entry.Exhausted || (entry.GrantUSD > 0 && entry.RemainingUSD(now, acct.SubscriptionExpiresAt) <= 0)) {
+			entry, _ := ledger.Lookup(acct)
+			if entry.Exhausted || (entry.GrantUSD > 0 && entry.RemainingUSD(now, acct.SubscriptionExpiresAt) <= 0) {
 				exhaustedAPICount++
+				continue
+			}
+			if native && entry.GrantUSD <= 0 {
 				continue
 			}
 			apiAccts = append(apiAccts, acct)
@@ -526,7 +539,9 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 	for _, acct := range apiAccts {
 		cand := buildCodexCandidate(acct, data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID)
 		if p.isCoolingDown(BackendCodex, acct.ID, now) {
-			coolingAPI = append(coolingAPI, cand)
+			if !native {
+				coolingAPI = append(coolingAPI, cand)
+			}
 		} else {
 			readyAPI = append(readyAPI, cand)
 		}
@@ -559,7 +574,7 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 			out = append(out, buildCodexCandidate(data.Accounts[rank.index], rank.active))
 		}
 	}
-	if normAuth == "auto" && !apiFirst && ledger != nil && len(readyAPI) > 0 {
+	if (native || normAuth == "auto") && !apiFirst && ledger != nil && len(readyAPI) > 0 {
 		promoted := p.creditForecast(data.Accounts, ledger, now).primaryCredits
 		rest := readyAPI[:0]
 		for _, cand := range readyAPI {
@@ -574,7 +589,9 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 	if !apiFirst {
 		appendOAuth()
 	}
-	if len(readyAPI) > 0 {
+	if native {
+		out = append(out, readyAPI...)
+	} else if len(readyAPI) > 0 {
 		soonest := readyAPI[0].Account.SubscriptionExpiresAt
 		bucketSize := 1
 		for ; bucketSize < len(readyAPI); bucketSize++ {

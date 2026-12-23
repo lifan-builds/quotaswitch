@@ -535,6 +535,11 @@ func (a *App) cmdGatewayStatus(args []string) int {
 	fmt.Fprintf(a.Out, "service:   %v\n", status.ServiceFile)
 	fmt.Fprintf(a.Out, "running:   %v on http://%s\n", status.Running, *listen)
 	if h := status.Health; h != nil {
+		if status.CodexPooling {
+			var routing gateway.RoutingSummary
+			mergeLiveRoutingStats(&routing, h)
+			fmt.Fprintf(a.Out, "Codex route: %s\n", codexRouteLine(routing))
+		}
 		if _, ok := h["codex_accounts"]; ok {
 			fmt.Fprintf(a.Out, "accounts:  codex=%v agy=%v, models=%v\n", h["codex_accounts"], h["agy_accounts"], h["models_count"])
 		}

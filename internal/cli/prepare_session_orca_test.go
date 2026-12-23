@@ -101,11 +101,119 @@ func setupCodexPoolFixture(t *testing.T, env *testEnv, oauthPct int, promoUSD fl
 	return codexStore, codexUsage, u.Host
 }
 
+func TestPrepareSessionCodexCredits(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		oauth                              int
+		expiry                             time.Duration
+		model, effort, wantModel, decision string
+	}{
+		{"drain with headroom", 93, 48 * time.Hour, "", "xhigh", "gpt-6.3-astra", "drain_expiring_credits"},
+		{"exhausted while draining", 0, 48 * time.Hour, "", "high", "gpt-6.3-astra", "drain_expiring_credits"},
+		{"OAuth first", 93, 21 * 24 * time.Hour, "", "high", "gpt-6.3-astra", "primary_codex"},
+		{"exhausted fallback", 0, 21 * 24 * time.Hour, "", "high", "gpt-6.3-astra", "fallback_api_credits"},
+		{"reserve fallback", 1, 21 * 24 * time.Hour, "", "high", "gpt-6.3-astra", "fallback_api_credits"},
+		{"explicit Astra", 0, 21 * 24 * time.Hour, "gpt-6.3-astra", "xhigh", "gpt-6.3-astra", "fallback_api_credits"},
+		{"explicit platform model", 88, 48 * time.Hour, "gpt-5.4", "medium", "gpt-5.4", "drain_expiring_credits"},
+		{"mapped pin", 88, 48 * time.Hour, "gpt-5.3-codex", "high", "gpt-5.4", "drain_expiring_credits"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, provider := sessionFixture(t)
+			store, usage, _ := setupCodexPoolFixture(t, env, tc.oauth, 9.55)
+			data, err := store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			expires := testNow.Add(tc.expiry)
+			data.Accounts[1].SubscriptionExpiresAt = &expires
+			if err := store.Save(data); err != nil {
+				t.Fatal(err)
+			}
+			for _, launch := range []bool{false, true} {
+				app, out, stderr := env.app("")
+				app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
+				args := []string{"prepare-session"}
+				if launch {
+					args = append(args, "launch")
+				} else {
+					args = append(args, "--readonly")
+				}
+				if tc.model == "" {
+					args = append(args, "--auto")
+				} else {
+					args = append(args, "--agent", "codex", "--model", tc.model)
+				}
+				args = append(args, "--work", "coding", "--effort", tc.effort, "--json")
+				if launch {
+					args = append(args, "--", "orchestration", "worker-start")
+				}
+				var calls [][]string
+				app.OrcaExec = func(a []string) (string, string, int, error) {
+					calls = append(calls, a)
+					return `{"ok":true}`, "", 0, nil
+				}
+				var resp struct{ Data sessionDecision }
+				if code := app.Run(args); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
+					t.Fatalf("%v exit=%d %s %s", args, code, out, stderr)
+				}
+				d := resp.Data
+				launchModel := tc.model
+				if launchModel == "" {
+					launchModel = "gpt-6.3-astra"
+				}
+				wantArgs := []string{"--agent", "codex", "--model", launchModel, "--effort", tc.effort}
+				if d.Decision != tc.decision || d.Work != "coding" || d.Model != tc.wantModel || d.Effort != tc.effort || !reflect.DeepEqual(d.OrcaArgs, wantArgs) || d.Lease != "" {
+					t.Fatalf("unexpected decision %+v", d)
+				}
+				if launch && (len(calls) != 1 || !reflect.DeepEqual(calls[0], append([]string{"orchestration", "worker-start"}, wantArgs...))) || !launch && len(calls) > 0 {
+					t.Fatalf("launch=%t invocations=%v", launch, calls)
+				}
+				if tc.decision == "primary_codex" {
+					if d.Bucket != "codex_oauth" || d.Five == nil || *d.Five != 93 || d.CreditUSD != nil {
+						t.Fatalf("OAuth %+v", d)
+					}
+					continue
+				}
+				if d.Alias != "promo_org" || d.Bucket != "codex_api_credits" || d.Provider != "openai-api-key" || d.CreditUSD == nil || *d.CreditUSD != 9.55 || d.CreditExpiry == nil || !d.CreditExpiry.Equal(expires) || d.Five != nil || d.Weekly != nil || d.ResetAt != nil {
+					t.Fatalf("wrong account or quota %+v", d)
+				}
+				if tc.wantModel != launchModel && d.RequestedModel != launchModel {
+					t.Fatalf("missing pin mapping %+v", d)
+				}
+				wantTrace := []sessionPoolAttempt{{Pool: "codex_api_credits", Agent: "codex", Eligible: true, Available: true}}
+				if tc.decision == "fallback_api_credits" {
+					wantTrace = append([]sessionPoolAttempt{{Pool: "codex_oauth", Agent: "codex", Eligible: true, Reason: "codex_exhausted"}}, wantTrace...)
+				}
+				if !reflect.DeepEqual(d.Fallback, wantTrace) {
+					t.Fatalf("trace=%+v", d.Fallback)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexCreditUnavailable(t *testing.T) {
+	env, provider := sessionFixture(t)
+	store, usage, _ := setupCodexPoolFixture(t, env, 0, 9.55)
+	data, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkCreditExhausted(data.Accounts[1], testNow); err != nil {
+		t.Fatal(err)
+	}
+	app, out, stderr := env.app("")
+	app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
+	if code := app.Run([]string{"prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "fallback_gemini") {
+		t.Fatalf("empty pools exit=%d %s %s", code, out, stderr)
+	}
+}
+
 func TestPrepareSessionAutoWaterfall(t *testing.T) {
 	gemini := sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Available: true}
 	oauth := sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Available: true}
 	emptyGemini := sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true, Reason: "pause"}
-	emptyOAuth := sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Reason: "gateway_unavailable"}
+	emptyOAuth := sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Reason: "codex_exhausted"}
 	reservedOAuth := sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: true, Reason: "codex_exhausted"}
 	for _, tc := range []struct {
 		name, work          string
@@ -132,8 +240,7 @@ func TestPrepareSessionAutoWaterfall(t *testing.T) {
 			}
 			app, out, stderr := env.app("")
 			app.UsageFull = provider
-			// API grants must not make an exhausted subscription eligible.
-			app.CodexStore, app.CodexUsage, app.GatewayListenAddr = setupCodexPoolFixture(t, env, tc.oauthPct, 50)
+			app.CodexStore, app.CodexUsage, app.GatewayListenAddr = setupCodexPoolFixture(t, env, tc.oauthPct, 0)
 			code := app.Run([]string{"prepare-session", "--auto", "--work", tc.work, "--readonly", "--json"})
 			var resp struct{ Data sessionDecision }
 			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
@@ -298,7 +405,7 @@ func TestPrepareSessionAutoEffort(t *testing.T) {
 
 func TestPrepareSessionLaunchOrcaRoutingAndNoDuplicateExecution(t *testing.T) {
 	env, provider := sessionFixture(t)
-	codexStore, codexUsage, gwAddr := setupCodexPoolFixture(t, env, 0, 25.0) // Codex OAuth exhausted, $25 API credits untouched
+	codexStore, codexUsage, gwAddr := setupCodexPoolFixture(t, env, 0, 0)
 
 	var invocations [][]string
 	orcaExit := 0

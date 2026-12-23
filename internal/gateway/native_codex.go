@@ -4,14 +4,18 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 	"github.com/lifan-builds/quotaswitch/internal/registry"
 )
@@ -40,10 +44,8 @@ func (s *Server) handleNativeCodex(dst http.ResponseWriter, r *http.Request) {
 	}
 	auth, err := s.Pool.CodexStore.ReadLiveAuth()
 	var active string
-	if err == nil && auth.Tokens != nil {
-		active = auth.Tokens.AccessToken
-	} else if err == nil && auth.OpenAIAPIKey != nil {
-		active = *auth.OpenAIAPIKey
+	if err == nil {
+		active = auth.BearerToken()
 	}
 	want, got := sha256.Sum256([]byte(active)), sha256.Sum256([]byte(token))
 	if active == "" || !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
@@ -53,12 +55,6 @@ func (s *Server) handleNativeCodex(dst http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, nativeCodexPath)
 	switch {
 	case r.Method == http.MethodPost && path == "/responses":
-		if s.CodexUsage == nil {
-			writeOpenAIError(w, http.StatusServiceUnavailable, "quota_unavailable", "Codex subscription quota checks are unavailable")
-			return
-		}
-		r.Header.Set("X-Quotaswitch-Auth", "oauth")
-		r.Header.Del("X-Quotaswitch-Account")
 		s.handleCodexResponsesPassthrough(w, r)
 	case r.Method == http.MethodGet && path == "/responses":
 		w.WriteHeader(http.StatusUpgradeRequired)
@@ -67,6 +63,56 @@ func (s *Server) handleNativeCodex(dst http.ResponseWriter, r *http.Request) {
 	default:
 		writeOpenAIError(w, http.StatusNotFound, "not_found", "unknown Codex pool route")
 	}
+}
+
+// Codex sends zstd-compressed Responses JSON. Only the platform copy is
+// rewritten. OAuth retries need the original bytes, encoding and turn headers.
+func nativeAPIRequest(body []byte, encoding string) (payload []byte, requested, model string, err error) {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "", "identity":
+	case "zstd":
+		decoder, err := zstd.NewReader(bytes.NewReader(body), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxJSONRequestBytes))
+		if err != nil {
+			return nil, "", "", err
+		}
+		defer decoder.Close()
+		body, err = io.ReadAll(io.LimitReader(decoder, maxJSONRequestBytes+1))
+		if err != nil || len(body) > maxJSONRequestBytes {
+			return nil, "", "", errors.New("invalid or oversized compressed Codex request")
+		}
+	default:
+		return nil, "", "", errors.New("unsupported Codex request encoding")
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || json.Unmarshal(fields["model"], &requested) != nil || strings.TrimSpace(requested) == "" {
+		return nil, "", "", errors.New("expected a Codex Responses request with a model")
+	}
+	model = RouteDecision{Tier: TierPrimary, RequestedModel: requested}.APIKeyModel()
+	fields["model"], _ = json.Marshal(model)
+	// The subscription's fast mode does not opt into platform priority pricing.
+	delete(fields, "service_tier")
+	delete(fields, "client_metadata")
+	// GPT-5.4 accepts the current reasoning options at the top level, but
+	// rejects Codex's per-turn configuration updates in the transcript.
+	if strings.HasPrefix(model, "gpt-5.4") && bytes.HasPrefix(fields["input"], []byte("[")) {
+		var input []json.RawMessage
+		if err := json.Unmarshal(fields["input"], &input); err != nil {
+			return nil, "", "", err
+		}
+		kept := input[:0]
+		for _, item := range input {
+			var event struct{ Type string }
+			if json.Unmarshal(item, &event) != nil || event.Type != "configuration_update" {
+				kept = append(kept, item)
+			}
+		}
+		fields["input"], err = json.Marshal(kept)
+		if err != nil {
+			return nil, "", "", err
+		}
+	}
+	payload, err = json.Marshal(fields)
+	return payload, requested, model, err
 }
 
 func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request, activeToken string, activeAccountID *string) {

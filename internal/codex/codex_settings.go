@@ -46,9 +46,16 @@ func isCodexPoolURL(endpoint string) bool {
 		u.RawQuery == "" && u.Fragment == "" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback())
 }
 
-func CodexPoolEnabled(home string) bool {
+func CodexPoolURL(home string) string {
 	_, settings, err := readCodexRouting(home)
-	return err == nil && (settings.Provider == "" || settings.Provider == "openai") && settings.BaseURL != nil && isCodexPoolURL(*settings.BaseURL)
+	if err != nil || (settings.Provider != "" && settings.Provider != "openai") || settings.BaseURL == nil || !isCodexPoolURL(*settings.BaseURL) {
+		return ""
+	}
+	return strings.TrimSuffix(*settings.BaseURL, NativePoolPath)
+}
+
+func CodexPoolEnabled(home string) bool {
+	return CodexPoolURL(home) != ""
 }
 
 func codexPoolConfig(home, gatewayURL string) ([]byte, error) {

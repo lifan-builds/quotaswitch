@@ -303,7 +303,7 @@ func (s *Server) tryCodexChatCompletions(
 
 	useOAuth, useAPI := candidateModes(candidates)
 	payload := buildCodexResponsesPayload(req, upstreamModel, defaultEffort)
-	apiModel := openAIAPIKeyModelFor(decision)
+	apiModel := decision.APIKeyModel()
 	var rawOAuthBody, rawAPIBody []byte
 	if useOAuth {
 		if decision.Tier == TierPrimary {

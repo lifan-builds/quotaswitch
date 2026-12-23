@@ -120,6 +120,41 @@ func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
 	}
 }
 
+func TestCodexRoutingInDashAndStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		seats int
+		days  int
+		want  string
+	}{
+		{"drain", 85, 7, "drain expiring credits -> promo_org (gpt-6.3-astra)"},
+		{"standby", 85, 21, "OAuth first · credit fallback -> promo_org (gpt-6.3-astra)"},
+		{"fallback", 0, 21, "OAuth exhausted -> promo_org (gpt-6.3-astra)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _ := sessionFixture(t)
+			store, usage, addr := setupCodexPoolFixture(t, env, tc.seats, 9.55)
+			data, err := store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			end := testNow.Add(time.Duration(tc.days) * 24 * time.Hour)
+			data.Accounts[1].SubscriptionExpiresAt = &end
+			if err := store.Save(data); err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{{"dash"}, {"gateway", "status", "--listen", addr}} {
+				app, out, stderr := env.app("")
+				app.CodexStore, app.CodexUsage, app.GatewayListenAddr = store, usage, addr
+				app.Width = 150
+				if code := app.Run(args); code != 0 || !strings.Contains(out.String(), tc.want) {
+					t.Fatalf("%v exit=%d missing %q: %s %s", args, code, tc.want, out, stderr)
+				}
+			}
+		})
+	}
+}
+
 func TestDashJSONContract(t *testing.T) {
 	env, codexStore := newDashEnv(t)
 	app, out, errOut := env.app("")

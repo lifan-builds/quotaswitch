@@ -21,6 +21,21 @@ import (
 	"time"
 )
 
+func TestAstraStandardCost(t *testing.T) {
+	for _, tc := range []struct {
+		input int
+		want  float64
+	}{
+		{272000, 1.6 + 0.0288 + 0.04},
+		{272001, 3.200016 + 0.0576 + 0.06},
+	} {
+		got := EstimateTokenCostUSD("gpt-6.3-astra", tc.input, 72000, 1000, false)
+		if math.Abs(got-tc.want) > 1e-9 {
+			t.Errorf("input=%d cost=%f, want %f", tc.input, got, tc.want)
+		}
+	}
+}
+
 func TestCreditLedgerAndOrgCostsSync(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))

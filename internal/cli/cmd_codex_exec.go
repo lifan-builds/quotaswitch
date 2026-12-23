@@ -18,12 +18,12 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/gateway"
 )
 
 const (
 	defaultExecModel           = defaultOrcaCodexModel
 	defaultExecReasoningEffort = "high"
-	defaultAPIKeyExecModel     = "gpt-5.4"
 	maxCodexExecQuotaRetries   = 4
 	codexRotateLockWait        = 15 * time.Second
 	codexRotateLockStale       = 60 * time.Second
@@ -381,10 +381,7 @@ func liveCodexUsesAPIKey(codexHome string) bool {
 func resolveCodexExecModel(requested string, useAPIKey bool) string {
 	eff := strings.TrimSpace(requested)
 	if useAPIKey {
-		if eff == "" || strings.HasPrefix(strings.ToLower(eff), "gpt-6") {
-			return defaultAPIKeyExecModel
-		}
-		return eff
+		return gateway.RouteDecision{Tier: gateway.TierPrimary, RequestedModel: eff}.APIKeyModel()
 	}
 	if eff != "" {
 		return eff
@@ -427,7 +424,7 @@ func buildCodexExecArgs(workDir string, inGit bool, sandbox, model string, useAP
 	}
 	if useAPIKey {
 		args = append(args,
-			"-c", fmt.Sprintf(`agents.default_subagent_model="%s"`, defaultAPIKeyExecModel),
+			"-c", fmt.Sprintf(`agents.default_subagent_model="%s"`, gateway.DefaultAPIKeyPrimaryModel),
 			"-c", `agents.default_subagent_reasoning_effort="high"`,
 		)
 	}

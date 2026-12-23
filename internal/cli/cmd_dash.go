@@ -293,6 +293,9 @@ func (a *App) dashLines(r dashReport) []string {
 	}
 
 	fmt.Fprintf(&buf, "\n%s  %s\n", a.bold("Routing"), a.dashRoutingLine(r.Routing))
+	if r.Gateway.CodexPooling {
+		fmt.Fprintf(&buf, "%s  %s\n", a.bold("Codex"), codexRouteLine(r.Routing))
+	}
 	if r.Routing.PrimaryRequests+r.Routing.BackgroundRequests > 0 {
 		fmt.Fprintf(&buf, "%s  %s\n", a.bold("Traffic"), a.dashTrafficLine(r.Routing))
 	}
@@ -671,12 +674,30 @@ func shortRouteAccount(label string) string {
 	return label
 }
 
+func codexRouteLine(rt gateway.RoutingSummary) string {
+	credit := rt.CodexCredit
+	if credit != nil {
+		target := fmt.Sprintf("%s (%s)", credit.Account, credit.Model)
+		if credit.Mode == gateway.CreditDrain {
+			return "drain expiring credits -> " + target
+		}
+		if rt.OAuthCandidates == 0 {
+			return "OAuth exhausted -> " + target
+		}
+		return "OAuth first · credit fallback -> " + target
+	}
+	if rt.OAuthCandidates > 0 {
+		return "OAuth only"
+	}
+	return "no available seats or credits"
+}
+
 func (a *App) dashRoutingLine(rt gateway.RoutingSummary) string {
 	prim := "primary -> none"
 	if rt.Primary.Account != "" {
 		prim = fmt.Sprintf("primary -> %s (%s)", shortRouteAccount(rt.Primary.Account), rt.Primary.Model)
 	}
-	if rt.Primary.Mode == "expiring_credits_first" {
+	if rt.Primary.Provider == "openai-api-key" {
 		prim = fmt.Sprintf("primary -> %s (credits %s)", shortRouteAccount(rt.Primary.Account), rt.Primary.Model)
 	}
 	bg := "bg -> none"

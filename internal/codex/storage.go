@@ -127,6 +127,16 @@ type AuthDotJson struct {
 	LastRefresh  *time.Time `json:"last_refresh,omitempty"`
 }
 
+func (auth *AuthDotJson) BearerToken() string {
+	if auth.Tokens != nil && auth.Tokens.AccessToken != "" {
+		return auth.Tokens.AccessToken
+	}
+	if auth.OpenAIAPIKey != nil {
+		return *auth.OpenAIAPIKey
+	}
+	return ""
+}
+
 type IDTokenClaims struct {
 	Email                 string
 	Sub                   string

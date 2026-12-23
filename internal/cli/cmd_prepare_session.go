@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -30,10 +29,9 @@ import (
 
 const (
 	defaultOrcaGeminiModel = gateway.DefaultAgyModel
-	defaultOrcaCodexModel  = "gpt-6.3-astra"
+	defaultOrcaCodexModel  = gateway.DefaultCodexModel
 	defaultOrcaEffort      = "high"
 	defaultOrcaCodexEffort = "xhigh"
-	codexSessionReservePct = 1
 	launchLedgerRetention  = 7 * 24 * time.Hour
 )
 
@@ -47,25 +45,28 @@ type sessionPoolAttempt struct {
 
 type sessionDecision struct {
 	*SessionRouting
-	Sample       *usage.Sample        `json:"sample,omitempty"`
-	Alias        string               `json:"account_alias"`
-	Bucket       string               `json:"bucket"`
-	Five         *int                 `json:"five_hour_pct"`
-	Weekly       *int                 `json:"weekly_pct"`
-	At           *time.Time           `json:"snapshot_at"`
-	ResetAt      *time.Time           `json:"reset_at,omitempty"`
-	Decision     string               `json:"decision"`
-	Lease        string               `json:"lease_id"`
-	Provider     string               `json:"provider,omitempty"`
-	Agent        string               `json:"agent,omitempty"`
-	Model        string               `json:"model,omitempty"`
-	Effort       string               `json:"effort,omitempty"`
-	Work         string               `json:"work,omitempty"`
-	OrcaArgs     []string             `json:"orca_args,omitempty"`
-	Fallback     []sessionPoolAttempt `json:"fallback,omitempty"`
-	OrcaExitCode *int                 `json:"orca_exit_code,omitempty"`
-	OrcaResult   any                  `json:"orca_result,omitempty"`
-	OrcaError    string               `json:"orca_error,omitempty"`
+	Sample         *usage.Sample        `json:"sample,omitempty"`
+	Alias          string               `json:"account_alias"`
+	Bucket         string               `json:"bucket"`
+	Five           *int                 `json:"five_hour_pct"`
+	Weekly         *int                 `json:"weekly_pct"`
+	At             *time.Time           `json:"snapshot_at"`
+	ResetAt        *time.Time           `json:"reset_at,omitempty"`
+	Decision       string               `json:"decision"`
+	Lease          string               `json:"lease_id"`
+	Provider       string               `json:"provider,omitempty"`
+	Agent          string               `json:"agent,omitempty"`
+	Model          string               `json:"model,omitempty"`
+	RequestedModel string               `json:"requested_model,omitempty"`
+	CreditUSD      *float64             `json:"credit_remaining_usd,omitempty"`
+	CreditExpiry   *time.Time           `json:"credit_expires_at,omitempty"`
+	Effort         string               `json:"effort,omitempty"`
+	Work           string               `json:"work,omitempty"`
+	OrcaArgs       []string             `json:"orca_args,omitempty"`
+	Fallback       []sessionPoolAttempt `json:"fallback,omitempty"`
+	OrcaExitCode   *int                 `json:"orca_exit_code,omitempty"`
+	OrcaResult     any                  `json:"orca_result,omitempty"`
+	OrcaError      string               `json:"orca_error,omitempty"`
 }
 
 type sessionLease struct {
@@ -350,7 +351,7 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 			return a.usageFor("prepare-session", "codex requires a GPT model ID")
 		}
 		d, ok := a.chooseCodexSession(chosenModel, routing.codexEffort(trimmedEffort), "codex_oauth")
-		d.SessionRouting = routing
+		d.SessionRouting, d.Work = routing, work
 		if !ok {
 			return a.sessionResult(d, 1)
 		}
@@ -526,24 +527,10 @@ func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session st
 	return d, 0, true
 }
 
-func (a *App) probeLoopbackGatewayOAuth() (bool, string) {
-	listen := strings.TrimSpace(a.GatewayListenAddr)
-	if listen == "" {
-		sPath := a.gatewaySettingsPath("")
-		listen = gateway.DefaultListenAddr
-		if s, err := gateway.LoadAntigravitySettings(sPath); err == nil && s.Gateway != nil && s.Gateway.Enabled {
-			if custom := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(s.Gateway.URL), "http://"), "https://"); custom != "" {
-				listen = strings.TrimRight(custom, "/")
-			}
-		}
-	}
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
-		return false, "gateway_non_loopback"
-	}
-	url := "http://" + listen
+func probeCodexRouting(url string) (gateway.RoutingSummary, bool) {
+	var routing gateway.RoutingSummary
 	if !nativeCodexGatewayReady(url, 0) {
-		return false, "gateway_down"
+		return routing, false
 	}
 	key := os.Getenv("QUOTASWITCH_GATEWAY_API_KEY")
 	if key == "" {
@@ -555,32 +542,18 @@ func (a *App) probeLoopbackGatewayOAuth() (bool, string) {
 	}
 	req, err := http.NewRequest(http.MethodGet, url+"/v1/routing", nil)
 	if err != nil {
-		return false, "gateway_probe_error"
+		return routing, false
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	res, err := client.Do(req)
 	if err != nil {
-		return false, "gateway_routing_unreachable"
+		return routing, false
 	}
 	defer res.Body.Close()
-	var routing gateway.RoutingSummary
-	if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&routing) != nil {
-		return false, "gateway_auth_failed"
-	}
-	if routing.HealthWriteFailed {
-		return false, "gateway_health_write_failed"
-	}
-	if routing.OAuthCandidates <= 0 {
-		return false, "gateway_no_oauth_candidates"
-	}
-	return true, ""
+	ok := res.StatusCode == http.StatusOK && json.NewDecoder(res.Body).Decode(&routing) == nil && !routing.HealthWriteFailed
+	return routing, ok
 }
 
-// chooseCodexSession verifies that Orca's native Codex pool is active on loopback,
-// backed by a live local OAuth login (never an API key), and that at least one
-// ChatGPT OAuth subscription seat has fresh headroom above the 1% reserve.
-// Seats with an active 5-hour rolling window are strictly preferred over
-// weekly-only seats; API credit grants are never counted.
 func (a *App) chooseCodexSession(model, effort, successDecision string) (sessionDecision, bool) {
 	d := sessionDecision{
 		Bucket:   "codex_oauth",
@@ -593,28 +566,57 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 		d.Decision = "codex_unavailable"
 		return d, false
 	}
-	codexHome := a.gatewayCodexHome()
-	if !codex.CodexPoolEnabled(codexHome) {
+	url := codex.CodexPoolURL(a.gatewayCodexHome())
+	if url == "" {
 		d.Decision = "codex_unpooled"
 		return d, false
 	}
 	liveAuth, err := a.CodexStore.ReadLiveAuth()
-	if err != nil || liveAuth == nil || liveAuth.Tokens == nil || strings.TrimSpace(liveAuth.Tokens.AccessToken) == "" {
+	if err != nil || strings.TrimSpace(liveAuth.BearerToken()) == "" {
 		d.Decision = "codex_logged_out"
 		return d, false
 	}
-	if ok, _ := a.probeLoopbackGatewayOAuth(); !ok {
+	routing, ok := probeCodexRouting(url)
+	if !ok {
 		d.Decision = "gateway_unavailable"
 		return d, false
 	}
-	data, err := a.CodexStore.Load()
+	credit := routing.CodexCredit
+	if credit == nil || credit.Mode != gateway.CreditDrain {
+		d.Decision = "codex_exhausted"
+		if routing.OAuthCandidates > 0 {
+			d, ok = a.chooseOAuthSeat(d, successDecision)
+			if ok {
+				return d, true
+			}
+		}
+		if credit == nil {
+			return d, false
+		}
+		d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Reason: d.Decision})
+	}
+	d.Bucket, d.Provider = "codex_api_credits", "openai-api-key"
+	d.Alias, d.CreditUSD, d.CreditExpiry = credit.Account, &credit.RemainingUSD, credit.ExpiresAt
+	d.Decision = "fallback_api_credits"
+	if credit.Mode == gateway.CreditDrain {
+		d.Decision = "drain_expiring_credits"
+	}
+	d.Model = gateway.RouteDecision{Tier: gateway.TierPrimary, RequestedModel: model}.APIKeyModel()
+	if d.Model != model {
+		d.RequestedModel = model
+	}
+	d.OrcaArgs = orcaArgsForSelection(d.Agent, model, effort)
+	d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Available: true})
+	return d, true
+}
+
+func (a *App) chooseOAuthSeat(d sessionDecision, successDecision string) (sessionDecision, bool) {
+	data, err := a.CodexStore.LoadSynced(a.now().UTC())
 	if err != nil {
 		d.Decision = "codex_unavailable"
 		return d, false
 	}
-	syncNow := a.now().UTC()
-	_, _ = a.CodexStore.SyncActiveFromLiveAuth(data, syncNow)
-	rows := a.buildCodexAccountRows(a.CodexStore, data, syncNow, true)
+	rows := a.buildCodexAccountRows(a.CodexStore, data, a.now().UTC(), true)
 	now := a.now().UTC()
 
 	var best *accountRow
@@ -644,7 +646,7 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 		default:
 			pct = row.Usage.Weekly.RemainingPercent
 		}
-		if pct <= codexSessionReservePct {
+		if pct <= gateway.CodexSessionReservePct {
 			sawExhausted = true
 			continue
 		}
@@ -692,7 +694,7 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 	d.At = &at
 	d.ResetAt = resetAt
 	d.Decision = successDecision
-	d.OrcaArgs = orcaArgsForSelection("codex", model, effort)
+	d.OrcaArgs = orcaArgsForSelection(d.Agent, d.Model, d.Effort)
 	return d, true
 }
 
@@ -756,7 +758,11 @@ func (a *App) prepareAutoSession(work, effort, session string, routing *SessionR
 		attempt.Available = true
 		d.Work = work
 		d.SessionRouting = routing
-		d.Fallback = pools[:i+1]
+		if len(d.Fallback) > 0 {
+			d.Fallback = append(pools[:i:i], d.Fallback...)
+		} else {
+			d.Fallback = pools[:i+1]
+		}
 		return d, 0, true
 	}
 	return sessionDecision{SessionRouting: routing, Bucket: "auto", Decision: "pause", Work: work, Fallback: pools}, 0, false
@@ -904,6 +910,7 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 			return a.usageFor("prepare-session", "codex requires a GPT model ID")
 		}
 		decision, ready = a.chooseCodexSession(chosenModel, routing.codexEffort(mergedEffort), "codex_oauth")
+		decision.Work = work
 	case agent == "antigravity" || mergedModel != "":
 		chosenModel := mergedModel
 		if chosenModel == "" {

@@ -79,8 +79,8 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
 			continue
 		}
-		if cfg.native {
-			if status, err := s.verifyNativeCodexQuota(ctx, cand); err != nil {
+		if cfg.native && cand.AuthMode == codex.AuthModeChatGPT {
+			if status, err := s.verifyNativeCodexQuota(ctx, cand, cfg.apiModel != ""); err != nil {
 				if requestCanceled(ctx, err) {
 					return true, 0, ctx.Err()
 				}
@@ -201,8 +201,8 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 		if outcome.complete {
 			s.Pool.markHealthy(BackendCodex, cand.ID, cfg.decision.Tier != TierBackground && cand.AuthMode != codex.AuthModeAPIKey)
 		}
-		if !cfg.native {
-			creditFirst := cfg.candidates[0].AuthMode == codex.AuthModeAPIKey
+		creditFirst := cfg.candidates[0].AuthMode == codex.AuthModeAPIKey
+		if !cfg.native || cand.AuthMode == codex.AuthModeAPIKey || creditFirst {
 			usedFallback := cfg.promoFallback || (cand.AuthMode != codex.AuthModeAPIKey && (creditFirst || cfg.hadAPIKeyConfigured))
 			s.Stats.Record(cfg.decision.Tier, authHeaderValue(cand.AuthMode), usedFallback)
 		}
@@ -294,19 +294,39 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			return
 		}
 		oauthModel, _ = codexOAuthModelFor(decision, s.CodexHome)
-		apiModel = openAIAPIKeyModelFor(decision)
+		apiModel = decision.APIKeyModel()
 	}
 	if s.Pool == nil {
 		writeCodexPoolError(w, 0, errors.New("Codex account store is not configured"))
 		return
 	}
 	acctFilter, authPref := r.Header.Get(HeaderAccount), r.Header.Get(HeaderAuth)
-	candidates, err := s.Pool.CodexCandidatesForTier(acctFilter, authPref, decision.Tier)
+	var candidates []CodexCandidate
+	var err error
+	if native {
+		// A client can opt out of credits but cannot force a key, account or tier.
+		mode := nativePoolAuth
+		if strings.EqualFold(strings.TrimSpace(authPref), "oauth") {
+			mode = "oauth"
+		}
+		candidates, err = s.Pool.codexCandidates("", mode, TierPrimary)
+	} else {
+		candidates, err = s.Pool.CodexCandidatesForTier(acctFilter, authPref, decision.Tier)
+	}
 	if err != nil || len(candidates) == 0 {
 		writeCodexPoolError(w, 0, err)
 		return
 	}
-	if rawMap != nil {
+	if native {
+		if _, useAPI := candidateModes(candidates); useAPI {
+			apiBodyBytes, oauthModel, apiModel, err = nativeAPIRequest(bodyBytes, r.Header.Get("Content-Encoding"))
+			if err != nil {
+				writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return
+			}
+			hasModelField = true
+		}
+	} else if rawMap != nil {
 		apiBodyBytes, oauthBodyBytes = prepareResponsesBodies(rawMap, bodyBytes, decision, hasModelField, apiModel, oauthModel, candidates)
 	}
 
@@ -439,6 +459,9 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 				}
 			case eventType == "error", eventType == "response.failed", eventType == "response.incomplete", event["error"] != nil:
 				failed = true
+				if response, ok := event["response"].(map[string]any); ok {
+					usage = parseResponsesUsage(response["usage"])
+				}
 				failure = codexEventFailure(event, eventType)
 				_, retryable := codexStreamFailureStatus(failure)
 				if hasNext && !committed && retryable {

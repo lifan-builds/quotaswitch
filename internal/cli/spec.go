@@ -114,7 +114,7 @@ var commandSpecs = []CommandSpec{
 		Name:     "prepare-session",
 		Group:    "Account management",
 		Synopsis: "prepare-session",
-		Summary:  "Select or launch a subscription-backed Antigravity or Codex session",
+		Summary:  "Select or launch an Antigravity or pooled Codex session",
 		Usage: []string{
 			"quotaswitch prepare-session --model <id> [--session <id>] [--readonly] [--json]",
 			"quotaswitch prepare-session --agent <antigravity|codex> [--model <id>] [--effort <level>] [--work <kind>] [--session <id>] [--readonly] [--json]",
@@ -122,15 +122,15 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch prepare-session launch [--auto | --agent <id> | --model <id>] [--effort <level>] [--work <kind>] [--category <name>] [--complexity low|medium|high] [--session <id>] [--json] -- <orca command...>",
 			"quotaswitch prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]",
 		},
-		Description: "Check subscription quota before starting an Antigravity or pooled Codex OAuth session.\n" +
+		Description: "Codex uses tracked API credits at risk of expiry first, then OAuth, then remaining grants.\n" +
 			"Hard work tries Gemini (gemini-4-neon high) then Codex (gpt-6.3-astra xhigh).\n" +
 			"Coding tries Codex then Gemini. Creative, research, and coordination use Gemini only.\n" +
-			"Explicit model pins stay on their own quota bucket. Launch runs Orca once and manages leases.",
+			"Codex keeps Astra on API credits. Launch runs Orca once and manages leases.",
 		Options: []OptionSpec{
 			{Flag: "--model <id>", Description: "Pin a Gemini, Claude, or GPT model"},
 			{Flag: "--agent <id>", Description: "Pin the Orca agent to antigravity or codex"},
 			{Flag: "--effort <level>", Description: "Reasoning effort for Antigravity (default high) or Codex (default xhigh)"},
-			{Flag: "--auto", Description: "Choose an eligible subscription by work type and available quota"},
+			{Flag: "--auto", Description: "Choose an eligible pool by work type and available quota"},
 			{Flag: "--category <name>", Description: "Use skill-loop scores for a task category, e.g. coding_implementation or writing_voice"},
 			{Flag: "--complexity <level>", Description: "Low, medium (default with category), or high selects medium, high, or xhigh Codex effort"},
 			{Flag: "--work <kind>", Description: "Work routing for --auto: coding (default), creative, research, coordination, or hard"},

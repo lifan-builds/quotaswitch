@@ -43,6 +43,7 @@ type AccountCreditStatus struct {
 	LastSyncedAt          *time.Time `json:"last_synced_at,omitempty"`
 	UpdatedAt             *time.Time `json:"updated_at,omitempty"`
 
+	hasKey          bool
 	rawGrantUSD     float64
 	rawRemainingUSD float64
 }
@@ -173,6 +174,7 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 			ExpiresAt:         acct.SubscriptionExpiresAt,
 			LastSyncedAt:      entry.LastSyncedAt,
 			UpdatedAt:         updatedPtr,
+			hasKey:            acct.AuthData.Key != nil && strings.TrimSpace(*acct.AuthData.Key) != "",
 			rawGrantUSD:       entry.GrantUSD,
 			rawRemainingUSD:   rem,
 		}
@@ -229,7 +231,7 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 			rawTotalBurn += ledger.Trailing24hBurnRateUSDPerDay(acct, now)
 		}
 		out.TotalUsedUSD += used
-		if !expired && !st.depleted() && !cooling {
+		if st.hasKey && !expired && !st.depleted() && !cooling {
 			out.ActivePoolAccounts++
 		}
 	}
@@ -257,7 +259,7 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 	burnPerHour := rawTotalBurn / 24.0
 	// Include earlier grants needed to reach a shortfall at a later deadline.
 	var ready []string
-	for i, st := range out.Accounts {
+	for _, st := range out.Accounts {
 		if st.ExpiresAt == nil || st.Expired || st.depleted() || st.rawRemainingUSD <= 0 {
 			continue
 		}
@@ -269,8 +271,7 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 		}
 		availHours += hours - prevHours
 		prevHours = hours
-		key := apiAccts[i].AuthData.Key
-		eligible := hours <= 14*24 && !st.CoolingDown && key != nil && strings.TrimSpace(*key) != ""
+		eligible := hours <= 14*24 && !st.CoolingDown && st.hasKey
 		if eligible {
 			ready = append(ready, st.ID)
 		}

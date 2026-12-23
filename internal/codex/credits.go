@@ -493,6 +493,13 @@ func EstimateTokenCostUSD(model string, inputTokens, cachedTokens, outputTokens 
 	m := strings.ToLower(strings.TrimSpace(model))
 	var inPerM, cachedPerM, outPerM float64
 	switch {
+	case m == "gpt-6.3-astra":
+		// Standard tier, including cached input in the long-context threshold.
+		// https://developers.openai.com/api/docs/pricing/
+		inPerM, cachedPerM, outPerM = 8, 0.40, 40
+		if inputTokens > 272000 {
+			inPerM, cachedPerM, outPerM = 16, 0.80, 60
+		}
 	case strings.Contains(m, "nano") || strings.Contains(m, "4o-mini"):
 		inPerM, cachedPerM, outPerM = 0.15, 0.0375, 0.60
 	case strings.Contains(m, "mini"):

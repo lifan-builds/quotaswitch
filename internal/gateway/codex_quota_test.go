@@ -338,7 +338,7 @@ func TestNativeQuotaConcurrentDenialDuringCheck(t *testing.T) {
 	}
 }
 
-func TestNativeQuotaNoMeteredOverflow(t *testing.T) {
+func TestNativeExplicitOAuthNeverUsesGrants(t *testing.T) {
 	s := nativeResetTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000}}}`)
 	})
@@ -390,7 +390,7 @@ func TestNativeQuotaNoMeteredOverflow(t *testing.T) {
 				r := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(body))
 				r.RemoteAddr = "127.0.0.1:5000"
 				r.Header.Set("Authorization", "Bearer test-token-1")
-				r.Header.Set(HeaderAuth, "credits_first")
+				r.Header.Set(HeaderAuth, "oauth")
 				r.Header.Set(HeaderTier, TierBackground)
 				rec := httptest.NewRecorder()
 				s.ServeHTTP(rec, r)

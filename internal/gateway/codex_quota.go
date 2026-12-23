@@ -16,6 +16,8 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
+const CodexSessionReservePct = 1
+
 var (
 	errNoIncludedQuota  = errors.New("no included subscription quota available")
 	errQuotaUnavailable = errors.New("could not verify included subscription quota")
@@ -143,7 +145,10 @@ func (s *Server) nativeQuota(ctx context.Context, cand CodexCandidate) (codex.Qu
 	}
 }
 
-func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate) (int, error) {
+func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate, hasGrant bool) (int, error) {
+	if s.CodexUsage == nil {
+		return http.StatusServiceUnavailable, errQuotaUnavailable
+	}
 	q, err := s.nativeQuota(ctx, cand)
 	if err != nil && !errors.Is(err, errNoIncludedQuota) {
 		return http.StatusServiceUnavailable, fmt.Errorf("%w: %w", errQuotaUnavailable, err)
@@ -152,8 +157,8 @@ func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate
 	if q.WeeklyResetPending || q.IncludedLimitReached || remaining == 0 {
 		return http.StatusTooManyRequests, errNoIncludedQuota
 	}
-	if cand.Active && remaining == 1 {
-		return http.StatusTooManyRequests, errors.New("preserving the signed-in workspace’s last 1% of included quota")
+	if (cand.Active || hasGrant) && remaining <= CodexSessionReservePct {
+		return http.StatusTooManyRequests, errors.New("preserving the workspace’s last 1% of included quota")
 	}
 	return 0, nil
 }
