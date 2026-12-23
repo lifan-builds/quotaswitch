@@ -363,3 +363,52 @@ func TestNativeCreditFailoverRegressions(t *testing.T) {
 		})
 	}
 }
+
+func TestChatCompletionsRetryMetering(t *testing.T) {
+	for _, stream := range []string{"true", "false"} {
+		t.Run("stream="+stream, func(t *testing.T) {
+			s := nativeCreditServer(t, 7, availableWeeklyQuota)
+			data, err := s.Pool.CodexStore.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data.Accounts = []codex.StoredAccount{*data.ByID("first"), *data.ByID("later")}
+			data.ActiveAccountID = nil
+			if err := s.Pool.CodexStore.Save(data); err != nil {
+				t.Fatal(err)
+			}
+			var calls []string
+			s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+				calls = append(calls, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+				body := completedCodexTestStream
+				if len(calls) == 1 {
+					body = "data: " + `{"type":"response.failed","response":{"error":{"code":"server_error","message":"unavailable"},"usage":{"input_tokens":1000,"output_tokens":10}}}` + "\n\n"
+				}
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			})
+			r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","stream":`+stream+`,"messages":[{"role":"user","content":"test"}]}`))
+			r.Header.Set("Authorization", "Bearer test")
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, r)
+			if rec.Code != 200 || !slices.Equal(calls, []string{"fixture-first", "fixture-later"}) || !strings.Contains(rec.Body.String(), "healthy reply") {
+				t.Fatalf("status=%d calls=%v body=%s", rec.Code, calls, rec.Body.String())
+			}
+			ledger, err := s.Pool.CodexStore.LoadCreditLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, _ := ledger.Lookup(*data.ByID("first"))
+			later, _ := ledger.Lookup(*data.ByID("later"))
+			if first.Requests != 1 || first.InputTokens != 1000 || first.OutputTokens != 10 || first.MeteredUSD <= 0 {
+				t.Fatalf("first ledger=%+v", first)
+			}
+			if later.Requests != 1 || later.InputTokens != 2 || later.OutputTokens != 3 || later.MeteredUSD <= 0 {
+				t.Fatalf("later ledger=%+v", later)
+			}
+		})
+	}
+}

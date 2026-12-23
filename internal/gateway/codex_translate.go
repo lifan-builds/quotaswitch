@@ -346,7 +346,7 @@ func streamCodexToChatCompletions(w http.ResponseWriter, body io.Reader, model s
 		},
 	})
 	if err != nil {
-		return committed, nil, err
+		return committed, usage, err
 	}
 	if err := emitDelta(finalID, ChatChunkDelta{}, &finish, usage); err != nil {
 		return committed, usage, err
@@ -387,7 +387,7 @@ func collectCodexToChatCompletion(w http.ResponseWriter, body io.Reader, model s
 		},
 	})
 	if err != nil {
-		return false, nil, err
+		return false, usage, err
 	}
 
 	var contentPtr *string
