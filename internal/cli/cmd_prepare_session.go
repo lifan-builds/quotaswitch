@@ -381,62 +381,65 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 }
 
 func (a *App) finishAgySessionLease(action, leaseID, session string, running func() int) int {
-	d, code, fatal := a.completeAgyLease(action, leaseID, session, running)
-	if fatal != 0 {
-		return fatal
+	d, code, errDoc := a.completeAgyLease(action, leaseID, session, running)
+	if errDoc != nil {
+		return a.errorDoc(1, *errDoc)
+	}
+	if d.Decision == "switch_failed" {
+		return code
 	}
 	return a.sessionResult(d, code)
 }
 
-func (a *App) completeAgyLease(action, leaseID, session string, running func() int) (sessionDecision, int, int) {
+func (a *App) completeAgyLease(action, leaseID, session string, running func() int) (sessionDecision, int, *ErrorDoc) {
 	path := filepath.Join(a.Store.Dir, "session.json")
 	if err := os.MkdirAll(a.Store.Dir, 0o700); err != nil {
-		return sessionDecision{}, 1, a.failCode("session_lock", "", "could not lock session state")
+		return sessionDecision{}, 1, &ErrorDoc{Code: "session_lock", Message: "could not lock session state"}
 	}
 	unlock, err := filelock.Acquire(path + ".lock")
 	if err != nil {
-		return sessionDecision{}, 1, a.failCode("session_lock", "", "could not lock session state")
+		return sessionDecision{}, 1, &ErrorDoc{Code: "session_lock", Message: "could not lock session state"}
 	}
 	defer unlock()
 
 	reg, err := a.Store.Load()
 	if err != nil {
-		return sessionDecision{}, 1, a.failCode("registry_error", "", "could not load accounts")
+		return sessionDecision{}, 1, &ErrorDoc{Code: "registry_error", Message: "could not load accounts"}
 	}
 	active := a.sessionIdentity(reg)
 	if active == "" || (reg.Active != "" && reg.Active != active) {
-		return sessionDecision{Decision: "identity_changed"}, 1, 0
+		return sessionDecision{Decision: "identity_changed"}, 1, nil
 	}
 	var lease sessionLease
 	raw, err := os.ReadFile(path)
 	if (err != nil && !errors.Is(err, os.ErrNotExist)) || (err == nil && json.Unmarshal(raw, &lease) != nil) {
-		return sessionDecision{}, 1, a.failCode("lease_error", "", "could not read session lease")
+		return sessionDecision{}, 1, &ErrorDoc{Code: "lease_error", Message: "could not read session lease"}
 	}
 	owner := sha256.Sum256([]byte(session))
 	held := a.now().Before(lease.Expires)
 	d := sessionDecision{Bucket: lease.Bucket, Decision: "lease_lost"}
 	if !held || lease.ID != leaseID || lease.Session != owner || lease.Target != active {
-		return d, 1, 0
+		return d, 1, nil
 	}
 	if action == "rollback" && lease.Previous != active {
 		previous := reg.FindByID(lease.Previous)
 		if previous == nil || running() != 0 || a.sessionIdentity(reg) != active || !a.now().Before(lease.Expires) {
-			return d, 1, 0
+			return d, 1, nil
 		}
 		if _, code := a.switchAccount(reg, previous, switchOptions{Target: "cli"}); code != 0 {
-			return sessionDecision{}, 1, code
+			return sessionDecision{Decision: "switch_failed"}, code, nil
 		}
 		active = lease.Previous
 		if a.sessionIdentity(reg) != active {
-			return d, 1, 0
+			return d, 1, nil
 		}
 	}
 	if err := os.Remove(path); err != nil {
-		return sessionDecision{}, 1, a.failCode("lease_error", "", "could not release lease")
+		return sessionDecision{}, 1, &ErrorDoc{Code: "lease_error", Message: "could not release lease"}
 	}
 	d.Alias = safeSessionAlias(reg.FindByID(active).Alias, active)
 	d.Decision = action
-	return d, 0, 0
+	return d, 0, nil
 }
 
 func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session string, readonly, preferHealthy bool, running func() int) (sessionDecision, int, bool) {
@@ -457,7 +460,9 @@ func (a *App) acquireAgySession(bucket, explicitAgent, model, effort, session st
 		return sessionDecision{}, a.failCode("registry_error", "", "could not load accounts"), false
 	}
 	if !readonly && a.Storage != nil {
-		_, _, _ = a.Storage.HealMirror()
+		if _, _, err := a.Storage.HealMirror(); err != nil {
+			a.warn("could not heal credential mirror: %v", err)
+		}
 	}
 	active := a.sessionIdentity(reg)
 	if active == "" || (reg.Active != "" && reg.Active != active) {
@@ -933,18 +938,22 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 	}
 
 	if strings.TrimSpace(session) != "" {
-		reserved, fatal := a.recordSessionLaunch(session, sessionLaunchRecord{
+		reserved, errDoc := a.recordSessionLaunch(session, sessionLaunchRecord{
 			State:     "in_flight",
 			Agent:     decision.Agent,
 			Bucket:    decision.Bucket,
 			UpdatedAt: a.now().UTC(),
 		}, true)
-		if fatal != 0 || !reserved {
+		if errDoc != nil || !reserved {
 			if decision.Lease != "" {
-				_, _, _ = a.completeAgyLease("rollback", decision.Lease, session, running)
+				if d, leaseCode, leaseErr := a.completeAgyLease("rollback", decision.Lease, session, running); leaseErr != nil {
+					a.warn("could not roll back session lease %s: %s", decision.Lease, leaseErr.Message)
+				} else if leaseCode != 0 {
+					a.warn("could not roll back session lease %s (%s)", decision.Lease, d.Decision)
+				}
 			}
-			if fatal != 0 {
-				return fatal
+			if errDoc != nil {
+				return a.errorDoc(1, *errDoc)
 			}
 			return a.sessionResult(sessionDecision{Bucket: decision.Bucket, Decision: "duplicate_session"}, 1)
 		}
@@ -963,12 +972,14 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 		if exitCode != 0 {
 			state = "invoked_failed"
 		}
-		_, _ = a.recordSessionLaunch(session, sessionLaunchRecord{
+		if _, errDoc := a.recordSessionLaunch(session, sessionLaunchRecord{
 			State:     state,
 			Agent:     decision.Agent,
 			Bucket:    decision.Bucket,
 			UpdatedAt: a.now().UTC(),
-		}, false)
+		}, false); errDoc != nil {
+			a.warn("could not record session launch state %q: %s", state, errDoc.Message)
+		}
 	}
 
 	if decision.Lease != "" {
@@ -976,7 +987,11 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 		if exitCode != 0 && running() == 0 {
 			leaseAction = "rollback"
 		}
-		if _, leaseCode, _ := a.completeAgyLease(leaseAction, decision.Lease, session, running); leaseCode == 0 {
+		if d, leaseCode, leaseErr := a.completeAgyLease(leaseAction, decision.Lease, session, running); leaseErr != nil {
+			a.warn("could not %s session lease %s: %s", leaseAction, decision.Lease, leaseErr.Message)
+		} else if leaseCode != 0 {
+			a.warn("could not %s session lease %s (%s)", leaseAction, decision.Lease, d.Decision)
+		} else {
 			decision.Lease = ""
 		}
 	}
@@ -1050,20 +1065,20 @@ func (a *App) checkSessionAlreadyLaunched(session string) (bool, int) {
 	return true, 0
 }
 
-func (a *App) recordSessionLaunch(session string, rec sessionLaunchRecord, onlyIfAbsent bool) (bool, int) {
+func (a *App) recordSessionLaunch(session string, rec sessionLaunchRecord, onlyIfAbsent bool) (bool, *ErrorDoc) {
 	path := filepath.Join(a.Store.Dir, "launches.json")
 	if err := os.MkdirAll(a.Store.Dir, 0o700); err != nil {
-		return false, a.failCode("session_lock", "", "could not lock launch ledger")
+		return false, &ErrorDoc{Code: "session_lock", Message: "could not lock launch ledger"}
 	}
 	unlock, err := filelock.Acquire(path + ".lock")
 	if err != nil {
-		return false, a.failCode("session_lock", "", "could not lock launch ledger")
+		return false, &ErrorDoc{Code: "session_lock", Message: "could not lock launch ledger"}
 	}
 	defer unlock()
 
 	ledger, err := readLaunchLedger(path)
 	if err != nil {
-		return false, a.failCode("lease_error", "", "could not read launch ledger")
+		return false, &ErrorDoc{Code: "lease_error", Message: "could not read launch ledger"}
 	}
 	now := a.now().UTC()
 	for k, existing := range ledger.Sessions {
@@ -1074,15 +1089,15 @@ func (a *App) recordSessionLaunch(session string, rec sessionLaunchRecord, onlyI
 	key := sessionHashHex(session)
 	if onlyIfAbsent {
 		if _, exists := ledger.Sessions[key]; exists {
-			return false, 0
+			return false, nil
 		}
 	}
 	ledger.Sessions[key] = rec
 	raw, err := json.Marshal(ledger)
 	if err != nil || backup.WriteFileAtomic(path, raw, 0o600) != nil {
-		return false, a.failCode("lease_error", "", "could not persist launch ledger")
+		return false, &ErrorDoc{Code: "lease_error", Message: "could not persist launch ledger"}
 	}
-	return true, 0
+	return true, nil
 }
 
 func readLaunchLedger(path string) (sessionLaunchLedger, error) {

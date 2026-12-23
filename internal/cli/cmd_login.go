@@ -50,7 +50,7 @@ func (a *App) cmdLogin(args []string) int {
 		}
 	}
 	if err := oauth.EnsureClient(*agyPath); err != nil {
-		return a.failCode("oauth_error", "Pass --agy <path>, or set AGY_AUTH_CLIENT_ID and AGY_AUTH_CLIENT_SECRET.", "could not discover the Antigravity OAuth client")
+		return a.failCode("oauth_error", "Pass --agy <path>, or set QUOTASWITCH_CLIENT_ID and QUOTASWITCH_CLIENT_SECRET.", "could not discover the Antigravity OAuth client")
 	}
 	return a.loginOAuth(*alias, *authMethod, *noBrowser, !*noActivate)
 }

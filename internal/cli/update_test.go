@@ -34,7 +34,6 @@ func clearUpdateEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
 		noUpdateCheckEnv,
-		legacyNoUpdateCheckEnv,
 		noUpdateNotifierEnv,
 		ciEnv,
 		noAutoUpdateEnv,
@@ -95,7 +94,7 @@ func TestUpdateEnvOptOuts(t *testing.T) {
 	}
 
 	// Each check-disable env var disables both check and auto-update.
-	for _, key := range []string{noUpdateCheckEnv, legacyNoUpdateCheckEnv, noUpdateNotifierEnv, ciEnv} {
+	for _, key := range []string{noUpdateCheckEnv, noUpdateNotifierEnv, ciEnv} {
 		clearUpdateEnv(t)
 		t.Setenv(key, "true")
 		if !isUpdateCheckDisabled() {

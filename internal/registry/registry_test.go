@@ -885,7 +885,6 @@ func TestDefaultStoreUsesQuotaSwitchDirectory(t *testing.T) {
 		t.Setenv(key, home)
 	}
 	t.Setenv("QUOTASWITCH_HOME", "")
-	t.Setenv("AGY_AUTH_HOME", "")
 	base, err := os.UserConfigDir()
 	if err != nil {
 		t.Fatal(err)

@@ -128,9 +128,6 @@ func (s *Server) nativeQuota(ctx context.Context, cand CodexCandidate) (codex.Qu
 		activeRunning := cand.Active && p.CodexRunning != nil && p.CodexRunning()
 		var reset *codex.ConsumeResetResult
 		check.quota, reset, check.err = s.CodexUsage.FetchUsageWithAutoReset(ctx, p.CodexStore, cand.Account, activeRunning)
-		if check.quota.ResetHistoryError != nil {
-			s.logf("reset_history_update_failed seat=%s", registry.SafeAlias(cand.Account.Name, cand.ID))
-		}
 		if reset.Redeemed() {
 			s.logf("reset_credit_redeemed seat=%s outcome=%q", registry.SafeAlias(cand.Account.Name, cand.ID), reset.Outcome)
 		}

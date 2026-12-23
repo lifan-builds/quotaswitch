@@ -454,7 +454,7 @@ func TestShortError(t *testing.T) {
 }
 
 func TestDefaultProjectAndUserAgent(t *testing.T) {
-	t.Setenv("AGY_AUTH_PROJECT_ID", "project-from-env")
+	t.Setenv("QUOTASWITCH_PROJECT_ID", "project-from-env")
 	if got := DefaultProjectID(); got != "project-from-env" {
 		t.Errorf("project = %q", got)
 	}

@@ -488,58 +488,6 @@ func (a *App) recoverIdleAgySessions(reg *registry.Registry, dryRun bool) agyRec
 			continue
 		}
 
-		// 5. Re-verify PID identity and Orca idle state right before SIGTERM to guard against TOCTOU races.
-		freshProcs, fErr := ops.ListAgyProcs()
-		if fErr != nil {
-			rec.Action = "skipped"
-			rec.Reason = "pid_recheck_failed"
-			report.Skipped++
-			report.Sessions = append(report.Sessions, rec)
-			continue
-		}
-		stillMatches := false
-		pidFound := false
-		for _, cur := range freshProcs {
-			if cur.PID != entry.PID {
-				continue
-			}
-			pidFound = true
-			curHash, curOK := extractOrcaAgySessionHash(cur.Args)
-			if curOK && curHash == hash && isAgyACPArgs(cur.Args) && cur.StartedAt.Equal(entry.StartedAt) {
-				stillMatches = true
-			}
-			break
-		}
-		if !pidFound {
-			rec.Action = "skipped"
-			rec.Reason = "already_exited"
-			report.Skipped++
-			report.Sessions = append(report.Sessions, rec)
-			continue
-		}
-		if !stillMatches {
-			rec.Action = "skipped"
-			rec.Reason = "pid_changed"
-			report.Skipped++
-			report.Sessions = append(report.Sessions, rec)
-			continue
-		}
-
-		if freshOrca, reErr := a.queryOrcaAgySessions(); reErr != nil {
-			rec.Action = "skipped"
-			rec.Reason = "orca_unavailable"
-			report.Skipped++
-			report.Sessions = append(report.Sessions, rec)
-			continue
-		} else if stillIdle, reReason, reState, _, _ := evaluateOrcaSessionIdle(freshOrca[hash]); !stillIdle {
-			rec.OrcaState = reState
-			rec.Action = "skipped"
-			rec.Reason = reReason
-			report.Skipped++
-			report.Sessions = append(report.Sessions, rec)
-			continue
-		}
-
 		if kErr := ops.TerminatePID(entry.PID); kErr != nil {
 			rec.Action = "failed"
 			rec.Reason = "kill_error"

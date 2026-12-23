@@ -3,7 +3,7 @@
 # Copyright (C) 2026 lifan-builds and contributors, including MIT-licensed agy-auth code by ahmad fikril (THIRD_PARTY_NOTICES.md). QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
 set -euo pipefail
 
-QS_BIN="${QUOTASWITCH_BIN:-${AGY_AUTH_BIN:-$(command -v quotaswitch || command -v agy-auth || true)}}"
+QS_BIN="${QUOTASWITCH_BIN:-$(command -v quotaswitch || true)}"
 if [[ -z "${QS_BIN}" ]]; then
   echo "error: quotaswitch binary not found on PATH (build and install quotaswitch first)" >&2
   exit 1

@@ -357,7 +357,9 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 
 	if !force && activeRow != nil && activeRow.ID != "" && quotaDataFresh(activeRow) && !quotaExhausted(activeRow) && !geminiGroupDrained && !thirdPartyGroupDrained {
 		if gatewayManaged && autoFallback {
-			_ = gateway.DisableAntigravitySettings(a.gatewaySettingsPath(""))
+			if err := gateway.DisableAntigravitySettings(a.gatewaySettingsPath("")); err != nil {
+				return a.failCode("gateway_settings_failed", "", "could not disable gateway fallback settings: %v", err)
+			}
 			setGatewayAutoFallback(storeDir, false)
 			gatewayManaged = false
 			var resumed []string
@@ -380,7 +382,9 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 		}
 		if matched != nil && reg.Active != matched.ID {
 			reg.Active = matched.ID
-			_ = a.Store.Save(reg)
+			if err := a.Store.Save(reg); err != nil {
+				a.warn("could not save active account in registry: %v", err)
+			}
 		}
 		var switchedModel string
 		var autoContinued []string
@@ -569,9 +573,12 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 	}
 
 	if gatewayManaged && autoFallback {
-		_ = gateway.DisableAntigravitySettings(a.gatewaySettingsPath(""))
-		setGatewayAutoFallback(storeDir, false)
-		gatewayManaged = false
+		if err := gateway.DisableAntigravitySettings(a.gatewaySettingsPath("")); err != nil {
+			a.warn("could not disable gateway fallback settings: %v", err)
+		} else {
+			setGatewayAutoFallback(storeDir, false)
+			gatewayManaged = false
+		}
 	}
 
 	candidateAccount := reg.FindByID(candidateRow.ID)

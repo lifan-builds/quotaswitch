@@ -5,8 +5,14 @@
 
 package cli
 
-import "syscall"
+import (
+	"errors"
+	"syscall"
+)
 
 func terminateProcessGracefully(pid int) error {
-	return syscall.Kill(pid, syscall.SIGTERM)
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
 }

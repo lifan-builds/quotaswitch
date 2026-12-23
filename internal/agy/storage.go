@@ -62,15 +62,12 @@ func DefaultStorage() *Storage {
 		UnifiedUser:     KeyringUnifiedUser,
 		UnifiedFilePath: defaultUnifiedTokenFilePath(tokenFile),
 		UnifiedFlagPath: defaultUnifiedFlagPath(),
-		NoKeyring:       os.Getenv("QUOTASWITCH_STORAGE") == "file" || os.Getenv("AGY_AUTH_STORAGE") == "file",
+		NoKeyring:       os.Getenv("QUOTASWITCH_STORAGE") == "file",
 	}
 }
 
 func defaultTokenFilePath() string {
 	if override := os.Getenv("QUOTASWITCH_AGY_TOKEN_FILE"); override != "" {
-		return override
-	}
-	if override := os.Getenv("AGY_AUTH_AGY_TOKEN_FILE"); override != "" {
 		return override
 	}
 	home, err := os.UserHomeDir()
@@ -84,17 +81,11 @@ func defaultUnifiedTokenFilePath(tokenFile string) string {
 	if override := os.Getenv("QUOTASWITCH_AGY_UNIFIED_TOKEN_FILE"); override != "" {
 		return override
 	}
-	if override := os.Getenv("AGY_AUTH_AGY_UNIFIED_TOKEN_FILE"); override != "" {
-		return override
-	}
 	return tokenFile + "-unified"
 }
 
 func defaultUnifiedFlagPath() string {
 	if override := os.Getenv("QUOTASWITCH_AGY_UNIFIED_FLAG"); override != "" {
-		return override
-	}
-	if override := os.Getenv("AGY_AUTH_AGY_UNIFIED_FLAG"); override != "" {
 		return override
 	}
 	home, err := os.UserHomeDir()

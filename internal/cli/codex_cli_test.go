@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -943,6 +944,97 @@ func TestCodexResetCommandDryRunAndRedeem(t *testing.T) {
 	}
 	if !consumed || !strings.Contains(runOut.String(), "Redeemed reset credit credit-1") {
 		t.Fatalf("unexpected reset result: consumed=%v out=%q", consumed, runOut.String())
+	}
+}
+
+func TestCodexResetClearLockEscapeHatch(t *testing.T) {
+	env := newTestEnv(t, true)
+	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), filepath.Join(env.dir, "codex-home"))
+	ws := "ws-clear-reset"
+	if _, _, err := codexStore.UpsertTokens(codex.TokenData{
+		IDToken:      makeCodexIDToken(t, "clear@example.com", "sub-clr", ws, "team"),
+		AccessToken:  "tok-clear",
+		RefreshToken: "ref-clear",
+		AccountID:    &ws,
+	}, "ClearSeat", true, testNow); err != nil {
+		t.Fatal(err)
+	}
+
+	var consumes int
+	whamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"plan_type": "team",
+			"rate_limit": map[string]any{
+				"secondary_window": map[string]any{"used_percent": 99.0, "limit_window_seconds": 604800, "reset_at": testNow.Add(24 * time.Hour).Unix()},
+			},
+		})
+	}))
+	defer whamSrv.Close()
+
+	resetMux := http.NewServeMux()
+	resetMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/consume" {
+			consumes++
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "reset", "credit": map[string]any{"id": "credit-1"}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"available_count": 2,
+			"credits":         []map[string]any{{"id": "credit-1", "status": "available", "is_supported_by_plan": true, "expires_at": testNow.Add(2 * 24 * time.Hour).UTC().Format(time.RFC3339)}},
+		})
+	})
+	resetSrv := httptest.NewServer(resetMux)
+	defer resetSrv.Close()
+
+	codexUsage := codex.NewUsageClient()
+	codexUsage.UsageURL = whamSrv.URL
+	codexUsage.ResetCreditsURL = resetSrv.URL
+	codexUsage.Now = func() time.Time { return testNow }
+
+	newApp := func() (*App, *bytes.Buffer, *bytes.Buffer) {
+		app, out, stderr := env.app("")
+		app.CodexStore = codexStore
+		app.CodexUsage = codexUsage
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		return app, out, stderr
+	}
+
+	// First reset succeeds, leaving a redeemed lock because WHAM still reports 99%.
+	app1, _, err1 := newApp()
+	if code := app1.Run([]string{"codex", "reset", "ClearSeat"}); code != 0 {
+		t.Fatalf("first reset failed: code=%d stderr=%s", code, err1.String())
+	}
+	if consumes != 1 {
+		t.Fatalf("consumes = %d, want 1", consumes)
+	}
+
+	// Second reset in the same window is blocked by the local lock with --clear hint.
+	app2, _, err2 := newApp()
+	if code := app2.Run([]string{"codex", "reset", "ClearSeat"}); code != 1 {
+		t.Fatalf("second reset code = %d, want 1", code)
+	}
+	if !strings.Contains(err2.String(), "codex reset --clear") || consumes != 1 {
+		t.Fatalf("expected --clear hint and no second consume: consumes=%d stderr=%q", consumes, err2.String())
+	}
+
+	// Clearing the lock works offline (no CodexUsage needed) and removes the lock.
+	appClear, clearOut, clearErr := env.app("")
+	appClear.CodexStore = codexStore
+	appClear.CodexUsage = nil
+	if code := appClear.Run([]string{"codex", "reset", "--clear", "ClearSeat"}); code != 0 {
+		t.Fatalf("codex reset --clear failed: code=%d stderr=%s", code, clearErr.String())
+	}
+	if !strings.Contains(clearOut.String(), "Cleared weekly reset lock") {
+		t.Fatalf("unexpected clear output: %q", clearOut.String())
+	}
+
+	// After clearing, a fresh manual reset proceeds cleanly.
+	app3, _, err3 := newApp()
+	if code := app3.Run([]string{"codex", "reset", "ClearSeat"}); code != 0 {
+		t.Fatalf("reset after clear failed: code=%d stderr=%s", code, err3.String())
+	}
+	if consumes != 2 {
+		t.Fatalf("consumes after clear = %d, want 2", consumes)
 	}
 }
 

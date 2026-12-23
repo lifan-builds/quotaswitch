@@ -106,9 +106,6 @@ func DefaultStore() (*Store, error) {
 	if dir := os.Getenv("QUOTASWITCH_HOME"); dir != "" {
 		return NewStore(dir), nil
 	}
-	if dir := os.Getenv("AGY_AUTH_HOME"); dir != "" {
-		return NewStore(dir), nil
-	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		return nil, fmt.Errorf("resolve config directory: %w", err)

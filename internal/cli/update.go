@@ -30,7 +30,6 @@ const (
 	autoUpdateLockStaleAfter = 15 * time.Minute
 	autoUpdateRetryCooldown  = 6 * time.Hour
 	noUpdateCheckEnv         = "QUOTASWITCH_NO_UPDATE_CHECK"
-	legacyNoUpdateCheckEnv   = "AGY_AUTH_NO_UPDATE_CHECK"
 	noUpdateNotifierEnv      = "NO_UPDATE_NOTIFIER"
 	ciEnv                    = "CI"
 	noAutoUpdateEnv          = "QUOTASWITCH_NO_AUTO_UPDATE"
@@ -90,7 +89,6 @@ func envTruthy(name string) bool {
 
 func isUpdateCheckDisabled() bool {
 	return envSetNotFalse(noUpdateCheckEnv) ||
-		envSetNotFalse(legacyNoUpdateCheckEnv) ||
 		envSetNotFalse(noUpdateNotifierEnv) ||
 		envSetNotFalse(ciEnv)
 }
@@ -874,9 +872,6 @@ func parseVersion(value string) ([3]int, bool) {
 }
 
 func shouldCheckForUpdates(command string, args []string) bool {
-	if canonicalCommand(command) == "codex" && len(args) > 0 && strings.EqualFold(strings.TrimSpace(args[0]), "reset-pending") {
-		return false
-	}
 	for _, arg := range args {
 		if arg == "--live" || arg == "-h" || arg == "--help" || arg == "help" {
 			return false

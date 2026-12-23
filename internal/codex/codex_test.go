@@ -819,7 +819,7 @@ func TestConsumeResetCreditAndNextExpiringSelection(t *testing.T) {
 	client.UsageURL, client.ResetCreditsURL = consumeSrv.URL+"/usage", consumeSrv.URL+"/credits"
 	client.Now = func() time.Time { return now }
 
-	_, res, err := client.ConsumeResetCredit(context.Background(), store, *acct, ResetPlan{CreditID: "soon"}, false)
+	_, res, err := client.ConsumeResetCredit(context.Background(), store, *acct, "soon", nil, false)
 	if err != nil {
 		t.Fatalf("ConsumeResetCredit failed: %v", err)
 	}

@@ -99,11 +99,10 @@ func (r *ResetCredits) NextExpiringCredit(now time.Time) *ResetCredit {
 }
 
 type ConsumeResetResult struct {
-	UsageError      error  `json:"-"`
-	CreditSelection string `json:"-"`
-	Outcome         string `json:"outcome"`
-	CreditID        string `json:"credit_id,omitempty"`
-	WindowsReset    int64  `json:"windows_reset,omitempty"`
+	UsageError   error  `json:"-"`
+	Outcome      string `json:"outcome"`
+	CreditID     string `json:"credit_id,omitempty"`
+	WindowsReset int64  `json:"windows_reset,omitempty"`
 }
 
 func (r *ConsumeResetResult) Redeemed() bool {
@@ -119,7 +118,6 @@ type QuotaSnapshot struct {
 	Weekly               *Window       `json:"weekly,omitempty"`
 	IncludedLimitReached bool          `json:"-"`
 	WeeklyResetPending   bool          `json:"-"`
-	ResetHistoryError    error         `json:"-"`
 	HasCredits           bool          `json:"has_credits,omitempty"`
 	UnlimitedCredits     bool          `json:"unlimited_credits,omitempty"`
 	CreditBalance        string        `json:"credit_balance,omitempty"`

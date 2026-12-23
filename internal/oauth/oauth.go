@@ -44,20 +44,11 @@ const (
 
 var (
 	clientMu            sync.Mutex
-	ClientID            = firstEnv("QUOTASWITCH_CLIENT_ID", "AGY_AUTH_CLIENT_ID")
-	ClientSecret        = firstEnv("QUOTASWITCH_CLIENT_SECRET", "AGY_AUTH_CLIENT_SECRET")
-	UnifiedClientID     = firstEnv("QUOTASWITCH_UNIFIED_CLIENT_ID")
-	UnifiedClientSecret = firstEnv("QUOTASWITCH_UNIFIED_CLIENT_SECRET")
+	ClientID            = os.Getenv("QUOTASWITCH_CLIENT_ID")
+	ClientSecret        = os.Getenv("QUOTASWITCH_CLIENT_SECRET")
+	UnifiedClientID     = os.Getenv("QUOTASWITCH_UNIFIED_CLIENT_ID")
+	UnifiedClientSecret = os.Getenv("QUOTASWITCH_UNIFIED_CLIENT_SECRET")
 )
-
-func firstEnv(keys ...string) string {
-	for _, k := range keys {
-		if v := os.Getenv(k); v != "" {
-			return v
-		}
-	}
-	return ""
-}
 
 const (
 	AuthEndpoint  = "https://accounts.google.com/o/oauth2/auth"
@@ -72,9 +63,9 @@ const (
 var TokenEndpoint = "https://oauth2.googleapis.com/token"
 
 // RedirectURI defaults to Antigravity's hosted callback; QUOTASWITCH_REDIRECT_URI
-// (or legacy AGY_AUTH_REDIRECT_URI) lets automation use a local loopback callback instead.
+// lets automation use a local loopback callback instead.
 var RedirectURI = func() string {
-	if v := strings.TrimSpace(firstEnv("QUOTASWITCH_REDIRECT_URI", "AGY_AUTH_REDIRECT_URI")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("QUOTASWITCH_REDIRECT_URI")); v != "" {
 		return v
 	}
 	return "https://antigravity.google/oauth-callback"
@@ -175,7 +166,7 @@ func NormalizeCode(input, expectedState string) (string, error) {
 
 func Exchange(ctx context.Context, code, verifier string) (*TokenResponse, error) {
 	if ClientID == "" || ClientSecret == "" {
-		return nil, errors.New("OAuth client credentials are not configured; set AGY_AUTH_CLIENT_ID and AGY_AUTH_CLIENT_SECRET, or use --via-agy")
+		return nil, errors.New("OAuth client credentials are not configured; set QUOTASWITCH_CLIENT_ID and QUOTASWITCH_CLIENT_SECRET, or use --via-agy")
 	}
 	form := url.Values{}
 	form.Set("client_id", ClientID)
@@ -456,7 +447,7 @@ func discoverClientFromBinaries(agyPath, idHash, secretHash string) (string, str
 	if lastErr != nil {
 		return "", "", lastErr
 	}
-	return "", "", errors.New("agy executable not found; set AGY_AUTH_CLIENT_ID and AGY_AUTH_CLIENT_SECRET, or use --via-agy")
+	return "", "", errors.New("agy executable not found; set QUOTASWITCH_CLIENT_ID and QUOTASWITCH_CLIENT_SECRET, or use --via-agy")
 }
 
 func discoverClient(reader io.Reader, wantedIDHash, wantedSecretHash string) (string, string, error) {

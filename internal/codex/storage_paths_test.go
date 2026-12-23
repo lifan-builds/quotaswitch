@@ -13,32 +13,17 @@ import (
 )
 
 func TestResolveAccountsDir(t *testing.T) {
-	home := t.TempDir()
 	base := t.TempDir()
 	native := filepath.Join(base, "quotaswitch", "codex")
-	legacy := filepath.Join(home, ".codex-switcher")
-	if got := resolveAccountsDir(home, base, "", ""); got != native {
+	if got := resolveAccountsDir(base, ""); got != native {
 		t.Fatalf("new installation: got %q, want %q", got, native)
 	}
-	if err := backup.WriteFileAtomic(filepath.Join(legacy, "accounts.json"), []byte(`{"version":1,"accounts":[]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := resolveAccountsDir(home, base, "", ""); got != legacy {
-		t.Fatalf("legacy installation: got %q, want %q", got, legacy)
-	}
 	isolated := t.TempDir()
-	if got := resolveAccountsDir(home, base, "", isolated); got != filepath.Join(isolated, "codex") {
-		t.Fatalf("explicit config home must not use real legacy accounts: %q", got)
-	}
-	explicit := t.TempDir()
-	if got := resolveAccountsDir(home, base, explicit, isolated); got != explicit {
-		t.Fatalf("explicit legacy override must win: %q", got)
+	if got := resolveAccountsDir(base, isolated); got != filepath.Join(isolated, "codex") {
+		t.Fatalf("explicit config home: got %q, want %q", got, filepath.Join(isolated, "codex"))
 	}
 	if err := backup.WriteFileAtomic(filepath.Join(native, "accounts.json"), []byte(`{"version":1,"accounts":[]}`), 0o600); err != nil {
 		t.Fatal(err)
-	}
-	if got := resolveAccountsDir(home, base, "", ""); got != native {
-		t.Fatalf("native store must win after migration: %q", got)
 	}
 	if runtime.GOOS != "windows" {
 		if info, err := os.Stat(filepath.Join(native, "accounts.json")); err != nil || info.Mode().Perm() != 0o600 {

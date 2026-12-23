@@ -5,28 +5,21 @@ package codex
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/lifan-builds/quotaswitch/internal/filelock"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
-// A weekly-only plan has no five-hour window to fall back on. A one-second
-// earlier reset_at for the same window must not hold its healthy quota.
-func TestWeeklyOnlyQuotaToleratesResetAtJitter(t *testing.T) {
-	now := time.Date(2026, 12, 19, 1, 25, 0, 0, time.UTC)
+func TestWeeklyWindowEndsBeforeToleratesResetAtJitter(t *testing.T) {
 	observed := time.Date(2026, 12, 24, 23, 43, 7, 0, time.UTC)
-	r := weeklyRedemption{resetHistory: resetHistory{WeeklyObservedEnd: &observed}}
 	for _, tc := range []struct {
 		end  time.Time
 		want bool
@@ -36,9 +29,9 @@ func TestWeeklyOnlyQuotaToleratesResetAtJitter(t *testing.T) {
 		{observed.Add(-time.Hour), true},
 	} {
 		end := tc.end
-		q := QuotaSnapshot{Weekly: &Window{RemainingPercent: 95, UsedPercent: 5, ResetsAt: &end, WindowSeconds: 604800}}
-		if got := r.waitingForReset(q, now); got != tc.want {
-			t.Fatalf("waitingForReset(end=%s) = %v, want %v", end, got, tc.want)
+		w := &Window{RemainingPercent: 95, UsedPercent: 5, ResetsAt: &end, WindowSeconds: 604800}
+		if got := w.endsBefore(&observed); got != tc.want {
+			t.Fatalf("endsBefore(end=%s) = %v, want %v", end, got, tc.want)
 		}
 	}
 }
@@ -147,7 +140,7 @@ func TestAutoResetRetriesLostResponseWithSameRedemption(t *testing.T) {
 	defer server.Close()
 
 	storeDir, codexDir := t.TempDir(), t.TempDir()
-	a, b := "a", "b"
+	a := "a"
 	account := StoredAccount{ID: "seat", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccountID: &a, AccessToken: "test-token", RefreshToken: "first"}}
 	if err := NewStore(storeDir, codexDir).Save(&AccountsStore{Accounts: []StoredAccount{account}}); err != nil {
 		t.Fatal(err)
@@ -159,171 +152,65 @@ func TestAutoResetRetriesLostResponseWithSameRedemption(t *testing.T) {
 		client.ResetCreditsURL = server.URL + "/credits"
 		return client.FetchUsageWithAutoReset(context.Background(), NewStore(storeDir, codexDir), account, true)
 	}
-	if _, reset, err := fetch(); !errors.Is(err, ErrResetPending) || !errors.Is(err, usage.ErrNetwork) || reset != nil || attempts.Load() != 1 {
+	if _, reset, err := fetch(); !errors.Is(err, usage.ErrNetwork) || reset != nil || attempts.Load() != 1 {
 		t.Fatalf("lost first reply: reset=%+v, err=%v, attempts=%d", reset, err, attempts.Load())
 	}
-	reopen := func(workspace *string, token string) {
-		t.Helper()
-		store := NewStore(storeDir, codexDir)
-		next := account
-		next.AuthData.AccountID, next.AuthData.AccessToken, next.AuthData.RefreshToken = workspace, token, token+"-refresh"
-		if err := store.PersistRefreshedAccount(next, account.AuthData.RefreshToken, now); err != nil {
-			t.Fatal(err)
-		}
-		data, err := store.Load()
-		if err != nil {
-			t.Fatal(err)
-		}
-		account = *data.ByID(account.ID)
+
+	// Token renewal for the same (account, seat) keeps the same lock path and retries idempotently.
+	store := NewStore(storeDir, codexDir)
+	next := account
+	next.AuthData.AccessToken, next.AuthData.RefreshToken = "renewed", "renewed-refresh"
+	if err := store.PersistRefreshedAccount(next, account.AuthData.RefreshToken, now); err != nil {
+		t.Fatal(err)
 	}
-	checkPending := func() {
-		t.Helper()
-		if _, reset, err := fetch(); !errors.Is(err, ErrResetPending) || reset != nil || attempts.Load() != 1 {
-			t.Fatalf("unbound retry: reset=%+v, err=%v, attempts=%d", reset, err, attempts.Load())
-		}
-	}
-	reopen(&b, "rebound")
-	checkPending()
-	reopen(&a, "renewed")
-	path := filepath.Join(storeDir, fmt.Sprintf("weekly-reset-%x", sha256.Sum256([]byte(account.ID))))
-	raw, err := os.ReadFile(path)
+	data, err := store.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var legacy weeklyRedemption
-	if err := json.Unmarshal(raw, &legacy); err != nil {
-		t.Fatal(err)
-	}
-	legacy.Seat = ""
-	if err := legacy.save(path); err != nil {
-		t.Fatal(err)
-	}
-	checkPending()
-	if err := os.WriteFile(path, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	account = *data.ByID(account.ID)
+
 	quota, reset, err := fetch()
 	if err != nil || !reset.Redeemed() || reset.CreditID != "banked-1" || quota.Weekly == nil || quota.Weekly.RemainingPercent != 100 || attempts.Load() != 2 {
 		t.Fatalf("restarted client: weekly=%+v, reset=%+v, err=%v, attempts=%d", quota.Weekly, reset, err, attempts.Load())
 	}
 }
 
-func TestRetirePendingResetIsScopedAndAtomic(t *testing.T) {
-	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
-	for _, scenario := range []string{"rebind", "new-request", "renew", "failed-write", "concurrent-confirm", "interrupted"} {
-		t.Run(scenario, func(t *testing.T) {
-			must := func(err error) {
-				t.Helper()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			s := NewStore(t.TempDir(), t.TempDir())
-			a, b := "original", "different"
-			seat := StoredAccount{ID: "test", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccountID: &a, AccessToken: "old", RefreshToken: "first"}}
-			must(s.Save(&AccountsStore{Accounts: []StoredAccount{seat}}))
-			path := s.weeklyResetPath(seat.ID)
-			pending := weeklyRedemption{RequestID: "original", CreditID: "banked"}
-			must(pending.save(path))
-			before, err := s.PendingReset(seat, "", clock)
-			must(err)
-			if before.Confirmation == "" {
-				t.Fatal("missing confirmation")
-			}
-			original, err := os.ReadFile(path)
-			must(err)
-			confirm := func() (ResetStatus, error) { return s.PendingReset(seat, before.Confirmation, clock) }
-			switch scenario {
-			case "rebind", "renew":
-				next := seat
-				if scenario == "rebind" {
-					next.AuthData.AccountID = &b
-				}
-				next.AuthData.RefreshToken = "rotated"
-				next.AuthData.AccessToken = "rotated"
-				must(s.PersistRefreshedAccount(next, seat.AuthData.RefreshToken, now))
-				if scenario == "rebind" {
-					if _, err := confirm(); !errors.Is(err, ErrResetMismatch) {
-						t.Fatal("stale target accepted")
-					}
-					if _, err := s.PendingReset(next, before.Confirmation, clock); !errors.Is(err, ErrResetMismatch) {
-						t.Fatal("stale code accepted for replacement")
-					}
-				} else {
-					result, err := confirm()
-					must(err)
-					if result.State != "retired" {
-						t.Fatal("same workspace renewal prevented retirement")
-					}
-					return
-				}
-			case "new-request":
-				unlock, err := filelock.Acquire(path + ".lock")
-				must(err)
-				result := make(chan error, 1)
-				go func() { _, err := confirm(); result <- err }()
-				pending.RequestID = "replacement"
-				err = pending.save(path)
-				original, readErr := os.ReadFile(path)
-				unlock()
-				must(err)
-				must(readErr)
-				if err := <-result; !errors.Is(err, ErrResetMismatch) {
-					t.Fatal("retired a replacement request")
-				}
-				current, err := os.ReadFile(path)
-				must(err)
-				if string(current) != string(original) {
-					t.Fatal("changed replacement request")
-				}
-				return
-			case "failed-write":
-				must(os.Chmod(s.SwitcherDir, 0500))
-				defer os.Chmod(s.SwitcherDir, 0700)
-				if f, err := os.CreateTemp(s.SwitcherDir, "probe"); err == nil {
-					f.Close()
-					t.Skip("filesystem permits writes to read-only directory")
-				}
-				if _, err := confirm(); err == nil {
-					t.Fatal("failed save reported success")
-				}
-			case "interrupted":
-				must(os.WriteFile(filepath.Join(s.SwitcherDir, ".backup-interrupted"), []byte("{"), 0600))
-				again, err := NewStore(s.SwitcherDir, s.CodexHome).PendingReset(seat, "", clock)
-				must(err)
-				if before.Confirmation != again.Confirmation {
-					t.Fatal("partial write changed pending request")
-				}
-			case "concurrent-confirm":
-				results := make(chan ResetStatus, 8)
-				for range 8 {
-					go func() {
-						status, err := confirm()
-						if err != nil {
-							t.Error(err)
-						}
-						results <- status
-					}()
-				}
-				for range 8 {
-					result := <-results
-					if result.HoldUntil == nil || !result.HoldUntil.Equal(*before.ProposedUntil) {
-						t.Error("inconsistent deadline")
-					}
-				}
-				info, err := os.Stat(path)
-				must(err)
-				if info.Mode().Perm() != 0600 {
-					t.Error("retired record permissions changed")
-				}
-				return
-			}
-			after, err := os.ReadFile(path)
-			must(err)
-			if string(after) != string(original) {
-				t.Fatal("unconfirmed pending request changed")
-			}
-		})
+func TestWeeklyResetPathKeyedByAccountAndSeatAndClearable(t *testing.T) {
+	store := NewStore(t.TempDir(), t.TempDir())
+	wsA, wsB := "ws-a", "ws-b"
+	seatA := StoredAccount{ID: "slot-1", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccountID: &wsA}}
+	seatB := StoredAccount{ID: "slot-1", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccountID: &wsB}}
+	if store.weeklyResetPath(seatA) == store.weeklyResetPath(seatB) {
+		t.Fatal("different seats in the same slot must use distinct reset lock paths")
+	}
+
+	// Clearing when no lock exists is a clean no-op.
+	cleared, err := store.ClearWeeklyReset(seatA)
+	if err != nil || cleared {
+		t.Fatalf("ClearWeeklyReset(absent) = (%v, %v), want (false, nil)", cleared, err)
+	}
+
+	end := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	rec := weeklyRedemption{RequestID: "req-1", CreditID: "cred-1", WindowEnd: &end, Redeemed: true}
+	if err := rec.save(store.weeklyResetPath(seatA)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clearing seatB does not touch seatA.
+	cleared, err = store.ClearWeeklyReset(seatB)
+	if err != nil || cleared {
+		t.Fatalf("ClearWeeklyReset(seatB) = (%v, %v), want (false, nil)", cleared, err)
+	}
+	if _, err := os.Stat(store.weeklyResetPath(seatA)); err != nil {
+		t.Fatalf("seatA lock file disappeared: %v", err)
+	}
+
+	// Clearing seatA removes its lock file cleanly.
+	cleared, err = store.ClearWeeklyReset(seatA)
+	if err != nil || !cleared {
+		t.Fatalf("ClearWeeklyReset(seatA) = (%v, %v), want (true, nil)", cleared, err)
+	}
+	if _, err := os.Stat(store.weeklyResetPath(seatA)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("seatA lock file still present: err=%v", err)
 	}
 }

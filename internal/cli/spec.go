@@ -302,7 +302,7 @@ var commandSpecs = []CommandSpec{
 	{
 		Name:     "codex",
 		Group:    "Account management",
-		Synopsis: "codex <list|usage|credits|billing|summary|exec|switch|rotate|reset|reset-pending|add|login|warmup|status>",
+		Synopsis: "codex <list|usage|credits|billing|summary|exec|switch|rotate|reset|add|login|warmup|status>",
 		Summary:  "Manage and auto-rotate OpenAI Codex accounts",
 		Usage: []string{
 			"quotaswitch codex list [--active] [--no-sync] [--no-usage]",
@@ -314,34 +314,25 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch codex switch <query|-> [--relaunch] [--close-desktop] [--no-auto-continue]",
 			"quotaswitch codex rotate [--relaunch] [--close-desktop] [--no-auto-continue] [--force] [--watch] [--interval <duration>]",
 			"quotaswitch codex reset [<query>] [--credit <id>] [--dry-run]",
-			"quotaswitch codex reset <seat> --retry <confirmation>",
-			"quotaswitch codex reset-pending <seat> [--retire <confirmation>]",
+			"quotaswitch codex reset --clear [<query>]",
 			"quotaswitch codex add [--alias <name>]",
 			"quotaswitch codex login [--alias <name>] [--no-browser] [--no-activate]",
 			"quotaswitch codex warmup [<query> | --all]",
 			"quotaswitch codex status",
 		},
 		Description: "Manage OpenAI Codex accounts stored in the Quotaswitch config home's\n" +
-			"codex/accounts.json and ~/.codex/auth.json. Existing Codex Switcher stores\n" +
-			"remain supported; `codex status` shows the selected paths. Reconciles\n" +
-			"single-use refresh tokens automatically, fetches 5-hour and weekly ChatGPT\n" +
-			"quota windows, automatically redeems soonest-expiring rate-limit reset credits\n" +
-			"when a seat exhausts its quota, restarts IDE codex app-server extensions,\n" +
-			"relaunches Codex Desktop, and auto-continues quota-stopped sessions via `codex queue`.\n\n" +
-			"Inspect `codex reset-pending <seat>` offline. A bound pending request can\n" +
-			"be retried with `codex reset <seat> --retry <confirmation>`. This can\n" +
-			"spend a credit if the first attempt did not succeed. A named request\n" +
-			"reuses its recorded credit. If the original request named no credit,\n" +
-			"the provider selects one when the request takes effect.\n" +
-			"For an unbound or undated legacy reset, repeat the inspection with the\n" +
-			"displayed --retire confirmation. The recorded outcome stays the same.\n" +
-			"Retirement spends nothing. Resets pause for seven days or until the recorded\n" +
-			"window ends, whichever is later. Afterward, fresh usage and available credits\n" +
-			"can trigger a new automatic reset. Other seats and usable quota remain available.",
+			"codex/accounts.json and ~/.codex/auth.json; `codex status` shows the\n" +
+			"selected paths. Reconciles single-use refresh tokens automatically, fetches\n" +
+			"5-hour and weekly ChatGPT quota windows, automatically redeems soonest-expiring\n" +
+			"rate-limit reset credits when a seat exhausts its weekly quota, restarts IDE\n" +
+			"codex app-server extensions, relaunches Codex Desktop, and auto-continues\n" +
+			"quota-stopped sessions via `codex queue`.\n\n" +
+			"Each seat stores a lightweight local reset lock file to prevent duplicate\n" +
+			"concurrent or same-window redemptions. Use `codex reset --clear <seat>` to\n" +
+			"remove a seat's local lock file offline if you need to force a fresh attempt.",
 		Options: []OptionSpec{
 			{Flag: "--no-activate", Description: "Save a login without changing live auth or the active account"},
-			{Flag: "--retire <confirmation>", Description: "Inspect reset-pending first. Retire one legacy request offline and pause this seat’s manual and automatic resets for at least seven days."},
-			{Flag: "--retry <confirmation>", Description: "Retry the same workspace and request, preserving any recorded credit choice."},
+			{Flag: "--clear", Description: "Clear a seat's local weekly reset lock file offline without calling OpenAI"},
 			{Flag: "--relaunch", Description: "Gracefully quit and reopen Codex Desktop when switching/rotating"},
 			{Flag: "--close-desktop", Description: "Gracefully close running Codex processes before switching"},
 			{Flag: "--no-auto-continue", Description: "Do not auto-continue interrupted Codex sessions"},

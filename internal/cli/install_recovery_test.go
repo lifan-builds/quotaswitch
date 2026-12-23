@@ -284,36 +284,7 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 		t.Fatalf("expected orca_available=false and terminated=0, got %+v", unavailData.AgyRecovery)
 	}
 
-	// 6. TOCTOU race protection: if a session transitions from `done` to `working` on the pre-SIGTERM recheck, skip safely!
-	killed = nil
-	orcaCalls := 0
-	raceApp, _, _ := env.app("")
-	attachMocks(raceApp)
-	raceApp.OrcaExec = func([]string) (string, string, int, error) {
-		orcaCalls++
-		if orcaCalls == 1 {
-			return orcaJSON, "", 0, nil
-		}
-		// Second call (pre-SIGTERM recheck for PID 1001): sidIdle1 just started working, sidIdle2 remains idle!
-		busyDoc := strings.Replace(orcaJSON, `"orcaSessionId":"`+sidIdle1+`","state":"done"`, `"orcaSessionId":"`+sidIdle1+`","state":"working"`, 1)
-		// Also handle map key order by unmarshaling cleanly.
-		var parsed map[string]any
-		_ = json.Unmarshal([]byte(orcaJSON), &parsed)
-		wts := parsed["result"].(map[string]any)["worktrees"].([]any)
-		ags := wts[0].(map[string]any)["agents"].([]any)
-		ags[0].(map[string]any)["state"] = "working"
-		b, _ := json.Marshal(parsed)
-		_ = busyDoc
-		return string(b), "", 0, nil
-	}
-	if code := raceApp.Run([]string{"status", "--recover-idle-agy"}); code != 0 {
-		t.Fatalf("race status exit=%d", code)
-	}
-	if !reflect.DeepEqual(killed, []int{1002}) {
-		t.Fatalf("expected TOCTOU-busy PID 1001 skipped and only PID 1002 killed, got %v", killed)
-	}
-
-	// 7. `rotate --force --recover-idle-agy` switches account and immediately recovers confirmed-idle sessions.
+	// 6. `rotate --force --recover-idle-agy` switches account and immediately recovers confirmed-idle sessions.
 	killed = nil
 	rotApp, rotOut, rotErr := env.app("")
 	attachMocks(rotApp)
@@ -376,40 +347,44 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 		t.Fatalf("unexpected rotate --dry-run payload: %+v", rotDryPayload)
 	}
 
-	// 9. PID-reuse (`pid_changed`) and caller environment session-hash protection.
+	// 8. Caller environment session-hash protection uses a single sweep snapshot.
 	killed = nil
 	listCalls := 0
-	pidReuseApp, pidReuseOut, _ := env.app("")
-	attachMocks(pidReuseApp)
-	pidReuseApp.AgyRecoveryOps.CallerEnv = []string{"ORCA_SESSION_ID=" + sidIdle2}
-	pidReuseApp.AgyRecoveryOps.ListAgyProcs = func() ([]parsedPsEntry, error) {
+	orcaCalls := 0
+	callerEnvApp, callerEnvOut, _ := env.app("")
+	attachMocks(callerEnvApp)
+	callerEnvApp.AgyRecoveryOps.CallerEnv = []string{"ORCA_SESSION_ID=" + sidIdle2}
+	callerEnvApp.AgyRecoveryOps.ListAgyProcs = func() ([]parsedPsEntry, error) {
 		listCalls++
 		out := make([]parsedPsEntry, len(procs))
 		copy(out, procs)
-		if listCalls >= 2 {
-			// Simulate PID 1001 being recycled into a newer process before SIGTERM.
-			out[0].StartedAt = postSwitch
-		}
 		return out, nil
 	}
-	if code := pidReuseApp.Run([]string{"status", "--recover-idle-agy", "--json"}); code != 0 {
-		t.Fatalf("pidReuseApp exit=%d", code)
+	callerEnvApp.OrcaExec = func([]string) (string, string, int, error) {
+		orcaCalls++
+		return orcaJSON, "", 0, nil
 	}
-	if len(killed) != 0 {
-		t.Fatalf("expected 0 kills when PID 1001 recycled and PID 1002 matches ORCA_SESSION_ID, got %v", killed)
+	if code := callerEnvApp.Run([]string{"status", "--recover-idle-agy", "--json"}); code != 0 {
+		t.Fatalf("callerEnvApp exit=%d", code)
 	}
-	var pidReusePayload struct {
+	if !reflect.DeepEqual(killed, []int{1001}) {
+		t.Fatalf("expected only PID 1001 killed while PID 1002 matches ORCA_SESSION_ID, got %v", killed)
+	}
+	if listCalls != 1 || orcaCalls != 1 {
+		t.Fatalf("expected single sweep snapshot (listCalls=%d orcaCalls=%d)", listCalls, orcaCalls)
+	}
+	var callerEnvPayload struct {
 		AgyRecovery agyRecoveryReport `json:"agy_recovery"`
 	}
-	if err := json.Unmarshal(decodeTestEnvelope(t, pidReuseOut).Data, &pidReusePayload); err != nil {
+	if err := json.Unmarshal(decodeTestEnvelope(t, callerEnvOut).Data, &callerEnvPayload); err != nil {
 		t.Fatal(err)
 	}
 	reasons := map[int]string{}
-	for _, s := range pidReusePayload.AgyRecovery.Sessions {
+	for _, s := range callerEnvPayload.AgyRecovery.Sessions {
 		reasons[s.PID] = s.Reason
 	}
-	if reasons[1001] != "pid_changed" || reasons[1002] != "ancestor_pid" {
-		t.Fatalf("expected PID 1001=pid_changed and PID 1002=ancestor_pid, got %+v", reasons)
+	if reasons[1001] != "confirmed_idle" || reasons[1002] != "ancestor_pid" {
+		t.Fatalf("expected PID 1001=confirmed_idle and PID 1002=ancestor_pid, got %+v", reasons)
 	}
 
 	// 10. `switch <acct> --recover-idle-agy` switches account and recovers confirmed-idle sessions.

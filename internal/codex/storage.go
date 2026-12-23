@@ -158,19 +158,15 @@ func DefaultStore() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	legacyOverride := strings.TrimSpace(os.Getenv("CODEX_SWITCHER_HOME"))
 	configOverride := strings.TrimSpace(os.Getenv("QUOTASWITCH_HOME"))
-	if configOverride == "" {
-		configOverride = strings.TrimSpace(os.Getenv("AGY_AUTH_HOME"))
-	}
 	var configBase string
-	if legacyOverride == "" && configOverride == "" {
+	if configOverride == "" {
 		configBase, err = os.UserConfigDir()
 		if err != nil {
 			return nil, fmt.Errorf("resolve config directory: %w", err)
 		}
 	}
-	accountsDir := resolveAccountsDir(home, configBase, legacyOverride, configOverride)
+	accountsDir := resolveAccountsDir(configBase, configOverride)
 	codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
 	if codexHome == "" {
 		codexHome = filepath.Join(home, ".codex")
@@ -178,24 +174,11 @@ func DefaultStore() (*Store, error) {
 	return NewStore(accountsDir, codexHome), nil
 }
 
-func resolveAccountsDir(home, configBase, legacyOverride, configOverride string) string {
-	if legacyOverride != "" {
-		return legacyOverride
-	}
+func resolveAccountsDir(configBase, configOverride string) string {
 	if configOverride != "" {
 		return filepath.Join(configOverride, "codex")
 	}
-	native := filepath.Join(configBase, "quotaswitch", "codex")
-	// Existing installations keep using their legacy store until they explicitly
-	// migrate it. A present but unreadable native store must report its error,
-	// rather than silently selecting different credentials.
-	if _, err := os.Stat(filepath.Join(native, "accounts.json")); errors.Is(err, os.ErrNotExist) {
-		legacy := filepath.Join(home, ".codex-switcher")
-		if _, err := os.Stat(filepath.Join(legacy, "accounts.json")); err == nil {
-			return legacy
-		}
-	}
-	return native
+	return filepath.Join(configBase, "quotaswitch", "codex")
 }
 
 func NewStore(switcherDir, codexHome string) *Store {

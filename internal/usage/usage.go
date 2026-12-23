@@ -197,7 +197,7 @@ func NewClient(version string) *Client {
 }
 
 func DefaultProjectID() string {
-	for _, key := range []string{"QUOTASWITCH_PROJECT_ID", "AGY_AUTH_PROJECT_ID", "GEMINI_DEFAULT_PROJECT"} {
+	for _, key := range []string{"QUOTASWITCH_PROJECT_ID", "GEMINI_DEFAULT_PROJECT"} {
 		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
 			return value
 		}
