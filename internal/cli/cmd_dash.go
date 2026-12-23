@@ -183,7 +183,7 @@ func (a *App) collectDash() (dashReport, error) {
 }
 
 func agyRowHeadroomPct(row accountRow) (int, bool) {
-	if row.Usage == nil {
+	if row.Usage == nil || row.UsageError != "" {
 		return 0, false
 	}
 	return row.Usage.PrimaryHeadroom()

@@ -742,7 +742,10 @@ func TestAICodeQuotaKeepsFullGemini4WindowWhenLicenseFails(t *testing.T) {
 			_, _ = w.Write([]byte(`{
 				"buckets":[{"model":{"modelId":"gemini-4-neon"},"remainingFraction":1}],
 				"quotaSummary":{"groups":[{"displayName":"Gemini Models",
-					"buckets":[{"bucketId":"gemini-weekly","remainingFraction":1}]}]}
+					"buckets":[
+						{"bucketId":"gemini-5h","remainingFraction":1},
+						{"bucketId":"gemini-weekly","remainingFraction":1}
+					]}]}
 			}`))
 		case "/v1internal:loadCodeAssist":
 			_, _ = w.Write([]byte(`{"paidTier":{"id":"g1-ultra-tier"}}`))

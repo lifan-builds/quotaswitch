@@ -428,8 +428,11 @@ func quotaDataFresh(row *accountRow) bool {
 	if row == nil || row.UsageError != "" {
 		return false
 	}
+	if row.Usage != nil && row.Usage.Stale {
+		return false
+	}
 	return groupDataUsable(row) ||
-		(row.Usage != nil && !row.Usage.Stale) ||
+		(row.Usage != nil && (row.Usage.FiveHour != nil || row.Usage.Weekly != nil)) ||
 		(row.detail != nil && !row.detail.Stale && len(row.detail.Buckets) > 0)
 }
 
@@ -548,7 +551,17 @@ func quotaExhausted(row *accountRow) bool {
 const minCandidateQuotaPercent = 2
 
 func quotaAvailable(row *accountRow) bool {
-	if row == nil || row.UsageError != "" || (row.groups != nil && row.groups.Sample != nil && !row.groups.Sample.Complete()) {
+	if row == nil || row.UsageError != "" {
+		return false
+	}
+	if row.groups != nil {
+		if row.groups.Stale || (row.groups.Sample != nil && !row.groups.Sample.Complete()) {
+			return false
+		}
+	} else if row.Usage != nil && row.Usage.Sample != nil && !row.Usage.Sample.Complete() {
+		return false
+	}
+	if row.Usage != nil && row.Usage.Stale {
 		return false
 	}
 	if claudePct, hasClaude, argonPct, hasArgon := priorityGroupQuotas(row); hasClaude || hasArgon {

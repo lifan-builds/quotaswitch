@@ -80,7 +80,7 @@ func (a *App) cmdUsage(args []string) int {
 	}
 
 	if a.JSON {
-		return a.okJSON(map[string]any{
+		payload := map[string]any{
 			"account":     account,
 			"email":       tokenFile.Email(),
 			"plan":        groups.Plan,
@@ -88,11 +88,19 @@ func (a *App) cmdUsage(args []string) int {
 			"description": groups.Description,
 			"updated_at":  groups.UpdatedAt,
 			"groups":      groups.Groups,
-		})
+		}
+		if groups.Stale {
+			payload["stale"] = true
+		}
+		return a.okJSON(payload)
 	}
 
 	fmt.Fprintf(a.Out, "Account: %s\n", usageLabel(account, tokenFile))
-	renderSample(a.Out, "", groups.Sample)
+	samplePrefix := ""
+	if groups.Stale {
+		samplePrefix = "stale "
+	}
+	renderSample(a.Out, samplePrefix, groups.Sample)
 	if len(groups.Groups) == 0 {
 		fmt.Fprintln(a.Out, "No quota groups returned.")
 		return 0
@@ -220,6 +228,9 @@ func (a *App) cmdUsageAll(model string) int {
 				item["description"] = accounts[i].groups.Description
 				item["updated_at"] = accounts[i].groups.UpdatedAt
 				item["groups"] = accounts[i].groups.Groups
+				if accounts[i].groups.Stale {
+					item["stale"] = true
+				}
 			} else {
 				item["usage_error"] = usage.ShortError(accounts[i].err)
 			}
@@ -260,7 +271,11 @@ func (a *App) renderUsageAllTable(accounts []usageAccount) {
 		}
 		if account.groups.Sample != nil {
 			var info strings.Builder
-			renderSample(&info, number+"  ", account.groups.Sample)
+			prefix := number + "  "
+			if account.groups.Stale {
+				prefix += "stale "
+			}
+			renderSample(&info, prefix, account.groups.Sample)
 			rows = append(rows, tableRow{Group: strings.TrimSuffix(info.String(), "\n")})
 		}
 		if len(account.groups.Groups) == 0 {
@@ -280,9 +295,9 @@ func (a *App) renderUsageAllTable(accounts []usageAccount) {
 				rowNumber,
 				rowLabel,
 				quotaGroupLabel(group.Name, group.ModelGroup),
-				a.groupPercent(five),
+				a.groupPercent(five, account.groups.Stale),
 				formatGroupReset(five),
-				a.groupPercent(weekly),
+				a.groupPercent(weekly, account.groups.Stale),
 				formatGroupReset(weekly),
 			}})
 		}
@@ -304,20 +319,20 @@ func (a *App) renderUsageGroupTable(groups usage.Groups) {
 		weekly := group.Bucket("weekly")
 		rows = append(rows, tableRow{Cells: []string{
 			quotaGroupLabel(group.Name, group.ModelGroup),
-			a.groupPercent(five),
+			a.groupPercent(five, groups.Stale),
 			formatGroupReset(five),
-			a.groupPercent(weekly),
+			a.groupPercent(weekly, groups.Stale),
 			formatGroupReset(weekly),
 		}})
 	}
 	a.renderTable(a.Out, a.tableWidth(), columns, rows, "\n")
 }
 
-func (a *App) groupPercent(bucket *usage.GroupBucket) string {
+func (a *App) groupPercent(bucket *usage.GroupBucket, stale bool) string {
 	if bucket == nil {
 		return "-"
 	}
-	return a.quotaPercent(bucket.RemainingPercent, false)
+	return a.quotaPercent(bucket.RemainingPercent, stale)
 }
 
 func formatGroupReset(bucket *usage.GroupBucket) string {

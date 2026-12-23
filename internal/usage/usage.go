@@ -248,35 +248,44 @@ func (c *Client) fetch(ctx context.Context, token *agy.TokenFile, withDetail boo
 
 func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail bool) (Full, error) {
 	plan, ai := c.fetchAICode(ctx, accessToken)
+	var aiFull Full
+	var aiCandidate bool
+	var aiUnverified3P bool
 	if ai.QuotaSummary != nil {
-		catalog := "unknown"
-		for _, b := range ai.Buckets {
-			group := modelGroup(b.Model.ModelID)
-			if group == "gemini-4" || group == "gemini-3" {
-				if catalog != "unknown" && catalog != group {
-					catalog = "unknown"
-					break
-				}
-				catalog = group
-			}
-		}
+		catalog, has3P := aiCodeCatalog(ai)
 		now := c.now().UTC()
-		full := parseSummary(ctx, *ai.QuotaSummary, plan, now, aiCodeSource, catalog)
-		if full.Snapshot.FiveHour != nil || full.Snapshot.Weekly != nil {
+		aiFull = parseSummary(ctx, *ai.QuotaSummary, plan, now, aiCodeSource, catalog)
+		t := modelTarget(ctx)
+		expected := aiFull.Snapshot.Sample.ExpectedGroup
+		legacyOnly := catalog == "gemini-3" || (hasModelGroup(aiFull.Groups.Groups, "gemini-3") && !hasGemini4Group(aiFull.Groups.Groups))
+		explicitLegacy := legacyOnly && t.source == "explicit" && expected == "gemini-3"
+		aiUnverified3P = expected == "3p" && !has3P && isUnverifiedFull3P(aiFull.Snapshot)
+		hasModernGemini4 := hasCompleteGemini4(aiFull.Snapshot.Groups)
+
+		if aiFull.Snapshot.Sample.Complete() && !aiUnverified3P && (explicitLegacy || (!legacyOnly && hasModernGemini4)) {
 			if plan == "" {
 				_, assist, _ := c.loadCodeAssist(ctx, accessToken)
 				plan = planLabel(assist)
-				full.Snapshot.Plan, full.Groups.Plan = plan, plan
+				aiFull.Snapshot.Plan, aiFull.Groups.Plan = plan, plan
 			}
 			if withDetail {
-				full.Detail = detailFromAICode(plan, ai, now)
+				aiFull.Detail = detailFromAICode(plan, ai, now)
 			}
-			return full, nil
+			return aiFull, nil
+		}
+		if (aiFull.Snapshot.FiveHour != nil || aiFull.Snapshot.Weekly != nil) && (!legacyOnly || explicitLegacy) {
+			aiCandidate = true
 		}
 	}
 
 	project, assist, err := c.loadCodeAssist(ctx, accessToken)
 	if err != nil {
+		if aiCandidate && !errors.Is(err, ErrAuth) {
+			if withDetail {
+				aiFull.Detail = detailFromAICode(aiFull.Snapshot.Plan, ai, aiFull.Snapshot.UpdatedAt)
+			}
+			return aiFull, nil
+		}
 		return Full{}, err
 	}
 	plan = cmp.Or(plan, planLabel(assist))
@@ -299,6 +308,13 @@ func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail 
 	if full.Err == nil {
 		full = parseSummary(ctx, summary, plan, now, cloudCodeSource, "unknown")
 	}
+	if aiCandidate && !errors.Is(full.Err, ErrAuth) && preferAICodeOverCloudCode(aiFull, full, aiUnverified3P) {
+		aiFull.Snapshot.Plan, aiFull.Groups.Plan = plan, plan
+		if withDetail {
+			aiFull.Detail = detailFromAICode(plan, ai, aiFull.Snapshot.UpdatedAt)
+		}
+		return aiFull, nil
+	}
 	if !withDetail {
 		return full, full.Err
 	}
@@ -308,6 +324,87 @@ func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail 
 		full.Err = quotaErr
 	}
 	return full, nil
+}
+
+func aiCodeCatalog(ai aiCodeQuotaStatusResponse) (geminiCatalog string, has3P bool) {
+	var hasGemini4, hasGemini3 bool
+	for _, b := range ai.Buckets {
+		switch modelGroup(b.Model.ModelID) {
+		case "gemini-4", "gemini-4-argon":
+			hasGemini4 = true
+		case "gemini-3":
+			hasGemini3 = true
+		case "3p":
+			has3P = true
+		}
+	}
+	switch {
+	case hasGemini4:
+		return "gemini-4", has3P
+	case hasGemini3:
+		return "gemini-3", has3P
+	default:
+		return "unknown", has3P
+	}
+}
+
+func hasModelGroup(groups []Group, target string) bool {
+	for _, g := range groups {
+		if g.ModelGroup == target {
+			return true
+		}
+	}
+	return false
+}
+
+func hasGemini4Group(groups []Group) bool {
+	return hasModelGroup(groups, "gemini-4") || hasModelGroup(groups, "gemini-4-argon")
+}
+
+func hasCompleteGemini4(groups []GroupSummary) bool {
+	for _, g := range groups {
+		if g.ModelGroup == "gemini-4" && g.FiveHour != nil && g.Weekly != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnverifiedFull3P(s Snapshot) bool {
+	return s.FiveHour != nil && s.FiveHour.RemainingPercent == 100 && s.FiveHour.ResetsAt == nil &&
+		s.Weekly != nil && s.Weekly.RemainingPercent == 100 && s.Weekly.ResetsAt == nil
+}
+
+func sampleWindowCount(s Snapshot) int {
+	n := 0
+	if s.FiveHour != nil {
+		n++
+	}
+	if s.Weekly != nil {
+		n++
+	}
+	return n
+}
+
+func preferAICodeOverCloudCode(aiFull, ccFull Full, aiUnverified3P bool) bool {
+	if ccFull.Err != nil {
+		return true
+	}
+	aiWins := sampleWindowCount(aiFull.Snapshot)
+	ccWins := sampleWindowCount(ccFull.Snapshot)
+	if ccWins > aiWins {
+		return false
+	}
+	if ccWins < aiWins {
+		return true
+	}
+	if aiUnverified3P {
+		return false
+	}
+	if !hasCompleteGemini4(aiFull.Snapshot.Groups) && hasCompleteGemini4(ccFull.Snapshot.Groups) {
+		return false
+	}
+	return true
 }
 
 func detailFromQuota(plan string, quota quotaResponse, now time.Time) Detail {

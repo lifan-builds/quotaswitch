@@ -243,4 +243,25 @@ func TestQuotaSamplerTransitions(t *testing.T) {
 	if len(events) != 3 || events[0].State != "recovered" || events[1].State != "recovered" || events[2].Class != usage.LowWeekly || events[2].State != "warning" {
 		t.Fatalf("missing recovery or second low transition %+v", events)
 	}
+
+	// Partial sample (missing weekly) must clear primary headroom and must not emit recovery for low_weekly.
+	response.Store(`{"groups":[{"displayName":"Gemini 4","buckets":[{"window":"5h","remainingFraction":1}]}]}`)
+	p.SyncSeatHeadroom(t.Context(), nil)
+	if _, ok := p.SeatHeadroom(BackendAgy, id); ok {
+		t.Fatal("partial Gemini 4 sample must not populate primary headroom")
+	}
+	if got := drain(t, dir); len(got) != 0 {
+		t.Fatalf("partial sample must not emit recovery events, got %+v", got)
+	}
+
+	// True full (100/100) restores headroom to 100 and emits recovery.
+	response.Store(`{"groups":[{"displayName":"Gemini 4","buckets":[{"window":"5h","remainingFraction":1},{"window":"weekly","remainingFraction":1}]}]}`)
+	p.SyncSeatHeadroom(t.Context(), nil)
+	if pct, ok := p.SeatHeadroom(BackendAgy, id); !ok || pct != 100 {
+		t.Fatalf("true full primary headroom = %d, %v; want 100, true", pct, ok)
+	}
+	events = drain(t, dir)
+	if len(events) != 1 || events[0].Class != usage.LowWeekly || events[0].State != "recovered" {
+		t.Fatalf("expected low_weekly recovery on true full, got %+v", events)
+	}
 }

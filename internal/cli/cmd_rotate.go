@@ -324,8 +324,12 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 	}
 
 	var sample *usage.Sample
-	if activeRow != nil && activeRow.groups != nil {
-		sample = activeRow.groups.Sample
+	if activeRow != nil && activeRow.UsageError == "" {
+		if activeRow.groups != nil {
+			sample = activeRow.groups.Sample
+		} else if activeRow.Usage != nil {
+			sample = activeRow.Usage.Sample
+		}
 	}
 	if sample != nil && !a.JSON {
 		// The watcher prints fresh readings each cycle, but announces a

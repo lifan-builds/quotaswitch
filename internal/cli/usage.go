@@ -58,10 +58,10 @@ func (a *App) enrichUsageFull(rows []accountRow, model string) map[string]int {
 	}
 	return a.enrichRows(rows, model, func(ctx context.Context, key string, token *agy.TokenFile) usageRowResult {
 		full, err := a.UsageFull.FetchFull(ctx, key, token)
-		if err != nil {
-			return usageRowResult{err: err}
+		result := usageRowResult{snapshot: full.Snapshot, err: err}
+		if result.err == nil {
+			result.err = full.Err
 		}
-		result := usageRowResult{snapshot: full.Snapshot, err: full.Err}
 		if len(full.Detail.Buckets) > 0 {
 			detail := full.Detail
 			result.detail = &detail
@@ -70,7 +70,7 @@ func (a *App) enrichUsageFull(rows []accountRow, model string) map[string]int {
 			groups := full.Groups
 			result.groups = &groups
 		}
-		if result.groups != nil && !errors.Is(result.err, usage.ErrForbidden) {
+		if err == nil && !full.Snapshot.Stale && !full.Groups.Stale && result.groups != nil && !errors.Is(result.err, usage.ErrForbidden) {
 			result.err = nil
 		}
 		return result
@@ -116,7 +116,7 @@ func (a *App) enrichRows(rows []accountRow, model string, fetch usageFetcher) ma
 				if result.snapshot.Plan != "" {
 					rows[job.index].Plan = result.snapshot.Plan
 				}
-				if result.snapshot.Sample != nil || result.snapshot.FiveHour != nil || result.snapshot.Weekly != nil {
+				if result.snapshot.Sample != nil || result.snapshot.FiveHour != nil || result.snapshot.Weekly != nil || len(result.snapshot.Groups) > 0 {
 					value := result.snapshot
 					rows[job.index].Usage = &value
 				}

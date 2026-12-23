@@ -305,3 +305,385 @@ func TestConsumerTrackFallbackAndModelCache(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyAICodeFallbackAcrossBothFamilies(t *testing.T) {
+	const legacyAICode = `{
+		"buckets": [
+			{"remainingFraction": 1, "resetTime": "2026-12-30T01:55:19Z", "model": {"modelId": "gemini-3.8-flash"}},
+			{"remainingFraction": 1, "resetTime": "2026-12-30T01:55:19Z", "model": {"modelId": "gemini-nano-banana-3"}}
+		],
+		"quotaSummary": {
+			"groups": [
+				{
+					"displayName": "Gemini Models",
+					"description": "Models within this group: Gemini Flash, Gemini Pro",
+					"buckets": [
+						{"bucketId": "gemini-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 1, "resetTime": "2026-12-30T01:55:19Z"}
+					]
+				},
+				{
+					"displayName": "Claude and GPT models",
+					"description": "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS",
+					"buckets": [
+						{"bucketId": "3p-weekly", "refreshWindowLabel": "weekly", "remainingFraction": 1},
+						{"bucketId": "3p-5h", "refreshWindowLabel": "5h", "remainingFraction": 1}
+					]
+				}
+			]
+		}
+	}`
+	const cloudCodeSummary = `{
+		"groups": [
+			{
+				"displayName": "Gemini Models",
+				"description": "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen",
+				"buckets": [
+					{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.3637, "resetTime": "2026-12-26T22:13:16Z"},
+					{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.8818, "resetTime": "2026-12-23T05:06:57Z"}
+				]
+			},
+			{
+				"displayName": "Claude and GPT models",
+				"description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+				"buckets": [
+					{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1, "resetTime": "2026-12-30T01:55:20Z"},
+					{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1, "resetTime": "2026-12-23T06:55:20Z"}
+				]
+			}
+		]
+	}`
+
+	failCloudCode := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ai:fetchLicenses":
+			fmt.Fprint(w, `{"licenses":[{"userTier":"free-tier"}]}`)
+		case "/ai:fetchQuotaStatus":
+			fmt.Fprint(w, legacyAICode)
+		case "/cc:loadCodeAssist":
+			fmt.Fprint(w, `{"cloudaicompanionProject":"aicode-consumers","paidTier":{"id":"free-tier"}}`)
+		case "/cc:retrieveUserQuotaSummary":
+			if failCloudCode {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, cloudCodeSummary)
+		case "/cc:retrieveUserQuota":
+			fmt.Fprint(w, `{"buckets":[{"modelId":"gemini-4-neon-high","remainingFraction":0.8818},{"modelId":"claude-opus-5-5-high","remainingFraction":1}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	c := &Client{Endpoint: server.URL + "/cc", AICodeEndpoint: server.URL + "/ai", HTTPClient: server.Client(), UserAgent: DefaultUserAgent("test"), Now: func() time.Time { return usageTestNow }}
+	tok := usageTestToken(usageTestNow.Add(time.Hour))
+	tok.Unified = true
+	cache, fullCache := NewCache(c), NewFullCache(c)
+
+	for _, tc := range []struct {
+		name      string
+		ctx       context.Context
+		wantGroup string
+		want5h    int
+		wantWeek  int
+	}{
+		{"active claude", WithModel(t.Context(), "Claude Opus 5.5", "active"), "3p", 100, 100},
+		{"explicit claude", WithModel(t.Context(), "claude-opus-5.5", "explicit"), "3p", 100, 100},
+		{"explicit neon", WithModel(t.Context(), DefaultModel, "explicit"), "gemini-4", 88, 36},
+		{"default neon", t.Context(), "gemini-4", 88, 36},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap, err := cache.Fetch(tc.ctx, "acct_free", tok)
+			if err != nil {
+				t.Fatalf("Cache.Fetch() error = %v", err)
+			}
+			full, err := fullCache.FetchFull(tc.ctx, "acct_free", tok)
+			if err != nil || full.Err != nil {
+				t.Fatalf("FullCache.FetchFull() = %v, %v", err, full.Err)
+			}
+			groups, err := c.FetchGroups(tc.ctx, tok)
+			if err != nil {
+				t.Fatalf("FetchGroups() error = %v", err)
+			}
+
+			for label, s := range map[string]*Sample{"snap": snap.Sample, "full": full.Snapshot.Sample, "groups": groups.Sample} {
+				if s == nil || !s.Fallback || s.Source != cloudCodeSource || s.SampledGroup != tc.wantGroup || !s.Complete() {
+					t.Fatalf("%s sample = %+v", label, s)
+				}
+				if *s.FiveHour.RemainingPercent != tc.want5h || *s.Weekly.RemainingPercent != tc.wantWeek {
+					t.Fatalf("%s windows = %d/%d, want %d/%d", label, *s.FiveHour.RemainingPercent, *s.Weekly.RemainingPercent, tc.want5h, tc.wantWeek)
+				}
+				if s.FiveHour.ResetsAt == nil || s.Weekly.ResetsAt == nil {
+					t.Fatalf("%s missing reset timestamps: %+v", label, s)
+				}
+			}
+			if pct, ok := snap.PrimaryHeadroom(); !ok || pct != 36 {
+				t.Fatalf("PrimaryHeadroom() = %d, %v; want 36, true", pct, ok)
+			}
+			if len(groups.Groups) != 2 || groups.Groups[0].ModelGroup != "gemini-4" || groups.Groups[1].ModelGroup != "3p" {
+				t.Fatalf("groups = %+v", groups.Groups)
+			}
+		})
+	}
+
+	// Legacy-only AI Code must never be silently returned when Cloud Code fails.
+	failCloudCode = true
+	for _, ctx := range []context.Context{
+		WithModel(t.Context(), "Claude Opus 5.5", "active"),
+		WithModel(t.Context(), DefaultModel, "explicit"),
+	} {
+		if _, err := c.Fetch(ctx, "acct_free", tok); err == nil {
+			t.Fatalf("expected Cloud Code error instead of legacy AI Code fallback for %+v", modelTarget(ctx))
+		}
+	}
+}
+
+func TestAICodeCatalogPartialUnverifiedAndStaleStates(t *testing.T) {
+	t.Run("mixed gemini-3 and gemini-4 buckets identify gemini-4 without description", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ai:fetchLicenses":
+				fmt.Fprint(w, `{"licenses":[{"userTier":"g1-ultra-tier"}]}`)
+			case "/ai:fetchQuotaStatus":
+				fmt.Fprint(w, `{
+					"buckets":[
+						{"model":{"modelId":"gemini-3.8-flash"},"remainingFraction":1},
+						{"model":{"modelId":"gemini-4-neon-high"},"remainingFraction":1}
+					],
+					"quotaSummary":{"groups":[
+						{"displayName":"Gemini Models","buckets":[
+							{"bucketId":"gemini-5h","remainingFraction":1,"resetTime":"2026-12-23T06:00:00Z"},
+							{"bucketId":"gemini-weekly","remainingFraction":1,"resetTime":"2026-12-30T01:00:00Z"}
+						]}
+					]}
+				}`)
+			default:
+				t.Errorf("unexpected request %s", r.URL.Path)
+			}
+		}))
+		defer server.Close()
+		c := &Client{Endpoint: server.URL + "/cc", AICodeEndpoint: server.URL + "/ai", HTTPClient: server.Client(), Now: func() time.Time { return usageTestNow }}
+		snap, err := c.Fetch(t.Context(), "u", usageTestToken(usageTestNow.Add(time.Hour)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Sample == nil || snap.Sample.Source != aiCodeSource || snap.Sample.Fallback || !snap.Sample.Complete() {
+			t.Fatalf("sample = %+v", snap.Sample)
+		}
+		if pct, ok := snap.PrimaryHeadroom(); !ok || pct != 100 {
+			t.Fatalf("PrimaryHeadroom = %d, %v; want 100, true", pct, ok)
+		}
+	})
+
+	t.Run("partial aicode upgrades to complete cloudcode and falls back to partial when cloudcode fails", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			model     string
+			aiBody    string
+			ccBody    string
+			want5h    int
+			wantWeek  int
+			wantPart5 bool
+			wantPartW bool
+		}{
+			{
+				name:  "gemini-4 weekly-only upgrades to complete cloudcode",
+				model: DefaultModel,
+				aiBody: `{
+					"buckets":[{"model":{"modelId":"gemini-4-neon-high"},"remainingFraction":1}],
+					"quotaSummary":{"groups":[{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[
+						{"bucketId":"gemini-weekly","refreshWindowLabel":"weekly","remainingFraction":1}
+					]}]}
+				}`,
+				ccBody: `{"groups":[{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[
+					{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.75,"resetTime":"2026-12-23T06:00:00Z"},
+					{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.40,"resetTime":"2026-12-26T22:00:00Z"}
+				]}]}`,
+				want5h: 75, wantWeek: 40, wantPart5: false, wantPartW: true,
+			},
+			{
+				name:  "3p five-hour-only upgrades to complete cloudcode",
+				model: "claude-opus-5.5",
+				aiBody: `{
+					"buckets":[
+						{"model":{"modelId":"gemini-4-neon-high"},"remainingFraction":0.9},
+						{"model":{"modelId":"claude-opus-5-5-high"},"remainingFraction":0.9}
+					],
+					"quotaSummary":{"groups":[
+						{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[
+							{"bucketId":"gemini-5h","refreshWindowLabel":"5h","remainingFraction":0.9},
+							{"bucketId":"gemini-weekly","refreshWindowLabel":"weekly","remainingFraction":0.8}
+						]},
+						{"displayName":"Claude and GPT models","buckets":[
+							{"bucketId":"3p-5h","refreshWindowLabel":"5h","remainingFraction":0.9}
+						]}
+					]}
+				}`,
+				ccBody: `{"groups":[
+					{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[
+						{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.9},
+						{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.8}
+					]},
+					{"displayName":"Claude and GPT models","buckets":[
+						{"bucketId":"3p-5h","window":"5h","remainingFraction":0.9,"resetTime":"2026-12-23T06:00:00Z"},
+						{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.22,"resetTime":"2026-12-29T01:00:00Z"}
+					]}
+				]}`,
+				want5h: 90, wantWeek: 22, wantPart5: true, wantPartW: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ccFail := false
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/ai:fetchLicenses":
+						fmt.Fprint(w, `{"licenses":[{"userTier":"g1-pro-tier"}]}`)
+					case "/ai:fetchQuotaStatus":
+						fmt.Fprint(w, tc.aiBody)
+					case "/cc:loadCodeAssist":
+						fmt.Fprint(w, `{"paidTier":{"id":"g1-pro-tier"}}`)
+					case "/cc:retrieveUserQuotaSummary":
+						if ccFail {
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+						fmt.Fprint(w, tc.ccBody)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer server.Close()
+				c := &Client{Endpoint: server.URL + "/cc", AICodeEndpoint: server.URL + "/ai", HTTPClient: server.Client(), Now: func() time.Time { return usageTestNow }}
+				ctx := WithModel(t.Context(), tc.model, "explicit")
+				tok := usageTestToken(usageTestNow.Add(time.Hour))
+
+				complete, err := c.Fetch(ctx, "acct", tok)
+				if err != nil {
+					t.Fatalf("Fetch complete error = %v", err)
+				}
+				if complete.Sample == nil || !complete.Sample.Complete() || complete.Sample.Source != cloudCodeSource {
+					t.Fatalf("expected complete cloudcode upgrade, got %+v", complete.Sample)
+				}
+				if *complete.Sample.FiveHour.RemainingPercent != tc.want5h || *complete.Sample.Weekly.RemainingPercent != tc.wantWeek {
+					t.Fatalf("got %d/%d, want %d/%d", *complete.Sample.FiveHour.RemainingPercent, *complete.Sample.Weekly.RemainingPercent, tc.want5h, tc.wantWeek)
+				}
+
+				ccFail = true
+				partial, err := c.Fetch(ctx, "acct", tok)
+				if err != nil {
+					t.Fatalf("expected partial aicode preserved on cloudcode failure, got err=%v", err)
+				}
+				if partial.Sample == nil || partial.Sample.Complete() || partial.Sample.Source != aiCodeSource {
+					t.Fatalf("expected partial aicode sample, got %+v", partial.Sample)
+				}
+				if (partial.FiveHour != nil) != tc.wantPart5 || (partial.Weekly != nil) != tc.wantPartW {
+					t.Fatalf("partial windows = 5h:%v weekly:%v", partial.FiveHour, partial.Weekly)
+				}
+			})
+		}
+	})
+
+	t.Run("unverified reset-less 3p 100/100 on modern aicode verifies via cloudcode", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ai:fetchLicenses":
+				fmt.Fprint(w, `{"licenses":[{"userTier":"g1-ultra-tier"}]}`)
+			case "/ai:fetchQuotaStatus":
+				fmt.Fprint(w, `{
+					"buckets":[{"model":{"modelId":"gemini-4-neon-high"},"remainingFraction":0.8}],
+					"quotaSummary":{"groups":[
+						{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[
+							{"bucketId":"gemini-5h","refreshWindowLabel":"5h","remainingFraction":0.8,"resetTime":"2026-12-23T06:00:00Z"},
+							{"bucketId":"gemini-weekly","refreshWindowLabel":"weekly","remainingFraction":0.7,"resetTime":"2026-12-28T01:00:00Z"}
+						]},
+						{"displayName":"Claude and GPT models","buckets":[
+							{"bucketId":"3p-5h","refreshWindowLabel":"5h","remainingFraction":1},
+							{"bucketId":"3p-weekly","refreshWindowLabel":"weekly","remainingFraction":1}
+						]}
+					]}
+				}`)
+			case "/cc:loadCodeAssist":
+				fmt.Fprint(w, `{"paidTier":{"id":"g1-ultra-tier"}}`)
+			case "/cc:retrieveUserQuotaSummary":
+				fmt.Fprint(w, `{"groups":[
+					{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[
+						{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.8,"resetTime":"2026-12-23T06:00:00Z"},
+						{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.7,"resetTime":"2026-12-28T01:00:00Z"}
+					]},
+					{"displayName":"Claude and GPT models","buckets":[
+						{"bucketId":"3p-5h","window":"5h","remainingFraction":0.6,"resetTime":"2026-12-23T06:00:00Z"},
+						{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.15,"resetTime":"2026-12-28T01:00:00Z"}
+					]}
+				]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		c := &Client{Endpoint: server.URL + "/cc", AICodeEndpoint: server.URL + "/ai", HTTPClient: server.Client(), Now: func() time.Time { return usageTestNow }}
+		snap, err := c.Fetch(WithModel(t.Context(), "claude-opus-5.5", "explicit"), "acct", usageTestToken(usageTestNow.Add(time.Hour)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Sample == nil || snap.Sample.Source != cloudCodeSource || *snap.Sample.FiveHour.RemainingPercent != 60 || *snap.Sample.Weekly.RemainingPercent != 15 {
+			t.Fatalf("expected verified cloudcode 3p 60/15, got %+v", snap.Sample)
+		}
+	})
+
+	t.Run("stale cache rejects PrimaryHeadroom for both families", func(t *testing.T) {
+		now := usageTestNow
+		fail := false
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if fail {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			switch r.URL.Path {
+			case "/cc:loadCodeAssist":
+				fmt.Fprint(w, `{"paidTier":{"id":"g1-ultra-tier"}}`)
+			case "/cc:retrieveUserQuotaSummary":
+				fmt.Fprint(w, `{"groups":[
+					{"displayName":"Gemini Models","description":"Gemini 4 Neon","buckets":[
+						{"bucketId":"gemini-5h","window":"5h","remainingFraction":1,"resetTime":"2026-12-23T06:00:00Z"},
+						{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":1,"resetTime":"2026-12-30T01:00:00Z"}
+					]},
+					{"displayName":"Claude and GPT models","buckets":[
+						{"bucketId":"3p-5h","window":"5h","remainingFraction":1,"resetTime":"2026-12-23T06:00:00Z"},
+						{"bucketId":"3p-weekly","window":"weekly","remainingFraction":1,"resetTime":"2026-12-30T01:00:00Z"}
+					]}
+				]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		c := &Client{Endpoint: server.URL + "/cc", HTTPClient: server.Client(), Now: func() time.Time { return now }}
+		cache := NewCache(c)
+		cache.Now = func() time.Time { return now }
+		tok := usageTestToken(now.Add(time.Hour))
+
+		for _, model := range []string{DefaultModel, "claude-opus-5.5"} {
+			ctx := WithModel(t.Context(), model, "explicit")
+			fresh, err := cache.Fetch(ctx, "acct", tok)
+			if err != nil || fresh.Stale {
+				t.Fatalf("fresh %s = %+v, %v", model, fresh, err)
+			}
+			if pct, ok := fresh.PrimaryHeadroom(); !ok || pct != 100 {
+				t.Fatalf("fresh %s PrimaryHeadroom = %d, %v; want 100, true", model, pct, ok)
+			}
+		}
+		now = now.Add(2 * time.Minute)
+		fail = true
+		for _, model := range []string{DefaultModel, "claude-opus-5.5"} {
+			ctx := WithModel(t.Context(), model, "explicit")
+			stale, err := cache.Fetch(ctx, "acct", tok)
+			if err == nil || !stale.Stale {
+				t.Fatalf("stale %s = %+v, %v; want stale + err", model, stale, err)
+			}
+			if _, ok := stale.PrimaryHeadroom(); ok {
+				t.Fatalf("stale %s PrimaryHeadroom must be rejected", model)
+			}
+		}
+	})
+}
