@@ -218,3 +218,148 @@ func TestNativeCreditRequests(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeCreditFailoverRegressions(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		firstStatus    int
+		firstBody      string
+		mutate         func(s *Server, data *codex.AccountsStore)
+		wantCalls      []string
+		wantServed     string
+		wantFirstExh   bool
+		wantFirstCool  bool
+		wantFirstReqs  int64
+		wantFirstInTok int64
+		wantLaterInTok int64
+	}{
+		{
+			name:        "midflight exhausted grant skipped",
+			firstStatus: 503,
+			firstBody:   "unavailable",
+			mutate: func(s *Server, data *codex.AccountsStore) {
+				s.Pool.MarkAPIKeyExhausted(*data.ByID("later"))
+			},
+			wantCalls:     []string{"fixture-first", "test-token-1"},
+			wantServed:    "account 1",
+			wantFirstCool: true,
+		},
+		{
+			name:        "midflight depleted grant skipped",
+			firstStatus: 503,
+			firstBody:   "unavailable",
+			mutate: func(s *Server, data *codex.AccountsStore) {
+				s.Pool.RecordAPIKeyUsage(*data.ByID("later"), codex.CreditCallDelta{CostUSD: 90.82})
+			},
+			wantCalls:     []string{"fixture-first", "test-token-1"},
+			wantServed:    "account 1",
+			wantFirstCool: true,
+		},
+		{
+			name:        "midflight expired grant skipped",
+			firstStatus: 503,
+			firstBody:   "unavailable",
+			mutate: func(s *Server, data *codex.AccountsStore) {
+				exp := data.ByID("later").SubscriptionExpiresAt.Add(time.Second)
+				s.Pool.Now = func() time.Time { return exp }
+			},
+			wantCalls:     []string{"fixture-first", "test-token-1"},
+			wantServed:    "account 1",
+			wantFirstCool: true,
+		},
+		{
+			name:           "http 400 billing hard limit fails over and marks exhausted",
+			firstStatus:    400,
+			firstBody:      `{"error":{"code":"billing_hard_limit_reached","message":"Billing hard limit has been reached."}}`,
+			wantCalls:      []string{"fixture-first", "fixture-later"},
+			wantServed:     "later",
+			wantFirstExh:   true,
+			wantFirstCool:  true,
+			wantLaterInTok: 2,
+		},
+		{
+			name:           "sse billing hard limit fails over and marks exhausted",
+			firstStatus:    200,
+			firstBody:      "data: " + `{"type":"response.failed","response":{"error":{"code":"billing_hard_limit_reached","message":"Billing hard limit has been reached."}}}` + "\n\n",
+			wantCalls:      []string{"fixture-first", "fixture-later"},
+			wantServed:     "later",
+			wantFirstExh:   true,
+			wantFirstCool:  true,
+			wantLaterInTok: 2,
+		},
+		{
+			name:           "sse model_not_found fails over without cooling or metering",
+			firstStatus:    200,
+			firstBody:      "data: " + `{"type":"response.failed","response":{"error":{"code":"model_not_found","message":"model does not exist"}}}` + "\n\n",
+			wantCalls:      []string{"fixture-first", "fixture-later"},
+			wantServed:     "later",
+			wantFirstCool:  false,
+			wantLaterInTok: 2,
+		},
+		{
+			name:           "sse retryable failure meters reported usage once",
+			firstStatus:    200,
+			firstBody:      "data: " + `{"type":"response.failed","response":{"error":{"code":"server_error","message":"unavailable"},"usage":{"input_tokens":1000,"output_tokens":10}}}` + "\n\n",
+			wantCalls:      []string{"fixture-first", "fixture-later"},
+			wantServed:     "later",
+			wantFirstCool:  true,
+			wantFirstReqs:  1,
+			wantFirstInTok: 1000,
+			wantLaterInTok: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := nativeCreditServer(t, 7, availableWeeklyQuota)
+			data, err := s.Pool.CodexStore.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls []string
+			s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+				token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+				calls = append(calls, token)
+				if len(calls) == 1 {
+					if tc.mutate != nil {
+						tc.mutate(s, data)
+					}
+					return &http.Response{
+						StatusCode: tc.firstStatus,
+						Header:     http.Header{"Content-Type": {"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader(tc.firstBody)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(completedCodexTestStream)),
+				}, nil
+			})
+			r := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"test","store":false}`))
+			r.RemoteAddr = "127.0.0.1:5000"
+			r.Header.Set("Authorization", "Bearer test-token-1")
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, r)
+			if rec.Code != 200 || !slices.Equal(calls, tc.wantCalls) || rec.Header().Get(HeaderAccount) != tc.wantServed || rec.Body.String() != completedCodexTestStream {
+				t.Fatalf("status=%d calls=%v served=%q body=%q", rec.Code, calls, rec.Header().Get(HeaderAccount), rec.Body.String())
+			}
+			ledger, err := s.Pool.CodexStore.LoadCreditLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, _ := ledger.Lookup(*data.ByID("first"))
+			later, _ := ledger.Lookup(*data.ByID("later"))
+			if first.Exhausted != tc.wantFirstExh || first.Requests != tc.wantFirstReqs || first.InputTokens != tc.wantFirstInTok {
+				t.Fatalf("first ledger=%+v", first)
+			}
+			if tc.wantFirstInTok > 0 && first.MeteredUSD <= 0 {
+				t.Fatalf("expected metered cost on first: %+v", first)
+			}
+			if s.Pool.isCoolingDown(BackendCodex, "first", s.Pool.now()) != tc.wantFirstCool {
+				t.Fatalf("first cooling=%t, want %t", s.Pool.isCoolingDown(BackendCodex, "first", s.Pool.now()), tc.wantFirstCool)
+			}
+			if later.InputTokens != tc.wantLaterInTok {
+				t.Fatalf("later ledger=%+v, want input_tokens=%d", later, tc.wantLaterInTok)
+			}
+		})
+	}
+}

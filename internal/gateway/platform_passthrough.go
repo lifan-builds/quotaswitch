@@ -95,6 +95,9 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 			return
 		}
 		cand := candidates[i]
+		if acctFilter == "" && s.Pool.codexCreditBlocked(cand.Account, false) {
+			continue
+		}
 		var reqReader io.Reader
 		if len(bodyBytes) > 0 {
 			reqReader = bytes.NewReader(bodyBytes)

@@ -97,6 +97,31 @@ func (p *Pool) MarkAPIKeyExhausted(acct codex.StoredAccount) {
 	_ = p.CodexStore.MarkCreditExhausted(acct, p.now())
 }
 
+func (p *Pool) codexCreditBlocked(acct codex.StoredAccount, native bool) bool {
+	if p == nil || acct.AuthMode != codex.AuthModeAPIKey {
+		return false
+	}
+	now := p.now()
+	if acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now) {
+		return true
+	}
+	if native && p.isCoolingDown(BackendCodex, acct.ID, now) {
+		return true
+	}
+	if p.CodexStore == nil {
+		return false
+	}
+	ledger, err := p.CodexStore.LoadCreditLedger()
+	if err != nil {
+		return native
+	}
+	entry, _ := ledger.Lookup(acct)
+	if entry.Exhausted || (entry.GrantUSD > 0 && entry.RemainingUSD(now, acct.SubscriptionExpiresAt) <= 0) {
+		return true
+	}
+	return native && entry.GrantUSD <= 0
+}
+
 func (p *Pool) CreditsSummary() (*CreditsReport, error) {
 	now := p.now()
 	if p == nil || p.CodexStore == nil {

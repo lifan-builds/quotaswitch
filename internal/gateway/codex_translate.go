@@ -20,6 +20,7 @@ type codexFailure struct {
 	message            string
 	retryAfter         string
 	resetsAt, resetsIn float64
+	usage              *ChatCompletionUsage
 }
 
 func (e *codexFailure) Error() string { return e.message }
@@ -85,8 +86,12 @@ func nextCodexEvent(scanner *bufio.Scanner) (map[string]any, error) {
 
 func codexEventFailure(ev map[string]any, evType string) error {
 	details := ev
+	var rawUsage any
 	if response, ok := ev["response"].(map[string]any); ok {
 		details = response
+		rawUsage = response["usage"]
+	} else {
+		rawUsage = ev["usage"]
 	}
 	if nested, ok := details["error"].(map[string]any); ok {
 		details = nested
@@ -115,7 +120,7 @@ func codexEventFailure(ev map[string]any, evType string) error {
 	switch {
 	case historyError:
 		status = http.StatusBadRequest
-	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "usage_limit"), strings.Contains(lower, "usage_unavailable"):
+	case isQuotaHardExhausted(message), strings.Contains(lower, "quota"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "usage_limit"), strings.Contains(lower, "usage_unavailable"):
 		status = http.StatusTooManyRequests
 	case strings.Contains(lower, "unauthorized"), strings.Contains(lower, "authentication"), strings.Contains(lower, "invalid_api_key"):
 		status = http.StatusUnauthorized
@@ -129,8 +134,9 @@ func codexEventFailure(ev map[string]any, evType string) error {
 	return &codexFailure{
 		resetsAt: resetsAt, resetsIn: resetsIn,
 		status:    status,
-		retryable: !historyError && evType != "response.incomplete" && shouldFailoverStatus(status, message),
+		retryable: !historyError && evType != "response.incomplete" && (shouldFailoverStatus(status, message) || isUnsupportedModelError(status, message)),
 		message:   message,
+		usage:     parseResponsesUsage(rawUsage),
 	}
 }
 
@@ -161,6 +167,10 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 	for {
 		ev, err := nextCodexEvent(scanner)
 		if err != nil {
+			var failure *codexFailure
+			if errors.As(err, &failure) {
+				return respID, "", failure.usage, err
+			}
 			return respID, "", nil, err
 		}
 		evType, _ := ev["type"].(string)

@@ -63,9 +63,12 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			return true, 0, ctx.Err()
 		}
 		cand := cfg.candidates[i]
-		// Selection is a snapshot. Another request can exhaust a seat while
-		// this request is trying an earlier candidate.
+		// Selection is a snapshot. Another request can exhaust a seat or grant
+		// while this request is trying an earlier candidate.
 		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
+			continue
+		}
+		if cand.AuthMode == codex.AuthModeAPIKey && s.Pool.codexCreditBlocked(cand.Account, cfg.native) {
 			continue
 		}
 		if err := s.Pool.EnsureCodexToken(ctx, &cand, false); err != nil {
@@ -165,6 +168,14 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 		outcome := cfg.handleResponse(resp, cand, candModel, i+1 < len(cfg.candidates))
 		_ = resp.Body.Close()
 		if outcome.err != nil {
+			if cand.AuthMode == codex.AuthModeAPIKey && outcome.usage != nil &&
+				(outcome.usage.PromptTokens > 0 || outcome.usage.CompletionTokens > 0 || outcome.usage.TotalTokens > 0) {
+				meterModel := ""
+				if cfg.meterAPIModel {
+					meterModel = candModel
+				}
+				s.recordAPIKeyTokenUsage(cand.Account, meterModel, outcome.usage)
+			}
 			if requestCanceled(ctx, outcome.err) || errors.Is(outcome.err, errDownstreamWrite) {
 				return true, 0, outcome.err
 			}
@@ -184,7 +195,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					goto retryAfterReset
 				}
 			}
-			if retryable || lastStatus == http.StatusTooManyRequests {
+			if (retryable && !isUnsupportedModelError(lastStatus, outcome.err.Error())) || lastStatus == http.StatusTooManyRequests {
 				s.coolCodexCandidate(cand, lastStatus, outcome.err)
 			}
 			if outcome.committed {
@@ -461,11 +472,13 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 				failed = true
 				if response, ok := event["response"].(map[string]any); ok {
 					usage = parseResponsesUsage(response["usage"])
+				} else if event["usage"] != nil {
+					usage = parseResponsesUsage(event["usage"])
 				}
 				failure = codexEventFailure(event, eventType)
 				_, retryable := codexStreamFailureStatus(failure)
 				if hasNext && !committed && retryable {
-					return nil, false, false, failure
+					return usage, false, false, failure
 				}
 			case eventType == "response.completed":
 				completed = true

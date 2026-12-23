@@ -953,7 +953,7 @@ func (p *Pool) hasMatchingCodexAPIKey(filter, authPref string) bool {
 }
 
 func shouldFailoverStatus(status int, errMsg string) bool {
-	if status == 0 || status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests || status >= 500 {
+	if status == 0 || status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests || status >= 500 || isQuotaHardExhausted(errMsg) {
 		return true
 	}
 	lower := strings.ToLower(errMsg)
