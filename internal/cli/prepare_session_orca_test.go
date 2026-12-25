@@ -744,3 +744,161 @@ func TestPrepareSessionCodexFiveHourPreferenceAndEffort(t *testing.T) {
 		t.Fatalf("expected fallback_gemini gemini-4-neon high, got %+v", respGem.Data)
 	}
 }
+
+func TestInspectOrcaLaunchArgs(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		wantStrip   []string
+		wantErrSubs string
+	}{
+		{
+			name:      "bare orchestration worker-start",
+			args:      []string{"orchestration", "worker-start", "--worktree", "current", "--json"},
+			wantStrip: []string{"orchestration", "worker-start", "--worktree", "current", "--json"},
+		},
+		{
+			name:      "leading orca token",
+			args:      []string{"orca", "orchestration", "worker-start", "--worktree", "current", "--json"},
+			wantStrip: []string{"orchestration", "worker-start", "--worktree", "current", "--json"},
+		},
+		{
+			name:      "leading full path orca token with agent launch",
+			args:      []string{"/opt/homebrew/bin/orca", "agent", "launch", "--name", "worker", "--effort=high"},
+			wantStrip: []string{"agent", "launch", "--name", "worker"},
+		},
+		{
+			name:      "leading orca-ide token with worktree create",
+			args:      []string{"orca-ide", "worktree", "create", "--branch", "feat"},
+			wantStrip: []string{"worktree", "create", "--branch", "feat"},
+		},
+		{
+			name:        "unsupported subcommand after orca",
+			args:        []string{"orca", "bot", "list"},
+			wantErrSubs: "prepare-session launch supports Orca",
+		},
+		{
+			name:        "unsupported non-orca command",
+			args:        []string{"echo", "hi"},
+			wantErrSubs: "prepare-session launch supports Orca",
+		},
+		{
+			name:        "empty args",
+			args:        nil,
+			wantErrSubs: "expected an Orca launch command",
+		},
+		{
+			name:        "bare executable token only",
+			args:        []string{"orca"},
+			wantErrSubs: "expected an Orca launch command",
+		},
+		{
+			name:        "duplicate leading orca tokens rejected",
+			args:        []string{"orca", "orca", "orchestration", "worker-start"},
+			wantErrSubs: "prepare-session launch supports Orca",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, errMsg := inspectOrcaLaunchArgs(tc.args)
+			if tc.wantErrSubs != "" {
+				if !strings.Contains(errMsg, tc.wantErrSubs) {
+					t.Fatalf("inspectOrcaLaunchArgs(%q) err=%q, want substring %q", tc.args, errMsg, tc.wantErrSubs)
+				}
+				return
+			}
+			if errMsg != "" {
+				t.Fatalf("inspectOrcaLaunchArgs(%q) unexpected err=%q", tc.args, errMsg)
+			}
+			if !reflect.DeepEqual(got.stripped, tc.wantStrip) {
+				t.Fatalf("inspectOrcaLaunchArgs(%q) stripped=%q, want %q", tc.args, got.stripped, tc.wantStrip)
+			}
+		})
+	}
+}
+
+func TestPrepareSessionLaunchLeadingOrcaExecutableToken(t *testing.T) {
+	env, provider := sessionFixture(t)
+	codexStore, codexUsage, gwAddr := setupCodexPoolFixture(t, env, 90, 0)
+
+	newLaunchApp := func(calls *[][]string) (*App, *strings.Builder, *strings.Builder) {
+		app, _, _ := env.app("")
+		app.JSON = true
+		app.UsageFull = provider
+		app.CodexStore = codexStore
+		app.CodexUsage = codexUsage
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.GatewayListenAddr = gwAddr
+		app.OrcaExec = func(args []string) (string, string, int, error) {
+			*calls = append(*calls, append([]string{}, args...))
+			return `{"ok":true}`, "", 0, nil
+		}
+		out, stderr := &strings.Builder{}, &strings.Builder{}
+		app.Out, app.Err = out, stderr
+		return app, out, stderr
+	}
+
+	routedFlags := []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"}
+
+	for _, tc := range []struct {
+		name     string
+		tail     []string
+		wantArgs []string
+	}{
+		{
+			name:     "bare orchestration worker-start",
+			tail:     []string{"orchestration", "worker-start", "--worktree", "current", "--spec", "Fix bug"},
+			wantArgs: append([]string{"orchestration", "worker-start", "--worktree", "current", "--spec", "Fix bug"}, routedFlags...),
+		},
+		{
+			name:     "leading orca token",
+			tail:     []string{"orca", "orchestration", "worker-start", "--worktree", "current", "--spec", "Fix bug"},
+			wantArgs: append([]string{"orchestration", "worker-start", "--worktree", "current", "--spec", "Fix bug"}, routedFlags...),
+		},
+		{
+			name:     "leading absolute orca path with agent launch",
+			tail:     []string{"/opt/homebrew/bin/orca", "agent", "launch", "--worktree", "current"},
+			wantArgs: append([]string{"agent", "launch", "--worktree", "current"}, routedFlags...),
+		},
+		{
+			name:     "leading orca-ide token with worktree create",
+			tail:     []string{"orca-ide", "worktree", "create", "--branch", "demo"},
+			wantArgs: append([]string{"worktree", "create", "--branch", "demo"}, routedFlags...),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls [][]string
+			app, out, stderr := newLaunchApp(&calls)
+			argv := append([]string{"prepare-session", "launch", "--auto", "--work", "coding", "--"}, tc.tail...)
+			if code := app.Run(argv); code != 0 {
+				t.Fatalf("Run(%q) exit=%d out=%s stderr=%s", argv, code, out.String(), stderr.String())
+			}
+			if len(calls) != 1 || !reflect.DeepEqual(calls[0], tc.wantArgs) {
+				t.Fatalf("OrcaExec calls=%q, want single call %q", calls, tc.wantArgs)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		tail []string
+	}{
+		{name: "unsupported orca subcommand", tail: []string{"orca", "bot", "list"}},
+		{name: "unsupported shell command", tail: []string{"echo", "hi"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls [][]string
+			app, out, stderr := newLaunchApp(&calls)
+			argv := append([]string{"prepare-session", "launch", "--auto", "--work", "coding", "--"}, tc.tail...)
+			code := app.Run(argv)
+			if code == 0 {
+				t.Fatalf("Run(%q) unexpectedly succeeded: out=%s stderr=%s", argv, out.String(), stderr.String())
+			}
+			if len(calls) != 0 {
+				t.Fatalf("Run(%q) unexpectedly invoked OrcaExec: %q", argv, calls)
+			}
+			if !strings.Contains(out.String(), "prepare-session launch supports Orca") {
+				t.Fatalf("Run(%q) missing expected error message, out=%s stderr=%s", argv, out.String(), stderr.String())
+			}
+		})
+	}
+}

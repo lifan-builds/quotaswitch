@@ -817,6 +817,12 @@ func inspectOrcaLaunchArgs(orcaArgs []string) (parsedOrcaLaunchArgs, string) {
 	if len(orcaArgs) == 0 {
 		return out, "expected an Orca launch command after `--`"
 	}
+	if base := filepath.Base(orcaArgs[0]); base == "orca" || base == "orca-ide" {
+		orcaArgs = orcaArgs[1:]
+		if len(orcaArgs) == 0 {
+			return out, "expected an Orca launch command after `--`"
+		}
+	}
 	isSupported := (len(orcaArgs) >= 2 && orcaArgs[0] == "orchestration" && orcaArgs[1] == "worker-start") ||
 		(len(orcaArgs) >= 2 && orcaArgs[0] == "agent" && orcaArgs[1] == "launch") ||
 		(len(orcaArgs) >= 2 && orcaArgs[0] == "worktree" && orcaArgs[1] == "create")
