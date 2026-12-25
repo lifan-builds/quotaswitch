@@ -88,12 +88,14 @@ func IgniteModelsForGroup(group Group) []string {
 	}
 
 	switch {
-	case strings.Contains(name, "argon") && !strings.Contains(desc, "flash"):
+	case group.ModelGroup == "gemini-4-argon" || (strings.Contains(name, "argon") && !strings.Contains(desc, "flash")):
 		return []string{"gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-neon-low"}
+	case group.ModelGroup == "gemini-4":
+		return []string{"gemini-4-carbon-low", "gemini-4-neon-low", "gemini-4-argon-low", "gemini-3.8-flash-low"}
 	case strings.Contains(name, "gemini") || hasGeminiBucket:
 		return []string{"gemini-3.8-flash-low", "gemini-4-argon-low", "gemini-4-neon-low"}
-	case strings.Contains(name, "claude") || strings.Contains(name, "gpt") || hasThirdPartyBucket:
-		return []string{"gpt-oss-120b-medium", "claude-sonnet-5-5-low", "claude-opus-5-5-low"}
+	case group.ModelGroup == "3p" || strings.Contains(name, "claude") || strings.Contains(name, "gpt") || hasThirdPartyBucket:
+		return []string{"claude-sonnet-5-5-low", "claude-opus-5-5-low", "gpt-oss-120b-medium"}
 	default:
 		return nil
 	}
@@ -182,6 +184,9 @@ func (c *Client) sendIgniteRequest(ctx context.Context, accessToken, project, mo
 		return 0, ErrNetwork
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
+	// Unified consumer accounts resolve to project "aicode-consumers", which
+	// rejects streamGenerateContent with 403 PERMISSION_DENIED without this header.
+	req.Header.Set("X-Aicode-Account-Track", "consumer")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	if c.UserAgent != "" {
@@ -200,9 +205,6 @@ func (c *Client) sendIgniteRequest(ctx context.Context, accessToken, project, mo
 	_ = resp.Body.Close()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode > 299 {
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
-			return resp.StatusCode, statusError(resp.StatusCode)
-		}
 		msg := strings.TrimSpace(string(bodyBytes))
 		if len(msg) > 200 {
 			msg = msg[:200]

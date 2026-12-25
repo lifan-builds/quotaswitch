@@ -5,19 +5,266 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const autoswitchLaunchAgentLabel = "com.lfan.quotaswitch-autoswitch"
 
+var (
+	serviceVerifySettle    = 200 * time.Millisecond
+	serviceVerifyInterval  = 100 * time.Millisecond
+	serviceVerifyTimeout   = 2 * time.Second
+	serviceBootoutInterval = 50 * time.Millisecond
+	serviceBootoutTimeout  = 1 * time.Second
+)
+
+type launchdServiceInfo struct {
+	Path         string
+	Program      string
+	State        string
+	PID          int
+	LastExitCode *int
+	LastExitText string
+}
+
+func (i launchdServiceInfo) Running() bool {
+	return strings.EqualFold(strings.TrimSpace(i.State), "running") && i.PID > 0
+}
+
+func (i launchdServiceInfo) IsEXConfig() bool {
+	return (i.LastExitCode != nil && *i.LastExitCode == 78) ||
+		strings.Contains(strings.ToUpper(i.LastExitText), "EX_CONFIG")
+}
+
+func (i launchdServiceInfo) Crashed() bool {
+	return !i.Running() && (i.IsEXConfig() || (i.LastExitCode != nil && *i.LastExitCode != 0))
+}
+
+// parseLaunchctlPrint extracts top-level service attributes from `launchctl print`,
+// ignoring nested blocks such as `resource coalition` / `jetsam coalition` that
+// also contain `state = active`.
+func parseLaunchctlPrint(out string) launchdServiceInfo {
+	var info launchdServiceInfo
+	lines := strings.Split(out, "\n")
+	topDepth := 0
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasSuffix(trimmed, "{") {
+			topDepth = 1
+		}
+		break
+	}
+
+	depth := 0
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "}") {
+			depth -= strings.Count(trimmed, "}")
+			depth += strings.Count(trimmed, "{")
+			if depth < 0 {
+				depth = 0
+			}
+			continue
+		}
+		if depth == topDepth && !strings.HasSuffix(trimmed, "{") {
+			if key, val, ok := strings.Cut(trimmed, " = "); ok {
+				key = strings.TrimSpace(key)
+				val = strings.TrimSpace(val)
+				switch key {
+				case "path":
+					info.Path = val
+				case "program":
+					info.Program = val
+				case "state":
+					info.State = val
+				case "pid":
+					if pid, err := strconv.Atoi(val); err == nil && pid > 0 {
+						info.PID = pid
+					}
+				case "last exit code":
+					info.LastExitText = val
+					if code, ok := parseLaunchdExitCode(val); ok {
+						info.LastExitCode = &code
+					}
+				}
+			}
+		}
+		depth += strings.Count(trimmed, "{") - strings.Count(trimmed, "}")
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	return info
+}
+
+func parseLaunchdExitCode(val string) (int, bool) {
+	val = strings.TrimSpace(val)
+	if val == "" || strings.HasPrefix(val, "(") {
+		return 0, false
+	}
+	numStr := val
+	if idx := strings.IndexAny(val, ": \t"); idx >= 0 {
+		numStr = val[:idx]
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(numStr))
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+func describeUnhealthyService(info launchdServiceInfo) string {
+	state := strings.TrimSpace(info.State)
+	if state == "" {
+		state = "unknown"
+	}
+	parts := []string{"state=" + state}
+	if exitText := strings.TrimSpace(info.LastExitText); exitText != "" {
+		parts = append(parts, "last exit code="+exitText)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func resolveLaunchAgentPlist(info launchdServiceInfo, label string) string {
+	if p := strings.TrimSpace(info.Path); p != "" {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", label+".plist")
+}
+
+func exitCodeOf(err error, fallback int) int {
+	if e, ok := err.(*exec.ExitError); ok && e.ExitCode() != 0 {
+		return e.ExitCode()
+	}
+	return fallback
+}
+
+func formatCmdErr(desc string, err error, out []byte) error {
+	msg := strings.TrimSpace(string(out))
+	if msg != "" {
+		return fmt.Errorf("%s: %v (%s)", desc, err, msg)
+	}
+	return fmt.Errorf("%s: %v", desc, err)
+}
+
+func waitForServiceRunning(target string) (launchdServiceInfo, bool, error) {
+	if serviceVerifySettle > 0 {
+		time.Sleep(serviceVerifySettle)
+	}
+	deadline := time.Now().Add(serviceVerifyTimeout)
+	var lastInfo launchdServiceInfo
+	var lastErr error
+	for {
+		out, err := exec.Command("launchctl", "print", target).Output()
+		if err == nil {
+			info := parseLaunchctlPrint(string(out))
+			lastInfo = info
+			lastErr = nil
+			if info.Running() {
+				return info, true, nil
+			}
+			if info.IsEXConfig() {
+				return info, false, nil
+			}
+		} else {
+			lastErr = err
+		}
+		if !time.Now().Before(deadline) {
+			return lastInfo, false, lastErr
+		}
+		if serviceVerifyInterval > 0 {
+			time.Sleep(serviceVerifyInterval)
+		}
+	}
+}
+
+func waitForServiceUnloaded(target string) {
+	deadline := time.Now().Add(serviceBootoutTimeout)
+	for {
+		if err := exec.Command("launchctl", "print", target).Run(); err != nil {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		if serviceBootoutInterval > 0 {
+			time.Sleep(serviceBootoutInterval)
+		}
+	}
+}
+
+func restartLaunchAgent(domain, label string, beforeInfo launchdServiceInfo) (launchdServiceInfo, bool, int, error) {
+	target := domain + "/" + label
+	kickOut, kickErr := exec.Command("launchctl", "kickstart", "-k", target).CombinedOutput()
+	var postInfo launchdServiceInfo
+	if kickErr == nil {
+		var running bool
+		postInfo, running, _ = waitForServiceRunning(target)
+		if running {
+			return postInfo, false, 0, nil
+		}
+	}
+
+	plistPath := resolveLaunchAgentPlist(beforeInfo, label)
+	if plistPath == "" || !fileExists(plistPath) {
+		if kickErr != nil {
+			return postInfo, false, exitCodeOf(kickErr, 1), formatCmdErr("launchctl kickstart -k "+target, kickErr, kickOut)
+		}
+		return postInfo, false, 1, fmt.Errorf("service did not reach running after kickstart (%s); plist unavailable for bootout+bootstrap", describeUnhealthyService(postInfo))
+	}
+
+	_ = exec.Command("launchctl", "bootout", target).Run()
+	waitForServiceUnloaded(target)
+	bootOut, bootErr := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput()
+	if bootErr != nil {
+		return postInfo, false, exitCodeOf(bootErr, 1), formatCmdErr("launchctl bootstrap "+domain+" "+plistPath, bootErr, bootOut)
+	}
+	postInfo, running, printErr := waitForServiceRunning(target)
+	if !running {
+		if printErr != nil && postInfo.State == "" {
+			return postInfo, false, 1, fmt.Errorf("service did not reach running after bootout+bootstrap: %v", printErr)
+		}
+		return postInfo, false, 1, fmt.Errorf("service did not reach running after bootout+bootstrap (%s)", describeUnhealthyService(postInfo))
+	}
+	return postInfo, true, 0, nil
+}
+
 type serviceEntryReport struct {
-	Role   string `json:"role"`
-	Label  string `json:"label"`
-	Loaded bool   `json:"loaded"`
-	Action string `json:"action,omitempty"`
-	Error  string `json:"error,omitempty"`
+	Role         string `json:"role"`
+	Label        string `json:"label"`
+	Loaded       bool   `json:"loaded"`
+	Running      bool   `json:"running"`
+	State        string `json:"state,omitempty"`
+	PID          int    `json:"pid,omitempty"`
+	LastExitCode *int   `json:"last_exit_code,omitempty"`
+	LastExitText string `json:"last_exit_text,omitempty"`
+	Recovered    bool   `json:"recovered,omitempty"`
+	Action       string `json:"action,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+func (s *serviceEntryReport) applyInfo(info launchdServiceInfo) {
+	s.Running = info.Running()
+	s.State = info.State
+	s.PID = info.PID
+	s.LastExitCode = info.LastExitCode
+	s.LastExitText = info.LastExitText
 }
 
 type serviceReport struct {
@@ -26,7 +273,10 @@ type serviceReport struct {
 	DryRun       bool                 `json:"dry_run,omitempty"`
 	RoleFilter   string               `json:"role"`
 	Loaded       int                  `json:"loaded"`
+	Running      int                  `json:"running"`
+	Unhealthy    int                  `json:"unhealthy,omitempty"`
 	Restarted    int                  `json:"restarted"`
+	Recovered    int                  `json:"recovered,omitempty"`
 	WouldRestart int                  `json:"would_restart,omitempty"`
 	Failed       int                  `json:"failed,omitempty"`
 	Services     []serviceEntryReport `json:"services"`
@@ -90,6 +340,7 @@ func (a *App) runService(command, action string, args []string) int {
 		return 0
 	}
 
+	domain := launchctlDomain()
 	exit := 0
 	for _, svc := range []serviceEntryReport{
 		{Role: "autoswitch", Label: autoswitchLaunchAgentLabel},
@@ -100,7 +351,7 @@ func (a *App) runService(command, action string, args []string) int {
 		if role != "all" && svc.Role != role {
 			continue
 		}
-		target := launchctlDomain() + "/" + svc.Label
+		target := domain + "/" + svc.Label
 		out, err := exec.Command("launchctl", "print", target).Output()
 		if err != nil {
 			if e, ok := err.(*exec.ExitError); ok && e.ExitCode() == 113 {
@@ -108,43 +359,81 @@ func (a *App) runService(command, action string, args []string) int {
 			}
 			return a.failCode("service_status_failed", "", "launchctl print %s: %v", target, err)
 		}
-		if binary != "" {
-			_, program, _ := strings.Cut(string(out), "program = ")
-			path, _, _ := strings.Cut(program, "\n")
-			if strings.TrimSpace(path) != binary {
-				continue
-			}
+		info := parseLaunchctlPrint(string(out))
+		if binary != "" && info.Program != binary {
+			continue
 		}
 		report.Loaded++
 		svc.Loaded = true
+		svc.applyInfo(info)
+
 		switch {
 		case action == "status":
-			svc.Action = "loaded"
+			if info.Running() {
+				svc.Action = "running"
+				report.Running++
+				if !a.JSON {
+					fmt.Fprintf(a.Out, "%s: running (pid %d)\n", svc.Label, svc.PID)
+				}
+			} else {
+				report.Unhealthy++
+				exit = 1
+				detail := describeUnhealthyService(info)
+				svc.Error = detail
+				labelStatus := "not running"
+				switch {
+				case info.IsEXConfig():
+					svc.Action = "ex_config"
+					labelStatus = "EX_CONFIG"
+				case info.Crashed():
+					svc.Action = "crashed"
+					labelStatus = "crashed"
+				default:
+					svc.Action = "not_running"
+				}
+				if !a.JSON {
+					fmt.Fprintf(a.Out, "%s: %s (%s)\n", svc.Label, labelStatus, detail)
+				}
+			}
 		case dryRun:
 			svc.Action = "would_restart"
 			report.WouldRestart++
+			if !a.JSON {
+				fmt.Fprintf(a.Out, "would restart %s\n", svc.Label)
+			}
 		default:
-			cmd := exec.Command("launchctl", "kickstart", "-k", target)
-			if err := cmd.Run(); err != nil {
-				svc.Action, svc.Error = "failed", err.Error()
+			postInfo, recovered, code, rErr := restartLaunchAgent(domain, svc.Label, info)
+			if postInfo.State != "" || postInfo.PID > 0 || postInfo.LastExitText != "" {
+				svc.applyInfo(postInfo)
+			}
+			if rErr != nil {
+				svc.Action = "failed"
+				svc.Error = rErr.Error()
 				report.Failed++
-				exit = 1
-				if e, ok := err.(*exec.ExitError); ok {
-					exit = e.ExitCode()
+				report.Unhealthy++
+				exit = code
+				if !a.JSON {
+					fmt.Fprintf(a.Err, "failed %s: %s\n", svc.Label, svc.Error)
 				}
 			} else {
-				svc.Action = "restarted"
+				svc.Recovered = recovered
 				report.Restarted++
+				report.Running++
+				if recovered {
+					svc.Action = "recovered"
+					report.Recovered++
+					if !a.JSON {
+						fmt.Fprintf(a.Out, "restarted %s (pid %d, recovered via bootout+bootstrap)\n", svc.Label, svc.PID)
+					}
+				} else {
+					svc.Action = "restarted"
+					if !a.JSON {
+						fmt.Fprintf(a.Out, "restarted %s (pid %d)\n", svc.Label, svc.PID)
+					}
+				}
 			}
 		}
 		report.Services = append(report.Services, svc)
-		if !a.JSON {
-			if svc.Error != "" {
-				fmt.Fprintf(a.Err, "launchctl kickstart -k %s: %s\n", target, svc.Error)
-			} else {
-				fmt.Fprintf(a.Out, "%s %s\n", strings.ReplaceAll(svc.Action, "_", " "), svc.Label)
-			}
-		}
 	}
 	if report.Loaded == 0 && !ifLoaded {
 		if action == "restart" && !dryRun && role != "all" {

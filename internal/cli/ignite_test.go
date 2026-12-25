@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -231,22 +232,26 @@ func TestAppNowStripsMonotonic(t *testing.T) {
 	}
 }
 
-func TestIgniteForbiddenBackoffByGroup(t *testing.T) {
+func TestIgniteFailureNeverRecordsCooldown(t *testing.T) {
 	env := newTestEnv(t, false)
 	now := testNow
 	const email = "agent@example.com"
-	app, _, _ := env.app("")
-	if _, err := app.Store.Upsert(makeCLIToken(t, email, "test-sub", "refresh"), "seat", true); err != nil {
+	seedApp, _, _ := env.app("")
+	acct, err := seedApp.Store.Upsert(makeCLIToken(t, email, "test-sub", "refresh"), "seat", true)
+	if err != nil {
 		t.Fatal(err)
 	}
 	group := func(name, window string, reset time.Time) usage.Group {
 		return usage.Group{Name: name, Buckets: []usage.GroupBucket{{Window: window, RemainingFraction: 1, RemainingPercent: 100, ResetTime: reset.Format(time.RFC3339)}}}
 	}
-	fake := &fakeIgniteUsage{groups: map[string]usage.Groups{}, errors: map[string]error{email + ":Gemini": usage.ErrForbidden}}
+	fake := &fakeIgniteUsage{
+		groups: map[string]usage.Groups{},
+		errors: map[string]error{email + ":Claude and GPT models": usage.ErrForbidden},
+	}
 	run := func(at time.Time) string {
 		fake.groups[email] = usage.Groups{Groups: []usage.Group{
-			group("Gemini", "weekly", at.Add(7*24*time.Hour)),
-			group("Claude", "5h", at.Add(5*time.Hour)),
+			group("Gemini Models", "5h", at.Add(5*time.Hour)),
+			group("Claude and GPT models", "5h", at.Add(5*time.Hour)),
 		}}
 		app, _, stderr := env.app("")
 		app.Now = func() time.Time { return at }
@@ -254,18 +259,36 @@ func TestIgniteForbiddenBackoffByGroup(t *testing.T) {
 		app.runWatchIgnite("agy")
 		return stderr.String()
 	}
+
+	// Cycle 1: Gemini succeeds (recorded in ignite_state.json), Claude fails with ErrForbidden (MUST NOT record cooldown).
 	if log := run(now); strings.Count(log, "forbidden") != 1 {
-		t.Fatalf("first cycle: %s", log)
+		t.Fatalf("first cycle stderr = %q, want 1 forbidden warning", log)
 	}
-	if log := run(now.Add(6 * time.Hour)); log != "" || len(fake.ignited) != 3 || fake.ignited[2] != email+":Claude" {
-		t.Fatalf("repeat: %q, calls %v", log, fake.ignited)
+	state := loadIgniteState(env.storeDir)
+	geminiKey := igniteStateKey("agy", acct.Account.ID, "Gemini Models")
+	claudeKey := igniteStateKey("agy", acct.Account.ID, "Claude and GPT models")
+	if _, ok := state[geminiKey]; !ok {
+		t.Fatalf("expected successful Gemini ignite to record cooldown, state=%v", state)
 	}
-	if log := run(now.Add(7 * 24 * time.Hour)); strings.Count(log, "forbidden") != 1 {
-		t.Fatalf("after reset: %s", log)
+	if _, ok := state[claudeKey]; ok {
+		t.Fatalf("failed Claude ignite must NEVER record cooldown in ignite_state.json, state=%v", state)
+	}
+
+	// Cycle 2 (1 minute later): Gemini is skipped via 10m cooldown, Claude retries and succeeds once error clears.
+	delete(fake.errors, email+":Claude and GPT models")
+	if log := run(now.Add(time.Minute)); log != "" {
+		t.Fatalf("second cycle unexpected stderr = %q", log)
+	}
+	if len(fake.ignited) != 3 || fake.ignited[2] != email+":Claude and GPT models" {
+		t.Fatalf("expected immediate retry for failed group only, calls=%v", fake.ignited)
+	}
+	state = loadIgniteState(env.storeDir)
+	if _, ok := state[claudeKey]; !ok {
+		t.Fatalf("expected confirmed successful Claude ignite to record cooldown, state=%v", state)
 	}
 }
 
-func TestCodexIgniteForbiddenWithoutReset(t *testing.T) {
+func TestCodexIgniteFailureNeverRecordsCooldown(t *testing.T) {
 	env := newTestEnv(t, false)
 	store := codex.NewStore(filepath.Join(env.dir, "accounts"), filepath.Join(env.dir, "codex"))
 	if err := store.Save(&codex.AccountsStore{Version: 1, Accounts: []codex.StoredAccount{{ID: "c1", Name: "seat", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "test"}}}}); err != nil {
@@ -289,10 +312,10 @@ func TestCodexIgniteForbiddenWithoutReset(t *testing.T) {
 	if log := run(testNow); strings.Count(log, "forbidden") != 1 {
 		t.Fatalf("initial log %q", log)
 	}
-	if log := run(testNow.Add(time.Hour)); log != "" || calls.Load() != 1 {
-		t.Fatalf("log %q calls %d", log, calls.Load())
+	if _, err := os.Stat(filepath.Join(env.storeDir, "ignite_state.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected no ignite_state.json written on failure, stat err=%v", err)
 	}
-	if log := run(testNow.Add(forbiddenCooldown)); strings.Count(log, "forbidden") != 1 || calls.Load() != 2 {
-		t.Fatalf("retry %q calls %d", log, calls.Load())
+	if log := run(testNow.Add(time.Minute)); strings.Count(log, "forbidden") != 1 || calls.Load() != 2 {
+		t.Fatalf("expected retry without failure cooldown: log=%q calls=%d", log, calls.Load())
 	}
 }

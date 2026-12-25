@@ -18,10 +18,80 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
+func withFastServiceTiming(t *testing.T) {
+	t.Helper()
+	origSettle := serviceVerifySettle
+	origInterval := serviceVerifyInterval
+	origTimeout := serviceVerifyTimeout
+	origBootInt := serviceBootoutInterval
+	origBootTimeout := serviceBootoutTimeout
+	serviceVerifySettle = 0
+	serviceVerifyInterval = time.Millisecond
+	serviceVerifyTimeout = 5 * time.Millisecond
+	serviceBootoutInterval = time.Millisecond
+	serviceBootoutTimeout = 5 * time.Millisecond
+	t.Cleanup(func() {
+		serviceVerifySettle = origSettle
+		serviceVerifyInterval = origInterval
+		serviceVerifyTimeout = origTimeout
+		serviceBootoutInterval = origBootInt
+		serviceBootoutTimeout = origBootTimeout
+	})
+}
+
+func TestParseLaunchctlPrintIgnoresNestedCoalitionState(t *testing.T) {
+	exConfigSample := `gui/501/com.lfan.quotaswitch-gateway = {
+	active count = 0
+	path = /Users/test/Library/LaunchAgents/com.lfan.quotaswitch-gateway.plist
+	type = LaunchAgent
+	state = not running
+
+	program = /opt/homebrew/bin/quotaswitch
+	last exit code = 78: EX_CONFIG
+
+	resource coalition = {
+		ID = 3232
+		state = active
+	}
+	jetsam coalition = {
+		ID = 3233
+		state = active
+	}
+}`
+	info := parseLaunchctlPrint(exConfigSample)
+	if info.Running() {
+		t.Fatalf("expected EX_CONFIG sample not running, got %+v", info)
+	}
+	if !info.IsEXConfig() {
+		t.Fatalf("expected IsEXConfig()=true, got %+v", info)
+	}
+	if info.State != "not running" || info.PID != 0 || info.LastExitCode == nil || *info.LastExitCode != 78 {
+		t.Fatalf("unexpected parsed EX_CONFIG info: %+v", info)
+	}
+	if info.Path != "/Users/test/Library/LaunchAgents/com.lfan.quotaswitch-gateway.plist" {
+		t.Fatalf("path = %q", info.Path)
+	}
+
+	runningSample := `gui/501/com.lfan.quotaswitch-gateway = {
+	active count = 1
+	path = /Users/test/Library/LaunchAgents/com.lfan.quotaswitch-gateway.plist
+	state = running
+	program = /opt/homebrew/bin/quotaswitch
+	pid = 82991
+	last exit code = 0
+}`
+	rInfo := parseLaunchctlPrint(runningSample)
+	if !rInfo.Running() || rInfo.PID != 82991 || rInfo.IsEXConfig() {
+		t.Fatalf("unexpected running info: %+v", rInfo)
+	}
+}
+
 func TestServiceLaunchAgents(t *testing.T) {
+	withFastServiceTiming(t)
 	env := newTestEnv(t, false)
 	dir := t.TempDir()
 	log := filepath.Join(dir, "calls")
+	t.Setenv("HOME", dir)
 	t.Setenv("PATH", dir)
 	t.Setenv("CALLS", log)
 	if err := os.WriteFile(filepath.Join(dir, "launchctl"), []byte(`#!/bin/sh
@@ -29,7 +99,8 @@ case "$1" in
   print)
     if [ "$UNLOADED" = yes ]; then exit 113; fi
     case "$2" in
-      */com.lfan.quotaswitch-*) echo 'program = /bin/quotaswitch' ;;
+      */com.lfan.quotaswitch-*)
+        printf 'gui/501/test = {\n\tstate = running\n\tprogram = /bin/quotaswitch\n\tpid = 4242\n\tlast exit code = 0\n}\n' ;;
       *) exit 113 ;;
     esac ;;
   kickstart)
@@ -59,8 +130,12 @@ esac
 	run(1, "gateway", "restart")
 	t.Setenv("UNLOADED", "no")
 	var status struct{ Data serviceReport }
-	if err := json.Unmarshal([]byte(run(0, "service", "status", "--json")), &status); err != nil || status.Data.Loaded != 2 {
+	if err := json.Unmarshal([]byte(run(0, "service", "status", "--json")), &status); err != nil || status.Data.Loaded != 2 || status.Data.Running != 2 || status.Data.Unhealthy != 0 {
 		t.Fatalf("status = %+v, err = %v", status, err)
+	}
+	textStatus := run(0, "service", "status")
+	if !strings.Contains(textStatus, "running (pid 4242)") {
+		t.Fatalf("status text = %q, want running (pid 4242)", textStatus)
 	}
 	run(0, "daemon", "restart", "--dry-run")
 	run(0, "service", "restart", "--if-loaded", "--binary", "/tmp/staging")
@@ -72,6 +147,184 @@ esac
 	want := prefix + autoswitchLaunchAgentLabel + "\n" + strings.Repeat(prefix+gatewayLaunchAgentLabel+"\n", 2)
 	if err != nil || string(got) != want {
 		t.Fatalf("launchctl calls %q, %v, want %q", got, err, want)
+	}
+}
+
+func TestServiceStatusDetectsEXConfigAndNonRunning(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS LaunchAgent test")
+	}
+	withFastServiceTiming(t)
+	env := newTestEnv(t, false)
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "launchctl"), []byte(`#!/bin/sh
+case "$1" in
+  print)
+    case "$2" in
+      */com.lfan.quotaswitch-autoswitch)
+        printf 'gui/501/com.lfan.quotaswitch-autoswitch = {\n\tstate = not running\n\tprogram = /opt/homebrew/bin/quotaswitch\n\tlast exit code = 78: EX_CONFIG\n\tresource coalition = {\n\t\tstate = active\n\t}\n}\n' ;;
+      */com.lfan.quotaswitch-gateway)
+        printf 'gui/501/com.lfan.quotaswitch-gateway = {\n\tstate = running\n\tprogram = /opt/homebrew/bin/quotaswitch\n\tpid = 9001\n\tlast exit code = 0\n}\n' ;;
+      *) exit 113 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+`), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	app, out, _ := env.app("")
+	if code := app.Run([]string{"service", "status"}); code != 1 {
+		t.Fatalf("service status exit = %d, want 1 for EX_CONFIG service; out=%s", code, out)
+	}
+	text := out.String()
+	if !strings.Contains(text, autoswitchLaunchAgentLabel+": EX_CONFIG") {
+		t.Fatalf("expected EX_CONFIG status line, got:\n%s", text)
+	}
+	if !strings.Contains(text, gatewayLaunchAgentLabel+": running (pid 9001)") {
+		t.Fatalf("expected running (pid 9001) line, got:\n%s", text)
+	}
+
+	appJSON, outJSON, _ := env.app("")
+	if code := appJSON.Run([]string{"service", "status", "--json"}); code != 1 {
+		t.Fatalf("service status --json exit = %d, want 1", code)
+	}
+	var status struct{ Data serviceReport }
+	if err := json.Unmarshal(outJSON.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Data.Loaded != 2 || status.Data.Running != 1 || status.Data.Unhealthy != 1 {
+		t.Fatalf("unexpected status summary: %+v", status.Data)
+	}
+	if status.Data.Services[0].Action != "ex_config" || status.Data.Services[0].Running || status.Data.Services[0].LastExitCode == nil || *status.Data.Services[0].LastExitCode != 78 {
+		t.Fatalf("unexpected autoswitch entry: %+v", status.Data.Services[0])
+	}
+	if status.Data.Services[1].Action != "running" || !status.Data.Services[1].Running || status.Data.Services[1].PID != 9001 {
+		t.Fatalf("unexpected gateway entry: %+v", status.Data.Services[1])
+	}
+}
+
+func TestServiceRestartRecoversEXConfigViaBootoutBootstrap(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS LaunchAgent test")
+	}
+	withFastServiceTiming(t)
+	env := newTestEnv(t, false)
+	dir := t.TempDir()
+	plistDir := filepath.Join(dir, "Library", "LaunchAgents")
+	if err := os.MkdirAll(plistDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gwPlist := filepath.Join(plistDir, gatewayLaunchAgentLabel+".plist")
+	if err := os.WriteFile(gwPlist, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(dir, "gw_state")
+	if err := os.WriteFile(stateFile, []byte("initial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	callsLog := filepath.Join(dir, "calls")
+	t.Setenv("HOME", dir)
+	t.Setenv("PATH", dir)
+	t.Setenv("STATE_FILE", stateFile)
+	t.Setenv("CALLS", callsLog)
+	t.Setenv("GW_PLIST", gwPlist)
+
+	// Simulate macOS BTM/LWCR EX_CONFIG after binary replacement:
+	// kickstart -k returns 0, but launchctl print reports EX_CONFIG (exit 78).
+	// bootout unloads it (exit 113 on print), bootstrap re-registers from plist and reaches running (pid 7777).
+	if err := os.WriteFile(filepath.Join(dir, "launchctl"), []byte(`#!/bin/sh
+IFS= read -r STATE < "$STATE_FILE"
+case "$1" in
+  print)
+    case "$2" in
+      */com.lfan.quotaswitch-gateway)
+        case "$STATE" in
+          initial)
+            printf 'gui/501/com.lfan.quotaswitch-gateway = {\n\tpath = %s\n\tstate = running\n\tprogram = /opt/homebrew/bin/quotaswitch\n\tpid = 1111\n\tlast exit code = 0\n}\n' "$GW_PLIST" ;;
+          ex_config)
+            printf 'gui/501/com.lfan.quotaswitch-gateway = {\n\tpath = %s\n\tstate = spawn scheduled\n\tprogram = /opt/homebrew/bin/quotaswitch\n\tlast exit code = 78: EX_CONFIG\n}\n' "$GW_PLIST" ;;
+          unloaded)
+            exit 113 ;;
+          recovered)
+            printf 'gui/501/com.lfan.quotaswitch-gateway = {\n\tpath = %s\n\tstate = running\n\tprogram = /opt/homebrew/bin/quotaswitch\n\tpid = 7777\n\tlast exit code = 0\n}\n' "$GW_PLIST" ;;
+        esac ;;
+      *) exit 113 ;;
+    esac ;;
+  kickstart)
+    echo "$*" >> "$CALLS"
+    echo "ex_config" > "$STATE_FILE"
+    exit 0 ;;
+  bootout)
+    echo "$*" >> "$CALLS"
+    echo "unloaded" > "$STATE_FILE"
+    exit 0 ;;
+  bootstrap)
+    echo "$*" >> "$CALLS"
+    echo "recovered" > "$STATE_FILE"
+    exit 0 ;;
+  *) exit 2 ;;
+esac
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	app, out, errOut := env.app("")
+	if code := app.Run([]string{"service", "restart", "--role=gateway", "--json"}); code != 0 {
+		t.Fatalf("service restart exit=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep struct{ Data serviceReport }
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Data.Restarted != 1 || rep.Data.Recovered != 1 || rep.Data.Running != 1 || rep.Data.Failed != 0 {
+		t.Fatalf("unexpected restart report: %+v", rep.Data)
+	}
+	if len(rep.Data.Services) != 1 || !rep.Data.Services[0].Recovered || rep.Data.Services[0].PID != 7777 || rep.Data.Services[0].Action != "recovered" {
+		t.Fatalf("unexpected service entry: %+v", rep.Data.Services)
+	}
+	gotCalls, err := os.ReadFile(callsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := launchctlDomain()
+	target := domain + "/" + gatewayLaunchAgentLabel
+	wantCalls := strings.Join([]string{
+		"kickstart -k " + target,
+		"bootout " + target,
+		"bootstrap " + domain + " " + gwPlist,
+	}, "\n") + "\n"
+	if string(gotCalls) != wantCalls {
+		t.Fatalf("launchctl calls:\n%s\nwant:\n%s", gotCalls, wantCalls)
+	}
+
+	// If bootout+bootstrap still leaves the service in EX_CONFIG, restart must fail non-zero.
+	if err := os.WriteFile(filepath.Join(dir, "launchctl"), []byte(`#!/bin/sh
+case "$1" in
+  print)
+    case "$2" in
+      */com.lfan.quotaswitch-gateway)
+        printf 'gui/501/com.lfan.quotaswitch-gateway = {\n\tpath = %s\n\tstate = not running\n\tprogram = /opt/homebrew/bin/quotaswitch\n\tlast exit code = 78: EX_CONFIG\n}\n' "$GW_PLIST" ;;
+      *) exit 113 ;;
+    esac ;;
+  kickstart|bootout|bootstrap) exit 0 ;;
+  *) exit 2 ;;
+esac
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	failApp, failOut, failErr := env.app("")
+	if code := failApp.Run([]string{"service", "restart", "--role=gateway", "--json"}); code != 1 {
+		t.Fatalf("stuck EX_CONFIG restart exit=%d, want 1; out=%s err=%s", code, failOut, failErr)
+	}
+	var failRep struct{ Data serviceReport }
+	if err := json.Unmarshal(failOut.Bytes(), &failRep); err != nil {
+		t.Fatal(err)
+	}
+	if failRep.Data.Failed != 1 || failRep.Data.Restarted != 0 || failRep.Data.Services[0].Action != "failed" {
+		t.Fatalf("unexpected failed restart report: %+v", failRep.Data)
 	}
 }
 
