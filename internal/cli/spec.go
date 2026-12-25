@@ -302,12 +302,12 @@ var commandSpecs = []CommandSpec{
 	{
 		Name:     "codex",
 		Group:    "Account management",
-		Synopsis: "codex <list|usage|credits|billing|summary|exec|switch|rotate|reset|add|login|warmup|status>",
-		Summary:  "Manage and auto-rotate OpenAI Codex accounts",
+		Synopsis: "codex <list|usage|credits|billing|summary|exec|switch|rotate|reset|add|add-relay|relay-test|login|warmup|status>",
+		Summary:  "Manage and auto-rotate OpenAI Codex accounts and custom relays",
 		Usage: []string{
 			"quotaswitch codex list [--active] [--no-sync] [--no-usage]",
 			"quotaswitch codex usage [<query> | --all]",
-			"quotaswitch codex credits [--sync] [--set <query> --grant <usd> --used <usd> --remaining <usd> --expires <date> --alias <name> --admin-key-stdin]",
+			"quotaswitch codex credits [--sync] [--set <query> --grant <usd> --used <usd> --remaining <usd> --floor <usd> --expires <date> --alias <name> --admin-key-stdin]",
 			"quotaswitch codex billing [--all] [--no-sync]",
 			"quotaswitch codex summary [--no-usage]",
 			"quotaswitch codex exec [--allow <path>] [-m <model>] [-C <dir>] [--json] [--timeout <duration>] <goal>",
@@ -316,6 +316,8 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch codex reset [<query>] [--credit <id>] [--dry-run]",
 			"quotaswitch codex reset --clear [<query>]",
 			"quotaswitch codex add [--alias <name>]",
+			"quotaswitch codex add-relay <alias> --base-url <url> (--api-key-stdin | --api-key-env <VAR> | --api-key <key>) [--header Name:Value ...] [--wire-api responses|chat_completions] [--models m1,m2] [--grant <usd>] [--floor <usd>] [--expires <date>]",
+			"quotaswitch codex relay-test <alias> [--model <id>] [--timeout <duration>] [--json]",
 			"quotaswitch codex login [--alias <name>] [--no-browser] [--no-activate]",
 			"quotaswitch codex warmup [<query> | --all]",
 			"quotaswitch codex status",
@@ -342,6 +344,8 @@ var commandSpecs = []CommandSpec{
 		Examples: []string{
 			"quotaswitch codex list",
 			"quotaswitch codex usage --all",
+			"quotaswitch codex add-relay keyruo --base-url https://keyruo.com/v1 --api-key-stdin --models gpt-5.4",
+			"quotaswitch codex relay-test keyruo --json",
 			"quotaswitch codex switch 2 --relaunch",
 			"quotaswitch codex rotate --relaunch",
 			"quotaswitch rotate --provider=all --watch --interval=30s --relaunch",

@@ -84,6 +84,10 @@ type AccountCreditStatus struct {
 	ID                    string     `json:"id"`
 	Alias                 string     `json:"alias"`
 	Email                 string     `json:"email,omitempty"`
+	IsRelay               bool       `json:"is_relay,omitempty"`
+	BaseURL               string     `json:"base_url,omitempty"`
+	WireAPI               string     `json:"wire_api,omitempty"`
+	Models                []string   `json:"models,omitempty"`
 	GrantUSD              float64    `json:"grant_usd"`
 	BaselineUsedUSD       float64    `json:"baseline_used_usd"`
 	MeteredUSD            float64    `json:"metered_usd"`
@@ -136,6 +140,9 @@ func (s AccountCreditStatus) spendable(minReserveUSD float64) bool {
 	}
 	if s.rawGrantUSD <= 0 {
 		return true
+	}
+	if s.IsRelay {
+		return s.rawUsableUSD > 0
 	}
 	return s.rawUsableUSD > 0 && s.rawUsableUSD+1e-9 >= minReserveUSD
 }
@@ -216,9 +223,18 @@ func (p *Pool) creditBudgetBlockedLocked(acct codex.StoredAccount, native bool, 
 		return true, entry
 	}
 	if entry.GrantUSD <= 0 {
+		if acct.IsRelay() {
+			return false, entry
+		}
 		return native, entry
 	}
-	usable := entry.UsableUSD(now, acct.SubscriptionExpiresAt) - p.inFlightCredit[acct.ID]
+	usable := entry.UsableUSDForAccount(acct, now) - p.inFlightCredit[acct.ID]
+	if acct.IsRelay() {
+		if usable <= 0 {
+			return true, entry
+		}
+		return false, entry
+	}
 	if usable <= 0 || usable+1e-9 < reserveUSD {
 		return true, entry
 	}
@@ -250,11 +266,20 @@ func (p *Pool) reserveAPIKeyCredit(acct codex.StoredAccount, reserveUSD float64,
 	}
 	res := &creditReservation{pool: p, acct: acct}
 	if entry.GrantUSD > 0 && reserveUSD > 0 {
-		if p.inFlightCredit == nil {
-			p.inFlightCredit = make(map[string]float64)
+		actualReserve := reserveUSD
+		if acct.IsRelay() {
+			usable := entry.UsableUSDForAccount(acct, p.now()) - p.inFlightCredit[acct.ID]
+			if usable < actualReserve {
+				actualReserve = math.Max(0, usable)
+			}
 		}
-		p.inFlightCredit[acct.ID] += reserveUSD
-		res.reservedUSD = reserveUSD
+		if actualReserve > 0 {
+			if p.inFlightCredit == nil {
+				p.inFlightCredit = make(map[string]float64)
+			}
+			p.inFlightCredit[acct.ID] += actualReserve
+			res.reservedUSD = actualReserve
+		}
 	}
 	return res, true
 }
@@ -277,13 +302,23 @@ func (p *Pool) CreditsSummary() (*CreditsReport, error) {
 }
 
 func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.CreditLedger, inFlight map[string]float64, now time.Time) *CreditsReport {
-	var apiAccts []codex.StoredAccount
+	var officialAccts []codex.StoredAccount
+	var relayAccts []codex.StoredAccount
 	for _, acct := range accounts {
-		if acct.AuthMode == codex.AuthModeAPIKey {
-			apiAccts = append(apiAccts, acct)
+		if acct.AuthMode != codex.AuthModeAPIKey {
+			continue
+		}
+		if acct.IsRelay() {
+			relayAccts = append(relayAccts, acct)
+		} else {
+			officialAccts = append(officialAccts, acct)
 		}
 	}
-	sortAPIKeyAccountsByExpiry(apiAccts)
+	sortAPIKeyAccountsByExpiry(officialAccts)
+	sortAPIKeyAccountsByExpiry(relayAccts)
+	apiAccts := make([]codex.StoredAccount, 0, len(officialAccts)+len(relayAccts))
+	apiAccts = append(apiAccts, officialAccts...)
+	apiAccts = append(apiAccts, relayAccts...)
 
 	out := &CreditsReport{
 		Accounts:       make([]AccountCreditStatus, 0, len(apiAccts)),
@@ -298,9 +333,9 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 		expired := acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now)
 		used := entry.UsedUSD()
 		rem := entry.RemainingUSD(now, acct.SubscriptionExpiresAt)
-		floor := entry.SafetyFloorUSD()
+		floor := entry.EffectiveSafetyFloorUSD(acct)
 		reserved := inFlight[acct.ID]
-		usableNoInFlight := entry.UsableUSD(now, acct.SubscriptionExpiresAt)
+		usableNoInFlight := entry.UsableUSDForAccount(acct, now)
 		rawUsable := usableNoInFlight - reserved
 		if rawUsable < 0 {
 			rawUsable = 0
@@ -321,10 +356,20 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 		}
 		hasAdmin := acct.AuthData.AdminKey != nil && strings.TrimSpace(*acct.AuthData.AdminKey) != ""
 
+		var wireAPI string
+		var models []string
+		if acct.IsRelay() {
+			wireAPI = acct.RelayWireAPI()
+			models = acct.AuthData.Models
+		}
 		st := AccountCreditStatus{
 			ID:                acct.ID,
 			Alias:             acct.Name,
 			Email:             acct.EmailString(),
+			IsRelay:           acct.IsRelay(),
+			BaseURL:           acct.RelayBaseURL(),
+			WireAPI:           wireAPI,
+			Models:            models,
 			GrantUSD:          roundCents(entry.GrantUSD),
 			BaselineUsedUSD:   roundMicroUSD(entry.BaselineUsedUSD),
 			MeteredUSD:        roundMicroUSD(entry.MeteredUSD),

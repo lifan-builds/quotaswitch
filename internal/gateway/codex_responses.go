@@ -27,18 +27,21 @@ type codexResponseOutcome struct {
 }
 
 type codexCandidateLoopConfig struct {
-	candidates          []CodexCandidate
-	decision            RouteDecision
-	oauthBody           []byte
-	apiBody             []byte
-	oauthModel          string
-	apiModel            string
-	meterAPIModel       bool
-	native              bool
-	promoFallback       bool
-	hadAPIKeyConfigured bool
-	logAttempt          bool
-	handleResponse      func(resp *http.Response, cand CodexCandidate, candModel string, hasNext bool) codexResponseOutcome
+	candidates              []CodexCandidate
+	decision                RouteDecision
+	requestedModel          string
+	oauthBody               []byte
+	apiBody                 []byte
+	oauthModel              string
+	apiModel                string
+	meterAPIModel           bool
+	native                  bool
+	promoFallback           bool
+	hadAPIKeyConfigured     bool
+	logAttempt              bool
+	handleResponse          func(resp *http.Response, cand CodexCandidate, candModel string, hasNext bool) codexResponseOutcome
+	relayChatRequest        func(r *http.Request, cand CodexCandidate, candModel string) (*http.Response, int, error)
+	handleRelayChatResponse func(resp *http.Response, cand CodexCandidate, candModel string) codexResponseOutcome
 }
 
 func candidateModes(candidates []CodexCandidate) (oauth, api bool) {
@@ -57,6 +60,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	var lastStatus int
 	var lastErr error
 	var skippedAPIForCredit bool
+	var skippedRelayForModel bool
 	capture, _ := w.(*statusCaptureWriter)
 	initial := len(cfg.candidates)
 	for i := 0; i < len(cfg.candidates); i++ {
@@ -71,10 +75,24 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 		}
 		rawBody := cfg.oauthBody
 		candModel := cfg.oauthModel
+		useRelayChat := false
 		var creditRes *creditReservation
 		if cand.AuthMode == codex.AuthModeAPIKey {
 			rawBody = cfg.apiBody
 			candModel = cfg.apiModel
+			if cand.Account.IsRelay() {
+				relayModel, allowed := relayModelFor(cfg.decision, cfg.requestedModel, cand.Account)
+				if !allowed {
+					skippedRelayForModel = true
+					continue
+				}
+				candModel = relayModel
+				if cfg.relayChatRequest != nil && cand.Account.RelayWireAPI() == codex.WireAPIChatCompletions {
+					useRelayChat = true
+				} else if candModel != "" && candModel != cfg.apiModel {
+					rawBody = replaceJSONModel(rawBody, candModel)
+				}
+			}
 			var ok bool
 			creditRes, ok = s.Pool.reserveAPIKeyCredit(cand.Account, creditReserveForModel(candModel, cfg.decision.Tier), cfg.native)
 			if !ok {
@@ -125,7 +143,14 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			if cfg.native && capture != nil {
 				capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
 			}
-			resp, status, doErr := s.doCodexResponsesRequest(r, cand, rawBody)
+			var resp *http.Response
+			var status int
+			var doErr error
+			if useRelayChat {
+				resp, status, doErr = cfg.relayChatRequest(r, cand, candModel)
+			} else {
+				resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
+			}
 			if cfg.logAttempt {
 				s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
 			}
@@ -164,7 +189,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					s.coolCodexCandidate(cand, status, doErr)
 					return false, false, 0, nil
 				}
-				writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", doErr.Error())
+				writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", codex.RedactSecret(doErr.Error(), cand.APIKey))
 				return true, true, status, doErr
 			}
 			if ctx.Err() != nil {
@@ -172,7 +197,12 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				return true, true, 0, ctx.Err()
 			}
 
-			outcome := cfg.handleResponse(resp, cand, candModel, i+1 < len(cfg.candidates))
+			var outcome codexResponseOutcome
+			if useRelayChat {
+				outcome = cfg.handleRelayChatResponse(resp, cand, candModel)
+			} else {
+				outcome = cfg.handleResponse(resp, cand, candModel, i+1 < len(cfg.candidates))
+			}
 			_ = resp.Body.Close()
 			if outcome.err != nil {
 				if cand.AuthMode == codex.AuthModeAPIKey && outcome.usage != nil &&
@@ -212,7 +242,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				if retryable {
 					return false, false, 0, nil
 				}
-				writeOpenAIError(w, lastStatus, "upstream_error", outcome.err.Error())
+				writeOpenAIError(w, lastStatus, "upstream_error", codex.RedactSecret(outcome.err.Error(), cand.APIKey))
 				return true, true, lastStatus, outcome.err
 			}
 
@@ -222,7 +252,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			creditFirst := cfg.candidates[0].AuthMode == codex.AuthModeAPIKey
 			if !cfg.native || cand.AuthMode == codex.AuthModeAPIKey || creditFirst {
 				usedFallback := cfg.promoFallback || (cand.AuthMode != codex.AuthModeAPIKey && (creditFirst || cfg.hadAPIKeyConfigured))
-				s.Stats.Record(cfg.decision.Tier, authHeaderValue(cand.AuthMode), usedFallback)
+				s.Stats.Record(cfg.decision.Tier, authHeaderValueForAccount(cand.Account), usedFallback)
 			}
 			if cand.AuthMode == codex.AuthModeAPIKey {
 				meterModel := ""
@@ -239,13 +269,32 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	}
 
 	if lastErr == nil {
-		if skippedAPIForCredit {
+		if skippedRelayForModel {
+			lastStatus, lastErr = http.StatusBadRequest, fmt.Errorf("%w: %s", ErrModelNotAllowed, strings.TrimSpace(cfg.requestedModel))
+		} else if skippedAPIForCredit {
 			lastStatus, lastErr = http.StatusTooManyRequests, ErrAPIKeyCreditsExhausted
 		} else {
 			lastErr = errors.New("all Codex accounts exhausted or unavailable")
 		}
 	}
 	return false, lastStatus, lastErr
+}
+
+func replaceJSONModel(rawBody []byte, model string) []byte {
+	var fields map[string]json.RawMessage
+	if len(rawBody) == 0 || json.Unmarshal(rawBody, &fields) != nil || fields == nil {
+		return rawBody
+	}
+	encoded, err := json.Marshal(model)
+	if err != nil {
+		return rawBody
+	}
+	fields["model"] = encoded
+	updated, err := json.Marshal(fields)
+	if err != nil {
+		return rawBody
+	}
+	return updated
 }
 
 func (s *Server) coolCodexCandidate(cand CodexCandidate, status int, err error) {
@@ -289,7 +338,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
-	var oauthModel, apiModel string
+	var oauthModel, apiModel, requestedModel string
 	var hasModelField bool
 	var rawMap map[string]json.RawMessage
 	decision := RouteDecision{Tier: TierPrimary}
@@ -310,6 +359,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 				var m *string
 				if json.Unmarshal(rawModel, &m) == nil && m != nil {
 					rawInputModel = *m
+					requestedModel = *m
 					hasModelField = true
 				}
 			}
@@ -342,7 +392,8 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		}
 		candidates, err = s.Pool.codexCandidates("", mode, TierPrimary)
 	} else {
-		candidates, err = s.Pool.CodexCandidatesForTier(acctFilter, authPref, decision.Tier)
+		normAuth, _ := normalizeAuthPref(authPref)
+		candidates, err = s.Pool.codexCandidatesForRequest(acctFilter, normAuth, decision.Tier, creditReserveForTier(decision.Tier), requestedModel, true)
 	}
 	if err != nil || len(candidates) == 0 {
 		writeCodexPoolError(w, 0, err)
@@ -355,6 +406,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 				writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 				return
 			}
+			requestedModel = oauthModel
 			hasModelField = true
 		}
 	} else if rawMap != nil {
@@ -364,6 +416,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 	handled, lastStatus, lastErr := s.runCodexCandidateLoop(w, r, codexCandidateLoopConfig{
 		candidates:          candidates,
 		decision:            decision,
+		requestedModel:      requestedModel,
 		oauthBody:           oauthBodyBytes,
 		apiBody:             apiBodyBytes,
 		oauthModel:          oauthModel,
@@ -441,7 +494,7 @@ func writeCodexResponsesHeaders(w http.ResponseWriter, resp *http.Response, cand
 			w.Header().Add(k, v)
 		}
 	}
-	setQuotaswitchRouteHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name, authHeaderValue(cand.AuthMode), tier, model)
+	setQuotaswitchRouteHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name, authHeaderValueForAccount(cand.Account), tier, model)
 	w.WriteHeader(resp.StatusCode)
 }
 
@@ -645,9 +698,46 @@ func skipJSONValue(dec *json.Decoder) error {
 	return nil
 }
 
+func applyRelayHeaders(req *http.Request, incoming *http.Request, cand CodexCandidate, accept string) {
+	req.Header.Set("Authorization", "Bearer "+cand.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", accept)
+	ua := codexCLIUserAgent
+	if incoming != nil {
+		if inUA := strings.TrimSpace(incoming.Header.Get("User-Agent")); strings.Contains(strings.ToLower(inUA), "codex_cli_rs") {
+			ua = inUA
+		}
+	}
+	req.Header.Set("User-Agent", ua)
+	orig := "codex_cli_rs"
+	if incoming != nil {
+		if inOrig := strings.TrimSpace(incoming.Header.Get("originator")); inOrig != "" {
+			orig = inOrig
+		}
+	}
+	req.Header.Set("originator", orig)
+	if incoming != nil {
+		for _, name := range []string{
+			"session_id", "conversation_id", "session-id", "thread-id", "version",
+			"x-client-request-id", "x-codex-beta-features", "x-codex-window-id",
+			"x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-turn-state",
+			"x-openai-internal-codex-responses-lite",
+		} {
+			if value := strings.TrimSpace(incoming.Header.Get(name)); value != "" {
+				req.Header.Set(name, value)
+			}
+		}
+	}
+	for k, v := range cand.Account.AuthData.ExtraHeaders {
+		req.Header.Set(k, v)
+	}
+}
+
 func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandidate, rawBody []byte) (*http.Response, int, error) {
 	endpoint := strings.TrimSpace(s.CodexResponsesURL)
-	if endpoint == "" {
+	if cand.Account.IsRelay() {
+		endpoint = cand.Account.RelayEndpoint("/responses")
+	} else if endpoint == "" {
 		if cand.AuthMode == codex.AuthModeAPIKey {
 			endpoint = DefaultOpenAIResponsesURL
 		} else {
@@ -658,33 +748,37 @@ func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandi
 	if err != nil {
 		return nil, 0, err
 	}
-	token := cand.AccessToken
-	if cand.AuthMode == codex.AuthModeAPIKey {
-		token = cand.APIKey
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", codexCLIUserAgent)
-	if cand.AuthMode == codex.AuthModeAPIKey {
-		req.Header.Set("Accept", "application/json, text/event-stream")
+	if cand.Account.IsRelay() {
+		applyRelayHeaders(req, incoming, cand, "text/event-stream, application/json")
 	} else {
-		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set("originator", "codex_cli_rs")
-		headers := []string{"session_id", "conversation_id"}
-		if strings.HasPrefix(incoming.URL.Path, nativeCodexPath+"/") {
-			headers = append(headers, "session-id", "thread-id", "version", "User-Agent", "Originator",
-				"x-client-request-id", "x-codex-beta-features", "x-codex-window-id",
-				"x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-turn-state",
-				"x-openai-internal-codex-responses-lite", "Content-Encoding")
+		token := cand.AccessToken
+		if cand.AuthMode == codex.AuthModeAPIKey {
+			token = cand.APIKey
 		}
-		for _, name := range headers {
-			if value := strings.TrimSpace(incoming.Header.Get(name)); value != "" {
-				req.Header.Set(name, value)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", codexCLIUserAgent)
+		if cand.AuthMode == codex.AuthModeAPIKey {
+			req.Header.Set("Accept", "application/json, text/event-stream")
+		} else {
+			req.Header.Set("Accept", "text/event-stream")
+			req.Header.Set("originator", "codex_cli_rs")
+			headers := []string{"session_id", "conversation_id"}
+			if strings.HasPrefix(incoming.URL.Path, nativeCodexPath+"/") {
+				headers = append(headers, "session-id", "thread-id", "version", "User-Agent", "Originator",
+					"x-client-request-id", "x-codex-beta-features", "x-codex-window-id",
+					"x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-turn-state",
+					"x-openai-internal-codex-responses-lite", "Content-Encoding")
+			}
+			for _, name := range headers {
+				if value := strings.TrimSpace(incoming.Header.Get(name)); value != "" {
+					req.Header.Set(name, value)
+				}
 			}
 		}
-	}
-	if cand.AccountID != "" && cand.AuthMode != codex.AuthModeAPIKey {
-		req.Header.Set("ChatGPT-Account-Id", cand.AccountID)
+		if cand.AccountID != "" && cand.AuthMode != codex.AuthModeAPIKey {
+			req.Header.Set("ChatGPT-Account-Id", cand.AccountID)
+		}
 	}
 
 	client := s.HTTPClient
@@ -693,7 +787,7 @@ func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandi
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, codex.RedactError(err, cand.APIKey)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -705,6 +799,7 @@ func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandi
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
+		msg = codex.RedactSecret(msg, cand.APIKey)
 		failure := &codexFailure{status: resp.StatusCode, message: fmt.Sprintf("Codex upstream HTTP %d: %s", resp.StatusCode, msg), retryAfter: resp.Header.Get("Retry-After")}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			var payload struct {

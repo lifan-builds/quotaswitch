@@ -154,6 +154,13 @@ func authHeaderValue(authMode string) string {
 	return "oauth"
 }
 
+func authHeaderValueForAccount(acct codex.StoredAccount) string {
+	if acct.IsRelay() {
+		return "relay"
+	}
+	return authHeaderValue(acct.AuthMode)
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"ok":           true,
@@ -246,6 +253,10 @@ func readRequestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byt
 }
 
 func writeCodexPoolError(w http.ResponseWriter, status int, err error) {
+	if errors.Is(err, ErrModelNotAllowed) {
+		writeOpenAIError(w, http.StatusBadRequest, "model_not_found", err.Error())
+		return
+	}
 	if errors.Is(err, ErrAPIKeyCreditsExhausted) {
 		writeOpenAIError(w, http.StatusTooManyRequests, "credit_balance_exhausted", err.Error())
 		return
@@ -322,7 +333,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			handled, st, stepErr = s.tryAgyChatCompletions(w, r, req, decision, agyModel, step.AcctFilter, step.Tier, step.PromoFallback && promoConfigured)
 		} else {
 			s.logf("request provider=%s tier=%s model=%q bytes=%d messages=%d tools=%d", BackendCodex, step.Tier, codexModel, len(bodyBytes), len(req.Messages), len(req.Tools))
-			handled, st, stepErr = s.tryCodexChatCompletions(w, r, req, decision, codexModel, codexEffort, step.AcctFilter, step.AuthPref, step.PromoFallback && promoConfigured)
+			handled, st, stepErr = s.tryCodexChatCompletions(w, r, bodyBytes, req, decision, codexModel, codexEffort, step.AcctFilter, step.AuthPref, step.PromoFallback && promoConfigured)
 		}
 		if handled {
 			return

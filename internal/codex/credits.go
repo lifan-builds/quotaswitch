@@ -64,23 +64,24 @@ type CreditLedger struct {
 }
 
 type CreditEntry struct {
-	AccountID        string     `json:"account_id"`
-	Alias            string     `json:"alias,omitempty"`
-	GrantUSD         float64    `json:"grant_usd"`
-	BaselineUsedUSD  float64    `json:"baseline_used_usd"`
-	MeteredUSD       float64    `json:"metered_usd"`
-	FirstMeteredUnix int64      `json:"first_metered_unix,omitempty"`
-	Requests         int64      `json:"requests"`
-	InputTokens      int64      `json:"input_tokens"`
-	CachedTokens     int64      `json:"cached_tokens"`
-	OutputTokens     int64      `json:"output_tokens"`
-	EmbeddingTokens  int64      `json:"embedding_tokens,omitempty"`
-	Images           int64      `json:"images,omitempty"`
-	AudioChars       int64      `json:"audio_chars,omitempty"`
-	Exhausted        bool       `json:"exhausted,omitempty"`
-	LastModel        string     `json:"last_model,omitempty"`
-	LastSyncedAt     *time.Time `json:"last_synced_at,omitempty"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	AccountID            string     `json:"account_id"`
+	Alias                string     `json:"alias,omitempty"`
+	GrantUSD             float64    `json:"grant_usd"`
+	CustomSafetyFloorUSD *float64   `json:"safety_floor_usd,omitempty"`
+	BaselineUsedUSD      float64    `json:"baseline_used_usd"`
+	MeteredUSD           float64    `json:"metered_usd"`
+	FirstMeteredUnix     int64      `json:"first_metered_unix,omitempty"`
+	Requests             int64      `json:"requests"`
+	InputTokens          int64      `json:"input_tokens"`
+	CachedTokens         int64      `json:"cached_tokens"`
+	OutputTokens         int64      `json:"output_tokens"`
+	EmbeddingTokens      int64      `json:"embedding_tokens,omitempty"`
+	Images               int64      `json:"images,omitempty"`
+	AudioChars           int64      `json:"audio_chars,omitempty"`
+	Exhausted            bool       `json:"exhausted,omitempty"`
+	LastModel            string     `json:"last_model,omitempty"`
+	LastSyncedAt         *time.Time `json:"last_synced_at,omitempty"`
+	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
 type CreditCallDelta struct {
@@ -96,12 +97,13 @@ type CreditCallDelta struct {
 }
 
 type CreditCalibration struct {
-	GrantUSD     *float64
-	UsedUSD      *float64
-	RemainingUSD *float64
-	ResetMetered bool
-	Exhausted    *bool
-	Synced       bool
+	GrantUSD       *float64
+	SafetyFloorUSD *float64
+	UsedUSD        *float64
+	RemainingUSD   *float64
+	ResetMetered   bool
+	Exhausted      *bool
+	Synced         bool
 }
 
 func (e CreditEntry) UsedUSD() float64 {
@@ -140,12 +142,39 @@ func (e CreditEntry) SafetyFloorUSD() float64 {
 	return CreditSafetyFloorForGrant(e.GrantUSD)
 }
 
+// EffectiveSafetyFloorUSD enforces the hard $3.00 zero-overage floor on official
+// OpenAI API accounts while allowing relays to default to $0 or a configured stop floor.
+func (e CreditEntry) EffectiveSafetyFloorUSD(acct StoredAccount) float64 {
+	if !acct.IsRelay() {
+		return CreditSafetyFloorForGrant(e.GrantUSD)
+	}
+	if e.GrantUSD <= 0 {
+		return 0
+	}
+	if e.CustomSafetyFloorUSD != nil {
+		return math.Min(e.GrantUSD, math.Max(0, *e.CustomSafetyFloorUSD))
+	}
+	return 0
+}
+
 func (e CreditEntry) UsableUSD(now time.Time, expiresAt *time.Time) float64 {
 	rem := e.RemainingUSD(now, expiresAt)
 	if e.GrantUSD <= 0 {
 		return rem
 	}
 	usable := rem - e.SafetyFloorUSD()
+	if usable <= 0 {
+		return 0
+	}
+	return usable
+}
+
+func (e CreditEntry) UsableUSDForAccount(acct StoredAccount, now time.Time) float64 {
+	rem := e.RemainingUSD(now, acct.SubscriptionExpiresAt)
+	if e.GrantUSD <= 0 {
+		return rem
+	}
+	usable := rem - e.EffectiveSafetyFloorUSD(acct)
 	if usable <= 0 {
 		return 0
 	}
@@ -458,6 +487,16 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 	entry, _ := ledger.Lookup(acct)
 	if cal.GrantUSD != nil {
 		entry.GrantUSD = math.Max(0, *cal.GrantUSD)
+	}
+	if cal.SafetyFloorUSD != nil {
+		if !acct.IsRelay() {
+			return CreditEntry{}, fmt.Errorf("official OpenAI API account %s enforces the hard $%.2f safety floor", acct.DisplayName(), CreditSafetyFloorUSD)
+		}
+		if *cal.SafetyFloorUSD < 0 {
+			return CreditEntry{}, errors.New("relay safety floor must be >= 0")
+		}
+		v := *cal.SafetyFloorUSD
+		entry.CustomSafetyFloorUSD = &v
 	}
 	if cal.ResetMetered {
 		entry.MeteredUSD = 0

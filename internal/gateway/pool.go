@@ -6,6 +6,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"sort"
@@ -427,18 +428,25 @@ func sortAPIKeyAccountsByExpiry(accts []codex.StoredAccount) {
 	})
 }
 
-var ErrAPIKeyCreditsExhausted = errors.New("all configured OpenAI API key accounts have exhausted their credits")
+var (
+	ErrAPIKeyCreditsExhausted = errors.New("all configured OpenAI API key accounts have exhausted their credits")
+	ErrModelNotAllowed        = errors.New("no configured relay supports the requested model")
+)
 
 func (p *Pool) CodexCandidatesWithMode(accountFilter, authPref string) ([]CodexCandidate, error) {
 	return p.CodexCandidatesForTier(accountFilter, authPref, TierPrimary)
 }
 
 func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]CodexCandidate, error) {
+	return p.CodexCandidatesForRequest(accountFilter, authPref, tier, "")
+}
+
+func (p *Pool) CodexCandidatesForRequest(accountFilter, authPref, tier, requestedModel string) ([]CodexCandidate, error) {
 	normAuth, err := normalizeAuthPref(authPref)
 	if err != nil {
 		return nil, err
 	}
-	return p.codexCandidates(accountFilter, normAuth, tier)
+	return p.codexCandidatesForRequest(accountFilter, normAuth, tier, creditReserveForTier(tier), requestedModel, false)
 }
 
 // Native Codex can spend tracked grants, never an uncalibrated pay-as-you-go key.
@@ -446,20 +454,26 @@ func (p *Pool) CodexCandidatesForTier(accountFilter, authPref, tier string) ([]C
 const nativePoolAuth = "native"
 
 func (p *Pool) codexCandidates(accountFilter, normAuth, tier string) ([]CodexCandidate, error) {
-	return p.codexCandidatesWithReserve(accountFilter, normAuth, tier, creditReserveForTier(tier))
+	return p.codexCandidatesForRequest(accountFilter, normAuth, tier, creditReserveForTier(tier), "", normAuth == nativePoolAuth)
 }
 
 func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, minReserveUSD float64) ([]CodexCandidate, error) {
+	return p.codexCandidatesForRequest(accountFilter, normAuth, tier, minReserveUSD, "", false)
+}
+
+func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, minReserveUSD float64, requestedModel string, requireResponses bool) ([]CodexCandidate, error) {
 	native := normAuth == nativePoolAuth
-	var useAPI, useOAuth, apiFirst bool
+	var useAPI, useOAuth, useRelay, apiFirst bool
 	switch normAuth {
 	case "auto", nativePoolAuth:
-		// Strict subscription-first: OAuth seats always precede API credits.
-		useAPI, useOAuth = true, true
+		// Strict 3-tier order: (1) OAuth seats -> (2) official API credits -> (3) third-party relays.
+		useOAuth, useAPI, useRelay = true, true, true
 	case "credits_first":
-		useAPI, useOAuth, apiFirst = true, true, true
+		useAPI, useOAuth, useRelay, apiFirst = true, true, true, true
 	case "api_key":
-		useAPI, apiFirst = true, true
+		useAPI, useRelay, apiFirst = true, true, true
+	case "relay":
+		useRelay = true
 	case "oauth":
 		useOAuth = true
 	}
@@ -485,20 +499,63 @@ func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, 
 
 	var ledger *codex.CreditLedger
 	var inFlight map[string]float64
-	var apiAccts []codex.StoredAccount
+	var officialAPIAccts []codex.StoredAccount
+	var relayAccts []codex.StoredAccount
 	oauthAccts := make([]int, 0, len(data.Accounts))
 	exhaustedAPICount := 0
+	disallowedRelayModel := false
 	isolatedOAuth := false
 	needLedger := strings.TrimSpace(accountFilter) == ""
+	reqDecision := RouteDecision{Tier: tier, RequestedModel: strings.TrimPrefix(strings.TrimSpace(requestedModel), "models/")}
+	if d, err := ClassifyRequest(requestedModel, "", ""); err == nil {
+		reqDecision = d
+		reqDecision.Tier = tier
+	}
 	for idx, acct := range data.Accounts {
 		if !matchesAccountFilter(acct, accountFilter) {
 			continue
 		}
 		if acct.AuthMode == codex.AuthModeAPIKey {
-			if !useAPI || (acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now)) {
+			if acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now) {
 				continue
 			}
 			if acct.AuthData.Key == nil || strings.TrimSpace(*acct.AuthData.Key) == "" {
+				continue
+			}
+			if acct.IsRelay() {
+				if !useRelay {
+					continue
+				}
+				if requireResponses && acct.RelayWireAPI() == codex.WireAPIChatCompletions {
+					continue
+				}
+				if strings.TrimSpace(requestedModel) != "" {
+					if _, allowed := relayModelFor(reqDecision, requestedModel, acct); !allowed {
+						disallowedRelayModel = true
+						continue
+					}
+				}
+				if needLedger {
+					ledger, inFlight, _ = p.snapshotCreditState()
+					needLedger = false
+				}
+				entry, _ := ledger.Lookup(acct)
+				if entry.Exhausted {
+					exhaustedAPICount++
+					continue
+				}
+				if entry.GrantUSD > 0 {
+					usable := entry.UsableUSDForAccount(acct, now) - inFlight[acct.ID]
+					if usable <= 0 {
+						exhaustedAPICount++
+						continue
+					}
+				}
+				relayAccts = append(relayAccts, acct)
+				continue
+			}
+
+			if !useAPI {
 				continue
 			}
 			if needLedger {
@@ -520,7 +577,7 @@ func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, 
 					continue
 				}
 			}
-			apiAccts = append(apiAccts, acct)
+			officialAPIAccts = append(officialAPIAccts, acct)
 		} else if useOAuth && acct.AuthMode == codex.AuthModeChatGPT {
 			if p.health.auth(registry.SafeAlias(acct.Name, acct.ID), BackendCodex).State != "" {
 				isolatedOAuth = true
@@ -529,7 +586,8 @@ func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, 
 			oauthAccts = append(oauthAccts, idx)
 		}
 	}
-	sortAPIKeyAccountsByExpiry(apiAccts)
+	sortAPIKeyAccountsByExpiry(officialAPIAccts)
+	sortAPIKeyAccountsByExpiry(relayAccts)
 
 	p.mu.Lock()
 	preferred := p.preferredCodex
@@ -548,9 +606,9 @@ func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, 
 		}
 	}
 
-	readyAPI := make([]CodexCandidate, 0, len(apiAccts))
+	readyAPI := make([]CodexCandidate, 0, len(officialAPIAccts))
 	var coolingAPI []CodexCandidate
-	for _, acct := range apiAccts {
+	for _, acct := range officialAPIAccts {
 		cand := buildCodexCandidate(acct, data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID)
 		if p.isCoolingDown(BackendCodex, acct.ID, now) {
 			if !native {
@@ -558,6 +616,19 @@ func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, 
 			}
 		} else {
 			readyAPI = append(readyAPI, cand)
+		}
+	}
+
+	readyRelay := make([]CodexCandidate, 0, len(relayAccts))
+	var coolingRelay []CodexCandidate
+	for _, acct := range relayAccts {
+		cand := buildCodexCandidate(acct, data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID)
+		if p.isCoolingDown(BackendCodex, acct.ID, now) {
+			if !native {
+				coolingRelay = append(coolingRelay, cand)
+			}
+		} else {
+			readyRelay = append(readyRelay, cand)
 		}
 	}
 
@@ -582,7 +653,7 @@ func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, 
 	}
 	sortReadySeats(ready, apiFirst || strings.EqualFold(strings.TrimSpace(tier), TierBackground))
 
-	out := make([]CodexCandidate, 0, len(readyAPI)+len(ready)+len(coolingAPI)+len(coolingOAuth))
+	out := make([]CodexCandidate, 0, len(readyAPI)+len(readyRelay)+len(ready)+len(coolingAPI)+len(coolingRelay)+len(coolingOAuth))
 	appendOAuth := func() {
 		for _, rank := range ready {
 			out = append(out, buildCodexCandidate(data.Accounts[rank.index], rank.active))
@@ -613,13 +684,20 @@ func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, 
 
 	if apiFirst {
 		appendOAuth()
+		out = append(out, readyRelay...)
 		out = append(out, coolingAPI...)
 		out = append(out, coolingOAuth...)
+		out = append(out, coolingRelay...)
 	} else {
+		out = append(out, readyRelay...)
 		out = append(out, coolingOAuth...)
 		out = append(out, coolingAPI...)
+		out = append(out, coolingRelay...)
 	}
 	if len(out) == 0 {
+		if disallowedRelayModel {
+			return nil, fmt.Errorf("%w: %s", ErrModelNotAllowed, strings.TrimSpace(requestedModel))
+		}
 		if exhaustedOAuth {
 			return nil, errNoIncludedQuota
 		}

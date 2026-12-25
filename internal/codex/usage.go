@@ -189,7 +189,8 @@ func (q QuotaSnapshot) MinRemainingPercent() int {
 // NeedsIgnite reports whether a subscription Codex account has an untouched
 // 100% rolling window whose refresh timer has not started ticking yet.
 func (q QuotaSnapshot) NeedsIgnite(now time.Time) (bool, string) {
-	if strings.EqualFold(strings.TrimSpace(q.Plan), "api_key") || q.Exhausted() {
+	plan := strings.ToLower(strings.TrimSpace(q.Plan))
+	if plan == "api_key" || plan == "relay" || q.Exhausted() {
 		return false, ""
 	}
 	need5h := codexWindowNeedsIgnite(q.FiveHour, 5*time.Hour, now)
@@ -247,6 +248,8 @@ func (q QuotaSnapshot) ToUsageSnapshot() usage.Snapshot {
 		group := "Codex Weekly"
 		if q.Plan == "api_key" && strings.TrimSpace(q.CreditBalance) != "" {
 			group = "Credits " + strings.TrimSpace(q.CreditBalance)
+		} else if q.Plan == "relay" && strings.TrimSpace(q.CreditBalance) != "" {
+			group = "Relay " + strings.TrimSpace(q.CreditBalance)
 		}
 		snap.Weekly = &usage.Window{
 			RemainingPercent: q.Weekly.RemainingPercent,
@@ -669,8 +672,12 @@ func parseWhamResetCredits(raw []byte) (*ResetCredits, error) {
 }
 
 func (c *UsageClient) fetchAPIKeyCreditSnapshot(ctx context.Context, store *Store, account StoredAccount, now time.Time) QuotaSnapshot {
+	plan := "api_key"
+	if account.IsRelay() {
+		plan = "relay"
+	}
 	snap := QuotaSnapshot{
-		Plan:      "api_key",
+		Plan:      plan,
 		UpdatedAt: now,
 	}
 	if store == nil {
@@ -682,7 +689,7 @@ func (c *UsageClient) fetchAPIKeyCreditSnapshot(ctx context.Context, store *Stor
 	}
 	entry, ok := ledger.Lookup(account)
 
-	if account.AuthData.AdminKey != nil && strings.TrimSpace(*account.AuthData.AdminKey) != "" {
+	if !account.IsRelay() && account.AuthData.AdminKey != nil && strings.TrimSpace(*account.AuthData.AdminKey) != "" {
 		stale := !ok || entry.LastSyncedAt == nil || now.Sub(*entry.LastSyncedAt) >= 60*time.Second
 		if stale {
 			if updated, sErr := c.SyncOrgCosts(ctx, store, account, now); sErr == nil {
@@ -693,10 +700,14 @@ func (c *UsageClient) fetchAPIKeyCreditSnapshot(ctx context.Context, store *Stor
 	}
 
 	if !ok || entry.GrantUSD <= 0 {
+		if account.IsRelay() && !entry.Exhausted && (account.SubscriptionExpiresAt == nil || account.SubscriptionExpiresAt.After(now)) && account.AuthData.Key != nil && strings.TrimSpace(*account.AuthData.Key) != "" {
+			snap.HasCredits = true
+			snap.CreditBalance = account.RelayBaseURL()
+		}
 		return snap
 	}
 	rem := entry.RemainingUSD(now, account.SubscriptionExpiresAt)
-	usable := entry.UsableUSD(now, account.SubscriptionExpiresAt)
+	usable := entry.UsableUSDForAccount(account, now)
 	pct := entry.RemainingPercent(now, account.SubscriptionExpiresAt)
 	snap.HasCredits = usable > 0.004
 	snap.CreditBalance = FormatCreditGrantLabel(rem, entry.GrantUSD)
@@ -941,9 +952,16 @@ func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account S
 		if account.AuthData.Key == nil || strings.TrimSpace(*account.AuthData.Key) == "" {
 			return usage.ErrMissingAuth
 		}
-		endpoint = c.APIWarmupURL
-		if endpoint == "" {
-			endpoint = DefaultAPIWarmupURL
+		if account.IsRelay() {
+			endpoint = account.RelayEndpoint("/responses")
+			if len(account.AuthData.Models) > 0 {
+				bodyMap["model"] = account.AuthData.Models[0]
+			}
+		} else {
+			endpoint = c.APIWarmupURL
+			if endpoint == "" {
+				endpoint = DefaultAPIWarmupURL
+			}
 		}
 	} else {
 		if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
@@ -986,6 +1004,13 @@ func (c *UsageClient) doWarmupRequest(ctx context.Context, endpoint string, acco
 	req.Header.Set("Content-Type", "application/json")
 	if account.AuthMode == AuthModeAPIKey {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(*account.AuthData.Key))
+		if account.IsRelay() {
+			req.Header.Set("User-Agent", codexCLIUserAgent)
+			req.Header.Set("originator", "codex_cli_rs")
+			for k, v := range account.AuthData.ExtraHeaders {
+				req.Header.Set(k, v)
+			}
+		}
 	} else {
 		applyChatGPTHeaders(req, account)
 		req.Header.Set("Accept", "text/event-stream")

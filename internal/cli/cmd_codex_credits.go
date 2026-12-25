@@ -22,11 +22,18 @@ func (a *App) cmdCodexCredits(args []string) int {
 	grantStr := fs.String("grant", "", "total promotional credit grant in USD (e.g. 120)")
 	usedStr := fs.String("used", "", "current used USD baseline (e.g. 0.07)")
 	remStr := fs.String("remaining", "", "current remaining USD balance (e.g. 119.93)")
+	floorStr := fs.String("floor", "", "custom stop floor in USD (relays only; official OpenAI API keeps hard $3.00 floor)")
+	baseURLStr := fs.String("base-url", "", "custom relay base URL (relays only)")
+	wireAPIStr := fs.String("wire-api", "", "relay wire API: responses or chat_completions (relays only)")
 	expiresStr := fs.String("expires", "", "promotional credit expiry date (YYYY-MM-DD or RFC3339)")
 	aliasStr := fs.String("alias", "", "rename the API-key account alias")
 	resetMetered := fs.Bool("reset-metered", true, "reset incremental gateway metered_usd when calibrating --used/--remaining")
 	exhaustedStr := fs.String("exhausted", "", "explicitly mark account exhausted (true or false)")
 	adminKeyStdin := fs.Bool("admin-key-stdin", false, "read an optional sk-admin-... key from stdin (or empty stdin to clear)")
+	var headerFlags stringSliceFlag
+	var modelFlags stringSliceFlag
+	fs.Var(&headerFlags, "header", "extra HTTP header in 'Name: Value' format (relays only, repeatable)")
+	fs.Var(&modelFlags, "models", "comma-separated model allowlist (relays only, repeatable)")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
@@ -52,9 +59,14 @@ func (a *App) cmdCodexCredits(args []string) int {
 			*grantStr,
 			*usedStr,
 			*remStr,
+			*floorStr,
+			*baseURLStr,
+			*wireAPIStr,
 			*expiresStr,
 			*aliasStr,
 			*exhaustedStr,
+			headerFlags,
+			modelFlags,
 			*resetMetered,
 			*adminKeyStdin,
 			*syncNow,
@@ -116,6 +128,8 @@ func (a *App) cmdCodexCredits(args []string) int {
 			src = a.red("exhausted")
 		case st.AtSafetyFloor:
 			src = a.yellow("safety-floor")
+		case st.IsRelay:
+			src = "relay"
 		case st.LastSyncedAt != nil:
 			src = a.green("admin-api")
 		case st.GrantUSD > 0:
@@ -169,7 +183,8 @@ func (a *App) cmdCodexCredits(args []string) int {
 func (a *App) applyCodexCreditCalibration(
 	store *codex.Store,
 	data *codex.AccountsStore,
-	query, grantStr, usedStr, remStr, expiresStr, aliasStr, exhaustedStr string,
+	query, grantStr, usedStr, remStr, floorStr, baseURLStr, wireAPIStr, expiresStr, aliasStr, exhaustedStr string,
+	headerFlags, modelFlags []string,
 	resetMetered, adminKeyStdin, syncNow bool,
 	now time.Time,
 ) int {
@@ -205,12 +220,74 @@ func (a *App) applyCodexCreditCalibration(
 		}
 		cal.RemainingUSD = &v
 	}
+	if strings.TrimSpace(floorStr) != "" {
+		if !target.IsRelay() {
+			return a.failCode("invalid_argument", "Official OpenAI API accounts always enforce the hard $3.00 zero-overage safety floor.", "cannot override --floor on official OpenAI API account %s", target.DisplayName())
+		}
+		v, pErr := parseUSDFlag(floorStr)
+		if pErr != nil || v < 0 {
+			return a.failCode("invalid_argument", "", "invalid --floor value %q (expected non-negative USD)", floorStr)
+		}
+		cal.SafetyFloorUSD = &v
+	}
 	if strings.TrimSpace(exhaustedStr) != "" {
 		b, pErr := strconv.ParseBool(strings.TrimSpace(exhaustedStr))
 		if pErr != nil {
 			return a.failCode("invalid_argument", "", "invalid --exhausted value %q (expected true or false)", exhaustedStr)
 		}
 		cal.Exhausted = &b
+	}
+
+	var newBaseURL, newWireAPI string
+	var newHeaders map[string]string
+	var newModels []string
+	hasRelayUpdate := false
+	if strings.TrimSpace(baseURLStr) != "" {
+		if !target.IsRelay() {
+			return a.failCode("invalid_argument", "Use `quotaswitch codex add-relay <alias> --base-url <url> --api-key-stdin` to register a relay.", "cannot set --base-url on official OpenAI API account %s", target.DisplayName())
+		}
+		u, uErr := codex.NormalizeRelayBaseURL(baseURLStr)
+		if uErr != nil {
+			return a.failCode("invalid_argument", "", "%v", uErr)
+		}
+		newBaseURL = u
+		hasRelayUpdate = true
+	}
+	if strings.TrimSpace(wireAPIStr) != "" {
+		if !target.IsRelay() {
+			return a.failCode("invalid_argument", "", "--wire-api only applies to relay accounts")
+		}
+		w, wErr := codex.NormalizeRelayWireAPI(wireAPIStr)
+		if wErr != nil {
+			return a.failCode("invalid_argument", "", "%v", wErr)
+		}
+		newWireAPI = w
+		hasRelayUpdate = true
+	}
+	if len(headerFlags) > 0 {
+		if !target.IsRelay() {
+			return a.failCode("invalid_argument", "", "--header only applies to relay accounts")
+		}
+		newHeaders = make(map[string]string, len(headerFlags))
+		for _, h := range headerFlags {
+			name, val, hErr := codex.ParseRelayHeaderFlag(h)
+			if hErr != nil {
+				return a.failCode("invalid_argument", "", "%v", hErr)
+			}
+			newHeaders[name] = val
+		}
+		hasRelayUpdate = true
+	}
+	if len(modelFlags) > 0 {
+		if !target.IsRelay() {
+			return a.failCode("invalid_argument", "", "--models only applies to relay accounts")
+		}
+		m, mErr := codex.NormalizeRelayModels(modelFlags)
+		if mErr != nil {
+			return a.failCode("invalid_argument", "", "%v", mErr)
+		}
+		newModels = m
+		hasRelayUpdate = true
 	}
 
 	var newExpiresAt *time.Time
@@ -243,7 +320,7 @@ func (a *App) applyCodexCreditCalibration(
 		adminKeyVal = &trimmed
 	}
 
-	if newExpiresAt != nil || newAlias != "" || adminKeyVal != nil {
+	if newExpiresAt != nil || newAlias != "" || adminKeyVal != nil || hasRelayUpdate {
 		for i := range data.Accounts {
 			if data.Accounts[i].ID == target.ID {
 				if newExpiresAt != nil {
@@ -261,6 +338,18 @@ func (a *App) applyCodexCreditCalibration(
 						data.Accounts[i].AuthData.AdminKey = &v
 					}
 				}
+				if newBaseURL != "" {
+					data.Accounts[i].AuthData.BaseURL = newBaseURL
+				}
+				if newWireAPI != "" {
+					data.Accounts[i].AuthData.WireAPI = newWireAPI
+				}
+				if len(headerFlags) > 0 {
+					data.Accounts[i].AuthData.ExtraHeaders = newHeaders
+				}
+				if len(modelFlags) > 0 {
+					data.Accounts[i].AuthData.Models = newModels
+				}
 				target = &data.Accounts[i]
 				break
 			}
@@ -275,7 +364,7 @@ func (a *App) applyCodexCreditCalibration(
 		return a.failCode("codex_credits_error", "", "could not update credit ledger: %v", err)
 	}
 
-	if syncNow && target.AuthData.AdminKey != nil && strings.TrimSpace(*target.AuthData.AdminKey) != "" {
+	if syncNow && !target.IsRelay() && target.AuthData.AdminKey != nil && strings.TrimSpace(*target.AuthData.AdminKey) != "" {
 		synced, exitCode := a.syncSingleAdminCredit(store, *target, now)
 		if exitCode != 0 {
 			return exitCode
@@ -284,12 +373,13 @@ func (a *App) applyCodexCreditCalibration(
 	}
 
 	rem := entry.RemainingUSD(now, target.SubscriptionExpiresAt)
-	usable := entry.UsableUSD(now, target.SubscriptionExpiresAt)
-	floor := entry.SafetyFloorUSD()
+	usable := entry.UsableUSDForAccount(*target, now)
+	floor := entry.EffectiveSafetyFloorUSD(*target)
 	if a.JSON {
 		payload := map[string]any{
 			"account":           target.DisplayName(),
 			"id":                target.ID,
+			"is_relay":          target.IsRelay(),
 			"grant_usd":         entry.GrantUSD,
 			"used_usd":          entry.UsedUSD(),
 			"remaining_usd":     rem,
@@ -298,6 +388,12 @@ func (a *App) applyCodexCreditCalibration(
 			"remaining_percent": entry.RemainingPercent(now, target.SubscriptionExpiresAt),
 			"exhausted":         entry.Exhausted,
 			"has_admin_key":     target.AuthData.AdminKey != nil && strings.TrimSpace(*target.AuthData.AdminKey) != "",
+		}
+		if target.IsRelay() {
+			payload["base_url"] = target.RelayBaseURL()
+			payload["wire_api"] = target.RelayWireAPI()
+			payload["models"] = target.AuthData.Models
+			payload["extra_headers"] = target.ExtraHeaderNames()
 		}
 		if target.SubscriptionExpiresAt != nil {
 			payload["expires_at"] = target.SubscriptionExpiresAt.UTC().Format(time.RFC3339)

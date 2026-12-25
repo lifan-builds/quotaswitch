@@ -4,10 +4,16 @@
 package gateway
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
@@ -288,6 +294,7 @@ func completeInterruptedToolCalls(input []any) []any {
 func (s *Server) tryCodexChatCompletions(
 	w http.ResponseWriter,
 	r *http.Request,
+	rawChatBody []byte,
 	req ChatCompletionRequest,
 	decision RouteDecision,
 	upstreamModel, defaultEffort, acctFilter, authPref string,
@@ -296,7 +303,7 @@ func (s *Server) tryCodexChatCompletions(
 	if s.Pool == nil {
 		return false, 0, errors.New("Codex account store is not configured")
 	}
-	candidates, err := s.Pool.CodexCandidatesForTier(acctFilter, authPref, decision.Tier)
+	candidates, err := s.Pool.CodexCandidatesForRequest(acctFilter, authPref, decision.Tier, req.Model)
 	if err != nil || len(candidates) == 0 {
 		return false, 0, err
 	}
@@ -323,6 +330,7 @@ func (s *Server) tryCodexChatCompletions(
 	return s.runCodexCandidateLoop(w, r, codexCandidateLoopConfig{
 		candidates:          candidates,
 		decision:            decision,
+		requestedModel:      req.Model,
 		oauthBody:           rawOAuthBody,
 		apiBody:             rawAPIBody,
 		oauthModel:          upstreamModel,
@@ -333,7 +341,7 @@ func (s *Server) tryCodexChatCompletions(
 		logAttempt:          true,
 		handleResponse: func(resp *http.Response, cand CodexCandidate, candModel string, _ bool) codexResponseOutcome {
 			respModel := responseModelFor(req.Model, decision, candModel)
-			setQuotaswitchRouteHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name, authHeaderValue(cand.AuthMode), decision.Tier, candModel)
+			setQuotaswitchRouteHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name, authHeaderValueForAccount(cand.Account), decision.Tier, candModel)
 			var onHeadroom func(int)
 			if s.Pool != nil && cand.AuthMode != codex.AuthModeAPIKey {
 				onHeadroom = func(rem int) {
@@ -353,5 +361,93 @@ func (s *Server) tryCodexChatCompletions(
 			}
 			return codexResponseOutcome{committed: committed, complete: streamErr == nil, usage: usage, err: streamErr}
 		},
+		relayChatRequest: func(incoming *http.Request, cand CodexCandidate, candModel string) (*http.Response, int, error) {
+			return s.doRelayChatCompletionsRequest(incoming, cand, replaceJSONModel(rawChatBody, candModel))
+		},
+		handleRelayChatResponse: func(resp *http.Response, cand CodexCandidate, candModel string) codexResponseOutcome {
+			return forwardRelayChatCompletionsResponse(r.Context(), w, resp, cand, decision.Tier, candModel)
+		},
 	})
+}
+
+func (s *Server) doRelayChatCompletionsRequest(incoming *http.Request, cand CodexCandidate, rawBody []byte) (*http.Response, int, error) {
+	endpoint := cand.Account.RelayEndpoint("/chat/completions")
+	req, err := http.NewRequestWithContext(incoming.Context(), http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return nil, 0, err
+	}
+	applyRelayHeaders(req, incoming, cand, "application/json, text/event-stream")
+	client := s.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Minute}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, codex.RedactError(err, cand.APIKey)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+		if errors.Is(readErr, context.Canceled) {
+			return nil, resp.StatusCode, readErr
+		}
+		msg := strings.TrimSpace(string(bodyBytes))
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		msg = codex.RedactSecret(msg, cand.APIKey)
+		failure := &codexFailure{status: resp.StatusCode, message: fmt.Sprintf("Relay upstream HTTP %d: %s", resp.StatusCode, msg), retryAfter: resp.Header.Get("Retry-After")}
+		s.Pool.alertCodex(cand, resp.StatusCode, failure)
+		return nil, resp.StatusCode, failure
+	}
+	return resp, resp.StatusCode, nil
+}
+
+func forwardRelayChatCompletionsResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string) codexResponseOutcome {
+	writeCodexResponsesHeaders(w, resp, cand, tier, model)
+	if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		reader := bufio.NewReader(resp.Body)
+		var usage *ChatCompletionUsage
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			if requestCanceled(ctx, readErr) {
+				return codexResponseOutcome{committed: true, usage: usage, err: context.Canceled}
+			}
+			trimmed := bytes.TrimSpace(line)
+			if bytes.HasPrefix(trimmed, []byte("data:")) {
+				data := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
+				if len(data) > 0 && !bytes.Equal(data, []byte("[DONE]")) {
+					var chunk map[string]any
+					if json.Unmarshal(data, &chunk) == nil && chunk["usage"] != nil {
+						usage = parseResponsesUsage(chunk["usage"])
+					}
+				}
+			}
+			if len(line) > 0 {
+				if _, err := w.Write(line); err != nil {
+					return codexResponseOutcome{committed: true, usage: usage, err: errDownstreamWrite}
+				}
+				if err := flushResponse(w); err != nil {
+					return codexResponseOutcome{committed: true, usage: usage, err: errDownstreamWrite}
+				}
+			}
+			if readErr != nil {
+				if readErr == io.EOF {
+					return codexResponseOutcome{committed: true, complete: true, usage: usage}
+				}
+				return codexResponseOutcome{committed: true, usage: usage, err: readErr}
+			}
+		}
+	}
+	var buf bytes.Buffer
+	_, copyErr := io.Copy(w, io.TeeReader(resp.Body, &buf))
+	var doc map[string]any
+	var usage *ChatCompletionUsage
+	if json.Unmarshal(buf.Bytes(), &doc) == nil && doc["usage"] != nil {
+		usage = parseResponsesUsage(doc["usage"])
+	}
+	if copyErr != nil {
+		return codexResponseOutcome{committed: true, usage: usage, err: copyErr}
+	}
+	return codexResponseOutcome{committed: true, complete: true, usage: usage}
 }

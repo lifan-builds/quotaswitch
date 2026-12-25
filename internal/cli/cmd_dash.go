@@ -28,6 +28,7 @@ type dashReport struct {
 	CodexSeats        []accountRow                  `json:"codex_seats"`
 	Codex             codexSummary                  `json:"codex"`
 	CreditGrants      []gateway.AccountCreditStatus `json:"credit_grants"`
+	Relays            []gateway.AccountCreditStatus `json:"relays,omitempty"`
 	Routing           gateway.RoutingSummary        `json:"routing"`
 	Gateway           gatewayStatus                 `json:"gateway"`
 	UpdatedAt         time.Time                     `json:"updated_at"`
@@ -175,7 +176,17 @@ func (a *App) collectDash() (dashReport, error) {
 	report.CodexSeats = seats
 	report.Codex = summarizeCodex(codexRows, credits, now)
 	report.Codex.UsageFetched = true
-	report.CreditGrants = credits.Accounts
+	officialGrants := make([]gateway.AccountCreditStatus, 0, len(credits.Accounts))
+	var relays []gateway.AccountCreditStatus
+	for _, st := range credits.Accounts {
+		if st.IsRelay {
+			relays = append(relays, st)
+		} else {
+			officialGrants = append(officialGrants, st)
+		}
+	}
+	report.CreditGrants = officialGrants
+	report.Relays = relays
 	report.Routing = routing
 	mergeLiveRoutingStats(&report.Routing, report.Gateway.Health)
 	report.AntigravityAlerts = a.collectDashAntigravityAlerts()
@@ -293,6 +304,15 @@ func (a *App) dashLines(r dashReport) []string {
 	}
 	if len(r.CreditGrants) > 0 {
 		a.renderDashCredits(&buf, width, r.CreditGrants, now)
+	}
+
+	if len(r.Relays) > 0 {
+		activeRelays := 0
+		if r.Codex.Relays != nil {
+			activeRelays = r.Codex.Relays.Active
+		}
+		section("Relays", fmt.Sprintf("%d/%d active fallback relay(s)", activeRelays, len(r.Relays)))
+		a.renderDashRelays(&buf, width, r.Relays)
 	}
 
 	fmt.Fprintf(&buf, "\n%s  %s\n", a.bold("Routing"), a.dashRoutingLine(r.Routing))
@@ -682,6 +702,50 @@ func (a *App) renderDashCredits(buf *bytes.Buffer, width int, grants []gateway.A
 	a.renderTable(buf, width, columns, table, "\n")
 }
 
+func (a *App) renderDashRelays(buf *bytes.Buffer, width int, relays []gateway.AccountCreditStatus) {
+	columns := []tableColumn{
+		{Header: "RELAY", Min: 10, Max: 24, Required: true},
+		{Header: "BASE URL", Min: 16, Max: 42, Required: true, Flex: true},
+		{Header: "WIRE", Min: 6, Max: 16, Priority: 2},
+		{Header: "MODELS", Min: 6, Max: 24, Priority: 1},
+		{Header: "FLOOR", Min: 6, Max: 8, Right: true, Priority: 2},
+		{Header: "USABLE", Min: 7, Max: 10, Right: true, Priority: 1},
+		{Header: "STATUS", Min: 6, Max: 14, Required: true},
+	}
+	table := make([]tableRow, len(relays))
+	for i, r := range relays {
+		modelsStr := "all"
+		if len(r.Models) > 0 {
+			modelsStr = strings.Join(r.Models, ",")
+		}
+		usableStr := "prepaid"
+		if r.GrantUSD > 0 {
+			usableStr = fmt.Sprintf("$%.2f/$%.0f", r.UsableUSD, r.GrantUSD)
+		}
+		status := a.green("ready")
+		switch {
+		case r.Expired:
+			status = a.dim("expired")
+		case r.Exhausted:
+			status = a.red("exhausted")
+		case r.AtSafetyFloor:
+			status = a.yellow("floor")
+		case r.CoolingDown:
+			status = a.yellow("cooling")
+		}
+		table[i] = tableRow{Cells: []string{
+			r.Alias,
+			r.BaseURL,
+			r.WireAPI,
+			modelsStr,
+			fmt.Sprintf("$%.2f", r.SafetyFloorUSD),
+			usableStr,
+			status,
+		}}
+	}
+	a.renderTable(buf, width, columns, table, "\n")
+}
+
 func shortRouteAccount(label string) string {
 	if idx := strings.Index(label, " ("); idx > 0 && strings.HasSuffix(label, ")") {
 		return label[:idx]
@@ -691,12 +755,24 @@ func shortRouteAccount(label string) string {
 
 func codexRouteLine(rt gateway.RoutingSummary) string {
 	credit := rt.CodexCredit
+	relay := rt.CodexRelay
 	if credit != nil {
 		target := fmt.Sprintf("%s (%s)", credit.Account, credit.Model)
 		if rt.OAuthCandidates == 0 {
 			return "OAuth exhausted -> " + target
 		}
-		return "OAuth first · credit fallback -> " + target
+		line := "OAuth first · credit fallback -> " + target
+		if relay != nil {
+			line += " · relay -> " + relay.Account
+		}
+		return line
+	}
+	if relay != nil {
+		target := fmt.Sprintf("relay %s (%s)", relay.Account, relay.BaseURL)
+		if rt.OAuthCandidates == 0 {
+			return "OAuth exhausted -> " + target
+		}
+		return "OAuth first · relay fallback -> " + relay.Account + " (" + relay.BaseURL + ")"
 	}
 	if rt.OAuthCandidates > 0 {
 		return "OAuth only"
@@ -711,12 +787,16 @@ func (a *App) dashRoutingLine(rt gateway.RoutingSummary) string {
 	}
 	if rt.Primary.Provider == "openai-api-key" {
 		prim = fmt.Sprintf("primary -> %s (credits %s)", shortRouteAccount(rt.Primary.Account), rt.Primary.Model)
+	} else if rt.Primary.Provider == "codex-relay" {
+		prim = fmt.Sprintf("primary -> %s (relay %s)", shortRouteAccount(rt.Primary.Account), rt.Primary.Model)
 	}
 	bg := "bg -> none"
 	if rt.Background.Account != "" {
 		mode := "flash"
 		if rt.Background.Provider == "openai-api-key" {
 			mode = "credits"
+		} else if rt.Background.Provider == "codex-relay" {
+			mode = "relay"
 		}
 		bg = fmt.Sprintf("bg -> %s (%s %s)", shortRouteAccount(rt.Background.Account), mode, rt.Background.Model)
 	}

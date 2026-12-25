@@ -56,6 +56,12 @@ func (a *App) cmdCodex(args []string) int {
 	case "add":
 		a.Command = "codex.add"
 		return a.cmdCodexAdd(rest)
+	case "add-relay":
+		a.Command = "codex.add-relay"
+		return a.cmdCodexAddRelay(rest)
+	case "relay-test":
+		a.Command = "codex.relay-test"
+		return a.cmdCodexRelayTest(rest)
 	case "login":
 		a.Command = "codex.login"
 		return a.cmdCodexLogin(rest)
@@ -78,7 +84,7 @@ func (a *App) cmdCodex(args []string) int {
 		a.Command = "codex.status"
 		return a.cmdCodexStatus(rest)
 	default:
-		return a.usageFor("codex", "unknown codex subcommand %q (expected list, usage, credits, billing, summary, exec, switch, rotate, reset, add, login, warmup, or status)", sub)
+		return a.usageFor("codex", "unknown codex subcommand %q (expected list, usage, credits, billing, summary, exec, switch, rotate, reset, add, add-relay, relay-test, login, warmup, or status)", sub)
 	}
 }
 
@@ -1187,10 +1193,11 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		}
 	}
 
-	// Fall back to API-key credit accounts (earliest expiry first) only when all OAuth seats are exhausted.
+	// Fall back to official API-key credit accounts (earliest expiry first) only when all OAuth seats are exhausted.
+	// Third-party relays require custom base_url routing via the local gateway rather than direct auth.json activation.
 	if len(ranked) == 0 {
 		for _, cand := range order {
-			if cand.AuthMode != codex.AuthModeAPIKey {
+			if cand.AuthMode != codex.AuthModeAPIKey || cand.IsRelay() {
 				continue
 			}
 			if cand.AuthData.Key == nil || strings.TrimSpace(*cand.AuthData.Key) == "" {
@@ -1546,20 +1553,40 @@ func (a *App) cmdCodexStatus(args []string) int {
 		}
 	}
 
+	var oauthSeats, officialAPIKeys, relayAccounts []string
+	for _, acct := range data.Accounts {
+		switch {
+		case acct.AuthMode == codex.AuthModeChatGPT:
+			oauthSeats = append(oauthSeats, acct.DisplayName())
+		case acct.IsRelay():
+			relayAccounts = append(relayAccounts, fmt.Sprintf("%s (%s)", acct.Name, acct.RelayBaseURL()))
+		case acct.AuthMode == codex.AuthModeAPIKey:
+			officialAPIKeys = append(officialAPIKeys, acct.DisplayName())
+		}
+	}
+
 	if a.JSON {
 		return a.okJSON(map[string]any{
 			"provider":      "codex",
 			"accounts_path": store.AccountsPath(),
 			"live_auth":     store.LiveAuthPath(),
 			"account_count": len(data.Accounts),
+			"oauth_count":   len(oauthSeats),
+			"api_key_count": len(officialAPIKeys),
+			"relay_count":   len(relayAccounts),
+			"pool_order":    []string{"codex_oauth", "openai_api_credits", "codex_relays"},
+			"relays":        relayAccounts,
 			"active":        activeName,
 			"processes":     proc,
 		})
 	}
 
-	fmt.Fprintf(a.Out, "Codex accounts store: %s (%d accounts)\n", store.AccountsPath(), len(data.Accounts))
+	fmt.Fprintf(a.Out, "Codex accounts store: %s (%d accounts: %d OAuth -> %d API-key -> %d relay)\n", store.AccountsPath(), len(data.Accounts), len(oauthSeats), len(officialAPIKeys), len(relayAccounts))
 	fmt.Fprintf(a.Out, "Live Codex auth:      %s\n", store.LiveAuthPath())
 	fmt.Fprintf(a.Out, "Active Codex account: %s\n", activeName)
+	if len(relayAccounts) > 0 {
+		fmt.Fprintf(a.Out, "Configured relays:    %s\n", strings.Join(relayAccounts, ", "))
+	}
 	fmt.Fprintf(a.Out, "Running processes:    Desktop=%d CLI=%d AppServer=%d\n", len(proc.DesktopPIDs), len(proc.CLIPIDs), len(proc.AppServerPIDs))
 	return 0
 }

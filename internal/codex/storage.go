@@ -83,6 +83,9 @@ func (a StoredAccount) EmailString() string {
 
 func (a StoredAccount) PlanString() string {
 	if a.PlanType == nil || strings.TrimSpace(*a.PlanType) == "" {
+		if a.IsRelay() {
+			return "relay"
+		}
 		if a.AuthMode == AuthModeAPIKey {
 			return "api_key"
 		}
@@ -105,13 +108,17 @@ func (a StoredAccount) WorkspaceLabel() string {
 }
 
 type AuthData struct {
-	Type         string  `json:"type"`
-	Key          *string `json:"key,omitempty"`
-	AdminKey     *string `json:"admin_key,omitempty"`
-	IDToken      string  `json:"id_token,omitempty"`
-	AccessToken  string  `json:"access_token,omitempty"`
-	RefreshToken string  `json:"refresh_token,omitempty"`
-	AccountID    *string `json:"account_id,omitempty"`
+	Type         string            `json:"type"`
+	Key          *string           `json:"key,omitempty"`
+	AdminKey     *string           `json:"admin_key,omitempty"`
+	BaseURL      string            `json:"base_url,omitempty"`
+	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
+	WireAPI      string            `json:"wire_api,omitempty"`
+	Models       []string          `json:"models,omitempty"`
+	IDToken      string            `json:"id_token,omitempty"`
+	AccessToken  string            `json:"access_token,omitempty"`
+	RefreshToken string            `json:"refresh_token,omitempty"`
+	AccountID    *string           `json:"account_id,omitempty"`
 }
 
 type TokenData struct {
@@ -332,7 +339,8 @@ func (a StoredAccount) sameSeat(b StoredAccount) bool {
 		return false
 	}
 	if a.AuthMode == AuthModeAPIKey {
-		return a.AuthData.Key != nil && b.AuthData.Key != nil && *a.AuthData.Key == *b.AuthData.Key
+		return a.AuthData.Key != nil && b.AuthData.Key != nil && *a.AuthData.Key == *b.AuthData.Key &&
+			a.RelayBaseURL() == b.RelayBaseURL()
 	}
 	ac, bc := ParseIDTokenClaims(a.AuthData.IDToken), ParseIDTokenClaims(b.AuthData.IDToken)
 	if a.workspaceID(ac) != b.workspaceID(bc) {

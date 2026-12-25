@@ -118,7 +118,14 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 			if len(bodyBytes) > 0 {
 				reqReader = bytes.NewReader(bodyBytes)
 			}
-			upReq, reqErr := http.NewRequestWithContext(r.Context(), r.Method, targetURL, reqReader)
+			candTargetURL := targetURL
+			if cand.Account.IsRelay() {
+				candTargetURL = cand.Account.RelayEndpoint(strings.TrimPrefix(upPath, "/v1"))
+				if r.URL.RawQuery != "" {
+					candTargetURL += "?" + r.URL.RawQuery
+				}
+			}
+			upReq, reqErr := http.NewRequestWithContext(r.Context(), r.Method, candTargetURL, reqReader)
 			if reqErr != nil {
 				writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", reqErr.Error())
 				return true
@@ -133,18 +140,24 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 				}
 			}
 			upReq.Header.Set("Authorization", "Bearer "+cand.APIKey)
+			if cand.Account.IsRelay() {
+				for k, v := range cand.Account.AuthData.ExtraHeaders {
+					upReq.Header.Set(k, v)
+				}
+			}
 
 			resp, doErr := client.Do(upReq)
 			if doErr != nil {
 				if requestCanceled(r.Context(), doErr) {
 					return true
 				}
+				redactedErr := codex.RedactError(doErr, cand.APIKey)
 				if creatingJob || acctFilter != "" {
 					setQuotaswitchHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name)
-					writeOpenAIError(w, http.StatusBadGateway, "upstream_error", doErr.Error())
+					writeOpenAIError(w, http.StatusBadGateway, "upstream_error", redactedErr.Error())
 					return true
 				}
-				lastErr = doErr
+				lastErr = redactedErr
 				s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
 				return false
 			}
@@ -158,6 +171,7 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 				if errMsg == "" {
 					errMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 				}
+				errMsg = codex.RedactSecret(errMsg, cand.APIKey)
 				lastStatus = resp.StatusCode
 				lastErr = fmt.Errorf("OpenAI Platform HTTP %d: %s", resp.StatusCode, errMsg)
 				s.Pool.alertCodex(cand, lastStatus, lastErr)
@@ -176,9 +190,9 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 					return false
 				}
 				w.Header().Set("Content-Type", "application/json")
-				setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, "api_key", "", "")
+				setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, authHeaderValueForAccount(cand.Account), "", "")
 				w.WriteHeader(resp.StatusCode)
-				_, _ = w.Write(errBytes)
+				_, _ = w.Write([]byte(codex.RedactSecret(string(errBytes), cand.APIKey)))
 				return true
 			}
 
@@ -187,14 +201,14 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 			if d, dErr := ClassifyRequest("", r.Header.Get(HeaderTier), r.Header.Get(HeaderTask)); dErr == nil && d.Explicit {
 				platTier = d.Tier
 			}
-			s.Stats.Record(platTier, "api_key", false)
+			s.Stats.Record(platTier, authHeaderValueForAccount(cand.Account), false)
 			defer resp.Body.Close()
 			for k, vals := range resp.Header {
 				for _, v := range vals {
 					w.Header().Add(k, v)
 				}
 			}
-			setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, "api_key", platTier, "")
+			setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, authHeaderValueForAccount(cand.Account), platTier, "")
 			w.WriteHeader(resp.StatusCode)
 
 			if r.Method == http.MethodGet && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {

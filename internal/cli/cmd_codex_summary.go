@@ -6,6 +6,7 @@ package cli
 import (
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
@@ -14,10 +15,17 @@ import (
 )
 
 type codexSummary struct {
-	OAuth        oauthSeatSummary `json:"oauth"`
-	APICredits   apiCreditSummary `json:"api_credits"`
-	UsageFetched bool             `json:"usage_fetched"`
-	UpdatedAt    time.Time        `json:"updated_at"`
+	OAuth        oauthSeatSummary  `json:"oauth"`
+	APICredits   apiCreditSummary  `json:"api_credits"`
+	Relays       *relayPoolSummary `json:"relays,omitempty"`
+	UsageFetched bool              `json:"usage_fetched"`
+	UpdatedAt    time.Time         `json:"updated_at"`
+}
+
+type relayPoolSummary struct {
+	Count   int      `json:"count"`
+	Active  int      `json:"active"`
+	Aliases []string `json:"aliases,omitempty"`
 }
 
 type oauthSeatSummary struct {
@@ -109,6 +117,9 @@ func (a *App) cmdCodexSummary(args []string) int {
 	if e := c.EarliestExpiry; e != nil {
 		fmt.Fprintf(a.Out, "Expires next: %s $%.2f on %s (%s, %.1fd)\n", e.Name, e.RemainingUSD, e.ExpiresAt.UTC().Format("2006-01-02"), humanUntil(e.ExpiresAt, now), e.ExpiresInDays)
 	}
+	if r := summary.Relays; r != nil && r.Count > 0 {
+		fmt.Fprintf(a.Out, "Relays:      %d/%d active (%s)\n", r.Active, r.Count, strings.Join(r.Aliases, ", "))
+	}
 	return 0
 }
 
@@ -167,16 +178,31 @@ func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.
 	out.OAuth.FullWindowHeadroomSeats = float64(fullPercent) / 100
 	out.OAuth.HeadroomSeats = float64(headroomPercent) / 100
 
-	out.APICredits.Orgs = len(credits.Accounts)
-	out.APICredits.ActiveOrgs = credits.ActivePoolAccounts
-	out.APICredits.TotalRemainingUSD = credits.TotalRemainingUSD
-	out.APICredits.TotalUsableUSD = credits.TotalUsableUSD
-	out.APICredits.SafetyFloorUSD = credits.SafetyFloorUSD
-	out.APICredits.BurnRateUSDPerDay = credits.TotalBurnRateUSDPerDay
-	out.APICredits.RequiredBurnUSDPerDay = credits.RequiredBurnUSDPerDay
-	out.APICredits.DepletesInDays = credits.DepletesInDays
-	out.APICredits.ProjectedUnspentUSD = credits.ProjectedUnspentUSD
+	var officialCount, officialActive int
+	var officialRem, officialUsable, officialBurn float64
+	var relays relayPoolSummary
 	for _, st := range credits.Accounts {
+		if st.IsRelay {
+			relays.Count++
+			if st.Alias != "" {
+				relays.Aliases = append(relays.Aliases, st.Alias)
+			} else {
+				relays.Aliases = append(relays.Aliases, st.ID)
+			}
+			if !st.Expired && !st.Exhausted && !st.CoolingDown && !st.AtSafetyFloor && (st.GrantUSD <= 0 || st.UsableUSD > 0) {
+				relays.Active++
+			}
+			continue
+		}
+		officialCount++
+		if !st.Expired && !st.Exhausted && !st.CoolingDown && !st.AtSafetyFloor && (st.GrantUSD <= 0 || st.UsableUSD > 0) {
+			officialActive++
+		}
+		if !st.Expired {
+			officialRem += st.RemainingUSD
+			officialUsable += st.UsableUSD
+			officialBurn += st.BurnRateUSDPerDay
+		}
 		if st.ExpiresAt == nil || st.Expired || st.Exhausted || st.RemainingUSD <= 0 {
 			continue
 		}
@@ -197,5 +223,22 @@ func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.
 			RemainingUSD:   st.RemainingUSD,
 		}
 	}
+	out.APICredits.Orgs = officialCount
+	out.APICredits.ActiveOrgs = officialActive
+	out.APICredits.TotalRemainingUSD = math.Round(officialRem*100) / 100
+	out.APICredits.TotalUsableUSD = math.Round(officialUsable*100) / 100
+	out.APICredits.SafetyFloorUSD = credits.SafetyFloorUSD
+	out.APICredits.BurnRateUSDPerDay = math.Round(officialBurn*100) / 100
+	if relays.Count == 0 {
+		out.APICredits.ActiveOrgs = credits.ActivePoolAccounts
+		out.APICredits.TotalRemainingUSD = credits.TotalRemainingUSD
+		out.APICredits.TotalUsableUSD = credits.TotalUsableUSD
+		out.APICredits.BurnRateUSDPerDay = credits.TotalBurnRateUSDPerDay
+	} else {
+		out.Relays = &relays
+	}
+	out.APICredits.RequiredBurnUSDPerDay = credits.RequiredBurnUSDPerDay
+	out.APICredits.DepletesInDays = credits.DepletesInDays
+	out.APICredits.ProjectedUnspentUSD = credits.ProjectedUnspentUSD
 	return out
 }

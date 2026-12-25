@@ -58,6 +58,7 @@ type sessionDecision struct {
 	Agent           string               `json:"agent,omitempty"`
 	Model           string               `json:"model,omitempty"`
 	RequestedModel  string               `json:"requested_model,omitempty"`
+	RelayBaseURL    string               `json:"relay_base_url,omitempty"`
 	CreditUSD       *float64             `json:"credit_remaining_usd,omitempty"`
 	CreditUsableUSD *float64             `json:"credit_usable_usd,omitempty"`
 	CreditFloorUSD  *float64             `json:"credit_safety_floor_usd,omitempty"`
@@ -588,7 +589,7 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 		d.Decision = "gateway_unavailable"
 		return d, false
 	}
-	// Strict subscription-first: always prefer healthy Codex OAuth seats over API credits.
+	// Strict 3-tier order: (1) official Codex OAuth -> (2) official OpenAI API credits -> (3) third-party relays.
 	d.Decision = "codex_exhausted"
 	if routing.OAuthCandidates > 0 {
 		d, ok = a.chooseOAuthSeat(d, successDecision)
@@ -596,22 +597,53 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 			return d, true
 		}
 	}
-	credit := routing.CodexCredit
-	if credit == nil {
-		return d, false
+	if credit := routing.CodexCredit; credit != nil {
+		d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Reason: d.Decision})
+		d.Bucket, d.Provider = "codex_api_credits", "openai-api-key"
+		d.Alias, d.CreditUSD, d.CreditExpiry = credit.Account, &credit.RemainingUSD, credit.ExpiresAt
+		d.CreditUsableUSD, d.CreditFloorUSD = &credit.UsableUSD, &credit.SafetyFloorUSD
+		d.Decision = "fallback_api_credits"
+		d.Model = gateway.RouteDecision{Tier: gateway.TierPrimary, RequestedModel: model}.APIKeyModel()
+		if d.Model != model {
+			d.RequestedModel = model
+		}
+		d.OrcaArgs = orcaArgsForSelection(d.Agent, model, effort)
+		d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Available: true})
+		return d, true
 	}
-	d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Reason: d.Decision})
-	d.Bucket, d.Provider = "codex_api_credits", "openai-api-key"
-	d.Alias, d.CreditUSD, d.CreditExpiry = credit.Account, &credit.RemainingUSD, credit.ExpiresAt
-	d.CreditUsableUSD, d.CreditFloorUSD = &credit.UsableUSD, &credit.SafetyFloorUSD
-	d.Decision = "fallback_api_credits"
-	d.Model = gateway.RouteDecision{Tier: gateway.TierPrimary, RequestedModel: model}.APIKeyModel()
-	if d.Model != model {
-		d.RequestedModel = model
+	relays := routing.CodexRelays
+	if len(relays) == 0 && routing.CodexRelay != nil {
+		relays = []gateway.CodexRelayTarget{*routing.CodexRelay}
 	}
-	d.OrcaArgs = orcaArgsForSelection(d.Agent, model, effort)
-	d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Available: true})
-	return d, true
+	if len(relays) > 0 {
+		var matched *gateway.CodexRelayTarget
+		for i := range relays {
+			if relays[i].SupportsModel(model) {
+				matched = &relays[i]
+				break
+			}
+		}
+		if matched == nil {
+			d.Decision = "relay_model_unsupported"
+			return d, false
+		}
+		d.Fallback = append(d.Fallback,
+			sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Reason: d.Decision},
+			sessionPoolAttempt{Pool: "codex_api_credits", Agent: d.Agent, Eligible: true, Reason: "no_api_credits"},
+		)
+		d.Bucket, d.Provider = "codex_relay", "codex-relay"
+		d.Alias, d.RelayBaseURL = matched.Account, matched.BaseURL
+		d.CreditUSD, d.CreditUsableUSD = matched.RemainingUSD, matched.UsableUSD
+		floor := matched.SafetyFloorUSD
+		d.CreditFloorUSD = &floor
+		d.CreditExpiry = matched.ExpiresAt
+		d.Decision = "fallback_relay"
+		d.Model = model
+		d.OrcaArgs = orcaArgsForSelection(d.Agent, model, effort)
+		d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Available: true})
+		return d, true
+	}
+	return d, false
 }
 
 func (a *App) chooseOAuthSeat(d sessionDecision, successDecision string) (sessionDecision, bool) {

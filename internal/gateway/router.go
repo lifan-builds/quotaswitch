@@ -154,6 +154,8 @@ func normalizeAuthPref(authPref string) (string, error) {
 		return "credits_first", nil
 	case "api_key", "apikey", "credits":
 		return "api_key", nil
+	case "relay":
+		return "relay", nil
 	case "oauth":
 		return "oauth", nil
 	default:
@@ -321,6 +323,40 @@ func (d RouteDecision) APIKeyModel() string {
 	return DefaultAPIKeyPrimaryModel
 }
 
+func relayModelFor(d RouteDecision, requestedModel string, acct codex.StoredAccount) (string, bool) {
+	req := strings.TrimPrefix(strings.TrimSpace(requestedModel), "models/")
+	if req == "" {
+		req = strings.TrimPrefix(strings.TrimSpace(d.RequestedModel), "models/")
+	}
+	if !d.ProfileModel && req != "" && !isAgyFamilyModel(req) {
+		base, _ := splitCodexEffortSuffix(req)
+		if acct.HasModelAllowlist() {
+			if acct.SupportsModel(req) {
+				return req, true
+			}
+			if base != req && acct.SupportsModel(base) {
+				return base, true
+			}
+			return "", false
+		}
+		if d.Tier == TierBackground && d.Explicit && !isCheapOpenAIModel(strings.ToLower(base)) {
+			return DefaultAPIKeyBackgroundModel, true
+		}
+		return base, true
+	}
+	fallbackModel := d.APIKeyModel()
+	if acct.HasModelAllowlist() {
+		if acct.SupportsModel(fallbackModel) {
+			return fallbackModel, true
+		}
+		if d.ProfileModel && len(acct.AuthData.Models) > 0 {
+			return acct.AuthData.Models[0], true
+		}
+		return "", false
+	}
+	return fallbackModel, true
+}
+
 func codexOAuthModelFor(d RouteDecision, codexHome string) (string, string) {
 	entries := LoadCodexModelEntries(codexHome)
 	primaryCodex, fastCodex := primaryAndFastCodex(entries)
@@ -441,8 +477,39 @@ type CodexCreditTarget struct {
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 }
 
+type CodexRelayTarget struct {
+	Account        string     `json:"account"`
+	BaseURL        string     `json:"base_url"`
+	WireAPI        string     `json:"wire_api,omitempty"`
+	Models         []string   `json:"models,omitempty"`
+	RemainingUSD   *float64   `json:"remaining_usd,omitempty"`
+	UsableUSD      *float64   `json:"usable_usd,omitempty"`
+	SafetyFloorUSD float64    `json:"safety_floor_usd"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+}
+
+func (r CodexRelayTarget) SupportsModel(model string) bool {
+	if len(r.Models) == 0 {
+		return true
+	}
+	cleaned := strings.TrimPrefix(strings.TrimSpace(model), "models/")
+	if cleaned == "" {
+		return true
+	}
+	base, _ := splitCodexEffortSuffix(cleaned)
+	for _, allowed := range r.Models {
+		norm := strings.TrimPrefix(strings.TrimSpace(allowed), "models/")
+		if strings.EqualFold(norm, cleaned) || (base != cleaned && strings.EqualFold(norm, base)) {
+			return true
+		}
+	}
+	return false
+}
+
 type RoutingSummary struct {
 	CodexCredit           *CodexCreditTarget `json:"codex_credit"`
+	CodexRelay            *CodexRelayTarget  `json:"codex_relay,omitempty"`
+	CodexRelays           []CodexRelayTarget `json:"codex_relays,omitempty"`
 	OAuthCandidates       int                `json:"oauth_candidates"`
 	HealthWriteFailed     bool               `json:"health_write_failed"`
 	AutopilotState        string             `json:"autopilot_state"`
@@ -556,9 +623,33 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 	// Candidate reconciliation above may have imported a live API key into an empty store.
 	credits, creditsErr := p.CreditsSummary()
 	var activePrimaryCredit, activeBackgroundCredit *AccountCreditStatus
+	var activeRelay *AccountCreditStatus
 	if credits != nil {
 		for i := range credits.Accounts {
 			st := &credits.Accounts[i]
+			if st.IsRelay {
+				if st.spendable(0) {
+					if activeRelay == nil {
+						activeRelay = st
+					}
+					target := CodexRelayTarget{
+						Account:        registry.SafeAlias(st.Alias, st.ID),
+						BaseURL:        st.BaseURL,
+						WireAPI:        st.WireAPI,
+						Models:         st.Models,
+						SafetyFloorUSD: st.SafetyFloorUSD,
+						ExpiresAt:      st.ExpiresAt,
+					}
+					if st.rawGrantUSD > 0 {
+						rem := st.RemainingUSD
+						usable := st.UsableUSD
+						target.RemainingUSD = &rem
+						target.UsableUSD = &usable
+					}
+					out.CodexRelays = append(out.CodexRelays, target)
+				}
+				continue
+			}
 			if activeBackgroundCredit == nil && st.spendable(creditReserveBackgroundUSD) {
 				activeBackgroundCredit = st
 			}
@@ -577,6 +668,10 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 				}
 			}
 		}
+		if len(out.CodexRelays) > 0 {
+			cp := out.CodexRelays[0]
+			out.CodexRelay = &cp
+		}
 	}
 
 	creditLabel := func(st *AccountCreditStatus) (string, string) {
@@ -594,8 +689,23 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		return name, detail
 	}
 
-	// Strict subscription-first: OAuth seats lead for both primary and background.
-	// API credits are used only when OAuth seats are exhausted.
+	relayLabel := func(st *AccountCreditStatus) (string, string, string) {
+		name := st.Alias
+		if name == "" {
+			name = st.ID
+		}
+		model := DefaultAPIKeyPrimaryModel
+		if len(st.Models) > 0 {
+			model = st.Models[0]
+		}
+		detail := st.BaseURL
+		if st.rawGrantUSD > 0 {
+			detail = fmt.Sprintf("%s · $%.2f usable", st.BaseURL, st.UsableUSD)
+		}
+		return name, model, detail
+	}
+
+	// Strict 3-tier order: (1) OAuth seats -> (2) official API credits -> (3) third-party relays.
 	switch {
 	case len(codexOAuth) > 0:
 		cand := codexOAuth[0]
@@ -607,7 +717,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		if cand.Active {
 			detail = "shared seat"
 		}
-		if activeBackgroundCredit != nil {
+		if activeBackgroundCredit != nil || activeRelay != nil {
 			out.AutopilotState = "oauth_first_credit_fallback"
 		} else {
 			out.AutopilotState = "oauth_only"
@@ -630,7 +740,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		if cand.Active {
 			detail = "Flash bucket"
 		}
-		if activeBackgroundCredit != nil {
+		if activeBackgroundCredit != nil || activeRelay != nil {
 			out.AutopilotState = "oauth_first_credit_fallback"
 		} else {
 			out.AutopilotState = "oauth_only"
@@ -654,16 +764,39 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 			Model:    DefaultAPIKeyBackgroundModel,
 			Detail:   detail,
 		}
-	}
-	if out.Primary.Mode == "unavailable" && activePrimaryCredit != nil {
-		name, detail := creditLabel(activePrimaryCredit)
-		out.Primary = RoutingTierTarget{
-			Tier:     TierPrimary,
-			Mode:     "api_credits_only",
-			Provider: "openai-api-key",
+	case activeRelay != nil:
+		name, model, detail := relayLabel(activeRelay)
+		out.AutopilotState = "relay_fallback"
+		out.Background = RoutingTierTarget{
+			Tier:     TierBackground,
+			Mode:     "relay_fallback",
+			Provider: "codex-relay",
 			Account:  name,
-			Model:    DefaultAPIKeyPrimaryModel,
+			Model:    model,
 			Detail:   detail,
+		}
+	}
+	if out.Primary.Mode == "unavailable" {
+		if activePrimaryCredit != nil {
+			name, detail := creditLabel(activePrimaryCredit)
+			out.Primary = RoutingTierTarget{
+				Tier:     TierPrimary,
+				Mode:     "api_credits_only",
+				Provider: "openai-api-key",
+				Account:  name,
+				Model:    DefaultAPIKeyPrimaryModel,
+				Detail:   detail,
+			}
+		} else if activeRelay != nil {
+			name, model, detail := relayLabel(activeRelay)
+			out.Primary = RoutingTierTarget{
+				Tier:     TierPrimary,
+				Mode:     "relay_fallback",
+				Provider: "codex-relay",
+				Account:  name,
+				Model:    model,
+				Detail:   detail,
+			}
 		}
 	}
 	return out, credits, creditsErr

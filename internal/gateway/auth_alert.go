@@ -147,7 +147,9 @@ func (p *Pool) alertAuth(pool, seat string, status int, err error) {
 
 func (p *Pool) alertCodex(c CodexCandidate, status int, err error) {
 	pool := BackendCodex
-	if c.AuthMode == codex.AuthModeAPIKey {
+	if c.Account.IsRelay() {
+		pool = "relay"
+	} else if c.AuthMode == codex.AuthModeAPIKey {
 		pool = apiPool
 	}
 	p.alertAuth(pool, registry.SafeAlias(c.Account.Name, c.ID), status, err)
