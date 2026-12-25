@@ -319,3 +319,208 @@ func TestCodexIgniteFailureNeverRecordsCooldown(t *testing.T) {
 		t.Fatalf("expected retry without failure cooldown: log=%q calls=%d", log, calls.Load())
 	}
 }
+
+func TestIgniteScheduledAndSuddenResetCoverageAcrossPools(t *testing.T) {
+	now := time.Date(2026, 12, 24, 17, 0, 0, 0, time.UTC)
+	env := newTestEnv(t, false)
+	agyStore := registry.NewStore(env.storeDir)
+	if _, err := agyStore.Upsert(makeCLIToken(t, "agy@example.com", "sub-agy", "ref-agy"), "agy-seat", true); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeAgy := &fakeIgniteUsage{groups: map[string]usage.Groups{}}
+	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-store"), filepath.Join(env.dir, "codex-home"))
+	ws1, ws2 := "ws-team-1", "ws-team-2"
+	e1, e2 := "team1@codex.test", "team2@codex.test"
+	if err := codexStore.Save(&codex.AccountsStore{
+		Version: 1,
+		Accounts: []codex.StoredAccount{
+			{ID: "c1", Name: "team1", Email: &e1, AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok1", AccountID: &ws1}},
+			{ID: "c2", Name: "team2", Email: &e2, AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok2", AccountID: &ws2}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	codexPhase := "zero_weekly"
+	var codexWarmups []string
+	var curNow time.Time
+	codexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		phase := codexPhase
+		at := curNow
+		acctID := r.Header.Get("chatgpt-account-id")
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/usage":
+			w.Header().Set("Content-Type", "application/json")
+			switch phase {
+			case "zero_weekly":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"plan_type": "team",
+					"rate_limit": map[string]any{
+						"primary_window":   map[string]any{"used_percent": 0, "limit_window_seconds": 18000, "reset_at": at.Add(5 * time.Hour).Unix()},
+						"secondary_window": map[string]any{"used_percent": 100, "limit_window_seconds": 604800, "reset_at": at.Add(48 * time.Hour).Unix()},
+					},
+				})
+			case "weekly_reset":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"plan_type": "team",
+					"rate_limit": map[string]any{
+						"primary_window":   map[string]any{"used_percent": 0, "limit_window_seconds": 18000, "reset_at": at.Add(5 * time.Hour).Unix()},
+						"secondary_window": map[string]any{"used_percent": 0, "limit_window_seconds": 604800, "reset_at": at.Add(7 * 24 * time.Hour).Unix()},
+					},
+				})
+			case "sudden_5h_reset":
+				// 5h suddenly resets (expired past reset_at), weekly still 82% ticking.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"plan_type": "team",
+					"rate_limit": map[string]any{
+						"primary_window":   map[string]any{"used_percent": 0, "limit_window_seconds": 18000, "reset_at": at.Add(-10 * time.Second).Unix()},
+						"secondary_window": map[string]any{"used_percent": 18, "limit_window_seconds": 604800, "reset_at": at.Add(5 * 24 * time.Hour).Unix()},
+					},
+				})
+			}
+		case "/warmup":
+			mu.Lock()
+			codexWarmups = append(codexWarmups, acctID)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer codexSrv.Close()
+
+	runIgnite := func(at time.Time) igniteReport {
+		t.Helper()
+		mu.Lock()
+		curNow = at
+		mu.Unlock()
+		app, out, errOut := env.app("")
+		app.Now = func() time.Time { return at }
+		app.UsageGroups = fakeAgy
+		app.UsageIgniter = fakeAgy
+		app.CodexStore = codexStore
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.CodexUsage = &codex.UsageClient{
+			UsageURL:   codexSrv.URL + "/usage",
+			WarmupURL:  codexSrv.URL + "/warmup",
+			HTTPClient: codexSrv.Client(),
+			Now:        func() time.Time { return at },
+		}
+		if code := app.Run([]string{"ignite", "--json"}); code != 0 {
+			t.Fatalf("ignite exit=%d out=%s err=%s", code, out, errOut)
+		}
+		var rep igniteReport
+		if err := json.Unmarshal(decodeTestEnvelope(t, out).Data, &rep); err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+
+	// Phase 1: Agy Gemini has scheduled 5h reset (weekly 88%), 3p has 0% weekly (vetoed), Codex Team seats have 0% weekly (vetoed).
+	fakeAgy.groups["agy@example.com"] = usage.Groups{
+		UpdatedAt: now,
+		Groups: []usage.Group{
+			{
+				ModelGroup: "gemini-4",
+				Name:       "Gemini Models",
+				Buckets: []usage.GroupBucket{
+					{ID: "gemini-weekly", Window: "weekly", RemainingFraction: 0.88, RemainingPercent: 88, ResetTime: now.Add(2 * 24 * time.Hour).Format(time.RFC3339)},
+					{ID: "gemini-5h", Window: "5h", RemainingFraction: 1, RemainingPercent: 100, ResetTime: now.Add(5 * time.Hour).Format(time.RFC3339)},
+				},
+			},
+			{
+				ModelGroup: "3p",
+				Name:       "Claude and GPT models",
+				Buckets: []usage.GroupBucket{
+					{ID: "3p-weekly", Window: "weekly", RemainingFraction: 0, RemainingPercent: 0, ResetTime: now.Add(2 * 24 * time.Hour).Format(time.RFC3339)},
+					{ID: "3p-5h", Window: "5h", RemainingFraction: 1, RemainingPercent: 100, ResetTime: now.Add(5 * time.Hour).Format(time.RFC3339)},
+				},
+			},
+		},
+	}
+	rep1 := runIgnite(now)
+	if len(rep1.Ignited) != 1 || rep1.Ignited[0].Group != "Gemini Models" || rep1.Ignited[0].Window != "5h" {
+		t.Fatalf("phase 1 ignited = %+v, want only Gemini Models 5h", rep1.Ignited)
+	}
+	if len(codexWarmups) != 0 {
+		t.Fatalf("phase 1 must not ignite 0%%-weekly Codex seats, got %v", codexWarmups)
+	}
+
+	// Phase 2 (4 minutes later, past 3m cooldown): sudden early full reset on Agy Gemini + 3p AND scheduled weekly reset on both Codex Team seats.
+	t2 := now.Add(4 * time.Minute)
+	fakeAgy.groups["agy@example.com"] = usage.Groups{
+		UpdatedAt: t2,
+		Groups: []usage.Group{
+			{
+				ModelGroup: "gemini-4",
+				Name:       "Gemini Models",
+				Buckets: []usage.GroupBucket{
+					{ID: "gemini-weekly", Window: "weekly", RemainingFraction: 1, RemainingPercent: 100, ResetTime: ""},
+					{ID: "gemini-5h", Window: "5h", RemainingFraction: 1, RemainingPercent: 100, ResetTime: ""},
+				},
+			},
+			{
+				ModelGroup: "3p",
+				Name:       "Claude and GPT models",
+				Buckets: []usage.GroupBucket{
+					{ID: "3p-weekly", Window: "weekly", RemainingFraction: 1, RemainingPercent: 100, ResetTime: t2.Add(7 * 24 * time.Hour).Format(time.RFC3339)},
+					{ID: "3p-5h", Window: "5h", RemainingFraction: 1, RemainingPercent: 100, ResetTime: t2.Add(5 * time.Hour).Format(time.RFC3339)},
+				},
+			},
+		},
+	}
+	mu.Lock()
+	codexPhase = "weekly_reset"
+	mu.Unlock()
+	rep2 := runIgnite(t2)
+	if len(rep2.Ignited) != 4 {
+		t.Fatalf("phase 2 ignited = %d (%+v), want 4 (Gemini + 3p + 2 Codex Team seats)", len(rep2.Ignited), rep2.Ignited)
+	}
+	if len(codexWarmups) != 2 {
+		t.Fatalf("phase 2 codex warmups = %v, want 2", codexWarmups)
+	}
+
+	// Phase 3 (4 minutes after phase 2): sudden early 5h reset on Codex Team seats with expired past reset_at while weekly is 82%.
+	t3 := t2.Add(4 * time.Minute)
+	fakeAgy.groups["agy@example.com"] = usage.Groups{
+		UpdatedAt: t3,
+		Groups: []usage.Group{
+			{
+				ModelGroup: "gemini-4",
+				Name:       "Gemini Models",
+				Buckets: []usage.GroupBucket{
+					{ID: "gemini-weekly", Window: "weekly", RemainingFraction: 0.999998, RemainingPercent: 100, ResetTime: t3.Add(7*24*time.Hour - 4*time.Minute).Format(time.RFC3339)},
+					{ID: "gemini-5h", Window: "5h", RemainingFraction: 0.999997, RemainingPercent: 100, ResetTime: t3.Add(5*time.Hour - 4*time.Minute).Format(time.RFC3339)},
+				},
+			},
+			{
+				ModelGroup: "3p",
+				Name:       "Claude and GPT models",
+				Buckets: []usage.GroupBucket{
+					{ID: "3p-weekly", Window: "weekly", RemainingFraction: 0.999998, RemainingPercent: 100, ResetTime: t3.Add(7*24*time.Hour - 4*time.Minute).Format(time.RFC3339)},
+					{ID: "3p-5h", Window: "5h", RemainingFraction: 0.999997, RemainingPercent: 100, ResetTime: t3.Add(5*time.Hour - 4*time.Minute).Format(time.RFC3339)},
+				},
+			},
+		},
+	}
+	mu.Lock()
+	codexPhase = "sudden_5h_reset"
+	mu.Unlock()
+	rep3 := runIgnite(t3)
+	if len(rep3.Ignited) != 2 {
+		t.Fatalf("phase 3 ignited = %d (%+v), want 2 Codex sudden 5h resets only", len(rep3.Ignited), rep3.Ignited)
+	}
+	for _, item := range rep3.Ignited {
+		if item.Provider != "codex" || item.Window != "5h" {
+			t.Fatalf("phase 3 unexpected ignite item: %+v", item)
+		}
+	}
+	if len(rep3.AlreadyActive) != 2 {
+		t.Fatalf("phase 3 agy already_active = %d, want 2", len(rep3.AlreadyActive))
+	}
+}

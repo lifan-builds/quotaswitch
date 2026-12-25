@@ -49,7 +49,7 @@ func GroupNeedsIgnite(group Group, now time.Time) (bool, string) {
 		if win == "weekly" {
 			winDur = 7 * 24 * time.Hour
 		}
-		if resetAt, ok := b.ResetAt(); ok && resetAt.Sub(now) < winDur-igniteResetSlack {
+		if resetAt, ok := b.ResetAt(); ok && resetAt.After(now) && resetAt.Sub(now) < winDur-igniteResetSlack {
 			continue
 		}
 		if win == "5h" {

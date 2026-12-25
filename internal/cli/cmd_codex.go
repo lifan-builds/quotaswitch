@@ -641,8 +641,8 @@ func (a *App) cmdCodexRotate(args []string) int {
 	if *watch {
 		var lastIgnite time.Time
 		ignEvery := *igniteInterval
-		if ignEvery < time.Minute {
-			ignEvery = time.Minute
+		if ignEvery < 10*time.Second {
+			ignEvery = 10 * time.Second
 		}
 		watchStep := func() int {
 			code := step()

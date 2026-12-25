@@ -629,6 +629,17 @@ func TestAICodeCatalogPartialUnverifiedAndStaleStates(t *testing.T) {
 		if snap.Sample == nil || snap.Sample.Source != cloudCodeSource || *snap.Sample.FiveHour.RemainingPercent != 60 || *snap.Sample.Weekly.RemainingPercent != 15 {
 			t.Fatalf("expected verified cloudcode 3p 60/15, got %+v", snap.Sample)
 		}
+		// FetchGroups (used by ignite) must also verify unverified reset-less 3p via CloudCode under default ctx.
+		groups, err := c.FetchGroups(t.Context(), usageTestToken(usageTestNow.Add(time.Hour)))
+		if err != nil {
+			t.Fatalf("FetchGroups error = %v", err)
+		}
+		if groups.Sample == nil || groups.Sample.Source != cloudCodeSource || len(groups.Groups) != 2 {
+			t.Fatalf("expected FetchGroups to verify 3p via cloudcode, got %+v", groups)
+		}
+		if need, _ := GroupNeedsIgnite(groups.Groups[1], usageTestNow); need {
+			t.Fatalf("verified ticking 3p group (60/15) must not report GroupNeedsIgnite=true: %+v", groups.Groups[1])
+		}
 	})
 
 	t.Run("stale cache rejects PrimaryHeadroom for both families", func(t *testing.T) {

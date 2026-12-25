@@ -186,11 +186,21 @@ func (q QuotaSnapshot) MinRemainingPercent() int {
 	return minPct
 }
 
+func (q QuotaSnapshot) subscriptionWindowExhausted() bool {
+	if q.FiveHour != nil && (q.FiveHour.RemainingPercent <= 0 || q.FiveHour.UsedPercent >= 100) {
+		return true
+	}
+	if q.Weekly != nil && (q.Weekly.RemainingPercent <= 0 || q.Weekly.UsedPercent >= 100) {
+		return true
+	}
+	return false
+}
+
 // NeedsIgnite reports whether a subscription Codex account has an untouched
 // 100% rolling window whose refresh timer has not started ticking yet.
 func (q QuotaSnapshot) NeedsIgnite(now time.Time) (bool, string) {
 	plan := strings.ToLower(strings.TrimSpace(q.Plan))
-	if plan == "api_key" || plan == "relay" || q.Exhausted() {
+	if plan == "api_key" || plan == "relay" || q.IncludedLimitReached || q.subscriptionWindowExhausted() {
 		return false, ""
 	}
 	need5h := codexWindowNeedsIgnite(q.FiveHour, 5*time.Hour, now)
@@ -215,7 +225,7 @@ func codexWindowNeedsIgnite(w *Window, defaultDur time.Duration, now time.Time) 
 	if w.WindowSeconds > 0 {
 		dur = time.Duration(w.WindowSeconds) * time.Second
 	}
-	if w.ResetsAt != nil && w.ResetsAt.Sub(now) < dur-codexIgniteResetSlack {
+	if w.ResetsAt != nil && w.ResetsAt.After(now) && w.ResetsAt.Sub(now) < dur-codexIgniteResetSlack {
 		return false
 	}
 	return true

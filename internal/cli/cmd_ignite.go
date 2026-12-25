@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	defaultIgniteInterval = 5 * time.Minute
-	igniteCooldown        = 10 * time.Minute
+	defaultIgniteInterval = 1 * time.Minute
+	igniteCooldown        = 3 * time.Minute
 	igniteTimeout         = 60 * time.Second
 )
 

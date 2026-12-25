@@ -15,8 +15,12 @@ import (
 func TestQuotaSnapshotNeedsIgnite(t *testing.T) {
 	now := time.Date(2026, 11, 24, 2, 50, 0, 0, time.UTC)
 	full5h := now.Add(5 * time.Hour)
+	quantized5h := now.Add(4*time.Hour + 59*time.Minute)
+	expired5h := now.Add(-30 * time.Second)
 	ticking5h := now.Add(4*time.Hour + 50*time.Minute)
 	fullWeekly := now.Add(7 * 24 * time.Hour)
+	quantizedWeekly := now.Add(7*24*time.Hour - time.Minute)
+	expiredWeekly := now.Add(-30 * time.Second)
 	tickingWeekly := now.Add(5 * 24 * time.Hour)
 
 	tests := []struct {
@@ -26,21 +30,60 @@ func TestQuotaSnapshotNeedsIgnite(t *testing.T) {
 		wantWin string
 	}{
 		{
-			name: "5h untouched while weekly already ticking",
+			name: "scheduled 5h reset while weekly is 88 percent ticking",
 			snap: QuotaSnapshot{
 				Plan:     "team",
 				FiveHour: &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &full5h, WindowSeconds: 18000},
-				Weekly:   &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &tickingWeekly, WindowSeconds: 604800},
+				Weekly:   &Window{RemainingPercent: 88, UsedPercent: 12, ResetsAt: &tickingWeekly, WindowSeconds: 604800},
 			},
 			want:    true,
 			wantWin: "5h",
 		},
 		{
-			name: "both untouched",
+			name: "scheduled weekly reset both untouched",
 			snap: QuotaSnapshot{
 				Plan:     "team",
 				FiveHour: &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &full5h, WindowSeconds: 18000},
 				Weekly:   &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &fullWeekly, WindowSeconds: 604800},
+			},
+			want:    true,
+			wantWin: "5h+weekly",
+		},
+		{
+			name: "scheduled weekly reset on weekly-only prolite plan",
+			snap: QuotaSnapshot{
+				Plan:   "self_serve_business_prolite",
+				Weekly: &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &fullWeekly, WindowSeconds: 604800},
+			},
+			want:    true,
+			wantWin: "weekly",
+		},
+		{
+			name: "sudden early 5h reset with nil ResetsAt",
+			snap: QuotaSnapshot{
+				Plan:     "team",
+				FiveHour: &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: nil, WindowSeconds: 18000},
+				Weekly:   &Window{RemainingPercent: 60, UsedPercent: 40, ResetsAt: &tickingWeekly, WindowSeconds: 604800},
+			},
+			want:    true,
+			wantWin: "5h",
+		},
+		{
+			name: "sudden early full reset with expired past ResetsAt",
+			snap: QuotaSnapshot{
+				Plan:     "team",
+				FiveHour: &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &expired5h, WindowSeconds: 18000},
+				Weekly:   &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &expiredWeekly, WindowSeconds: 604800},
+			},
+			want:    true,
+			wantWin: "5h+weekly",
+		},
+		{
+			name: "sudden early full reset with minute-quantized ResetsAt",
+			snap: QuotaSnapshot{
+				Plan:     "team",
+				FiveHour: &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &quantized5h, WindowSeconds: 18000},
+				Weekly:   &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &quantizedWeekly, WindowSeconds: 604800},
 			},
 			want:    true,
 			wantWin: "5h+weekly",
@@ -55,9 +98,9 @@ func TestQuotaSnapshotNeedsIgnite(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "api_key credit grant is never ignited",
+			name: "api_key and relay plans are never ignited",
 			snap: QuotaSnapshot{
-				Plan:   "api_key",
+				Plan:   "relay",
 				Weekly: &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &fullWeekly},
 			},
 			want: false,
@@ -68,6 +111,28 @@ func TestQuotaSnapshotNeedsIgnite(t *testing.T) {
 				Plan:     "team",
 				FiveHour: &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &full5h, WindowSeconds: 18000},
 				Weekly:   &Window{RemainingPercent: 0, UsedPercent: 100, ResetsAt: &tickingWeekly, WindowSeconds: 604800},
+			},
+			want: false,
+		},
+		{
+			name: "exhausted weekly with positive paid credits still vetoes ignite",
+			snap: QuotaSnapshot{
+				Plan:          "team",
+				HasCredits:    true,
+				CreditBalance: "$25.00",
+				FiveHour:      &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &full5h, WindowSeconds: 18000},
+				Weekly:        &Window{RemainingPercent: 0, UsedPercent: 100, ResetsAt: &tickingWeekly, WindowSeconds: 604800},
+			},
+			want: false,
+		},
+		{
+			name: "included limit reached vetoes ignite even if credits unlimited",
+			snap: QuotaSnapshot{
+				Plan:                 "team",
+				IncludedLimitReached: true,
+				UnlimitedCredits:     true,
+				FiveHour:             &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &full5h, WindowSeconds: 18000},
+				Weekly:               &Window{RemainingPercent: 100, UsedPercent: 0, ResetsAt: &fullWeekly, WindowSeconds: 604800},
 			},
 			want: false,
 		},

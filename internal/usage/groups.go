@@ -48,7 +48,7 @@ type GroupsProvider interface {
 }
 
 func (c *Client) FetchGroups(ctx context.Context, token *agy.TokenFile) (Groups, error) {
-	full, err := c.fetch(ctx, token, false)
+	full, err := c.fetch(ctx, token, false, true)
 	return full.Groups, err
 }
 

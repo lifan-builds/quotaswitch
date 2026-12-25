@@ -223,21 +223,21 @@ func DefaultUserAgent(version string) string {
 }
 
 func (c *Client) Fetch(ctx context.Context, _ string, token *agy.TokenFile) (Snapshot, error) {
-	full, err := c.fetch(ctx, token, false)
+	full, err := c.fetch(ctx, token, false, false)
 	return full.Snapshot, err
 }
 
 func (c *Client) FetchFull(ctx context.Context, _ string, token *agy.TokenFile) (Full, error) {
-	return c.fetch(ctx, token, true)
+	return c.fetch(ctx, token, true, true)
 }
 
-func (c *Client) fetch(ctx context.Context, token *agy.TokenFile, withDetail bool) (Full, error) {
+func (c *Client) fetch(ctx context.Context, token *agy.TokenFile, withDetail, verifyAllGroups bool) (Full, error) {
 	for attempt := 0; ; attempt++ {
 		accessToken, err := c.accessToken(ctx, token)
 		if err != nil {
 			return Full{}, err
 		}
-		full, err := c.fetchQuota(ctx, accessToken, withDetail)
+		full, err := c.fetchQuota(ctx, accessToken, withDetail, verifyAllGroups)
 		if attempt == 0 && (errors.Is(err, ErrAuth) || errors.Is(full.Err, ErrAuth)) && token.HasRefreshToken() {
 			c.evictCachedAccessToken(token)
 			continue
@@ -246,7 +246,7 @@ func (c *Client) fetch(ctx context.Context, token *agy.TokenFile, withDetail boo
 	}
 }
 
-func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail bool) (Full, error) {
+func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail, verifyAllGroups bool) (Full, error) {
 	plan, ai := c.fetchAICode(ctx, accessToken)
 	var aiFull Full
 	var aiCandidate bool
@@ -259,7 +259,7 @@ func (c *Client) fetchQuota(ctx context.Context, accessToken string, withDetail 
 		expected := aiFull.Snapshot.Sample.ExpectedGroup
 		legacyOnly := catalog == "gemini-3" || (hasModelGroup(aiFull.Groups.Groups, "gemini-3") && !hasGemini4Group(aiFull.Groups.Groups))
 		explicitLegacy := legacyOnly && t.source == "explicit" && expected == "gemini-3"
-		aiUnverified3P = expected == "3p" && !has3P && isUnverifiedFull3P(aiFull.Snapshot)
+		aiUnverified3P = !has3P && ((expected == "3p" && isUnverifiedFull3P(aiFull.Snapshot)) || (verifyAllGroups && hasUnverifiedFull3PGroup(aiFull.Snapshot.Groups)))
 		hasModernGemini4 := hasCompleteGemini4(aiFull.Snapshot.Groups)
 
 		if aiFull.Snapshot.Sample.Complete() && !aiUnverified3P && (explicitLegacy || (!legacyOnly && hasModernGemini4)) {
@@ -370,9 +370,22 @@ func hasCompleteGemini4(groups []GroupSummary) bool {
 	return false
 }
 
+func isUnverifiedFull3PWindow(five, weekly *Window) bool {
+	return five != nil && five.RemainingPercent == 100 && five.ResetsAt == nil &&
+		weekly != nil && weekly.RemainingPercent == 100 && weekly.ResetsAt == nil
+}
+
 func isUnverifiedFull3P(s Snapshot) bool {
-	return s.FiveHour != nil && s.FiveHour.RemainingPercent == 100 && s.FiveHour.ResetsAt == nil &&
-		s.Weekly != nil && s.Weekly.RemainingPercent == 100 && s.Weekly.ResetsAt == nil
+	return isUnverifiedFull3PWindow(s.FiveHour, s.Weekly)
+}
+
+func hasUnverifiedFull3PGroup(groups []GroupSummary) bool {
+	for _, g := range groups {
+		if g.ModelGroup == "3p" && isUnverifiedFull3PWindow(g.FiveHour, g.Weekly) {
+			return true
+		}
+	}
+	return false
 }
 
 func sampleWindowCount(s Snapshot) int {

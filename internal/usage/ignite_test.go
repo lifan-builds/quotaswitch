@@ -80,6 +80,58 @@ func TestGroupNeedsIgnite(t *testing.T) {
 			},
 			wantNeed: false,
 		},
+		{
+			name: "scheduled 5h reset on gemini-4 while weekly is 88 percent ticking",
+			group: Group{
+				ModelGroup: "gemini-4",
+				Name:       "Gemini Models",
+				Buckets: []GroupBucket{
+					{ID: "gemini-weekly", Window: "weekly", RemainingFraction: 0.88, RemainingPercent: 88, ResetTime: now.Add(3 * 24 * time.Hour).Format(time.RFC3339)},
+					{ID: "gemini-5h", Window: "5h", RemainingFraction: 1, RemainingPercent: 100, ResetTime: now.Add(5 * time.Hour).Format(time.RFC3339)},
+				},
+			},
+			wantNeed: true,
+			wantWin:  "5h",
+		},
+		{
+			name: "sudden early 5h reset with empty reset_time while weekly ticking",
+			group: Group{
+				ModelGroup: "gemini-4",
+				Name:       "Gemini Models",
+				Buckets: []GroupBucket{
+					{ID: "gemini-weekly", Window: "weekly", RemainingFraction: 0.72, RemainingPercent: 72, ResetTime: now.Add(4 * 24 * time.Hour).Format(time.RFC3339)},
+					{ID: "gemini-5h", Window: "5h", RemainingFraction: 1, RemainingPercent: 100, ResetTime: ""},
+				},
+			},
+			wantNeed: true,
+			wantWin:  "5h",
+		},
+		{
+			name: "sudden early full reset with expired past reset_time",
+			group: Group{
+				ModelGroup: "gemini-4",
+				Name:       "Gemini Models",
+				Buckets: []GroupBucket{
+					{ID: "gemini-5h", Window: "5h", RemainingFraction: 1, RemainingPercent: 100, ResetTime: now.Add(-15 * time.Second).Format(time.RFC3339)},
+					{ID: "gemini-weekly", Window: "weekly", RemainingFraction: 1, RemainingPercent: 100, ResetTime: now.Add(-15 * time.Second).Format(time.RFC3339)},
+				},
+			},
+			wantNeed: true,
+			wantWin:  "5h+weekly",
+		},
+		{
+			name: "sudden early full reset with minute-quantized reset_time",
+			group: Group{
+				ModelGroup: "3p",
+				Name:       "Claude and GPT models",
+				Buckets: []GroupBucket{
+					{ID: "3p-5h", Window: "5h", RemainingFraction: 1, RemainingPercent: 100, ResetTime: now.Add(4*time.Hour + 59*time.Minute).Format(time.RFC3339)},
+					{ID: "3p-weekly", Window: "weekly", RemainingFraction: 1, RemainingPercent: 100, ResetTime: now.Add(7*24*time.Hour - time.Minute).Format(time.RFC3339)},
+				},
+			},
+			wantNeed: true,
+			wantWin:  "5h+weekly",
+		},
 	}
 
 	for _, tc := range tests {
