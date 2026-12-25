@@ -37,6 +37,8 @@ type App struct {
 	CodexUsage            *codex.UsageClient
 	CodexOps              *codex.ProcessOps
 	OrcaExec              func(args []string) (stdout, stderr string, exitCode int, err error)
+	GHExec                func(args []string) (stdout, stderr string, exitCode int, err error)
+	CollectDiagnostics    func() (string, error)
 	AntigravityDataDir    string
 	GatewaySettingsPath   string
 	GatewayListenAddr     string
@@ -185,6 +187,8 @@ func (a *App) Run(args []string) int {
 		return a.cmdGateway(rest)
 	case "service", "daemon":
 		return a.cmdService(rest)
+	case "report-issue":
+		return a.cmdReportIssue(rest)
 	default:
 		return a.usageTop("unknown command %q", command)
 	}

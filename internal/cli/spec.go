@@ -508,6 +508,35 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
+		Name:     "report-issue",
+		Group:    "Other",
+		Synopsis: "report-issue --category <cat> --title <title> --description <desc>",
+		Summary:  "Draft or submit a sanitized GitHub issue for QuotaSwitch",
+		Usage: []string{
+			"quotaswitch report-issue --category <bug|wrong_behavior|missing_feature|compatibility|docs|other>",
+			"                         --title <text> --description <text>",
+			"                         [--tool-name <name>] [--include-diagnostics] [--confirm] [--json]",
+		},
+		Description: "Validate and draft a sanitized GitHub issue for lifan-builds/quotaswitch.\n" +
+			"User-supplied fields are hard-rejected if they contain secrets, credentials,\n" +
+			"emails, account IDs/UUIDs, phone numbers, payment cards, or raw home paths.\n" +
+			"By default (--confirm=false), prints a draft_ready summary and a prefilled\n" +
+			"GitHub issue URL without making network calls. Pass --confirm after reviewing\n" +
+			"the exact draft to submit via an authenticated gh CLI.",
+		Options: []OptionSpec{
+			{Flag: "--category <name>", Description: "Issue category: bug, wrong_behavior, missing_feature, compatibility, docs, or other"},
+			{Flag: "--title <text>", Description: "Single-line issue title (3-160 characters)"},
+			{Flag: "--description <text>", Description: "Issue description (10-4000 characters)"},
+			{Flag: "--tool-name <name>", Description: "Optional tool or subcommand name related to the issue"},
+			{Flag: "--include-diagnostics", Description: "Include auto-sanitized version, OS/arch, and service status"},
+			{Flag: "--confirm", Description: "Submit via gh issue create (default false: draft_ready + githubIssueUrl)"},
+		},
+		Examples: []string{
+			"quotaswitch report-issue --category bug --title 'Gateway timeout' --description 'Explain reproduction steps here' --json",
+			"quotaswitch report-issue --category bug --title 'Gateway timeout' --description 'Explain reproduction steps here' --include-diagnostics --confirm",
+		},
+	},
+	{
 		Name:        "version",
 		Group:       "Other",
 		Synopsis:    "version [--check]",
