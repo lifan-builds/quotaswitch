@@ -203,24 +203,33 @@ func parseSummary(ctx context.Context, summary quotaSummaryResponse, plan string
 	return Full{Snapshot: snap, Groups: groups}
 }
 
-// Some plans explicitly include Argon or Flash in the Neon group. A
-// standalone pool takes precedence over a shared description.
+// Argon has its own quota pool only when the plan lists a standalone Argon
+// group. The unified CloudCode summary never itemizes Argon, so there it is
+// served from the shared Gemini 4 group even when the description omits it.
+// AI Code lists pools explicitly: Argon joins Gemini 4 only when named, and
+// Flash likewise.
 func (groups Groups) expectedGroup(model string) string {
 	want := modelGroup(model)
 	if want != "gemini-4-argon" && want != "gemini-3" {
 		return want
 	}
-	group := want
+	standalone := false
+	shared := false
 	for _, g := range groups.Groups {
 		if g.ModelGroup == want {
-			return want
+			standalone = true
 		}
-		desc := modelSeparators.Replace(strings.ToLower(g.Description))
-		if g.ModelGroup == "gemini-4" && strings.Contains(desc, want) {
-			group = g.ModelGroup
+		if g.ModelGroup == "gemini-4" && strings.Contains(modelSeparators.Replace(strings.ToLower(g.Description)), want) {
+			shared = true
 		}
 	}
-	return group
+	switch {
+	case standalone:
+		return want
+	case shared, want == "gemini-4-argon" && groups.source == cloudCodeSource:
+		return "gemini-4"
+	}
+	return want
 }
 
 func (groups Groups) Snapshot(ctx context.Context) Snapshot {

@@ -202,6 +202,7 @@ func TestFetchGroupsRetriesOnAuthError(t *testing.T) {
 func TestModelWindowProvenance(t *testing.T) {
 	const other = `{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-5h","remainingFraction":1},{"bucketId":"3p-weekly","remainingFraction":1}]}`
 	const gemini = `{"displayName":"Gemini Models","description":"Gemini 4 Neon, Gemini 4 Carbon","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.86},{"bucketId":"gemini-weekly","remainingFraction":0.05}]}`
+	const argon = `{"displayName":"Gemini 4 Argon","buckets":[{"bucketId":"gemini-4-argon-5h","remainingFraction":0.7},{"bucketId":"gemini-4-argon-weekly","remainingFraction":0.6}]}`
 	for _, tc := range []struct {
 		name, model, groups, sampled string
 		five, weekly                 int
@@ -218,7 +219,12 @@ func TestModelWindowProvenance(t *testing.T) {
 		{"mismatch", DefaultModel, other, "3p", -1, -1, []string{GroupMismatch}},
 		{"unified neon", DefaultModel, strings.Replace(gemini, "Gemini 4 Carbon", "Gemini 4 Argon, Gemini 3.8 Flash", 1), "gemini-4", 86, 5, []string{LowWeekly}},
 		{"unified argon", "gemini-4-argon", strings.Replace(gemini, "Gemini 4 Carbon", "Gemini 4 Argon, Gemini 3.8 Flash", 1), "gemini-4", 86, 5, []string{LowWeekly}},
-		{"argon separate", "gemini-4-argon", gemini, "gemini-4", -1, -1, []string{GroupMismatch}},
+		{"argon unnamed in shared group", "gemini-4-argon", gemini, "gemini-4", 86, 5, []string{LowWeekly}},
+		{"argon display name", "Gemini 4 Argon", other + "," + strings.Replace(gemini, "Gemini 4 Neon, Gemini 4 Carbon", "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen", 1), "gemini-4", 86, 5, []string{LowWeekly}},
+		{"argon standalone pool", "Gemini 4 Argon", gemini + "," + argon, "gemini-4-argon", 70, 60, nil},
+		{"argon vs 3p only", "Gemini 4 Argon", other, "3p", -1, -1, []string{GroupMismatch}},
+		{"claude vs gemini only", "claude-opus", gemini, "gemini-4", -1, -1, []string{GroupMismatch}},
+		{"flash unnamed stays distinct", "gemini-3.8-flash", gemini, "gemini-4", -1, -1, []string{GroupMismatch}},
 		{"legacy only", DefaultModel, strings.Replace(gemini, "Gemini 4 Neon, Gemini 4 Carbon", "Gemini Flash, Gemini Pro", 1), "gemini-3", -1, -1, []string{GroupMismatch}},
 		{"unknown group", DefaultModel, strings.Replace(gemini, "Gemini 4 Neon, Gemini 4 Carbon", "", 1), "unknown", -1, -1, nil},
 		{"unknown model", "other", gemini, "gemini-4", -1, -1, nil},
@@ -248,6 +254,18 @@ func TestModelWindowProvenance(t *testing.T) {
 			check(s.FiveHour, full.Snapshot.FiveHour, tc.five)
 			check(s.Weekly, full.Snapshot.Weekly, tc.weekly)
 		})
+	}
+}
+
+func TestAICodeArgonUnnamedStaysSeparate(t *testing.T) {
+	var summary quotaSummaryResponse
+	raw := `{"groups":[{"displayName":"Gemini Models","description":"Gemini 4 Neon, Gemini 4 Carbon","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.86},{"bucketId":"gemini-weekly","remainingFraction":0.5}]}]}`
+	if err := json.Unmarshal([]byte(raw), &summary); err != nil {
+		t.Fatal(err)
+	}
+	s := parseSummary(WithModel(t.Context(), "Gemini 4 Argon", "active"), summary, "Ultra", usageTestNow, aiCodeSource, "gemini-4").Snapshot.Sample
+	if s.ExpectedGroup != "gemini-4-argon" || s.SampledGroup != "gemini-4" || !slices.Equal(s.Warnings, []string{GroupMismatch}) || s.Complete() {
+		t.Fatalf("sample = %+v", s)
 	}
 }
 
