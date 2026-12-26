@@ -30,6 +30,11 @@ type authAlert struct {
 	Action    string    `json:"recommended_action"`
 }
 
+type lowHeadroomAlert struct {
+	seat      string
+	remaining int
+}
+
 // StartAuthAlerts runs once before serving. Only the consumer touches the filesystem.
 func (p *Pool) StartAuthAlerts(ctx context.Context) {
 	path := os.Getenv("QUOTASWITCH_AUTH_ALERT")
@@ -41,8 +46,19 @@ func (p *Pool) StartAuthAlerts(ctx context.Context) {
 		path = filepath.Join(home, ".local", "state", "quotaswitch", "events", "auth-alert.json")
 	}
 	p.alerts = make(chan authAlert, 32)
+	last := map[string]time.Time{}
+	if raw, err := os.ReadFile(path); err == nil {
+		var prev authAlert
+		if json.Unmarshal(raw, &prev) == nil && prev.Pool != "" && prev.Reason != "" {
+			if !prev.Timestamp.IsZero() {
+				last[prev.Pool+"/"+prev.Reason] = prev.Timestamp
+			}
+			if prev.Reason == "low_headroom" && prev.Remaining != nil {
+				p.recordLowHeadroom(prev.Pool, prev.Seat, *prev.Remaining)
+			}
+		}
+	}
 	go func() {
-		last := map[string]time.Time{}
 		for {
 			select {
 			case <-ctx.Done():
@@ -54,11 +70,35 @@ func (p *Pool) StartAuthAlerts(ctx context.Context) {
 	}()
 }
 
-func (p *Pool) writeAlert(path string, last map[string]time.Time, e authAlert) {
-	key := e.Pool + "/" + e.Reason
-	if e.Timestamp.Sub(last[key]) < 30*time.Minute {
-		return
+func (p *Pool) recordLowHeadroom(pool, seat string, remaining int) {
+	p.mu.Lock()
+	if p.activeLowHeadroom == nil {
+		p.activeLowHeadroom = make(map[string]lowHeadroomAlert)
 	}
+	p.activeLowHeadroom[pool] = lowHeadroomAlert{seat: seat, remaining: remaining}
+	p.mu.Unlock()
+}
+
+func (p *Pool) clearLowHeadroom(pool string) {
+	p.mu.Lock()
+	delete(p.activeLowHeadroom, pool)
+	p.mu.Unlock()
+}
+
+func (p *Pool) sameLowHeadroom(pool, seat string, remaining int) bool {
+	p.mu.Lock()
+	prev, ok := p.activeLowHeadroom[pool]
+	p.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if prev.remaining == 0 && remaining == 0 {
+		return true
+	}
+	return prev.seat == seat && prev.remaining == remaining
+}
+
+func (p *Pool) writeAlert(path string, last map[string]time.Time, e authAlert) {
 	if e.Reason == "low_headroom" && e.Pool != apiPool {
 		p.mu.Lock()
 		seats := p.alertSeats[e.Pool]
@@ -75,12 +115,23 @@ func (p *Pool) writeAlert(path string, last map[string]time.Time, e authAlert) {
 			}
 		}
 		if e.Remaining == nil {
+			p.clearLowHeadroom(e.Pool)
 			return
 		}
+	}
+	key := e.Pool + "/" + e.Reason
+	if !last[key].IsZero() && e.Timestamp.Sub(last[key]) < 30*time.Minute {
+		return
+	}
+	if e.Reason == "low_headroom" && e.Remaining != nil && p.sameLowHeadroom(e.Pool, e.Seat, *e.Remaining) {
+		return
 	}
 	raw, err := json.Marshal(e)
 	if err == nil && backup.WriteFileAtomic(path, raw, 0600) == nil {
 		last[key] = e.Timestamp
+		if e.Reason == "low_headroom" && e.Remaining != nil {
+			p.recordLowHeadroom(e.Pool, e.Seat, *e.Remaining)
+		}
 	}
 }
 
@@ -155,22 +206,55 @@ func (p *Pool) alertCodex(c CodexCandidate, status int, err error) {
 	p.alertAuth(pool, registry.SafeAlias(c.Account.Name, c.ID), status, err)
 }
 
+// codexOAuthHealthy reports whether Codex OAuth has at least one non-isolated
+// seat that is not known to be below usage.LowHeadroomPercent.
+func (p *Pool) codexOAuthHealthy() bool {
+	p.mu.Lock()
+	seats := p.alertSeats[BackendCodex]
+	p.mu.Unlock()
+	if len(seats) == 0 {
+		return false
+	}
+	for id := range seats {
+		pct, known := p.SeatHeadroom(BackendCodex, id)
+		if !known || pct >= usage.LowHeadroomPercent {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Pool) alertCredits(report *CreditsReport) {
+	if p.alerts == nil {
+		return
+	}
+	if p.codexOAuthHealthy() {
+		p.clearLowHeadroom(apiPool)
+		return
+	}
 	var best *AccountCreditStatus
+	bestPct := -1
 	for i := range report.Accounts {
 		seat := &report.Accounts[i]
-		if seat.Expired || seat.CoolingDown || seat.Exhausted {
+		if seat.IsRelay || seat.Expired || seat.CoolingDown {
 			continue
 		}
-		if seat.GrantUSD <= 0 || seat.RemainingPercent >= usage.LowHeadroomPercent {
+		pct := seat.RemainingPercent
+		if seat.Exhausted || seat.AtSafetyFloor {
+			pct = 0
+		} else if seat.GrantUSD <= 0 || pct >= usage.LowHeadroomPercent {
+			p.clearLowHeadroom(apiPool)
 			return
 		}
-		if best == nil || seat.RemainingPercent > best.RemainingPercent {
+		if best == nil || pct > bestPct {
 			best = seat
+			bestPct = pct
 		}
 	}
 	if best != nil {
-		pct := best.RemainingPercent
+		pct := bestPct
 		p.queueAlert(authAlert{Pool: apiPool, Seat: registry.SafeAlias(best.Alias, best.ID), Reason: "low_headroom", Remaining: &pct, Action: "rotate"})
+		return
 	}
+	p.clearLowHeadroom(apiPool)
 }

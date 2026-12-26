@@ -57,15 +57,16 @@ type seatHeadroomEntry struct {
 }
 
 type Pool struct {
-	health     healthTracker
-	alerts     chan authAlert
-	alertSeats map[string]map[string]string
-	CodexStore *codex.Store
-	CodexOAuth codex.OAuthConfig
-	AgyStore   *registry.Store
-	AgyStorage *agy.Storage
-	AgyUsage   *usage.Client
-	Now        func() time.Time
+	health            healthTracker
+	alerts            chan authAlert
+	alertSeats        map[string]map[string]string
+	activeLowHeadroom map[string]lowHeadroomAlert
+	CodexStore        *codex.Store
+	CodexOAuth        codex.OAuthConfig
+	AgyStore          *registry.Store
+	AgyStorage        *agy.Storage
+	AgyUsage          *usage.Client
+	Now               func() time.Time
 	// CodexRunning reports whether Codex is running; the active account's single-use
 	// refresh token must not be rotated while Codex holds it.
 	CodexRunning func() bool

@@ -173,3 +173,190 @@ func TestAuthAlertHeadroom(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthAlertCreditPoolSuppressedWhenCodexOAuthHealthy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth-alert.json")
+	p := NewPool(nil, nil, nil, nil)
+	p.alerts = make(chan authAlert, 8)
+	last := map[string]time.Time{}
+	drain := func() {
+		for len(p.alerts) > 0 {
+			p.writeAlert(path, last, <-p.alerts)
+		}
+	}
+
+	p.setAlertSeats(BackendCodex, map[string]string{"oauth-1": "team-1", "oauth-2": "team-2"})
+	p.UpdateSeatHeadroom(BackendCodex, "oauth-1", 100)
+	p.UpdateSeatHeadroom(BackendCodex, "oauth-2", 100)
+	drain()
+
+	exhaustedCredits := &CreditsReport{Accounts: []AccountCreditStatus{
+		{Alias: "api-expired", Expired: true, Exhausted: true, GrantUSD: 40, RemainingPercent: 0},
+		{Alias: "api-clfgpt3-exp1229", GrantUSD: 40, RemainingUSD: 0, RemainingPercent: 0},
+		{Alias: "api-exhausted", Exhausted: true, GrantUSD: 99, RemainingUSD: 0, RemainingPercent: 0},
+		{Alias: "bin-gpt", IsRelay: true, GrantUSD: 5, RemainingUSD: 0, RemainingPercent: 0},
+	}}
+	p.alertCredits(exhaustedCredits)
+	if len(p.alerts) != 0 {
+		t.Fatalf("emitted api_credits alert while Codex OAuth is healthy: %+v", <-p.alerts)
+	}
+
+	// Partial OAuth headroom (one seat exhausted, another at 10%) still suppresses api_credits alerts.
+	p.UpdateSeatHeadroom(BackendCodex, "oauth-1", 0)
+	p.UpdateSeatHeadroom(BackendCodex, "oauth-2", 10)
+	drain()
+	p.alertCredits(exhaustedCredits)
+	if len(p.alerts) != 0 {
+		t.Fatalf("emitted api_credits alert while an OAuth seat has >=10%% headroom: %+v", <-p.alerts)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unexpected auth-alert.json written while Codex OAuth is healthy")
+	}
+}
+
+func TestAuthAlertCreditPoolEmitsWhenCodexOAuthExhausted(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		oauthPct int
+		accounts []AccountCreditStatus
+		wantSeat string
+		wantPct  int
+	}{
+		{
+			name:     "exhausted oauth and metered zero api credit",
+			oauthPct: 0,
+			accounts: []AccountCreditStatus{
+				{Alias: "api-expired", Expired: true, Exhausted: true, GrantUSD: 40, RemainingPercent: 0},
+				{Alias: "api-clfgpt3-exp1229", GrantUSD: 40, RemainingUSD: 0, RemainingPercent: 0},
+				{Alias: "bin-gpt", IsRelay: true, GrantUSD: 5, RemainingUSD: 0, RemainingPercent: 0},
+			},
+			wantSeat: "api-clfgpt3-exp1229",
+			wantPct:  0,
+		},
+		{
+			name:     "low oauth and explicitly exhausted api credits",
+			oauthPct: 5,
+			accounts: []AccountCreditStatus{
+				{Alias: "bin-gpt", IsRelay: true, GrantUSD: 5, RemainingUSD: 0, RemainingPercent: 0},
+				{Alias: "api-lifanbuilds-exp1230", Exhausted: true, GrantUSD: 99, RemainingUSD: 0, RemainingPercent: 0},
+			},
+			wantSeat: "api-lifanbuilds-exp1230",
+			wantPct:  0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth-alert.json")
+			p := NewPool(nil, nil, nil, nil)
+			p.alerts = make(chan authAlert, 8)
+			last := map[string]time.Time{}
+			drain := func() {
+				for len(p.alerts) > 0 {
+					p.writeAlert(path, last, <-p.alerts)
+				}
+			}
+
+			p.setAlertSeats(BackendCodex, map[string]string{"oauth-1": "team-1"})
+			p.UpdateSeatHeadroom(BackendCodex, "oauth-1", tc.oauthPct)
+			drain()
+
+			p.alertCredits(&CreditsReport{Accounts: tc.accounts})
+			if len(p.alerts) != 1 {
+				t.Fatalf("expected 1 api_credits alert, got %d", len(p.alerts))
+			}
+			drain()
+			e := readAlert(t, path)
+			if e.Pool != apiPool || e.Seat != tc.wantSeat || e.Reason != "low_headroom" || e.Action != "rotate" || e.Remaining == nil || *e.Remaining != tc.wantPct {
+				t.Fatalf("unexpected alert: %+v", e)
+			}
+		})
+	}
+}
+
+func TestAuthAlertLowHeadroomDoesNotBumpUnchangedExhausted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth-alert.json")
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	p := NewPool(nil, nil, nil, nil)
+	p.Now = func() time.Time { return now }
+	p.alerts = make(chan authAlert, 8)
+	last := map[string]time.Time{}
+	drain := func() {
+		for len(p.alerts) > 0 {
+			p.writeAlert(path, last, <-p.alerts)
+		}
+	}
+
+	p.setAlertSeats(BackendCodex, map[string]string{"oauth-1": "team-1"})
+	p.UpdateSeatHeadroom(BackendCodex, "oauth-1", 0)
+	drain()
+
+	report := &CreditsReport{Accounts: []AccountCreditStatus{
+		{Alias: "api-clfgpt3-exp1229", GrantUSD: 40, RemainingUSD: 0, RemainingPercent: 0},
+	}}
+	p.alertCredits(report)
+	drain()
+	first := readAlert(t, path)
+	if first.Pool != apiPool || !first.Timestamp.Equal(now) {
+		t.Fatalf("unexpected initial alert: %+v", first)
+	}
+
+	// Past the 30m cooldown with the exact same exhausted condition: timestamp must not bump.
+	now = now.Add(31 * time.Minute)
+	p.UpdateSeatHeadroom(BackendCodex, "oauth-1", 0)
+	p.alertCredits(report)
+	drain()
+	if got := readAlert(t, path); !got.Timestamp.Equal(first.Timestamp) {
+		t.Fatalf("timestamp bumped for unchanged exhausted condition: first=%s got=%s", first.Timestamp, got.Timestamp)
+	}
+
+	// Recover via healthy Codex OAuth, then drop back to exhausted after cooldown: must re-emit.
+	now = now.Add(5 * time.Minute)
+	p.UpdateSeatHeadroom(BackendCodex, "oauth-1", 100)
+	p.setAlertSeats(BackendCodex, map[string]string{"oauth-1": "team-1"})
+	p.alertCredits(report)
+	drain()
+
+	now = now.Add(31 * time.Minute)
+	p.UpdateSeatHeadroom(BackendCodex, "oauth-1", 0)
+	p.alertCredits(report)
+	drain()
+	if got := readAlert(t, path); got.Pool != apiPool || !got.Timestamp.Equal(now) {
+		t.Fatalf("expected fresh alert after recovery, got %+v", got)
+	}
+
+	// Simulate gateway restart while auth-alert.json already records the exhausted api_credits state.
+	restartedAt := now.Add(45 * time.Minute)
+	t.Setenv("QUOTASWITCH_AUTH_ALERT", path)
+	p2 := NewPool(nil, nil, nil, nil)
+	p2.Now = func() time.Time { return restartedAt }
+	p2.StartAuthAlerts(t.Context())
+	p2.alertCredits(report)
+	time.Sleep(50 * time.Millisecond)
+	if got := readAlert(t, path); got.Pool != apiPool || !got.Timestamp.Equal(now) {
+		t.Fatalf("restart bumped timestamp for unchanged exhausted api_credits alert: want=%s got=%+v", now, got)
+	}
+
+	// Simulate gateway restart while auth-alert.json records an exhausted codex OAuth state.
+	codexPath := filepath.Join(t.TempDir(), "codex-auth-alert.json")
+	t.Setenv("QUOTASWITCH_AUTH_ALERT", codexPath)
+	p3 := NewPool(nil, nil, nil, nil)
+	p3.Now = func() time.Time { return now }
+	p3.alerts = make(chan authAlert, 8)
+	last3 := map[string]time.Time{}
+	p3.setAlertSeats(BackendCodex, map[string]string{"oauth-1": "team-1"})
+	p3.UpdateSeatHeadroom(BackendCodex, "oauth-1", 0)
+	for len(p3.alerts) > 0 {
+		p3.writeAlert(codexPath, last3, <-p3.alerts)
+	}
+	if got := readAlert(t, codexPath); got.Pool != BackendCodex || !got.Timestamp.Equal(now) {
+		t.Fatalf("unexpected codex alert: %+v", got)
+	}
+	p4 := NewPool(nil, nil, nil, nil)
+	p4.Now = func() time.Time { return restartedAt }
+	p4.StartAuthAlerts(t.Context())
+	p4.setAlertSeats(BackendCodex, map[string]string{"oauth-1": "team-1"})
+	p4.UpdateSeatHeadroom(BackendCodex, "oauth-1", 0)
+	time.Sleep(50 * time.Millisecond)
+	if got := readAlert(t, codexPath); got.Pool != BackendCodex || !got.Timestamp.Equal(now) {
+		t.Fatalf("restart bumped timestamp for unchanged exhausted codex alert: want=%s got=%+v", now, got)
+	}
+}
