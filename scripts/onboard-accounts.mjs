@@ -26,6 +26,7 @@ import {
   connectCdpSocket,
   launchSeededChrome,
   sleep,
+  staleDocument,
   submitPasswordChallenge,
 } from './cdp-google-auth.mjs';
 
@@ -85,7 +86,9 @@ async function checkQuotaOrValidationUrl(accessToken) {
     },
     body: '{}',
   });
-  const data = await r.json().catch(() => ({}));
+  const data = await r.json().catch(() => {
+    throw new Error(`Invalid quota response (HTTP ${r.status}): expected JSON`);
+  });
   let validationUrl = '';
   for (const d of data?.error?.details || []) {
     if (d.metadata?.validation_url) validationUrl = d.metadata.validation_url;
@@ -164,7 +167,7 @@ try {
           break;
         }
 
-        const doc = await send('DOM.getDocument', {}).catch(() => null);
+        const doc = await send('DOM.getDocument', {}).catch(staleDocument);
         if (!doc?.root?.nodeId) {
           await sleep(300);
           continue;
@@ -183,7 +186,7 @@ try {
               if (b) b.click();
             })()`,
             returnByValue: true,
-          }).catch(() => null);
+          }).catch(staleDocument);
           await sleep(500);
           continue;
         }
@@ -192,8 +195,12 @@ try {
           const hasVal = await send('Runtime.evaluate', {
             expression: `Boolean(document.querySelector('input#identifierId, input[type="email"]')?.value)`,
             returnByValue: true,
-          }).catch(() => null);
-          if (!hasVal?.result?.value) {
+          }).catch(staleDocument);
+          if (hasVal === null) {
+            await sleep(300);
+            continue;
+          }
+          if (!hasVal.result?.value) {
             if (await clickNode(send, doc.root.nodeId, 'input#identifierId, input[type="email"]')) {
               await sleep(60);
               for (const ch of email) {
@@ -236,7 +243,7 @@ try {
               return null;
             })()`,
             returnByValue: true,
-          }).catch(() => null);
+          }).catch(staleDocument);
           if (pos?.result?.value) {
             await clickAt(send, pos.result.value.x, pos.result.value.y, 40);
             await sleep(1000);
@@ -248,7 +255,10 @@ try {
           const shortLink = await send('Runtime.evaluate', {
             expression: `(document.body?.innerText || '').match(/g\\.co\\/verify\\/[A-Za-z0-9]+/)?.[0] || ''`,
             returnByValue: true,
-          }).catch(() => null);
+          }).catch(() => {
+            console.warn('Could not read the optional verification link.');
+            return null;
+          });
           const linkStr = shortLink?.result?.value ? ` (or open https://${shortLink.result.value} on your phone)` : '';
           console.log(`  >>> READY FOR PHONE SCAN: Scan the QR code in the Chrome window for ${email}${linkStr} <<<`);
           loggedQr = true;

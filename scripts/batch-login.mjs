@@ -23,6 +23,7 @@ import {
   getSignedInChromeEmails,
   launchSeededChrome,
   sleep,
+  staleDocument,
   submitPasswordChallenge,
 } from './cdp-google-auth.mjs';
 
@@ -192,7 +193,7 @@ try {
             lastLoggedUrl = curUrl;
           }
 
-          const doc = await send('DOM.getDocument', {}).catch(() => null);
+          const doc = await send('DOM.getDocument', {}).catch(staleDocument);
           if (!doc?.root?.nodeId) {
             await sleep(250);
             continue;
@@ -278,7 +279,7 @@ try {
                 return null;
               })()`,
               returnByValue: true,
-            }).catch(() => null);
+            }).catch(staleDocument);
             await sleep(350);
             continue;
           }
@@ -290,7 +291,10 @@ try {
           const txt = await send('Runtime.evaluate', {
             expression: 'document.body.innerText',
             returnByValue: true,
-          }).catch(() => null);
+          }).catch(() => {
+            console.warn('Could not read the timeout diagnostic.');
+            return null;
+          });
           console.log(
             `  [stuck] ${String(txt?.result?.value || '').replace(/\s+/g, ' ').slice(0, 350)}`
           );

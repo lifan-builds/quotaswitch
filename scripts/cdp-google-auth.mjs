@@ -112,7 +112,9 @@ export async function launchSeededChrome({
         })
       ).json(),
     closeTab: async (tabId) => {
-      await fetch(`http://127.0.0.1:${debugPort}/json/close/${tabId}`).catch(() => null);
+      await fetch(`http://127.0.0.1:${debugPort}/json/close/${tabId}`).catch(() => {
+        console.warn('Could not close the Chrome tab.');
+      });
     },
     listTargets: async () => (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json(),
     cleanup: async () => {
@@ -137,7 +139,7 @@ export function makeSender(ws) {
         if (m.id === id) {
           clearTimeout(timer);
           ws.removeEventListener('message', h);
-          if (m.error) rej(new Error(m.error.message));
+          if (m.error) rej(Object.assign(new Error(m.error.message), { code: m.error.code }));
           else res(m.result);
         }
       };
@@ -155,12 +157,28 @@ export async function connectCdpSocket(webSocketDebuggerUrl) {
   return { ws, send: makeSender(ws) };
 }
 
+// A navigation can invalidate a previously read document between polling steps.
+export function staleDocument(error) {
+  if (error.code === -32000 && [
+    'Could not find node with given id',
+    'No node with given id found',
+    'Execution context was destroyed.',
+    'Cannot find context with specified id',
+  ].includes(error.message)) return null;
+  throw error;
+}
+
+function unavailableBox(error) {
+  if (error.code === -32000 && error.message === 'Could not compute box model.') return null;
+  return staleDocument(error);
+}
+
 export async function getStableCenter(send, rootNodeId, selector) {
-  const q = await send('DOM.querySelectorAll', { nodeId: rootNodeId, selector }).catch(() => null);
+  const q = await send('DOM.querySelectorAll', { nodeId: rootNodeId, selector }).catch(staleDocument);
   if (!q?.nodeIds?.length) return null;
 
   for (const nodeId of q.nodeIds) {
-    const bm1 = await send('DOM.getBoxModel', { nodeId }).catch(() => null);
+    const bm1 = await send('DOM.getBoxModel', { nodeId }).catch(unavailableBox);
     if (!bm1?.model?.border) continue;
     const [ax1, ay1, , , ax3, ay3] = bm1.model.border;
     const aw = ax3 - ax1;
@@ -170,7 +188,7 @@ export async function getStableCenter(send, rootNodeId, selector) {
     if (aw < 8 || ah < 8 || acx <= 0 || acx >= 1100 || acy <= 0 || acy >= 820) continue;
 
     await sleep(70);
-    const bm2 = await send('DOM.getBoxModel', { nodeId }).catch(() => null);
+    const bm2 = await send('DOM.getBoxModel', { nodeId }).catch(unavailableBox);
     if (!bm2?.model?.border) continue;
     // Reject if element is still sliding horizontally/vertically during Google's card transition
     if (
@@ -228,7 +246,7 @@ export async function submitPasswordChallenge(send, rootNodeId, password) {
       if (el && el.value) el.value = '';
     })()`,
     returnByValue: true,
-  }).catch(() => null);
+  });
 
   for (const ch of password) {
     await send('Input.insertText', { text: ch });
@@ -244,7 +262,7 @@ export async function submitPasswordChallenge(send, rootNodeId, password) {
       return el ? el.value.length : 0;
     })()`,
     returnByValue: true,
-  }).catch(() => null);
+  });
 
   if ((lenCheck?.result?.value || 0) !== password.length) return false;
   await sleep(60);
