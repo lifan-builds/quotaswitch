@@ -4,6 +4,7 @@
 package codex
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -377,7 +378,7 @@ func (s *Store) LoadCreditLedger() (*CreditLedger, error) {
 
 func (s *Store) loadCreditLedgerUnlocked() (*CreditLedger, error) {
 	raw, err := os.ReadFile(s.CreditLedgerPath())
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(bytes.TrimSpace(raw)) == 0) {
 		return &CreditLedger{Version: 1, Accounts: map[string]CreditEntry{}}, nil
 	}
 	if err != nil {

@@ -172,6 +172,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				if requestCanceled(ctx, doErr) {
 					return true, true, 0, ctx.Err()
 				}
+				if capture != nil && status == http.StatusTooManyRequests {
+					capture.upstream429++
+				}
 				if !cfg.native && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, doErr.Error()) {
 					resetAttempted = true
 					if s.tryRedeemCodexReset(ctx, &cand) {
@@ -179,9 +182,6 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					}
 				}
 				lastStatus, lastErr = status, doErr
-				if capture != nil && status == http.StatusTooManyRequests {
-					capture.upstream429++
-				}
 				if isUnsupportedModelError(status, doErr.Error()) {
 					return false, false, 0, nil
 				}
@@ -218,6 +218,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				}
 				var retryable bool
 				lastStatus, retryable = codexStreamFailureStatus(outcome.err)
+				if capture != nil && lastStatus == http.StatusTooManyRequests {
+					capture.upstream429++
+				}
 				if cfg.logAttempt {
 					s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", candModel, i+1, lastStatus, outcome.committed, fmt.Sprintf("%T", outcome.err))
 				}
@@ -247,6 +250,14 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			}
 
 			if outcome.complete {
+				if capture != nil {
+					capture.complete = true
+					capture.usage = outcome.usage
+					if !cand.Account.IsRelay() {
+						capture.codexModel = candModel
+						capture.subscription = cand.AuthMode != codex.AuthModeAPIKey
+					}
+				}
 				s.Pool.markHealthy(BackendCodex, cand.ID, cfg.decision.Tier != TierBackground && cand.AuthMode != codex.AuthModeAPIKey)
 			}
 			creditFirst := cfg.candidates[0].AuthMode == codex.AuthModeAPIKey

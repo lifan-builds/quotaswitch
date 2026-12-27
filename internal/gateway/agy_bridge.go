@@ -446,6 +446,24 @@ func buildAgyGeneratePayload(req ChatCompletionRequest, projectID, upstreamModel
 		}
 	}
 
+	if len(fnDecls) > 0 && req.ToolChoice != nil {
+		cfg := map[string]any{"mode": "AUTO"}
+		switch choice := req.ToolChoice.(type) {
+		case string:
+			switch choice {
+			case "none":
+				cfg["mode"] = "NONE"
+			case "required":
+				cfg["mode"] = "ANY"
+			}
+		case map[string]any:
+			if fn, ok := choice["function"].(map[string]any); ok {
+				cfg["mode"] = "ANY"
+				cfg["allowedFunctionNames"] = []any{fn["name"]}
+			}
+		}
+		innerReq["toolConfig"] = map[string]any{"functionCallingConfig": cfg}
+	}
 	genCfg := map[string]any{}
 	if req.Temperature != nil {
 		genCfg["temperature"] = *req.Temperature
@@ -471,7 +489,7 @@ func buildAgyGeneratePayload(req ChatCompletionRequest, projectID, upstreamModel
 }
 
 func (s *Server) tryAgyChatCompletions(
-	w http.ResponseWriter,
+	w *statusCaptureWriter,
 	r *http.Request,
 	req ChatCompletionRequest,
 	decision RouteDecision,
@@ -535,6 +553,12 @@ func (s *Server) tryAgyChatCompletions(
 			}
 			lastStatus = status
 			lastErr = doErr
+			if status == http.StatusTooManyRequests {
+				w.upstream429++
+			}
+			if w.anthropic && strings.HasPrefix(upstreamModel, "claude-") && (status == http.StatusNotFound || isUnsupportedModelError(status, doErr.Error())) {
+				continue
+			}
 			if status == http.StatusTooManyRequests || strings.Contains(strings.ToLower(doErr.Error()), "resource_exhausted") {
 				s.Pool.UpdateSeatHeadroom(BackendAgy, cand.ID, 0)
 			}
@@ -555,7 +579,12 @@ func (s *Server) tryAgyChatCompletions(
 
 		var committed bool
 		var streamErr error
-		if req.Stream {
+		if w.anthropic {
+			out := messagesResponse{w: w, model: req.Model, stream: req.Stream}
+			result := out.agy(resp.Body)
+			committed, streamErr = result.committed, result.err
+			w.usage = result.usage
+		} else if req.Stream {
 			committed, streamErr = writeAgyChatCompletionsStream(ctx, w, resp.Body, respModel)
 		} else {
 			committed, streamErr = writeAgyChatCompletion(ctx, w, resp.Body, respModel)
@@ -568,6 +597,9 @@ func (s *Server) tryAgyChatCompletions(
 			var retryable bool
 			lastStatus, retryable = agyStreamFailureStatus(streamErr)
 			lastErr = streamErr
+			if lastStatus == http.StatusTooManyRequests {
+				w.upstream429++
+			}
 			s.Pool.alertAuth(BackendAgy, cand.Alias, lastStatus, streamErr)
 			if cand.Alias != "" && healthClass(streamErr) == "refresh_failed" {
 				s.Pool.observeSeat(cand.Alias, BackendAgy, streamErr, false)
@@ -582,12 +614,16 @@ func (s *Server) tryAgyChatCompletions(
 				return true, lastStatus, streamErr
 			}
 			clearQuotaswitchRouteHeaders(w)
+			if w.anthropic && strings.HasPrefix(upstreamModel, "claude-") && (lastStatus == http.StatusNotFound || isUnsupportedModelError(lastStatus, streamErr.Error())) {
+				continue
+			}
 			if retryable {
 				continue
 			}
 			writeOpenAIError(w, lastStatus, "upstream_error", streamErr.Error())
 			return true, lastStatus, streamErr
 		}
+		w.complete = true
 		s.Pool.markHealthy(BackendAgy, cand.ID, tier != TierBackground)
 		s.Stats.Record(tier, "oauth", promoFallback)
 		return true, http.StatusOK, nil
@@ -911,6 +947,9 @@ func writeAgyChatCompletionsStream(ctx context.Context, w http.ResponseWriter, b
 		return committed, err
 	}
 
+	if c, ok := w.(*statusCaptureWriter); ok {
+		c.usage = lastUsage
+	}
 	finish := mapAgyFinishReason(rawFinish, hasToolCalls)
 	if err := emitDelta(finalID, ChatChunkDelta{}, &finish, lastUsage); err != nil {
 		return committed, err
@@ -959,6 +998,9 @@ func writeAgyChatCompletion(ctx context.Context, w http.ResponseWriter, body io.
 		return false, err
 	}
 
+	if c, ok := w.(*statusCaptureWriter); ok {
+		c.usage = lastUsage
+	}
 	finishReason := mapAgyFinishReason(rawFinish, len(toolCalls) > 0)
 	var contentPtr *string
 	if contentBuf.Len() > 0 || len(toolCalls) == 0 {
@@ -1003,7 +1045,7 @@ func parseAgyUsage(raw any) *ChatCompletionUsage {
 		totTok = inTok + outTok
 	}
 	return &ChatCompletionUsage{
-		PromptTokens:     inTok,
+		PromptTokens: inTok, CachedTokens: intFromAny(uMap["cachedContentTokenCount"]),
 		CompletionTokens: outTok,
 		TotalTokens:      totTok,
 	}

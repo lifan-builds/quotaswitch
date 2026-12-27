@@ -9,6 +9,7 @@ type ChatCompletionRequest struct {
 	Model               string          `json:"model"`
 	Messages            []ChatMessage   `json:"messages"`
 	Tools               []ChatTool      `json:"tools,omitempty"`
+	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
 	ToolChoice          any             `json:"tool_choice,omitempty"`
 	ResponseFormat      any             `json:"response_format,omitempty"`
 	Stream              bool            `json:"stream,omitempty"`
@@ -108,18 +109,19 @@ type ChatCompletionUsage struct {
 }
 
 type codexResponsesRequest struct {
-	Model           string              `json:"model"`
-	Instructions    string              `json:"instructions"`
-	Input           []any               `json:"input"`
-	Tools           []codexResponseTool `json:"tools,omitempty"`
-	ToolChoice      any                 `json:"tool_choice,omitempty"`
-	Text            map[string]any      `json:"text,omitempty"`
-	Reasoning       *codexReasoning     `json:"reasoning,omitempty"`
-	MaxOutputTokens int                 `json:"max_output_tokens,omitempty"`
-	PromptCacheKey  string              `json:"prompt_cache_key,omitempty"`
-	ServiceTier     string              `json:"service_tier,omitempty"`
-	Stream          bool                `json:"stream"`
-	Store           bool                `json:"store"`
+	Model             string              `json:"model"`
+	Instructions      string              `json:"instructions"`
+	Input             []any               `json:"input"`
+	Tools             []codexResponseTool `json:"tools,omitempty"`
+	ParallelToolCalls *bool               `json:"parallel_tool_calls,omitempty"`
+	ToolChoice        any                 `json:"tool_choice,omitempty"`
+	Text              map[string]any      `json:"text,omitempty"`
+	Reasoning         *codexReasoning     `json:"reasoning,omitempty"`
+	MaxOutputTokens   int                 `json:"max_output_tokens,omitempty"`
+	PromptCacheKey    string              `json:"prompt_cache_key,omitempty"`
+	ServiceTier       string              `json:"service_tier,omitempty"`
+	Stream            bool                `json:"stream"`
+	Store             bool                `json:"store"`
 }
 
 type codexReasoning struct {

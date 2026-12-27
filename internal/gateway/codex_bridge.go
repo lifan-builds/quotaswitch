@@ -245,11 +245,11 @@ func buildCodexResponsesPayload(req ChatCompletionRequest, upstreamModel, defaul
 	}
 
 	return codexResponsesRequest{
-		Model:           upstreamModel,
-		Instructions:    instStr,
-		Input:           completeInterruptedToolCalls(input),
-		Tools:           tools,
-		ToolChoice:      toolChoice,
+		Model:        upstreamModel,
+		Instructions: instStr,
+		Input:        completeInterruptedToolCalls(input),
+		Tools:        tools,
+		ToolChoice:   toolChoice, ParallelToolCalls: req.ParallelToolCalls,
 		Text:            textCfg,
 		Reasoning:       reasoning,
 		MaxOutputTokens: maxOut,
@@ -292,7 +292,7 @@ func completeInterruptedToolCalls(input []any) []any {
 }
 
 func (s *Server) tryCodexChatCompletions(
-	w http.ResponseWriter,
+	w *statusCaptureWriter,
 	r *http.Request,
 	rawChatBody []byte,
 	req ChatCompletionRequest,
@@ -348,6 +348,10 @@ func (s *Server) tryCodexChatCompletions(
 					s.Pool.observeCodexStreamHeadroom(cand, rem, decision.Tier != TierBackground)
 				}
 			}
+			if w.anthropic {
+				out := messagesResponse{w: w, model: req.Model, stream: req.Stream}
+				return out.codex(resp.Body, onHeadroom)
+			}
 			var committed bool
 			var usage *ChatCompletionUsage
 			var streamErr error
@@ -362,9 +366,23 @@ func (s *Server) tryCodexChatCompletions(
 			return codexResponseOutcome{committed: committed, complete: streamErr == nil, usage: usage, err: streamErr}
 		},
 		relayChatRequest: func(incoming *http.Request, cand CodexCandidate, candModel string) (*http.Response, int, error) {
+			if w.anthropic {
+				relayReq := req
+				relayReq.Model = candModel
+				body, err := json.Marshal(relayReq)
+				if err != nil {
+					return nil, 0, err
+				}
+				return s.doRelayChatCompletionsRequest(incoming, cand, body)
+			}
 			return s.doRelayChatCompletionsRequest(incoming, cand, replaceJSONModel(rawChatBody, candModel))
 		},
 		handleRelayChatResponse: func(resp *http.Response, cand CodexCandidate, candModel string) codexResponseOutcome {
+			if w.anthropic {
+				setQuotaswitchRouteHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name, "relay", decision.Tier, candModel)
+				out := messagesResponse{w: w, model: req.Model, stream: req.Stream}
+				return out.relay(resp)
+			}
 			return forwardRelayChatCompletionsResponse(r.Context(), w, resp, cand, decision.Tier, candModel)
 		},
 	})

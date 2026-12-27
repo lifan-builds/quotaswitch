@@ -4,6 +4,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
 
 const maxLatencySamples = 256
@@ -26,9 +28,100 @@ type routeBucket struct {
 	TTFB      []int64
 }
 
+type WeeklySavings struct {
+	WeekStart        string  `json:"week_start"`
+	Avoided          int64   `json:"avoided_429"`
+	Input            int64   `json:"input_tokens"`
+	Cached           int64   `json:"cached_tokens"`
+	Output           int64   `json:"output_tokens"`
+	SubscriptionUSD  float64 `json:"subscription_usd"`
+	CacheDiscountUSD float64 `json:"cache_discount_usd"`
+}
+
+func weekStart(now time.Time) string {
+	return now.AddDate(0, 0, -(int(now.Weekday())+6)%7).Format(time.DateOnly)
+}
+
+func (s *WeeklySavings) add(w *statusCaptureWriter) {
+	if !w.complete || w.status != http.StatusOK {
+		return
+	}
+	// A recovered request counts once even if several seats returned 429.
+	if w.upstream429 > 0 {
+		s.Avoided++
+	}
+	u := w.usage
+	if u == nil {
+		return
+	}
+	s.Input += int64(u.PromptTokens)
+	s.Cached += int64(u.CachedTokens)
+	s.Output += int64(u.CompletionTokens)
+	if w.codexModel == "" {
+		return
+	}
+	cost := codex.EstimateTokenCostUSD(w.codexModel, u.PromptTokens, u.CachedTokens, u.CompletionTokens, false)
+	if w.subscription {
+		s.SubscriptionUSD += cost
+	} else {
+		s.CacheDiscountUSD += codex.EstimateTokenCostUSD(w.codexModel, u.PromptTokens, 0, u.CompletionTokens, false) - cost
+	}
+}
+
 type metricsFile struct {
+	Savings WeeklySavings
 	Routes  map[string]*routeBucket
 	Routing map[string]int64
+}
+
+func readMetrics(path string) (metricsFile, error) {
+	var saved metricsFile
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return saved, nil
+	}
+	if err != nil {
+		return saved, err
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		err = json.Unmarshal(raw, &saved)
+	}
+	return saved, err
+}
+
+type SavingsReport struct {
+	WeeklySavings
+	Requests     int64   `json:"lifetime_requests"`
+	RateLimited  int64   `json:"lifetime_429"`
+	LedgerInput  int64   `json:"ledger_input_tokens"`
+	LedgerCached int64   `json:"ledger_cached_tokens"`
+	MeteredUSD   float64 `json:"metered_usd"`
+}
+
+func LoadSavings(dir string, store *codex.Store, now time.Time) (SavingsReport, error) {
+	var report SavingsReport
+	saved, err := readMetrics(filepath.Join(dir, "gateway_metrics.json"))
+	if err != nil {
+		return report, err
+	}
+	report.WeekStart = weekStart(now)
+	if saved.Savings.WeekStart == report.WeekStart {
+		report.WeeklySavings = saved.Savings
+	}
+	for _, b := range saved.Routes {
+		report.Requests += b.Total
+		report.RateLimited += b.RateLimit
+	}
+	ledger, err := store.LoadCreditLedger()
+	if err != nil {
+		return report, err
+	}
+	for _, entry := range ledger.Accounts {
+		report.LedgerInput += entry.InputTokens
+		report.LedgerCached += entry.CachedTokens
+		report.MeteredUSD += entry.MeteredUSD
+	}
+	return report, nil
 }
 
 // EnableMetrics restores bounded timing samples and counters before serving.
@@ -37,17 +130,11 @@ func (s *Server) EnableMetrics(dir string) error {
 	m.path = filepath.Join(dir, "gateway_metrics.json")
 	m.started = time.Now()
 	m.stats = &s.Stats
-	raw, err := os.ReadFile(m.path)
-	if os.IsNotExist(err) {
-		return nil
-	}
+	saved, err := readMetrics(m.path)
 	if err != nil {
 		return err
 	}
-	var saved metricsFile
-	if err := json.Unmarshal(raw, &saved); err != nil {
-		return err
-	}
+	m.savings = saved.Savings
 	m.routes = saved.Routes
 	s.Stats.PrimaryRequests.Store(saved.Routing["primary_requests"])
 	s.Stats.BackgroundRequests.Store(saved.Routing["background_requests"])
@@ -64,6 +151,7 @@ type LocalMetrics struct {
 	routes  map[string]*routeBucket
 	path    string
 	stats   *RouterStats
+	savings WeeklySavings
 }
 
 type RouteMetricsRow struct {
@@ -98,6 +186,10 @@ type MetricsSnapshot struct {
 }
 
 func (m *LocalMetrics) Record(route string, statusCode int, duration, ttfb time.Duration) error {
+	return m.record(route, statusCode, duration, ttfb, nil)
+}
+
+func (m *LocalMetrics) record(route string, statusCode int, duration, ttfb time.Duration, w *statusCaptureWriter) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.started.IsZero() {
@@ -123,7 +215,13 @@ func (m *LocalMetrics) Record(route string, statusCode int, duration, ttfb time.
 	if m.path == "" {
 		return nil
 	}
-	raw, err := json.Marshal(metricsFile{m.routes, routingCounts(m.stats)})
+	if week := weekStart(time.Now()); m.savings.WeekStart != week {
+		m.savings = WeeklySavings{WeekStart: week}
+	}
+	if w != nil {
+		m.savings.add(w)
+	}
+	raw, err := json.Marshal(metricsFile{Routes: m.routes, Routing: routingCounts(m.stats), Savings: m.savings})
 	if err != nil {
 		return err
 	}
@@ -237,13 +335,18 @@ func routingCounts(stats *RouterStats) map[string]int64 {
 
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	started     time.Time
-	status      int
-	ttfb        time.Duration
-	seat        string
-	committed   bool
-	quotaSkips  int
-	upstream429 int
+	started      time.Time
+	status       int
+	ttfb         time.Duration
+	seat         string
+	committed    bool
+	quotaSkips   int
+	upstream429  int
+	anthropic    bool
+	complete     bool
+	usage        *ChatCompletionUsage
+	codexModel   string
+	subscription bool
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
@@ -271,7 +374,7 @@ func (s *Server) finishRoute(route string, w *statusCaptureWriter) time.Duration
 	if w.ttfb == 0 {
 		w.ttfb = duration
 	}
-	if err := s.Metrics.Record(route, w.status, duration, w.ttfb); err != nil {
+	if err := s.Metrics.record(route, w.status, duration, w.ttfb, w); err != nil {
 		s.logf("gateway metrics save failed: %v", err)
 	}
 	return duration

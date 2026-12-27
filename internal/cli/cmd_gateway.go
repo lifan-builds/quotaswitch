@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"net/http"
@@ -38,7 +39,7 @@ func (a *App) cmdGateway(args []string) int {
 	case "serve":
 		a.Command = "gateway.serve"
 		return a.cmdGatewayServe(rest)
-	case "enable":
+	case "enable", "setup":
 		a.Command = "gateway.enable"
 		return a.cmdGatewayEnable(rest)
 	case "disable":
@@ -54,7 +55,7 @@ func (a *App) cmdGateway(args []string) int {
 		a.Command = "gateway.models"
 		return a.cmdGatewayModels(rest)
 	default:
-		return a.usageFor("gateway", "unknown gateway subcommand %q (expected serve, enable, disable, status, restart, or models)", sub)
+		return a.usageFor("gateway", "unknown gateway subcommand %q (expected serve, setup, enable, disable, status, restart, or models)", sub)
 	}
 }
 
@@ -314,11 +315,17 @@ func (a *App) cmdGatewayEnable(args []string) int {
 		return code
 	}
 	switch *client {
-	case "codex":
-		return a.enableCodexGateway(*listen, *apiKey, *noService)
+	case "codex", "claude-code":
+		explicitKey := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "api-key" {
+				explicitKey = true
+			}
+		})
+		return a.enableGatewayClient(*client, *settingsPath, *listen, *apiKey, explicitKey, *noService)
 	case "antigravity":
 	default:
-		return a.usageFor("gateway", "unknown client %q (expected antigravity or codex)", *client)
+		return a.usageFor("gateway", "unknown client %q (expected antigravity, codex or claude-code)", *client)
 	}
 	if *listen == "" {
 		*listen = gateway.DefaultListenAddr
@@ -363,12 +370,16 @@ func (a *App) cmdGatewayEnable(args []string) int {
 	return 0
 }
 
-func (a *App) enableCodexGateway(listen, apiKey string, noService bool) int {
+func (a *App) enableGatewayClient(client, path, listen, apiKey string, explicitKey, noService bool) int {
 	plist := gatewayLaunchAgentPath()
 	var installedListen string
-	if fileExists(plist) && (!noService || listen == "") {
+	if fileExists(plist) && (!noService || listen == "" || (client == "claude-code" && !explicitKey)) {
 		var err error
-		installedListen, err = gatewayLaunchAgentListen(plist)
+		var installedKey string
+		installedListen, installedKey, err = gatewayLaunchAgentConfig(plist)
+		if client == "claude-code" && !explicitKey && (listen == "" || listen == installedListen) {
+			apiKey = installedKey
+		}
 		if err != nil {
 			return a.failCode("gateway_service_failed", "", "could not read the installed gateway listener: %v", err)
 		}
@@ -381,9 +392,19 @@ func (a *App) enableCodexGateway(listen, apiKey string, noService bool) int {
 	}
 	home := a.gatewayCodexHome()
 	gatewayURL := "http://" + listen
+	var claude claudeSettings
+	if client == "claude-code" {
+		var err error
+		claude, err = readClaudeSettings(path)
+		if err != nil {
+			return a.failCode("gateway_settings_failed", "", "could not read Claude Code settings: %v", err)
+		}
+	}
 	if !noService {
-		if err := codex.CheckCodexPoolSettings(home, gatewayURL); err != nil {
-			return a.failCode("gateway_settings_failed", "", "could not enable Codex pooling: %v", err)
+		if client == "codex" {
+			if err := codex.CheckCodexPoolSettings(home, gatewayURL); err != nil {
+				return a.failCode("gateway_settings_failed", "", "could not enable Codex pooling: %v", err)
+			}
 		}
 		if !nativeCodexGatewayReady(gatewayURL, 0) {
 			switch installedListen {
@@ -405,21 +426,31 @@ func (a *App) enableCodexGateway(listen, apiKey string, noService bool) int {
 					return a.failCode("gateway_service_failed", "", "could not start the installed gateway: %v", err)
 				}
 			default:
-				return a.failCode("gateway_service_failed", "", "the installed gateway listens on %s and no Codex gateway is running on %s", installedListen, listen)
+				return a.failCode("gateway_service_failed", "", "the installed gateway listens on %s and no gateway is running on %s", installedListen, listen)
 			}
 			if !nativeCodexGatewayReady(gatewayURL, 5*time.Second) {
 				if installedListen == "" {
 					_ = exec.Command("launchctl", "bootout", launchctlDomain()+"/"+gatewayLaunchAgentLabel).Run()
 					_ = os.Remove(plist)
 				}
-				return a.failCode("gateway_service_failed", "Install the current QuotaSwitch binary used by the gateway.", "the service at %s is not ready for Codex", listen)
+				return a.failCode("gateway_service_failed", "Install the current QuotaSwitch binary used by the gateway.", "the service at %s is not ready", listen)
 			}
 		}
+	}
+	if client == "claude-code" {
+		if err := claude.enable(gatewayURL, apiKey); err != nil {
+			return a.failCode("gateway_settings_failed", "", "could not configure Claude Code: %v", err)
+		}
+		if a.JSON {
+			return a.okJSON(map[string]any{"client": client, "settings_path": claude.path, "gateway_url": gatewayURL, "enabled": true})
+		}
+		fmt.Fprintf(a.Out, "Claude Code gateway enabled at %s in %s. Restart Claude Code to apply.\n", gatewayURL, claude.path)
+		return 0
 	}
 	if err := codex.EnableCodexPool(home, gatewayURL); err != nil {
 		return a.failCode("gateway_settings_failed", "", "could not enable Codex pooling: %v", err)
 	}
-	path := filepath.Join(home, "config.toml")
+	path = filepath.Join(home, "config.toml")
 	if a.JSON {
 		return a.okJSON(map[string]any{"client": "codex", "settings_path": path, "gateway_url": gatewayURL, "enabled": true})
 	}
@@ -427,28 +458,34 @@ func (a *App) enableCodexGateway(listen, apiKey string, noService bool) int {
 	return 0
 }
 
-func gatewayLaunchAgentListen(plist string) (string, error) {
+func gatewayLaunchAgentConfig(plist string) (string, string, error) {
 	raw, err := exec.Command("/usr/bin/plutil", "-extract", "ProgramArguments", "json", "-o", "-", plist).Output()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var args []string
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return "", err
+		return "", "", err
 	}
+	listen, keyValue := gateway.DefaultListenAddr, gateway.DefaultAPIKey
 	for i, arg := range args {
 		key, value, inline := strings.Cut(arg, "=")
-		if key == "--listen" || key == "-listen" {
+		switch key {
+		case "--listen", "-listen", "--api-key", "-api-key":
 			if !inline && i+1 < len(args) {
 				value = args[i+1]
 			}
-			if value == "" {
-				return "", errors.New("missing value for gateway --listen")
+			if strings.HasSuffix(key, "api-key") {
+				keyValue = value
+				continue
 			}
-			return value, nil
+			if value == "" {
+				return "", "", errors.New("missing value for gateway --listen")
+			}
+			listen = value
 		}
 	}
-	return gateway.DefaultListenAddr, nil
+	return listen, keyValue, nil
 }
 
 func nativeCodexGatewayReady(gatewayURL string, wait time.Duration) bool {
@@ -479,6 +516,19 @@ func (a *App) cmdGatewayDisable(args []string) int {
 		return code
 	}
 	switch *client {
+	case "claude-code":
+		settings, err := readClaudeSettings(*settingsPath)
+		if err == nil {
+			err = settings.disable()
+		}
+		if err != nil {
+			return a.failCode("gateway_settings_failed", "", "could not disable Claude Code gateway: %v", err)
+		}
+		if a.JSON {
+			return a.okJSON(map[string]any{"client": *client, "settings_path": settings.path, "disabled": true})
+		}
+		fmt.Fprintln(a.Out, "Claude Code gateway disabled. Restart Claude Code to apply.")
+		return 0
 	case "codex":
 		if err := codex.DisableCodexPool(a.gatewayCodexHome()); err != nil {
 			return a.failCode("gateway_settings_failed", "", "could not disable Codex pooling: %v", err)
@@ -490,7 +540,7 @@ func (a *App) cmdGatewayDisable(args []string) int {
 		return 0
 	case "antigravity":
 	default:
-		return a.usageFor("gateway", "unknown client %q (expected antigravity or codex)", *client)
+		return a.usageFor("gateway", "unknown client %q (expected antigravity, codex or claude-code)", *client)
 	}
 	sPath := a.gatewaySettingsPath(*settingsPath)
 	if err := gateway.DisableAntigravitySettings(sPath); err != nil {
@@ -499,7 +549,7 @@ func (a *App) cmdGatewayDisable(args []string) int {
 	if a.Store != nil {
 		setGatewayAutoFallback(a.Store.Dir, false)
 	}
-	if !*keepService && !codex.CodexPoolEnabled(a.gatewayCodexHome()) {
+	if !*keepService && !codex.CodexPoolEnabled(a.gatewayCodexHome()) && !fileExists(claudeSettingsPath("")+".quotaswitch.json") {
 		_ = exec.Command("launchctl", "bootout", launchctlDomain()+"/"+gatewayLaunchAgentLabel).Run()
 		_ = os.Remove(gatewayLaunchAgentPath())
 	}
@@ -518,12 +568,23 @@ func (a *App) cmdGatewayDisable(args []string) int {
 func (a *App) cmdGatewayStatus(args []string) int {
 	fs := a.newFlagSet("gateway")
 	listen := fs.String("listen", gateway.DefaultListenAddr, "")
-	settingsPath := fs.String("settings", gateway.DefaultAntigravitySettingsPath(), "")
+	client := fs.String("client", "", "")
+	settingsPath := fs.String("settings", "", "")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
 		return a.usageFor("gateway", "gateway status takes no positional arguments")
+	}
+	switch *client {
+	case "claude-code":
+		return a.claudeGatewayStatus(*settingsPath)
+	case "", "antigravity", "codex":
+	default:
+		return a.usageFor("gateway", "unknown client %q", *client)
+	}
+	if *settingsPath == "" {
+		*settingsPath = gateway.DefaultAntigravitySettingsPath()
 	}
 	status := gatewayStatusFor(*listen, *settingsPath)
 	status.CodexPooling = codex.CodexPoolEnabled(a.gatewayCodexHome())

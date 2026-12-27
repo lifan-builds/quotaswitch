@@ -85,6 +85,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.isAuthorized(r) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
+		if path == "/v1/messages" {
+			writeMessagesError(w, http.StatusUnauthorized, "Invalid or missing gateway API key")
+			return
+		}
 		writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "Invalid or missing gateway API key")
 		return
 	}
@@ -103,6 +107,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleRouting(w, r)
 	case r.Method == http.MethodGet && (path == "/v1/models" || path == "/models"):
 		s.handleModels(w, r)
+	case r.Method == http.MethodPost && path == "/v1/messages":
+		s.observeRoute("messages", w, r, s.handleChatCompletions)
 	case r.Method == http.MethodPost && (path == "/v1/chat/completions" || path == "/chat/completions"):
 		s.observeRoute("chat_completions", w, r, s.handleChatCompletions)
 	case r.Method == http.MethodPost && (path == "/v1/responses" || path == "/responses"):
@@ -119,7 +125,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) observeRoute(route string, w http.ResponseWriter, r *http.Request, fn func(http.ResponseWriter, *http.Request)) {
-	cw := &statusCaptureWriter{ResponseWriter: w, started: time.Now()}
+	cw := &statusCaptureWriter{ResponseWriter: w, started: time.Now(), anthropic: route == "messages"}
 	fn(cw, r)
 	s.finishRoute(route, cw)
 }
@@ -292,7 +298,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req ChatCompletionRequest
-	if err := json.Unmarshal(bodyBytes, &req); err != nil {
+	capture := w.(*statusCaptureWriter)
+	if capture.anthropic {
+		var err error
+		req, err = parseMessages(bodyBytes)
+		if err != nil {
+			writeMessagesError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("invalid JSON: %v", err))
 		return
 	}
@@ -330,12 +344,18 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		var stepErr error
 		if step.Backend == BackendAgy {
 			s.logf("request provider=%s tier=%s model=%q bytes=%d messages=%d tools=%d", BackendAgy, step.Tier, agyModel, len(bodyBytes), len(req.Messages), len(req.Tools))
-			handled, st, stepErr = s.tryAgyChatCompletions(w, r, req, decision, agyModel, step.AcctFilter, step.Tier, step.PromoFallback && promoConfigured)
+			handled, st, stepErr = s.tryAgyChatCompletions(capture, r, req, decision, agyModel, step.AcctFilter, step.Tier, step.PromoFallback && promoConfigured)
+			if capture.anthropic && !handled && strings.HasPrefix(agyModel, "claude-") && (st == http.StatusTooManyRequests || st == http.StatusNotFound || st == http.StatusBadRequest) {
+				handled, st, stepErr = s.tryAgyChatCompletions(capture, r, req, decision, DefaultAgyPrimaryModel, step.AcctFilter, step.Tier, step.PromoFallback && promoConfigured)
+			}
 		} else {
 			s.logf("request provider=%s tier=%s model=%q bytes=%d messages=%d tools=%d", BackendCodex, step.Tier, codexModel, len(bodyBytes), len(req.Messages), len(req.Tools))
-			handled, st, stepErr = s.tryCodexChatCompletions(w, r, bodyBytes, req, decision, codexModel, codexEffort, step.AcctFilter, step.AuthPref, step.PromoFallback && promoConfigured)
+			handled, st, stepErr = s.tryCodexChatCompletions(capture, r, bodyBytes, req, decision, codexModel, codexEffort, step.AcctFilter, step.AuthPref, step.PromoFallback && promoConfigured)
 		}
 		if handled {
+			if stepErr != nil && capture.status == http.StatusOK {
+				capture.status = nonZeroStatus(st, http.StatusBadGateway)
+			}
 			return
 		}
 		if st != 0 || lastStatus == 0 {
@@ -353,6 +373,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 func writeOpenAIError(w http.ResponseWriter, status int, code, message string) {
 	if status <= 0 {
 		status = http.StatusInternalServerError
+	}
+	if capture, ok := w.(*statusCaptureWriter); ok && capture.anthropic {
+		writeMessagesError(w, status, message)
+		return
 	}
 	errorType := code
 	if code == "model_not_found" {
