@@ -100,17 +100,19 @@ func (a *App) writeHelp(help string) int {
 }
 
 func (a *App) usage(spec *CommandSpec, format string, args ...any) int {
-	if spec == nil {
-		return a.usageTop(format, args...)
+	lines := []string{"quotaswitch <command> [options]"}
+	hint := "Run `quotaswitch help` for usage."
+	if spec != nil {
+		lines = spec.Usage
+		hint = fmt.Sprintf("Run `quotaswitch %s --help` for help and examples.", spec.Name)
 	}
 	message := fmt.Sprintf(format, args...)
-	hint := fmt.Sprintf("Run `quotaswitch %s --help` for help and examples.", spec.Name)
 	if a.JSON {
 		return a.emitJSONError(2, ErrorDoc{Code: "usage", Message: message, Hint: hint})
 	}
 	fmt.Fprintf(a.Err, "error: %s\n\n", message)
 	fmt.Fprintln(a.Err, "Usage:")
-	for _, line := range spec.Usage {
+	for _, line := range lines {
 		fmt.Fprintf(a.Err, "  %s\n", line)
 	}
 	fmt.Fprintln(a.Err)
@@ -123,17 +125,7 @@ func (a *App) usageFor(name, format string, args ...any) int {
 }
 
 func (a *App) usageTop(format string, args ...any) int {
-	message := fmt.Sprintf(format, args...)
-	hint := "Run `quotaswitch help` for usage."
-	if a.JSON {
-		return a.emitJSONError(2, ErrorDoc{Code: "usage", Message: message, Hint: hint})
-	}
-	fmt.Fprintf(a.Err, "error: %s\n\n", message)
-	fmt.Fprintln(a.Err, "Usage:")
-	fmt.Fprintln(a.Err, "  quotaswitch <command> [options]")
-	fmt.Fprintln(a.Err)
-	fmt.Fprintf(a.Err, "hint: %s\n", hint)
-	return 2
+	return a.usage(nil, format, args...)
 }
 
 func optionWidth(options []OptionSpec) int {

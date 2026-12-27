@@ -52,8 +52,7 @@ func accountTableLayout(rows []accountRow, compactReset bool) ([]tableColumn, bo
 	if !withUsage {
 		return base, false, false
 	}
-	columns := append([]tableColumn{}, base...)
-	columns = append(columns,
+	columns := append(base,
 		tableColumn{Header: "PLAN", Min: 4, Max: 8, Priority: 2},
 		tableColumn{Header: "5H", Min: 4, Max: 5, Priority: 3, Right: true},
 		tableColumn{Header: "WEEKLY", Min: 6, Max: 10, Priority: 4, Right: true},
@@ -222,14 +221,10 @@ func fitTableColumns(width int, columns []tableColumn, rows []tableRow) ([]int, 
 		}
 	}
 
-	flexIndex := -1
-	for i, column := range columns {
-		if column.Flex {
-			flexIndex = i
-			break
+	for flexIndex, column := range columns {
+		if !column.Flex {
+			continue
 		}
-	}
-	if flexIndex >= 0 && flexIndex < len(columns) {
 		if total := chosenTotal(chosen, widths); total < width {
 			grow := width - total
 			if remaining := natural[flexIndex] - widths[flexIndex]; grow > remaining {
@@ -246,6 +241,7 @@ func fitTableColumns(width int, columns []tableColumn, rows []tableRow) ([]int, 
 				widths[flexIndex] = 1
 			}
 		}
+		break
 	}
 
 	selected := make([]int, 0, len(columns))

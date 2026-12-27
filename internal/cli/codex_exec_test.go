@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -606,8 +607,19 @@ func TestBuildCodexExecArgsEnablesFastModeAndDisablesOverhead(t *testing.T) {
 	}
 }
 
+func writeTimeoutFake(t *testing.T, script string) string {
+	t.Helper()
+	path := writeFakeCodexExec(t, `if [ "$1" = "--warmup" ]; then exit 0; fi
+`+script)
+	// First launch of a new script on macOS can exceed the entire 500ms deadline.
+	if err := exec.Command(path, "--warmup").Run(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestCodexExecTimeoutPreservesStderrTail(t *testing.T) {
-	fakeCodex := writeFakeCodexExec(t, `printf 'step 1 edited foo.go\nstep 2 running tests\n' >&2
+	fakeCodex := writeTimeoutFake(t, `printf 'step 1 edited foo.go\nstep 2 running tests\n' >&2
 sleep 5
 `)
 	env := newTestEnv(t, false)
@@ -737,7 +749,7 @@ func TestCodexExecTimeoutPreservesMessageAndAppliedFiles(t *testing.T) {
 			repo, git := newCodexExecRepo(t)
 			git("commit", "--allow-empty", "-qm", "initial")
 			t.Setenv("FAKE_MODE", tc.mode)
-			fake := writeFakeCodexExec(t, `while [ "$#" -gt 0 ]; do
+			fake := writeTimeoutFake(t, `while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     --json) stream=yes; shift ;;

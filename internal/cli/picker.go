@@ -190,43 +190,24 @@ func (a *App) chooseAccountInteractiveMode(accounts []registry.Account, activeID
 		}
 		digits = ""
 		digitAt = time.Time{}
-		switch key.kind {
-		case keyCtrlC, keyEsc:
+		switch {
+		case key.kind == keyCtrlC, key.kind == keyEsc, key.kind == keyRune && key.r == 'q':
 			return nil, errCancelled
-		case keyEnter:
+		case key.kind == keyEnter:
 			account := accounts[index]
 			return &account, nil
-		case keyUp:
+		case key.kind == keyUp, key.kind == keyRune && key.r == 'k':
 			if index > 0 {
 				index--
 			}
-		case keyDown:
+		case key.kind == keyDown, key.kind == keyRune && key.r == 'j':
 			if index < len(accounts)-1 {
 				index++
 			}
-		case keyHome:
+		case key.kind == keyHome, key.kind == keyRune && key.r == 'g':
 			index = 0
-		case keyEnd:
+		case key.kind == keyEnd, key.kind == keyRune && key.r == 'G':
 			index = len(accounts) - 1
-		case keyRune:
-			switch key.r {
-			case 'q':
-				return nil, errCancelled
-			case 'k':
-				if index > 0 {
-					index--
-				}
-			case 'j':
-				if index < len(accounts)-1 {
-					index++
-				}
-			case 'g':
-				index = 0
-			case 'G':
-				index = len(accounts) - 1
-			default:
-				continue
-			}
 		default:
 			continue
 		}

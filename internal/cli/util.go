@@ -25,8 +25,7 @@ func (a *App) readLine(prompt string) (string, error) {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	line = strings.TrimSpace(strings.TrimRight(line, "\r\n"))
-	if line == "" && errors.Is(err, io.EOF) {
+	if line = strings.TrimSpace(line); line == "" && errors.Is(err, io.EOF) {
 		return "", io.EOF
 	}
 	return line, nil

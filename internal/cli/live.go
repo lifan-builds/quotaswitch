@@ -299,19 +299,15 @@ func (a *App) loadLiveRows(mode liveMode, withUsage bool) ([]accountRow, string,
 	if err != nil {
 		return nil, "", err
 	}
-	source := ""
+	var source, activeID string
 	read, readErr := a.Storage.Read()
 	if readErr == nil {
 		source = string(read.Source)
-	} else if !errors.Is(readErr, agy.ErrNoCredentials) {
-		source = "unavailable"
-	}
-
-	activeID := ""
-	if readErr == nil {
 		if matched, _ := reg.Match(read.Raw); matched != nil {
 			activeID = matched.ID
 		}
+	} else if !errors.Is(readErr, agy.ErrNoCredentials) {
+		source = "unavailable"
 	}
 	rows := a.pickerRows(reg.Accounts, activeID, accountNumbers(reg))
 	if mode == liveModeList && readErr == nil && activeID == "" {
@@ -398,13 +394,7 @@ func (a *App) maybeAutoSwitch(state *liveState, mode liveMode) string {
 }
 
 func autoSwitchCandidate(rows []accountRow) *accountRow {
-	var active *accountRow
-	for i := range rows {
-		if rows[i].Active {
-			active = &rows[i]
-			break
-		}
-	}
+	active := (&liveState{rows: rows}).activeRow()
 	if active == nil || active.ID == "" || !quotaDataFresh(active) || !quotaExhausted(active) {
 		return nil
 	}
