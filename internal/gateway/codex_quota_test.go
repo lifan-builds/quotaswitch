@@ -405,3 +405,41 @@ func TestNativeExplicitOAuthNeverUsesGrants(t *testing.T) {
 		t.Fatalf("sent %d requests without an included seat", posts.Load())
 	}
 }
+
+// A seat whose sign-in was revoked must not hide that the rest of the
+// pool is exhausted behind a generic "could not verify" 503.
+func TestNativeQuotaSignInExpiredReportsExhaustion(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	reset := now.Add(30 * time.Minute)
+	s := nativeResetTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-token-1" {
+			t.Errorf("unexpected quota check for %s", r.Header.Get("Authorization"))
+		}
+		http.Error(w, "invalidated oauth token", http.StatusUnauthorized)
+	})
+	s.Pool.Now = func() time.Time { return now }
+	s.Pool.CodexRunning = func() bool { return true } // never refresh the live seat
+	s.Pool.updateSeatHeadroom(BackendCodex, "acc-2", seatHeadroomEntry{remainingPct: 0, retryAt: reset})
+	var posts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { posts.Add(1) }))
+	defer upstream.Close()
+	s.CodexResponsesURL = upstream.URL
+
+	rec := nativeResetTestRequest(s)
+	body := rec.Body.String()
+	t.Logf("status=%d retry-after=%s body=%s", rec.Code, rec.Header().Get("Retry-After"), body)
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(body, "quota_exhausted") {
+		t.Fatalf("want 429 quota_exhausted, got %d", rec.Code)
+	}
+	for _, want := range []string{"1 ChatGPT seat is out of included quota", "next reset in 30m (", "account 1 needs sign-in", "quotaswitch codex login"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body missing %q", want)
+		}
+	}
+	if got := rec.Header().Get("Retry-After"); got != "1800" {
+		t.Errorf("Retry-After=%q, want 1800", got)
+	}
+	if posts.Load() != 0 {
+		t.Errorf("sent %d inference requests", posts.Load())
+	}
+}

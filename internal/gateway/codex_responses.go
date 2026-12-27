@@ -396,7 +396,9 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		candidates, err = s.Pool.codexCandidatesForRequest(acctFilter, normAuth, decision.Tier, creditReserveForTier(decision.Tier), requestedModel, true)
 	}
 	if err != nil || len(candidates) == 0 {
-		writeCodexPoolError(w, 0, err)
+		if !native || !s.writeCodexQuotaError(w, 0, err) {
+			writeCodexPoolError(w, 0, err)
+		}
 		return
 	}
 	if native {
@@ -434,11 +436,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			return codexResponseOutcome{committed: true, complete: complete, usage: usage}
 		},
 	})
-	if !handled {
-		if errors.Is(lastErr, errQuotaUnavailable) {
-			writeOpenAIError(w, lastStatus, "quota_unavailable", errQuotaUnavailable.Error())
-			return
-		}
+	if !handled && (!native || !s.writeCodexQuotaError(w, lastStatus, lastErr)) {
 		writeCodexPoolError(w, lastStatus, lastErr)
 	}
 }

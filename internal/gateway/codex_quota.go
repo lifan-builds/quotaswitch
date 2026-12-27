@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
@@ -148,6 +149,9 @@ func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate
 	}
 	q, err := s.nativeQuota(ctx, cand)
 	if err != nil && !errors.Is(err, errNoIncludedQuota) {
+		if quotaCheckNeedsSignIn(err) {
+			return http.StatusServiceUnavailable, &seatSignInError{seat: cand.DisplayName, err: err}
+		}
 		return http.StatusServiceUnavailable, fmt.Errorf("%w: %w", errQuotaUnavailable, err)
 	}
 	remaining := q.MinRemainingPercent()
@@ -158,6 +162,83 @@ func (s *Server) verifyNativeCodexQuota(ctx context.Context, cand CodexCandidate
 		return http.StatusTooManyRequests, errors.New("preserving the workspace’s last 1% of included quota")
 	}
 	return 0, nil
+}
+
+// seatSignInError means a seat's quota could not be read because its
+// OAuth sign-in was rejected. Retrying cannot help; only a new login can.
+type seatSignInError struct {
+	seat string
+	err  error
+}
+
+func (e *seatSignInError) Error() string {
+	return fmt.Sprintf("Codex seat %s needs sign-in (run `quotaswitch codex login`): %v", e.seat, e.err)
+}
+
+func (e *seatSignInError) Unwrap() []error { return []error{errQuotaUnavailable, e.err} }
+
+func quotaCheckNeedsSignIn(err error) bool {
+	return errors.Is(err, usage.ErrAuth) || errors.Is(err, usage.ErrMissingAuth) || healthClass(err) == "refresh_failed"
+}
+
+// codexExhaustedSeats counts OAuth seats whose cached reading shows no
+// included quota and returns the earliest time one of them recovers.
+func (p *Pool) codexExhaustedSeats() (count int, nextReset time.Time) {
+	now := p.now()
+	prefix := p.cooldownKey(BackendCodex, "")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for key, e := range p.seatHeadroom {
+		if !strings.HasPrefix(key, prefix) || !e.quotaBlocked(true) || !e.retryAt.After(now) {
+			continue
+		}
+		count++
+		if nextReset.IsZero() || e.retryAt.Before(nextReset) {
+			nextReset = e.retryAt
+		}
+	}
+	return count, nextReset
+}
+
+// writeCodexQuotaError reports why no OAuth seat could take a native
+// request: exhausted seats with their next reset, seats that need a new
+// sign-in, and unreadable quota. It returns false for unrelated errors.
+func (s *Server) writeCodexQuotaError(w http.ResponseWriter, status int, err error) bool {
+	var signIn *seatSignInError
+	needsSignIn := errors.As(err, &signIn)
+	if !needsSignIn && !errors.Is(err, errQuotaUnavailable) && !errors.Is(err, errNoIncludedQuota) {
+		return false
+	}
+	var parts []string
+	code := "quota_unavailable"
+	status = http.StatusServiceUnavailable
+	exhausted, nextReset := s.Pool.codexExhaustedSeats()
+	if errors.Is(err, errNoIncludedQuota) || needsSignIn {
+		// A seat that needs a login is not a transient outage: report the
+		// pool as exhausted so clients back off until the next reset.
+		code, status = "quota_exhausted", http.StatusTooManyRequests
+	}
+	if exhausted > 0 {
+		noun := "seats are"
+		if exhausted == 1 {
+			noun = "seat is"
+		}
+		wait := nextReset.Sub(s.Pool.now())
+		if status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
+		}
+		parts = append(parts, fmt.Sprintf("%d ChatGPT %s out of included quota; next reset in %s (%s)",
+			exhausted, noun, strings.TrimSuffix(wait.Round(time.Minute).String(), "0s"), nextReset.Local().Format("15:04 MST")))
+	} else if errors.Is(err, errNoIncludedQuota) {
+		parts = append(parts, errNoIncludedQuota.Error())
+	}
+	if needsSignIn {
+		parts = append(parts, fmt.Sprintf("seat %s needs sign-in (run `quotaswitch codex login`)", signIn.seat))
+	} else if errors.Is(err, errQuotaUnavailable) {
+		parts = append(parts, errQuotaUnavailable.Error())
+	}
+	writeOpenAIError(w, status, code, "Codex pool unavailable: "+strings.Join(parts, "; "))
+	return true
 }
 
 func transientQuotaCheck(err error) bool {
