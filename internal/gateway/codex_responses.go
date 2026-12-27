@@ -536,10 +536,8 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 			}
 			switch {
 			case eventType == "codex.rate_limits":
-				if s.Pool != nil && cand.AuthMode != codex.AuthModeAPIKey {
-					if rem, ok := extractCodexStreamHeadroom(event); ok {
-						s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, seatHeadroomEntry{owner: cand.Account.SeatDigest(), remainingPct: rem})
-					}
+				if rem, ok := extractCodexStreamHeadroom(event); ok {
+					s.Pool.observeCodexStreamHeadroom(cand, rem, tier != TierBackground)
 				}
 			case eventType == "error", eventType == "response.failed", eventType == "response.incomplete", event["error"] != nil:
 				failed = true

@@ -345,7 +345,7 @@ func (s *Server) tryCodexChatCompletions(
 			var onHeadroom func(int)
 			if s.Pool != nil && cand.AuthMode != codex.AuthModeAPIKey {
 				onHeadroom = func(rem int) {
-					s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, seatHeadroomEntry{owner: cand.Account.SeatDigest(), remainingPct: rem})
+					s.Pool.observeCodexStreamHeadroom(cand, rem, decision.Tier != TierBackground)
 				}
 			}
 			var committed bool

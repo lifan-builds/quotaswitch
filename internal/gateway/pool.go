@@ -136,6 +136,7 @@ func (p *Pool) markHealthy(provider, id string, updatePreferred bool) {
 	if p == nil || id == "" {
 		return
 	}
+	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := p.cooldownKey(provider, id)
@@ -150,7 +151,9 @@ func (p *Pool) markHealthy(provider, id string, updatePreferred bool) {
 	if updatePreferred {
 		switch provider {
 		case BackendCodex:
-			p.preferredCodex = id
+			if tier := p.codexStickyTierLocked(id, now); tier > 0 && tier >= p.codexStickyTierLocked(p.preferredCodex, now) {
+				p.preferredCodex = id
+			}
 		case BackendAgy:
 			p.preferredAgy = id
 		}
@@ -218,13 +221,54 @@ func (p *Pool) updateSeatHeadroom(provider, id string, e seatHeadroomEntry) {
 	}
 }
 
-func (p *Pool) seatHeadroomEntry(provider, id string) (seatHeadroomEntry, bool) {
-	if p == nil || strings.TrimSpace(id) == "" {
-		return seatHeadroomEntry{}, false
+func (p *Pool) observeCodexStreamHeadroom(cand CodexCandidate, remainingPct int, pinPreferred bool) {
+	if p == nil || cand.AuthMode == codex.AuthModeAPIKey {
+		return
+	}
+	p.updateSeatHeadroom(BackendCodex, cand.ID, seatHeadroomEntry{
+		owner:        cand.Account.SeatDigest(),
+		remainingPct: remainingPct,
+	})
+	if pinPreferred {
+		p.pinPreferredCodex(cand.ID)
+	}
+}
+
+func (p *Pool) pinPreferredCodex(id string) {
+	if p == nil || id == "" {
+		return
 	}
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	candTier := p.codexStickyTierLocked(id, now)
+	if candTier == 0 {
+		return
+	}
+	if p.preferredCodex == "" || candTier > p.codexStickyTierLocked(p.preferredCodex, now) {
+		p.preferredCodex = id
+	}
+}
+
+func (p *Pool) codexStickyTierLocked(id string, now time.Time) int {
+	if id == "" {
+		return 0
+	}
+	key := p.cooldownKey(BackendCodex, id)
+	if until, ok := p.cooldownUntil[key]; ok && until.After(now) {
+		return 0
+	}
+	e, ok := p.seatHeadroomEntryLocked(BackendCodex, id, now)
+	if !ok {
+		return 1
+	}
+	if e.retryAt.After(now) || e.quotaBlocked(true) {
+		return 0
+	}
+	return e.codexTier()
+}
+
+func (p *Pool) seatHeadroomEntryLocked(provider, id string, now time.Time) (seatHeadroomEntry, bool) {
 	key := p.cooldownKey(provider, id)
 	e, ok := p.seatHeadroom[key]
 	if !ok {
@@ -251,6 +295,16 @@ func (p *Pool) seatHeadroomEntry(provider, id string) (seatHeadroomEntry, bool) 
 	return e, true
 }
 
+func (p *Pool) seatHeadroomEntry(provider, id string) (seatHeadroomEntry, bool) {
+	if p == nil || strings.TrimSpace(id) == "" {
+		return seatHeadroomEntry{}, false
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.seatHeadroomEntryLocked(provider, id, now)
+}
+
 func (p *Pool) SeatHeadroom(provider, id string) (int, bool) {
 	e, ok := p.seatHeadroomEntry(provider, id)
 	if !ok {
@@ -259,15 +313,26 @@ func (p *Pool) SeatHeadroom(provider, id string) (int, bool) {
 	return e.remainingPct, true
 }
 
+func (e seatHeadroomEntry) codexTier() int {
+	if e.remainingPct <= CodexSessionReservePct {
+		return 0
+	}
+	if e.hasFiveHour != nil && *e.hasFiveHour {
+		return 2
+	}
+	return 1
+}
+
 // Rank ready seats from one reading each. Sorting must not take locks or
 // observe different scores for the same seat as concurrent requests finish.
 type seatRank struct {
 	index       int
 	active      bool
+	sticky      bool
 	tier, score int
 }
 
-func rankSeat(provider string, index int, active bool, e seatHeadroomEntry, known bool) (seatRank, bool) {
+func rankSeat(provider string, index int, active, sticky bool, e seatHeadroomEntry, known bool) (seatRank, bool) {
 	r := seatRank{index: index, active: active, tier: 1, score: 50}
 	if known {
 		r.score = e.remainingPct
@@ -275,12 +340,11 @@ func rankSeat(provider string, index int, active bool, e seatHeadroomEntry, know
 			if e.quotaBlocked(true) {
 				return r, false
 			}
-			if e.remainingPct <= 1 {
-				r.tier = 0
-			} else if e.hasFiveHour != nil && *e.hasFiveHour {
-				r.tier = 2
-			}
+			r.tier = e.codexTier()
 		}
+	}
+	if sticky && (provider != BackendCodex || r.tier > 0) {
+		r.sticky = true
 	}
 	return r, true
 }
@@ -293,6 +357,9 @@ func sortReadySeats(seats []seatRank, background bool) {
 		}
 		if a.tier != b.tier {
 			return a.tier > b.tier
+		}
+		if a.sticky != b.sticky {
+			return a.sticky
 		}
 		return a.score > b.score
 	})
@@ -593,6 +660,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 	p.mu.Lock()
 	preferred := p.preferredCodex
 	p.mu.Unlock()
+	stickyID := preferred
 	if preferred == "" && data.ActiveAccountID != nil {
 		preferred = *data.ActiveAccountID
 	}
@@ -641,7 +709,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 		acct := &data.Accounts[idx]
 		active := data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID
 		e, known := p.codexHeadroom(*acct)
-		rank, eligible := rankSeat(BackendCodex, idx, active, e, known)
+		rank, eligible := rankSeat(BackendCodex, idx, active, acct.ID == stickyID, e, known)
 		if !eligible {
 			exhaustedOAuth = true
 			continue
@@ -887,7 +955,7 @@ func (p *Pool) AgyCandidatesForTier(accountFilter, tier string) ([]AgyCandidate,
 			cooling = append(cooling, cand)
 		} else {
 			e, known := p.seatHeadroomEntry(BackendAgy, cand.ID)
-			rank, _ := rankSeat(BackendAgy, idx, cand.Active, e, known)
+			rank, _ := rankSeat(BackendAgy, idx, cand.Active, false, e, known)
 			ready = append(ready, rank)
 		}
 	}
