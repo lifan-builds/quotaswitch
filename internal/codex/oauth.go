@@ -241,7 +241,12 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth/callback", func(w http.ResponseWriter, r *http.Request) {
+		reqState := r.URL.Query().Get("state")
 		if errParam := r.URL.Query().Get("error"); errParam != "" {
+			if reqState != "" && reqState != state {
+				http.Error(w, "Invalid OAuth state", http.StatusBadRequest)
+				return
+			}
 			http.Error(w, "OAuth authorization failed: "+errParam, http.StatusBadRequest)
 			select {
 			case resCh <- callbackResult{err: fmt.Errorf("OAuth error: %s", errParam)}:
@@ -249,21 +254,13 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 			}
 			return
 		}
-		if r.URL.Query().Get("state") != state {
+		if reqState != state {
 			http.Error(w, "Invalid OAuth state", http.StatusBadRequest)
-			select {
-			case resCh <- callbackResult{err: errors.New("OAuth state mismatch")}:
-			default:
-			}
 			return
 		}
 		code := strings.TrimSpace(r.URL.Query().Get("code"))
 		if code == "" {
 			http.Error(w, "Missing authorization code", http.StatusBadRequest)
-			select {
-			case resCh <- callbackResult{err: errors.New("missing authorization code")}:
-			default:
-			}
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -279,6 +276,14 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 		_ = srv.Serve(listener)
 	}()
 
+	shutdownServer := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
+	}
+
 	return &PKCESession{
 		AuthorizeURL: authURL,
 		RedirectURI:  redirectURI,
@@ -286,7 +291,7 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 			return srv.Close()
 		},
 		Wait: func(ctx context.Context) (TokenData, error) {
-			defer func() { _ = srv.Close() }()
+			defer shutdownServer()
 			select {
 			case <-ctx.Done():
 				return TokenData{}, ctx.Err()

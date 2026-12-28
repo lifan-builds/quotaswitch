@@ -1,0 +1,625 @@
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from unittest.mock import patch
+from datetime import datetime, timedelta, timezone
+
+import relogin
+
+try:
+    from agent_autofill.models import EmailMessage
+    from agent_autofill.server import _call
+    from agent_autofill.service import AuthCodeError, Broker
+    from agent_autofill.storage import Store
+except ImportError:
+    Broker = None
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_scoped_fresh_response(self):
+        calls = []
+        def call(method, params):
+            calls.append((method, params))
+            if method == "match_email_sources":
+                return [{}]
+            return {"code": "123456", "provenance": {"received_at": "2026-10-21T12:00:05Z"}}
+        result = relogin.otp("test@example.test", "2026-10-21T12:00:00Z", call,
+                             datetime(2026, 10, 21, 12, 0, 10, tzinfo=timezone.utc))
+        self.assertEqual(result, {"code": "123456"})
+        self.assertEqual(calls[-1][1]["origin_policy"], "target-origin")
+        self.assertEqual(calls[-1][1]["target_origin"], relogin.ORIGIN)
+        self.assertEqual(calls[-1][1]["max_age_seconds"], 11)
+        self.assertEqual(calls[-1][1]["wait_seconds"], 0)
+
+    def test_same_second_email_date_is_fresh(self):
+        def call(method, params):
+            return ([{}] if method == "match_email_sources" else
+                    {"code": "123456", "provenance": {"received_at": "2026-10-21T12:00:00Z"}})
+        self.assertEqual(relogin.otp("test@example.test", "2026-10-21T12:00:00.900Z", call,
+                                    datetime(2026, 10, 21, 12, 0, 10, tzinfo=timezone.utc)),
+                         {"code": "123456"})
+
+    def test_ambiguous_mailbox_does_not_request_code(self):
+        with self.assertRaisesRegex(relogin.WorkflowError, "mailbox_missing_or_ambiguous"):
+            relogin.match("test@example.test", lambda *_: [{}, {}])
+
+    def test_subsecond_attempt_and_full_five_minute_window(self):
+        start = datetime(2026, 10, 21, 12, 0, 0, 100000, tzinfo=timezone.utc)
+        def call(method, params):
+            return ([{}] if method == "match_email_sources" else
+                    {"code": "123456", "provenance": {"received_at": "2026-10-21T12:00:00Z"}})
+        for elapsed in (0.1, 299.95, 300):
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(relogin.otp("test@example.test", start.isoformat(), call,
+                                            start + timedelta(seconds=elapsed)),
+                                 {"code": "123456"})
+
+    def test_future_attempt_in_same_second_does_not_read_mail(self):
+        start = datetime(2026, 10, 21, 12, 0, 0, 900000, tzinfo=timezone.utc)
+        with self.assertRaisesRegex(relogin.WorkflowError, "request_window_expired_or_not_started"):
+            relogin.otp("test@example.test", start.isoformat(), lambda *_: self.fail("read"),
+                        start - timedelta(seconds=0.1))
+
+    def test_retrieval_crossing_expiry_rejects_code(self):
+        start = datetime(2026, 10, 21, 12, tzinfo=timezone.utc)
+        def call(method, params):
+            return ([{}] if method == "match_email_sources" else
+                    {"code": "123456", "provenance": {"received_at": start.isoformat()}})
+        with patch("relogin.datetime", wraps=datetime) as clock:
+            clock.now.side_effect = [start + timedelta(seconds=290),
+                                     start + timedelta(seconds=291),
+                                     start + timedelta(seconds=301)]
+            with self.assertRaisesRegex(relogin.WorkflowError, "request_window_expired"):
+                relogin.otp("test@example.test", start.isoformat(), call)
+
+    def test_rejects_pre_attempt_as_stale_and_malformed_as_rejected(self):
+        cases = [
+            ({"code": "123456", "provenance": {"received_at": "2026-10-21T11:59:59Z"}}, "otp_stale"),
+            ({"code": "secret-non-code", "provenance": {"received_at": "2026-10-21T12:00:05Z"}}, "otp_response_rejected"),
+            ({"code": "123456", "provenance": {"received_at": "2026-10-21T12:00:15Z"}}, "otp_response_rejected"),
+        ]
+        for result, expected_reason in cases:
+            with self.subTest(expected_reason=expected_reason):
+                def call(method, params, _res=result):
+                    return [{}] if method == "match_email_sources" else _res
+                with self.assertRaisesRegex(relogin.WorkflowError, f"^{expected_reason}$"):
+                    relogin.otp("test@example.test", "2026-10-21T12:00:00Z", call,
+                                datetime(2026, 10, 21, 12, 0, 10, tzinfo=timezone.utc))
+
+    def test_expired_attempt_does_not_read_mail(self):
+        with self.assertRaises(relogin.WorkflowError):
+            relogin.otp("test@example.test", "2026-10-21T11:00:00Z", lambda *_: self.fail("read"),
+                        datetime(2026, 10, 21, 12, tzinfo=timezone.utc))
+
+    def test_rpc_uses_uv_agent_autofill_binary(self):
+        result = subprocess.CompletedProcess(
+            [], 0, json.dumps({"jsonrpc": "2.0", "id": 1, "result": []}), ""
+        )
+        with patch.dict(os.environ, {}, clear=True), patch("relogin.subprocess.run", return_value=result) as run:
+            relogin.rpc("match_email_sources", {})
+        self.assertEqual(run.call_args.args[0][0], relogin.DEFAULT_AGENT_AUTOFILL)
+
+    def test_cua_uses_fmu_binary(self):
+        result = subprocess.CompletedProcess([], 0, "ok", "")
+        with patch.dict(os.environ, {}, clear=True), patch("relogin.subprocess.run", return_value=result) as run:
+            self.assertEqual(relogin.cua_stdin({"code": "1+1"}), "ok")
+        self.assertEqual(run.call_args.args[0], [relogin.DEFAULT_FMU])
+
+    def test_rpc_errors_do_not_leak_provider_body(self):
+        for result in [subprocess.CompletedProcess([], 1, "synthetic-secret", "synthetic-secret"),
+                       subprocess.CompletedProcess([], 0, json.dumps({"id": 1, "error": {"message": "synthetic-secret"}}), "")]:
+            with patch("relogin.subprocess.run", return_value=result):
+                with self.assertRaises(relogin.WorkflowError) as error:
+                    relogin.rpc("match_email_sources", {})
+                self.assertNotIn("synthetic-secret", str(error.exception))
+
+    def test_parse_broker_response_classifies_transient_vs_unrecoverable(self):
+        cases = [
+            ({"id": 1, "error": {"reason": "otp_consumed", "type": "AuthCodeError"}}, "otp_consumed"),
+            ({"id": 1, "error": {"type": "TimeoutError", "message": "timed out"}}, "broker_transient_error"),
+            ({"id": 1, "error": {"type": "ConnectionResetError", "message": "reset"}}, "broker_transient_error"),
+            ({"id": 1, "error": {"type": "IMAPAuthenticationError", "message": "bad creds"}}, "broker_email_auth_failed"),
+            ({"id": 1, "error": {"type": "CredentialStoreError", "reason": "keychain_unavailable"}}, "keychain_unavailable"),
+            ({"id": 1, "error": {"type": "BrokerError", "message": "email recipient is not configured"}}, "mailbox_missing_or_ambiguous"),
+            ({"id": 1, "error": {"type": "BrokerError", "message": "email source is unavailable; run email-test"}}, "broker_email_source_unavailable"),
+            ({"id": 1, "error": {"type": "BrokerError", "message": "agent authentication failed"}}, "broker_auth_denied"),
+            ({"id": 1, "error": {"type": "RuntimeError", "message": "sensitive-body"}}, "broker_request_failed"),
+        ]
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                with self.assertRaisesRegex(relogin.WorkflowError, f"^{expected}$") as ctx:
+                    relogin.parse_broker_response(json.dumps(payload), 0)
+                self.assertNotIn("sensitive-body", str(ctx.exception))
+
+        with patch("relogin.subprocess.run", side_effect=subprocess.TimeoutExpired("agent-autofill", 35)):
+            with self.assertRaisesRegex(relogin.WorkflowError, "^broker_timeout$"):
+                relogin.rpc("request_auth_code_for_recipient", {})
+
+    def test_otp_state_tracks_consumed_codes_and_message_ids_without_plaintext(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "relogin-otp-state.json"
+            state = relogin.OtpStateStore(state_path)
+            now = datetime(2026, 12, 27, 12, 0, 10, tzinfo=timezone.utc)
+            since = "2026-12-27T12:00:00Z"
+
+            def call(method, params):
+                if method == "match_email_sources":
+                    return [{}]
+                return {"code": "654321", "provenance": {"received_at": "2026-12-27T12:00:05Z", "message_id": "msg-1"}}
+
+            self.assertEqual(relogin.otp("user@example.test", since, call, now, state=state), {"code": "654321"})
+            raw_disk = state_path.read_text(encoding="utf-8")
+            self.assertNotIn("654321", raw_disk)
+            self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
+
+            # Separate process/store instance refuses to resubmit the same code or message_id.
+            reloaded = relogin.OtpStateStore(state_path)
+            with self.assertRaisesRegex(relogin.WorkflowError, "^otp_consumed$"):
+                relogin.otp("user@example.test", since, call, now, state=reloaded)
+
+            def call_same_msg_new_code(method, params):
+                if method == "match_email_sources":
+                    return [{}]
+                return {"code": "999999", "provenance": {"received_at": "2026-12-27T12:00:06Z", "message_id": "msg-1"}}
+
+            with self.assertRaisesRegex(relogin.WorkflowError, "^otp_consumed$"):
+                relogin.otp("user@example.test", since, call_same_msg_new_code, now, state=reloaded)
+
+    def test_fill_otp_retries_consumed_stale_and_transient_but_fails_fast_on_unrecoverable(self):
+        now = datetime(2026, 12, 27, 12, 0, 10, tzinfo=timezone.utc)
+        since = "2026-12-27T12:00:00Z"
+        state = relogin.OtpStateStore(None)
+        self.assertTrue(state.mark_consumed("user@example.test", "111111", "old-msg", now))
+
+        # Sequence: stale pre-request -> consumed code -> transient broker error -> fresh code
+        responses = iter([
+            {"code": "222222", "provenance": {"received_at": "2026-12-27T11:59:50Z", "message_id": "stale-msg"}},
+            {"code": "111111", "provenance": {"received_at": "2026-12-27T12:00:01Z", "message_id": "old-msg"}},
+            relogin.WorkflowError("broker_transient_error"),
+            {"code": "333333", "provenance": {"received_at": "2026-12-27T12:00:05Z", "message_id": "fresh-msg"}},
+        ])
+        sleeps = []
+        cua_calls = []
+
+        def fake_call(method, params):
+            if method == "match_email_sources":
+                return [{}]
+            item = next(responses)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        def fake_cua(payload, *, log=False, timeout=35):
+            cua_calls.append(payload)
+            return "submitted"
+
+        res = relogin.fill_otp(
+            "user@example.test",
+            since,
+            42,
+            call=fake_call,
+            cua_call=fake_cua,
+            poll_attempts=6,
+            poll_interval=2.0,
+            transient_retries=2,
+            state=state,
+            now_fn=lambda: now,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(res, {"status": "otp_submitted", "chrome_tab_id": 42})
+        self.assertEqual(len(sleeps), 3)
+        self.assertEqual(len(cua_calls), 1)
+        self.assertIn("333333", cua_calls[0]["code"])
+
+        # Unrecoverable broker error fails fast on attempt 1 with zero sleeps.
+        unrec_sleeps = []
+        attempts = 0
+        def fail_unrecoverable(method, params):
+            nonlocal attempts
+            if method == "match_email_sources":
+                return [{}]
+            attempts += 1
+            raise relogin.WorkflowError("broker_email_auth_failed")
+
+        with self.assertRaisesRegex(relogin.WorkflowError, "^broker_email_auth_failed$"):
+            relogin.fill_otp(
+                "user@example.test",
+                since,
+                42,
+                call=fail_unrecoverable,
+                cua_call=fake_cua,
+                poll_attempts=5,
+                state=state,
+                now_fn=lambda: now,
+                sleep_fn=unrec_sleeps.append,
+            )
+        self.assertEqual(attempts, 1)
+        self.assertEqual(unrec_sleeps, [])
+
+    def test_resend_otp_cooldown_cap_and_429_retry_after_handling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = relogin.OtpStateStore(Path(tmp) / "otp-state.json")
+            clock = [datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)]
+            sleeps = []
+
+            def fake_sleep(sec):
+                sleeps.append(sec)
+                clock[0] = clock[0] + timedelta(seconds=sec)
+
+            # Initial OTP requested at 12:00:00Z; resend at 12:00:20Z must respect 60s cooldown.
+            state.record_request("user@example.test", clock[0])
+            clock[0] = datetime(2026, 12, 27, 12, 0, 20, tzinfo=timezone.utc)
+
+            with self.assertRaises(relogin.WorkflowError) as err:
+                relogin.resend_otp(
+                    "user@example.test",
+                    77,
+                    cua_call=lambda *_, **__: self.fail("should not click during cooldown"),
+                    state=state,
+                    wait=False,
+                    now_fn=lambda: clock[0],
+                )
+            self.assertEqual(err.exception.reason, "otp_resend_cooldown")
+            self.assertEqual(err.exception.details["retry_after_seconds"], 40)
+
+            # With wait=True, it sleeps the remaining 40s, clicks once, and observes 200 OK.
+            cua_calls = []
+            def ok_resend(payload, *, log=False, timeout=35):
+                cua_calls.append(payload)
+                return 'RESEND_RESULT={"clicked": true, "status": 200, "retry_after": null}\n'
+
+            res = relogin.resend_otp(
+                "user@example.test",
+                77,
+                cua_call=ok_resend,
+                state=state,
+                wait=True,
+                now_fn=lambda: clock[0],
+                sleep_fn=fake_sleep,
+            )
+            self.assertEqual(sleeps, [40.0])
+            self.assertEqual(res, {"status": "otp_resent", "since": "2026-12-27T12:01:00Z", "chrome_tab_id": 77})
+            self.assertEqual(len(cua_calls), 1)
+
+            # Advance past cooldown; next resend hits HTTP 429 with Retry-After: 90.
+            clock[0] = clock[0] + timedelta(seconds=65)
+            def rate_limited(payload, *, log=False, timeout=35):
+                return 'RESEND_RESULT={"clicked": true, "status": 429, "retry_after": "90"}\n'
+
+            with self.assertRaises(relogin.WorkflowError) as rl_err:
+                relogin.resend_otp(
+                    "user@example.test",
+                    77,
+                    cua_call=rate_limited,
+                    state=state,
+                    wait=True,
+                    now_fn=lambda: clock[0],
+                    sleep_fn=fake_sleep,
+                )
+            self.assertEqual(rl_err.exception.reason, "otp_resend_rate_limited")
+            self.assertEqual(rl_err.exception.details["retry_after_seconds"], 90)
+
+            # A subsequent immediate call honors persisted Retry-After (and does not click).
+            reloaded = relogin.OtpStateStore(Path(tmp) / "otp-state.json")
+            with self.assertRaises(relogin.WorkflowError) as rl_err2:
+                relogin.resend_otp(
+                    "user@example.test",
+                    77,
+                    cua_call=lambda *_, **__: self.fail("must not hammer during 429 backoff"),
+                    state=reloaded,
+                    wait=False,
+                    now_fn=lambda: clock[0] + timedelta(seconds=10),
+                )
+            self.assertEqual(rl_err2.exception.reason, "otp_resend_rate_limited")
+            self.assertEqual(rl_err2.exception.details["retry_after_seconds"], 80)
+
+            # After backoff expires, a second successful resend hits the rolling cap (max_resends=2).
+            clock[0] = clock[0] + timedelta(seconds=95)
+            res2 = relogin.resend_otp(
+                "user@example.test",
+                77,
+                cua_call=ok_resend,
+                state=reloaded,
+                wait=True,
+                now_fn=lambda: clock[0],
+                sleep_fn=fake_sleep,
+            )
+            self.assertEqual(res2["status"], "otp_resent")
+
+            clock[0] = clock[0] + timedelta(seconds=65)
+            with self.assertRaisesRegex(relogin.WorkflowError, "^otp_resend_limit_reached$"):
+                relogin.resend_otp(
+                    "user@example.test",
+                    77,
+                    cua_call=lambda *_, **__: self.fail("must not exceed rolling resend cap"),
+                    state=reloaded,
+                    wait=True,
+                    now_fn=lambda: clock[0],
+                    sleep_fn=fake_sleep,
+                )
+
+    def test_parse_retry_after_delta_and_http_date(self):
+        now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(relogin.parse_retry_after("45", now), 45)
+        self.assertEqual(relogin.parse_retry_after("Sun, 27 Dec 2026 12:02:30 GMT", now), 150)
+        self.assertEqual(relogin.parse_retry_after(None, now), relogin.DEFAULT_RATE_LIMIT_BACKOFF_SECONDS)
+        self.assertEqual(relogin.parse_retry_after("not-a-date", now), relogin.DEFAULT_RATE_LIMIT_BACKOFF_SECONDS)
+
+    def test_staged_codex_login_timeout_port_validation_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args_log = root / "args.json"
+            fake_qs = root / "fake-quotaswitch"
+            fake_qs.write_text(textwrap.dedent(f"""\
+                #!{sys.executable}
+                import json, sys, time
+                from pathlib import Path
+                Path({str(args_log)!r}).write_text(json.dumps(sys.argv[1:]))
+                port = sys.argv[sys.argv.index("--alias") + 1] if "--alias" in sys.argv else "1455"
+                print(f"Open this URL:\\n  https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A{{port}}%2Fauth%2Fcallback&state=abc", flush=True)
+                time.sleep(30)
+            """), encoding="utf-8")
+            fake_qs.chmod(fake_qs.stat().st_mode | stat.S_IXUSR)
+
+            with patch.dict(os.environ, {"QUOTASWITCH_BIN": str(fake_qs)}):
+                # Rejects hijacked non-1455 port and cleans up process immediately.
+                with self.assertRaisesRegex(relogin.WorkflowError, "^oauth_callback_port_busy$"):
+                    relogin.start_staged_codex_login(root / "stage-bad", "54321", login_timeout=600)
+
+                # Passes --timeout 600s, stays alive, and cleans up reliably on context exit.
+                with relogin.start_staged_codex_login(root / "stage-ok", "1455", login_timeout=600) as staged:
+                    self.assertTrue(staged.is_alive())
+                    self.assertEqual(staged.redirect_uri, "http://localhost:1455/auth/callback")
+                    recorded = json.loads(args_log.read_text(encoding="utf-8"))
+                    self.assertIn("--timeout", recorded)
+                    self.assertIn("600s", recorded)
+                self.assertFalse(staged.is_alive())
+
+    def test_delegate_cua_login_aborts_immediately_if_callback_listener_exits_early(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_delegate = root / "fake-delegate.py"
+            fake_delegate.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+            dying_listener = subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(0.15); sys.exit(1)"], stdout=subprocess.PIPE)
+            staged = relogin.StagedCodexLogin(
+                dying_listener,
+                root / "missing-accounts.json",
+                "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+                "http://localhost:1455/auth/callback",
+            )
+            started = time.monotonic()
+            with staged, patch.dict(os.environ, {"GPT_DELEGATE_BIN": str(fake_delegate)}):
+                with self.assertRaisesRegex(relogin.WorkflowError, "^oauth_callback_listener_exited_early$"):
+                    relogin.delegate_cua_login("goal", "gpt-6.2-astra", dict(os.environ), staged=staged, timeout=15, poll_interval=0.05)
+            self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_delegate_cua_login_completes_when_callback_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staged_file = root / "accounts.json"
+            fake_delegate = root / "fake-delegate.py"
+            fake_delegate.write_text(
+                'import json, time; time.sleep(0.2); print(json.dumps({"status": "completed", "summary": "done"}), flush=True)\n',
+                encoding="utf-8",
+            )
+            succeeding_listener = subprocess.Popen(
+                [sys.executable, "-c", f"from pathlib import Path; import time; time.sleep(0.1); Path({str(staged_file)!r}).write_text('{{}}')"],
+                stdout=subprocess.PIPE,
+            )
+            staged = relogin.StagedCodexLogin(
+                succeeding_listener,
+                staged_file,
+                "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+                "http://localhost:1455/auth/callback",
+            )
+            with staged, patch.dict(os.environ, {"GPT_DELEGATE_BIN": str(fake_delegate)}):
+                res = relogin.delegate_cua_login("goal", "gpt-6.2-astra", dict(os.environ), staged=staged, timeout=15, poll_interval=0.05)
+            self.assertEqual(res["status"], "completed")
+
+    def test_backup_bytes_and_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            home = Path(tmp)
+            (home / ".codex-switcher").mkdir()
+            (home / ".codex").mkdir()
+            (home / ".codex-switcher/accounts.json").write_bytes(b"synthetic-accounts")
+            (home / ".codex/auth.json").write_bytes(b"synthetic-auth")
+            folder = Path(relogin.backup(home)["path"])
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((folder / "accounts.json").read_bytes(), b"synthetic-accounts")
+            self.assertEqual((folder / "codex-auth.json").read_bytes(), b"synthetic-auth")
+            self.assertEqual((folder / "accounts.json").stat().st_mode & 0o777, 0o600)
+
+    def test_native_backup_precedes_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            home = Path(tmp)
+            native = home / "Library/Application Support/quotaswitch/codex"
+            native.mkdir(parents=True)
+            (native / "accounts.json").write_bytes(b"native-accounts")
+            legacy = home / ".codex-switcher"
+            legacy.mkdir()
+            (legacy / "accounts.json").write_bytes(b"legacy-accounts")
+            folder = Path(relogin.backup(home)["path"])
+            self.assertEqual((folder / "accounts.json").read_bytes(), b"native-accounts")
+            self.assertEqual(folder.parent, native.parent / "backups")
+
+    def test_isolated_config_home_does_not_copy_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            home = Path(tmp)
+            legacy = home / ".codex-switcher"
+            legacy.mkdir()
+            (legacy / "accounts.json").write_bytes(b"legacy-accounts")
+            with patch.dict(os.environ, {"QUOTASWITCH_HOME": str(home / "stage")}):
+                with self.assertRaisesRegex(relogin.WorkflowError, "codex_accounts_missing"):
+                    relogin.backup(home)
+
+    def test_build_relogin_plan_selects_logged_in_helper_and_groups_workspaces(self):
+        def make_jwt(sub, email, ws):
+            import base64
+            claims = {
+                "sub": sub,
+                "email": email,
+                "https://api.openai.com/auth": {"chatgpt_account_id": ws},
+            }
+            body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return f"e30.{body}.sig"
+
+        accounts_doc = {
+            "active_account_id": "seat-active-ok",
+            "accounts": [
+                {
+                    "id": "seat-ws1",
+                    "name": "multi@example.test",
+                    "email": "multi@example.test",
+                    "auth_mode": "chat_g_p_t",
+                    "auth_data": {"id_token": make_jwt("auth0|u1", "multi@example.test", "ws-1"), "account_id": "ws-1"},
+                },
+                {
+                    "id": "seat-ws2",
+                    "name": "MultiWS2",
+                    "email": "multi@example.test",
+                    "auth_mode": "chat_g_p_t",
+                    "auth_data": {"id_token": make_jwt("auth0|u1", "multi@example.test", "ws-2"), "account_id": "ws-2"},
+                },
+                {
+                    "id": "seat-active-ok",
+                    "name": "helper@example.test",
+                    "email": "helper@example.test",
+                    "auth_mode": "chat_g_p_t",
+                    "auth_data": {"id_token": make_jwt("google-oauth2|g1", "helper@example.test", "ws-h"), "account_id": "ws-h"},
+                },
+            ],
+        }
+        usage_rows = [
+            {"id": "seat-ws1", "usage_error": "refresh_failed"},
+            {"id": "seat-ws2", "usage_error": "refresh_failed"},
+            {"id": "seat-active-ok", "active": True, "usage": {"weekly": {"remaining_percent": 92}}},
+        ]
+        planned = relogin.build_relogin_plan(accounts_doc, usage_rows)
+        self.assertEqual(planned["helper_account"]["id"], "seat-active-ok")
+        self.assertEqual(planned["helper_account"]["provider"], "google-oauth2")
+        self.assertEqual([r["id"] for r in planned["logged_out"]], ["seat-ws1", "seat-ws2"])
+        self.assertTrue(planned["logged_out"][0]["prompt_login"])
+        self.assertFalse(planned["logged_out"][1]["prompt_login"])
+
+    def test_merge_staged_account_enforces_identity_and_preserves_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            accounts_path = root / "codex/accounts.json"
+            codex_home = root / ".codex"
+            accounts_path.parent.mkdir(parents=True)
+            codex_home.mkdir(parents=True)
+            orig = {
+                "version": 1,
+                "active_account_id": "other-id",
+                "accounts": [
+                    {
+                        "id": "target-row",
+                        "name": "CustomAlias",
+                        "email": "user@example.test",
+                        "auth_mode": "chat_g_p_t",
+                        "auth_data": {"type": "chat_g_p_t", "access_token": "old", "refresh_token": "old", "account_id": "ws-target"},
+                        "created_at": "2026-10-01T00:00:00Z",
+                    }
+                ],
+            }
+            accounts_path.write_text(json.dumps(orig), encoding="utf-8")
+
+            wrong_stage = root / "wrong.json"
+            wrong_stage.write_text(json.dumps({
+                "accounts": [{
+                    "email": "wrong@example.test",
+                    "auth_data": {"access_token": "new-a", "refresh_token": "new-r", "account_id": "ws-target"},
+                }]
+            }), encoding="utf-8")
+            row = {"id": "target-row", "email": "user@example.test", "workspace_id": "ws-target", "active": False}
+            with self.assertRaisesRegex(relogin.WorkflowError, "identity_mismatch_email"):
+                relogin.merge_staged_account(accounts_path, codex_home, row, wrong_stage)
+
+            good_stage = root / "good.json"
+            good_stage.write_text(json.dumps({
+                "accounts": [{
+                    "email": "user@example.test",
+                    "plan_type": "team",
+                    "auth_data": {"id_token": "id-new", "access_token": "new-a", "refresh_token": "new-r", "account_id": "ws-target"},
+                }]
+            }), encoding="utf-8")
+            relogin.merge_staged_account(accounts_path, codex_home, row, good_stage)
+            merged = json.loads(accounts_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["active_account_id"], "other-id")
+            self.assertEqual(merged["accounts"][0]["id"], "target-row")
+            self.assertEqual(merged["accounts"][0]["name"], "CustomAlias")
+            self.assertEqual(merged["accounts"][0]["auth_data"]["refresh_token"], "new-r")
+
+    def test_fill_otp_never_returns_secret_code(self):
+        cua_payloads = []
+        def fake_rpc(method, params):
+            if method == "match_email_sources":
+                return [{}]
+            return {"code": "654321", "provenance": {"received_at": datetime.now(timezone.utc).isoformat()}}
+        def fake_cua(payload, *, log=False, timeout=35):
+            self.assertFalse(log)
+            cua_payloads.append(payload)
+            return "submitted"
+        since = datetime.now(timezone.utc).isoformat()
+        res = relogin.fill_otp("user@example.test", since, 42, call=fake_rpc, cua_call=fake_cua, poll_attempts=1)
+        self.assertEqual(res, {"status": "otp_submitted", "chrome_tab_id": 42})
+        self.assertNotIn("654321", json.dumps(res))
+        self.assertEqual(len(cua_payloads), 1)
+
+
+@unittest.skipIf(Broker is None, "Run with installed Agent Autofill Python for broker integration")
+class InstalledBrokerTests(unittest.TestCase):
+    def setUp(self):
+        self.broker = Broker(Store(":memory:", key=b"s" * 32))
+        self.broker.add_source("synthetic-mail", "email", "Synthetic")
+        self.broker.store.put("connection", "synthetic-mail", {
+            "source_id": "synthetic-mail", "kind": "imap", "username": "test@example.test"})
+        self.agent = "service:synthetic-relogin"
+        self.token = self.broker.create_agent(self.agent)
+        self.broker.grant(self.agent, "email.otp", "synthetic-mail", relogin.ORIGIN, relogin.PURPOSE)
+        self.now = datetime.now(timezone.utc)
+        self.since = (self.now - timedelta(seconds=20)).isoformat()
+
+    def tearDown(self):
+        self.broker.store.db.close()
+
+    def call(self, method, params):
+        try:
+            return _call(self.broker, method, {**params, "agent_id": self.agent, "agent_token": self.token})
+        except AuthCodeError as error:
+            raise relogin.WorkflowError(error.reason) from None
+
+    def mail(self, sender, age_seconds=5, code="123456", message_id="synthetic-message"):
+        self.broker.email["synthetic-mail"] = [EmailMessage(
+            message_id, "synthetic-mail", sender, "Login code",
+            f"Your verification code is {code}", (self.now - timedelta(seconds=age_seconds)).isoformat())]
+
+    def test_installed_broker_handoff_and_replay_protection(self):
+        self.mail("noreply@tm.openai.com")
+        self.assertEqual(relogin.otp("test@example.test", self.since, self.call, self.now), {"code": "123456"})
+        with self.assertRaisesRegex(relogin.WorkflowError, "otp_consumed"):
+            relogin.otp("test@example.test", self.since, self.call, self.now)
+
+    def test_installed_broker_does_not_grab_older_code_before_since(self):
+        # Old code from 35s ago must not match a request made 10s ago (old +35s slack used to consume & reject it).
+        self.mail("noreply@tm.openai.com", age_seconds=35, code="111111", message_id="older-msg")
+        recent_since = (self.now - timedelta(seconds=10)).isoformat()
+        with self.assertRaisesRegex(relogin.WorkflowError, "otp_stale"):
+            relogin.otp("test@example.test", recent_since, self.call, self.now)
+
+    def test_installed_broker_rejects_wrong_service(self):
+        self.mail("noreply@unrelated.example")
+        with self.assertRaisesRegex(relogin.WorkflowError, "otp_service_mismatch"):
+            relogin.otp("test@example.test", self.since, self.call, self.now)
+
+
+if __name__ == "__main__":
+    unittest.main()

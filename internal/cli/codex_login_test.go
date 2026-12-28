@@ -137,3 +137,30 @@ func TestCodexLoginActivation(t *testing.T) {
 }
 
 var _ io.Writer = (*codexLoginOutput)(nil)
+
+func TestCodexLoginTimeoutFlag(t *testing.T) {
+	env := newTestEnv(t, true)
+	store := codex.NewStore(filepath.Join(env.dir, "accounts"), filepath.Join(env.dir, "codex"))
+
+	t.Run("rejects non-positive timeout", func(t *testing.T) {
+		app, _, errOut := env.app("")
+		app.CodexStore = store
+		if code := app.Run([]string{"codex", "login", "--no-browser", "--timeout", "0s"}); code == 0 {
+			t.Fatal("expected non-zero exit for --timeout 0s")
+		}
+		if !strings.Contains(errOut.String(), "--timeout must be positive") {
+			t.Fatalf("unexpected stderr: %s", errOut.String())
+		}
+	})
+
+	t.Run("honors custom timeout", func(t *testing.T) {
+		app, _, errOut := env.app("")
+		app.CodexStore = store
+		if code := app.Run([]string{"codex", "login", "--no-browser", "--timeout", "50ms"}); code == 0 {
+			t.Fatal("expected timeout failure")
+		}
+		if !strings.Contains(errOut.String(), "context deadline exceeded") {
+			t.Fatalf("expected deadline exceeded error, got: %s", errOut.String())
+		}
+	})
+}

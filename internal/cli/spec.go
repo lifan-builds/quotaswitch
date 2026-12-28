@@ -318,7 +318,7 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch codex add [--alias <name>]",
 			"quotaswitch codex add-relay <alias> --base-url <url> (--api-key-stdin | --api-key-env <VAR> | --api-key <key>) [--header Name:Value ...] [--wire-api responses|chat_completions] [--models m1,m2] [--grant <usd>] [--floor <usd>] [--expires <date>]",
 			"quotaswitch codex relay-test <alias> [--model <id>] [--timeout <duration>] [--json]",
-			"quotaswitch codex login [--alias <name>] [--no-browser] [--no-activate]",
+			"quotaswitch codex login [--alias <name>] [--no-browser] [--no-activate] [--timeout <duration>]",
 			"quotaswitch codex warmup [<query> | --all]",
 			"quotaswitch codex status",
 		},

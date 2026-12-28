@@ -356,11 +356,15 @@ func (a *App) cmdCodexLogin(args []string) int {
 	alias := fs.String("alias", "", "display name for the Codex account")
 	noBrowser := fs.Bool("no-browser", false, "print the OpenAI authorization URL without opening a browser")
 	noActivate := fs.Bool("no-activate", false, "save the signed-in account without changing the live Codex session")
+	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for the local OAuth callback")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
 		return a.usageFor("codex", "codex login takes no positional arguments")
+	}
+	if *timeout <= 0 {
+		return a.usageFor("codex", "codex login --timeout must be positive")
 	}
 	store, code := a.requireCodexStore()
 	if code != 0 {
@@ -383,7 +387,7 @@ func (a *App) cmdCodexLogin(args []string) int {
 		_ = openBrowser(session.AuthorizeURL)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	tokens, err := session.Wait(ctx)
 	if err != nil {
