@@ -576,3 +576,285 @@ func TestStartPKCELoginIgnoresStaleCallbackStateAndRetries429CodeExchange(t *tes
 		t.Fatalf("tokens=%+v attempts=%d", gotTokens, tokenAttempts.Load())
 	}
 }
+
+func TestRefreshAccountUnverifiedRefreshOfInvalidSeatKeepsInvalid(t *testing.T) {
+	now := time.Date(2026, 12, 27, 19, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "live"))
+	ws := "ws-unverified"
+	expiredID := makeTestIDToken(t, "unver@example.com", "sub-unver", ws, "team", now.Add(-time.Hour))
+	freshID := makeTestIDToken(t, "unver@example.com", "sub-unver", ws, "team", now.Add(2*time.Hour))
+
+	acct, _, err := store.UpsertTokens(TokenData{
+		IDToken: expiredID, AccessToken: expiredID, RefreshToken: "ref-1", AccountID: &ws,
+	}, "SeatUnverified", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			// Initial unrecognized 400 marks seat invalid (Failures=1).
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"id_token":      freshID,
+			"access_token":  freshID,
+			"refresh_token": "ref-2",
+		})
+	}))
+	defer oauthSrv.Close()
+
+	cfg := DefaultOAuthConfig()
+	cfg.Issuer = oauthSrv.URL
+
+	// 1. First failure marks seat invalid.
+	if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{
+		AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, Now: now,
+	}); !errors.Is(err, ErrRefreshRejected) {
+		t.Fatalf("expected ErrRefreshRejected on initial 400, got %v", err)
+	}
+
+	// 2. Refreshing an invalid seat WITHOUT Verify persists the rotated token
+	// (preventing single-use loss) but MUST keep AuthStatusInvalid so eligibility
+	// is never restored before a fresh provider check succeeds.
+	got, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{
+		AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, RetryRejected: true, Now: now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("unverified retry failed unexpectedly: %v", err)
+	}
+	if got.AuthData.RefreshToken != "ref-2" {
+		t.Fatalf("rotated refresh token not preserved: %q", got.AuthData.RefreshToken)
+	}
+	if !got.IsAuthInvalid() || got.AuthStatus != AuthStatusInvalid {
+		t.Fatalf("unverified refresh cleared invalid status: status=%q isInvalid=%v", got.AuthStatus, got.IsAuthInvalid())
+	}
+	reloaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted := reloaded.ByID(acct.ID)
+	if !persisted.IsAuthInvalid() || persisted.AuthStatus != AuthStatusInvalid {
+		t.Fatalf("persisted status cleared invalid without Verify: status=%q isInvalid=%v", persisted.AuthStatus, persisted.IsAuthInvalid())
+	}
+
+	// 3. Subsequent unverified RefreshAccount on that still-invalid seat must fail closed.
+	if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{
+		AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: false, Now: now.Add(2 * time.Minute),
+	}); !errors.Is(err, ErrRefreshRejected) {
+		t.Fatalf("expected ErrRefreshRejected for still-invalid seat, got %v", err)
+	}
+
+	// 4. Only a verified fresh provider result clears invalid and restores valid status.
+	if err := store.UpdateAuthStatus(acct.ID, AuthStatusValid, "OAuth healthy", now.Add(3*time.Minute), nil); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, _ = store.Load()
+	if reloaded.ByID(acct.ID).IsAuthInvalid() || reloaded.ByID(acct.ID).AuthStatus != AuthStatusValid {
+		t.Fatalf("verified provider result did not restore valid status: %+v", reloaded.ByID(acct.ID))
+	}
+}
+
+func TestRefreshAccountEmptyBody400Or401ReachesDurableTerminalState(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"empty_400", http.StatusBadRequest, ""},
+		{"empty_401", http.StatusUnauthorized, ""},
+		{"nonstandard_401", http.StatusUnauthorized, "unauthorized"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 27, 19, 10, 0, 0, time.UTC)
+			dir := t.TempDir()
+			switcherDir := filepath.Join(dir, "switcher")
+			liveDir := filepath.Join(dir, "live")
+			store := NewStore(switcherDir, liveDir)
+			ws := "ws-term"
+			expiredID := makeTestIDToken(t, "term@example.com", "sub-term", ws, "team", now.Add(-time.Hour))
+
+			acct, _, err := store.UpsertTokens(TokenData{
+				IDToken: expiredID, AccessToken: expiredID, RefreshToken: "ref-revoked", AccountID: &ws,
+			}, "SeatTerm", false, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var calls atomic.Int32
+			oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer oauthSrv.Close()
+
+			cfg := DefaultOAuthConfig()
+			cfg.Issuer = oauthSrv.URL
+
+			// Call 1: initial rejection persists invalid (Failures=1).
+			if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{
+				AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, Now: now,
+			}); !errors.Is(err, ErrRefreshRejected) {
+				t.Fatalf("initial refresh err = %v, want ErrRefreshRejected", err)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("expected 1 call after initial rejection, got %d", calls.Load())
+			}
+
+			// Normal callers (RetryRejected=false) are immediately blocked.
+			if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{
+				AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, Now: now.Add(time.Minute),
+			}); !errors.Is(err, ErrRefreshRejected) {
+				t.Fatalf("second normal refresh err = %v, want ErrRefreshRejected", err)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("normal caller retried invalid seat: calls=%d", calls.Load())
+			}
+
+			// Health single confirmation retry (RetryRejected=true) runs at most once -> terminal (Failures=2).
+			if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{
+				AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, RetryRejected: true, Now: now.Add(2 * time.Minute),
+			}); !errors.Is(err, ErrRefreshRejected) {
+				t.Fatalf("confirmation retry err = %v, want ErrRefreshRejected", err)
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("expected 2 total calls after single confirmation retry, got %d", calls.Load())
+			}
+
+			// Repeated RetryRejected=true calls — even from a fresh Store instance (simulated restart) —
+			// MUST NOT hit /oauth/token again until credentials change.
+			restartedStore := NewStore(switcherDir, liveDir)
+			for i := range 3 {
+				if _, err := restartedStore.RefreshAccount(t.Context(), RefreshAccountOptions{
+					AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, RetryRejected: true,
+					Now: now.Add(time.Duration(i+3) * time.Minute),
+				}); !errors.Is(err, ErrRefreshRejected) {
+					t.Fatalf("post-terminal retry %d err = %v, want ErrRefreshRejected", i, err)
+				}
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("revoked token redeemed past terminal state: calls=%d, want 2", calls.Load())
+			}
+		})
+	}
+}
+
+func TestStartPKCELoginIgnoresErrorCallbackWithoutMatchingState(t *testing.T) {
+	t.Run("missing_and_mismatched_state_ignored_then_real_code_succeeds", func(t *testing.T) {
+		freshID := makeTestIDToken(t, "pkce2@example.com", "sub-pkce2", "ws-pkce2", "team", time.Now().Add(time.Hour))
+		issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/oauth/token" {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"id_token":      freshID,
+				"access_token":  "pkce-access-2",
+				"refresh_token": "pkce-refresh-2",
+			})
+		}))
+		defer issuer.Close()
+
+		cfg := DefaultOAuthConfig()
+		cfg.Issuer = issuer.URL
+		session, err := StartPKCELogin(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = session.Close() }()
+
+		authURL, err := url.Parse(session.AuthorizeURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantState := authURL.Query().Get("state")
+
+		waitDone := make(chan struct{})
+		var gotTokens TokenData
+		var waitErr error
+		go func() {
+			defer close(waitDone)
+			gotTokens, waitErr = session.Wait(t.Context())
+		}()
+
+		// Error callback with missing state must be ignored (HTTP 400, login stays open).
+		resp1, err := http.Get(session.RedirectURI + "?error=access_denied")
+		if err != nil {
+			t.Fatalf("missing-state error callback failed: %v", err)
+		}
+		_ = resp1.Body.Close()
+		if resp1.StatusCode != http.StatusBadRequest {
+			t.Fatalf("missing-state error callback status = %d, want 400", resp1.StatusCode)
+		}
+
+		// Error callback with wrong state must also be ignored.
+		resp2, err := http.Get(session.RedirectURI + "?error=access_denied&state=wrong-state")
+		if err != nil {
+			t.Fatalf("wrong-state error callback failed: %v", err)
+		}
+		_ = resp2.Body.Close()
+		if resp2.StatusCode != http.StatusBadRequest {
+			t.Fatalf("wrong-state error callback status = %d, want 400", resp2.StatusCode)
+		}
+
+		// Valid callback with matching state still completes login cleanly.
+		resp3, err := http.Get(session.RedirectURI + "?state=" + url.QueryEscape(wantState) + "&code=valid-code")
+		if err != nil {
+			t.Fatalf("real callback failed after ignored error callbacks: %v", err)
+		}
+		_ = resp3.Body.Close()
+		if resp3.StatusCode != http.StatusOK {
+			t.Fatalf("real callback status = %d, want 200", resp3.StatusCode)
+		}
+
+		<-waitDone
+		if waitErr != nil {
+			t.Fatalf("session.Wait failed: %v", waitErr)
+		}
+		if gotTokens.AccessToken != "pkce-access-2" {
+			t.Fatalf("unexpected tokens: %+v", gotTokens)
+		}
+	})
+
+	t.Run("matching_state_error_callback_terminates_login", func(t *testing.T) {
+		cfg := DefaultOAuthConfig()
+		cfg.Issuer = "http://127.0.0.1:1"
+		session, err := StartPKCELogin(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = session.Close() }()
+
+		authURL, err := url.Parse(session.AuthorizeURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantState := authURL.Query().Get("state")
+
+		waitDone := make(chan struct{})
+		var waitErr error
+		go func() {
+			defer close(waitDone)
+			_, waitErr = session.Wait(t.Context())
+		}()
+
+		resp, err := http.Get(session.RedirectURI + "?error=access_denied&state=" + url.QueryEscape(wantState))
+		if err != nil {
+			t.Fatalf("matching-state error callback failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("matching-state error callback status = %d, want 400", resp.StatusCode)
+		}
+
+		<-waitDone
+		if waitErr == nil || !strings.Contains(waitErr.Error(), "access_denied") {
+			t.Fatalf("expected OAuth error access_denied, got %v", waitErr)
+		}
+	})
+}

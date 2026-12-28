@@ -73,7 +73,8 @@ func isPermanentOAuthCode(code string) bool {
 		"invalid_token",
 		"unauthorized_client",
 		"invalid_client",
-		"access_denied":
+		"access_denied",
+		"post_refresh_unauthorized":
 		return true
 	default:
 		return false
@@ -372,11 +373,13 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth/callback", func(w http.ResponseWriter, r *http.Request) {
 		gotState := r.URL.Query().Get("state")
+		if gotState != state {
+			// A stale or unsolicited callback with missing or mismatched state
+			// must not terminate the active listener before the real redirect arrives.
+			http.Error(w, "Invalid OAuth state; waiting for matching login callback", http.StatusBadRequest)
+			return
+		}
 		if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
-			if gotState != "" && gotState != state {
-				http.Error(w, "Ignored stale OAuth callback", http.StatusBadRequest)
-				return
-			}
 			http.Error(w, "OAuth authorization failed: "+errParam, http.StatusBadRequest)
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
@@ -385,12 +388,6 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 			case resCh <- callbackResult{err: fmt.Errorf("OAuth error: %s", errParam)}:
 			default:
 			}
-			return
-		}
-		if gotState != state {
-			// A stale browser tab reloading an earlier callback URL must not
-			// terminate the active listener before the real redirect arrives.
-			http.Error(w, "Invalid OAuth state; waiting for matching login callback", http.StatusBadRequest)
 			return
 		}
 		code := strings.TrimSpace(r.URL.Query().Get("code"))

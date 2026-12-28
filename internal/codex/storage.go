@@ -823,12 +823,12 @@ func (s *Store) recordAuthStatusError(accountID, tokenHash string, recordErr err
 	if err != nil {
 		file = &authStatusFile{Version: 1, Accounts: map[string]authStatusRecord{}}
 	}
+	status, reason, retryAt := AuthStatusForErrorAt(recordErr, now)
 	prev := file.Accounts[accountID]
 	prevFailures := 0
-	if prev.TokenHash == "" || prev.TokenHash == tokenHash {
+	if (prev.TokenHash == "" || prev.TokenHash == tokenHash) && prev.Status == status {
 		prevFailures = prev.Failures
 	}
-	status, reason, retryAt := AuthStatusForErrorAt(recordErr, now)
 	code := ""
 	var rErr *RefreshError
 	if errors.As(recordErr, &rErr) {
@@ -868,6 +868,12 @@ func (s *Store) recordAuthStatusError(accountID, tokenHash string, recordErr err
 		rec.RetryAt = nil
 	} else if rec.Status == AuthStatusTransient {
 		rec.Failures = prevFailures + 1
+	} else if rec.Status == AuthStatusInvalid {
+		if isPermanentOAuthCode(rec.Code) || errors.Is(recordErr, ErrIdentityMismatch) || errors.Is(recordErr, ErrMissingTokens) {
+			rec.Failures = max(prevFailures+1, 2)
+		} else {
+			rec.Failures = prevFailures + 1
+		}
 	}
 	file.Accounts[accountID] = rec
 	return s.saveAuthStatusFile(file)
@@ -894,14 +900,15 @@ func (s *Store) UpdateAuthStatus(accountID, status, reason string, checkedAt tim
 	if err != nil {
 		file = &authStatusFile{Version: 1, Accounts: map[string]authStatusRecord{}}
 	}
+	trimmedStatus := strings.TrimSpace(status)
 	prev := file.Accounts[accountID]
 	prevFailures := 0
-	if prev.TokenHash == "" || prev.TokenHash == tokenHash {
+	if (prev.TokenHash == "" || prev.TokenHash == tokenHash) && prev.Status == trimmedStatus {
 		prevFailures = prev.Failures
 	}
 	ts := checkedAt.UTC()
 	rec := authStatusRecord{
-		Status:    strings.TrimSpace(status),
+		Status:    trimmedStatus,
 		Reason:    strings.TrimSpace(reason),
 		CheckedAt: &ts,
 		TokenHash: tokenHash,
@@ -916,6 +923,8 @@ func (s *Store) UpdateAuthStatus(accountID, status, reason string, checkedAt tim
 		rec.RetryAt = nil
 	} else if rec.Status == AuthStatusTransient {
 		rec.Failures = prevFailures + 1
+	} else if rec.Status == AuthStatusInvalid {
+		rec.Failures = max(prevFailures+1, 2)
 	}
 	file.Accounts[accountID] = rec
 	return s.saveAuthStatusFile(file)
@@ -1054,30 +1063,31 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 	prevAccess := strings.TrimSpace(opts.PreviousAccess)
 	prevRefresh := strings.TrimSpace(opts.PreviousRefresh)
 
+	wasInvalid := acct.IsAuthInvalid()
+	allowSingleInvalidRetry := opts.RetryRejected && acct.AuthStatusFailures == 1 && !isPermanentOAuthCode(acct.AuthStatusCode)
+	if wasInvalid && !allowSingleInvalidRetry {
+		return StoredAccount{}, &RefreshError{
+			Code:        acct.AuthStatusCode,
+			Description: acct.AuthStatusReason,
+			Cause:       ErrRefreshRejected,
+		}
+	}
+
 	accessChanged := prevAccess != "" && curAccess != "" && curAccess != prevAccess
 	refreshChanged := prevRefresh != "" && curRefresh != "" && curRefresh != prevRefresh
-	if (accessChanged || refreshChanged) && curAccess != "" && !NeedsRefresh("", curAccess, now) {
+	if !wasInvalid && (accessChanged || refreshChanged) && curAccess != "" && !NeedsRefresh("", curAccess, now) {
 		return acct, nil
 	}
-	if !opts.Force && !NeedsRefresh(acct.AuthData.IDToken, curAccess, now) {
+	if !wasInvalid && !opts.Force && !NeedsRefresh(acct.AuthData.IDToken, curAccess, now) {
 		return acct, nil
 	}
-	if acct.AuthStatusMatchesCurrentToken() {
-		if acct.AuthStatus == AuthStatusInvalid && !(opts.RetryRejected && !isPermanentOAuthCode(acct.AuthStatusCode)) {
-			return StoredAccount{}, &RefreshError{
-				Code:        acct.AuthStatusCode,
-				Description: acct.AuthStatusReason,
-				Cause:       ErrRefreshRejected,
-			}
-		}
-		if acct.AuthStatus == AuthStatusTransient && acct.AuthStatusRetryAt != nil && now.Before(*acct.AuthStatusRetryAt) {
-			return StoredAccount{}, &RefreshError{
-				Code:        acct.AuthStatusCode,
-				Description: acct.AuthStatusReason,
-				Status:      http.StatusTooManyRequests,
-				RetryAfter:  acct.AuthStatusRetryAt.Sub(now),
-				Cause:       ErrRefreshUnavailable,
-			}
+	if acct.AuthStatusMatchesCurrentToken() && acct.AuthStatus == AuthStatusTransient && acct.AuthStatusRetryAt != nil && now.Before(*acct.AuthStatusRetryAt) {
+		return StoredAccount{}, &RefreshError{
+			Code:        acct.AuthStatusCode,
+			Description: acct.AuthStatusReason,
+			Status:      http.StatusTooManyRequests,
+			RetryAfter:  acct.AuthStatusRetryAt.Sub(now),
+			Cause:       ErrRefreshUnavailable,
 		}
 	}
 	if opts.ActiveCodexInUse != nil && data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID && opts.ActiveCodexInUse() {
@@ -1208,12 +1218,24 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 	if verified {
 		applyAuthStatus(&latest.Accounts[latestIdx], AuthStatusValid, "OAuth recovery verified", "", now, nil)
 		latest.Accounts[latestIdx].AuthStatusTokenHash = authTokenFingerprint(refreshed.RefreshToken)
+	} else if wasInvalid || latest.Accounts[latestIdx].IsAuthInvalid() {
+		// Keep persisted invalid status bound to the rotated refresh token until
+		// a fresh provider check verifies the seat; never restore eligibility on
+		// token refresh alone.
+		ts := now.UTC()
+		latest.Accounts[latestIdx].AuthStatus = AuthStatusInvalid
+		latest.Accounts[latestIdx].AuthStatusReason = "relogin required: refreshed token awaiting provider verification"
+		latest.Accounts[latestIdx].AuthStatusCode = ""
+		latest.Accounts[latestIdx].AuthStatusCheckedAt = &ts
+		latest.Accounts[latestIdx].AuthStatusRetryAt = nil
+		latest.Accounts[latestIdx].AuthStatusFailures = 2
+		latest.Accounts[latestIdx].AuthStatusTokenHash = authTokenFingerprint(refreshed.RefreshToken)
 	} else {
 		latest.Accounts[latestIdx].AuthStatusRetryAt = nil
 		latest.Accounts[latestIdx].AuthStatusFailures = 0
 		latest.Accounts[latestIdx].AuthStatusCode = ""
 		latest.Accounts[latestIdx].AuthStatusTokenHash = authTokenFingerprint(refreshed.RefreshToken)
-		if latest.Accounts[latestIdx].AuthStatus == AuthStatusInvalid || latest.Accounts[latestIdx].AuthStatus == AuthStatusTransient {
+		if latest.Accounts[latestIdx].AuthStatus == AuthStatusTransient {
 			latest.Accounts[latestIdx].AuthStatus = AuthStatusExpired
 			latest.Accounts[latestIdx].AuthStatusReason = "refreshed; awaiting provider verification"
 			ts := now.UTC()

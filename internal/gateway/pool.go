@@ -801,7 +801,7 @@ func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force
 	mu.Lock()
 	defer mu.Unlock()
 	alias := registry.SafeAlias(cand.Account.Name, cand.ID)
-	if p.health.auth(alias, BackendCodex).State != "" {
+	if p.health.auth(alias, BackendCodex).State != "" || cand.Account.IsAuthInvalid() {
 		return errors.New("OAuth seat is isolated")
 	}
 	defer func() {
@@ -826,6 +826,9 @@ func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force
 		})
 		if err != nil {
 			return err
+		}
+		if refreshed.IsAuthInvalid() {
+			return codex.ErrRefreshRejected
 		}
 		*cand = buildCodexCandidate(refreshed, cand.Active)
 		return nil

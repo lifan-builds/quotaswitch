@@ -9,6 +9,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -215,15 +216,41 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 		// restart must not replay an ambiguous single-use refresh.
 		failure.State = "retrying"
 		p.health.transition(failure)
+		var verifiedSnap codex.QuotaSnapshot
+		verifiedOK := false
 		refreshed, err := p.CodexStore.RefreshAccount(ctx, codex.RefreshAccountOptions{
 			AccountID: acct.ID, ExpectedSeat: &acct, OAuth: c.OAuth, Now: p.now(), Force: true, RetryRejected: true,
 			PreviousAccess: acct.AuthData.AccessToken, PreviousRefresh: acct.AuthData.RefreshToken, ActiveCodexInUse: p.CodexRunning,
+			Verify: func(vctx context.Context, candidate codex.StoredAccount) error {
+				snap, vErr := c.FetchUsage(vctx, nil, candidate, true)
+				if vErr != nil {
+					if errors.Is(vErr, usage.ErrAuth) {
+						return &codex.RefreshError{
+							Code:        "post_refresh_unauthorized",
+							Description: "provider returned 401 after refresh",
+							Status:      http.StatusUnauthorized,
+							Cause:       codex.ErrRefreshRejected,
+						}
+					}
+					return vErr
+				}
+				verifiedSnap = snap
+				verifiedOK = true
+				return nil
+			},
 		})
 		if err != nil {
 			p.observeSeat(alias, BackendCodex, err, true)
 			return
 		}
 		acct = refreshed
+		if verifiedOK {
+			authStatus, authReason := codex.AuthStatusForUsage(verifiedSnap)
+			_ = p.CodexStore.UpdateAuthStatus(acct.ID, authStatus, authReason, p.now(), nil)
+			p.observeSeat(alias, BackendCodex, nil, true)
+			p.observeCodexQuota(acct.ID, acct.SeatDigest(), verifiedSnap, false)
+			return
+		}
 		failure.State = "refreshed"
 	}
 	// After escalation only verify the current access token. Re-authorization
