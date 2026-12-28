@@ -4,6 +4,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -248,5 +249,113 @@ func TestPoolKeepsInvalidSeatIneligibleWithoutVerifiedProviderCheck(t *testing.T
 	cands, err = pool.CodexCandidatesForRequest("", "oauth", TierPrimary, "")
 	if err != nil || len(cands) != 1 || cands[0].ID != acct.ID {
 		t.Fatalf("seat did not regain eligibility after verified provider check: cands=%+v err=%v", cands, err)
+	}
+}
+
+func TestPoolKeepsInvalidSeatExcludedWhenVerifyFailsTransiently(t *testing.T) {
+	now := time.Date(2026, 12, 27, 19, 35, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := codex.NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "live"))
+
+	ws := "ws-verify-503"
+	expiredTok := makeSeatJWT(t, "v503@example.com", "sub-v503", ws, "team", now.Add(-time.Hour))
+	freshTok := makeSeatJWT(t, "v503@example.com", "sub-v503", ws, "team", now.Add(2*time.Hour))
+
+	acct, _, err := store.UpsertTokens(codex.TokenData{
+		IDToken: expiredTok, AccessToken: expiredTok, RefreshToken: "ref-v1", AccountID: &ws,
+	}, "SeatVerify503", true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var oauthCalls atomic.Int32
+	var usageOK atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			if oauthCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"id_token":      freshTok,
+				"access_token":  freshTok,
+				"refresh_token": "ref-v2",
+			})
+		case "/usage":
+			if !usageOK.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, `{"plan_type":"team","rate_limit":{"primary_window":{"used_percent":15,"limit_window_seconds":18000},"secondary_window":{"used_percent":25,"limit_window_seconds":604800}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := codex.DefaultOAuthConfig()
+	cfg.Issuer = srv.URL
+
+	// 1. Initial 400 marks seat invalid (Failures=1).
+	if _, err := store.RefreshAccount(t.Context(), codex.RefreshAccountOptions{
+		AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, Now: now,
+	}); err == nil {
+		t.Fatal("expected initial refresh failure")
+	}
+
+	// 2. RetryRejected refresh rotates token, but Verify fails with transient 503.
+	// The rotated refresh token must be preserved, AND the seat MUST remain durably
+	// invalid (bound to ref-v2) and excluded from gateway eligibility.
+	usageClient := codex.NewUsageClient()
+	usageClient.UsageURL = srv.URL + "/usage"
+	usageClient.OAuth = cfg
+	usageClient.Now = func() time.Time { return now.Add(time.Minute) }
+
+	_, err = store.RefreshAccount(t.Context(), codex.RefreshAccountOptions{
+		AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, RetryRejected: true, Now: now.Add(time.Minute),
+		Verify: func(vctx context.Context, candidate codex.StoredAccount) error {
+			_, vErr := usageClient.FetchUsage(vctx, nil, candidate, true)
+			return vErr
+		},
+	})
+	if err == nil {
+		t.Fatal("expected transient Verify error")
+	}
+
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted := loaded.ByID(acct.ID)
+	if persisted.AuthData.RefreshToken != "ref-v2" {
+		t.Fatalf("rotated refresh token not preserved: %q", persisted.AuthData.RefreshToken)
+	}
+	if persisted.AuthStatus != codex.AuthStatusInvalid || !persisted.IsAuthInvalid() {
+		t.Fatalf("transient Verify failure downgraded invalid seat: status=%q isInvalid=%v", persisted.AuthStatus, persisted.IsAuthInvalid())
+	}
+
+	// Fresh Pool (no in-memory health state) must still exclude this seat.
+	pool := NewPool(store, nil, nil, nil)
+	pool.Now = func() time.Time { return now.Add(2 * time.Minute) }
+	pool.CodexOAuth = cfg
+	cands, err := pool.CodexCandidatesForRequest("", "oauth", TierPrimary, "")
+	if err == nil && len(cands) != 0 {
+		t.Fatalf("invalid seat became routable after transient Verify failure: %+v", cands)
+	}
+	cand := buildCodexCandidate(*persisted, true)
+	if err := pool.EnsureCodexToken(t.Context(), &cand, false); err == nil {
+		t.Fatal("EnsureCodexToken accepted invalid seat after transient Verify failure")
+	}
+
+	// 3. Only after a fresh provider 200 /usage check succeeds is eligibility restored.
+	usageOK.Store(true)
+	usageClient.Now = pool.Now
+	if _, err := usageClient.FetchUsage(t.Context(), store, *persisted, true); err != nil {
+		t.Fatalf("verified provider usage check failed: %v", err)
+	}
+	cands, err = pool.CodexCandidatesForRequest("", "oauth", TierPrimary, "")
+	if err != nil || len(cands) != 1 || cands[0].ID != acct.ID {
+		t.Fatalf("seat did not regain eligibility after verified provider 200: cands=%+v err=%v", cands, err)
 	}
 }

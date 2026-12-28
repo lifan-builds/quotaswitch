@@ -953,7 +953,7 @@ func applyAuthStatus(acct *StoredAccount, status, reason, code string, checkedAt
 	acct.AuthStatusTokenHash = authTokenFingerprint(acct.AuthData.RefreshToken)
 }
 
-func verifyRefreshedIdentity(expected StoredAccount, refreshed TokenData) error {
+func verifyRefreshedIdentity(expected StoredAccount, refreshed TokenData, requireEvidence bool) error {
 	if expected.AuthMode != AuthModeChatGPT {
 		return nil
 	}
@@ -976,11 +976,31 @@ func verifyRefreshedIdentity(expected StoredAccount, refreshed TokenData) error 
 	if gotWS == "" {
 		gotWS = gotClaims.ChatGPTAccountID
 	}
-	if expWS != "" && gotWS != "" && !strings.EqualFold(expWS, gotWS) {
-		return fmt.Errorf("%w: expected workspace %q, got %q", ErrIdentityMismatch, expWS, gotWS)
+	if expWS != "" {
+		if gotWS == "" {
+			if requireEvidence {
+				return fmt.Errorf("%w: refreshed token missing workspace identity (expected %q)", ErrIdentityMismatch, expWS)
+			}
+		} else if !strings.EqualFold(expWS, gotWS) {
+			return fmt.Errorf("%w: expected workspace %q, got %q", ErrIdentityMismatch, expWS, gotWS)
+		}
 	}
-	if expSub != "" && gotClaims.Sub != "" && expSub != gotClaims.Sub {
-		return fmt.Errorf("%w: expected subject %q, got %q", ErrIdentityMismatch, expSub, gotClaims.Sub)
+	if expSub != "" {
+		if gotClaims.Sub == "" {
+			if requireEvidence {
+				return fmt.Errorf("%w: refreshed token missing subject identity (expected %q)", ErrIdentityMismatch, expSub)
+			}
+		} else if expSub != gotClaims.Sub {
+			return fmt.Errorf("%w: expected subject %q, got %q", ErrIdentityMismatch, expSub, gotClaims.Sub)
+		}
+	} else if expEmail != "" {
+		if gotClaims.Email == "" {
+			if requireEvidence {
+				return fmt.Errorf("%w: refreshed token missing email identity (expected %q)", ErrIdentityMismatch, expEmail)
+			}
+		} else if !strings.EqualFold(expEmail, gotClaims.Email) {
+			return fmt.Errorf("%w: expected email %q, got %q", ErrIdentityMismatch, expEmail, gotClaims.Email)
+		}
 	}
 	if expEmail != "" && gotClaims.Email != "" && !strings.EqualFold(expEmail, gotClaims.Email) {
 		return fmt.Errorf("%w: expected email %q, got %q", ErrIdentityMismatch, expEmail, gotClaims.Email)
@@ -1114,6 +1134,17 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 
 	persistError := func(recordErr error, preserveTokens *TokenData) error {
 		tokenHash := authTokenFingerprint(curRefresh)
+		var invalidReason string
+		if wasInvalid {
+			st, reason, _ := AuthStatusForErrorAt(recordErr, now)
+			if st == AuthStatusInvalid && strings.TrimSpace(reason) != "" {
+				invalidReason = strings.TrimSpace(reason)
+			} else if strings.TrimSpace(reason) != "" {
+				invalidReason = "relogin required: recovery verification failed (" + strings.TrimSpace(reason) + ")"
+			} else {
+				invalidReason = "relogin required: recovery verification failed"
+			}
+		}
 		if preserveTokens != nil {
 			unlock, lErr := s.lockAccounts()
 			if lErr != nil {
@@ -1139,6 +1170,15 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 						ts := now.UTC()
 						target.LastRefresh = &ts
 						tokenHash = authTokenFingerprint(target.AuthData.RefreshToken)
+						if wasInvalid {
+							target.AuthStatus = AuthStatusInvalid
+							target.AuthStatusReason = invalidReason
+							target.AuthStatusCode = ""
+							target.AuthStatusCheckedAt = &ts
+							target.AuthStatusRetryAt = nil
+							target.AuthStatusFailures = 2
+							target.AuthStatusTokenHash = tokenHash
+						}
 						if saveErr := s.saveAccounts(latest); saveErr != nil {
 							unlock()
 							return errors.Join(recordErr, saveErr)
@@ -1151,6 +1191,26 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 			}
 			unlock()
 		}
+		if wasInvalid {
+			ts := now.UTC()
+			code := ""
+			var rErr *RefreshError
+			if errors.As(recordErr, &rErr) && isPermanentOAuthCode(rErr.Code) {
+				code = strings.TrimSpace(rErr.Code)
+			}
+			rec := authStatusRecord{
+				Status:    AuthStatusInvalid,
+				Reason:    invalidReason,
+				Code:      code,
+				CheckedAt: &ts,
+				Failures:  2,
+				TokenHash: tokenHash,
+			}
+			if saveErr := s.saveAuthStatusRecord(opts.AccountID, rec); saveErr != nil {
+				return errors.Join(recordErr, saveErr)
+			}
+			return recordErr
+		}
 		if saveErr := s.recordAuthStatusError(opts.AccountID, tokenHash, recordErr, now); saveErr != nil {
 			return errors.Join(recordErr, saveErr)
 		}
@@ -1161,11 +1221,11 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 		return StoredAccount{}, persistError(refreshErr, nil)
 	}
 
-	if idErr := verifyRefreshedIdentity(acct, refreshed); idErr != nil {
+	if idErr := verifyRefreshedIdentity(acct, refreshed, wasInvalid); idErr != nil {
 		return StoredAccount{}, persistError(idErr, nil)
 	}
 	if opts.ExpectedSeat != nil {
-		if idErr := verifyRefreshedIdentity(*opts.ExpectedSeat, refreshed); idErr != nil {
+		if idErr := verifyRefreshedIdentity(*opts.ExpectedSeat, refreshed, wasInvalid); idErr != nil {
 			return StoredAccount{}, persistError(idErr, nil)
 		}
 	}

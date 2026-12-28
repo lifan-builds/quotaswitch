@@ -858,3 +858,115 @@ func TestStartPKCELoginIgnoresErrorCallbackWithoutMatchingState(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshAccountInvalidSeatRecoveryRejectsMissingIdentityEvidence(t *testing.T) {
+	now := time.Date(2026, 12, 27, 19, 30, 0, 0, time.UTC)
+
+	t.Run("missing_id_token_and_account_id", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "live"))
+		ws := "ws-require-id"
+		expiredID := makeTestIDToken(t, "req@example.com", "sub-req", ws, "team", now.Add(-time.Hour))
+
+		acct, _, err := store.UpsertTokens(TokenData{
+			IDToken: expiredID, AccessToken: expiredID, RefreshToken: "ref-orig", AccountID: &ws,
+		}, "SeatReqID", false, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var calls atomic.Int32
+		oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			// OAuth response omits id_token and workspace identity entirely.
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"access_token":  "opaque-access-without-id",
+				"refresh_token": "ref-new-no-id",
+			})
+		}))
+		defer oauthSrv.Close()
+
+		cfg := DefaultOAuthConfig()
+		cfg.Issuer = oauthSrv.URL
+
+		if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{
+			AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, Now: now,
+		}); !errors.Is(err, ErrRefreshRejected) {
+			t.Fatalf("initial refresh err = %v, want ErrRefreshRejected", err)
+		}
+
+		verifyCalled := false
+		_, err = store.RefreshAccount(t.Context(), RefreshAccountOptions{
+			AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, RetryRejected: true, Now: now.Add(time.Minute),
+			Verify: func(context.Context, StoredAccount) error {
+				verifyCalled = true
+				return nil
+			},
+		})
+		if !errors.Is(err, ErrIdentityMismatch) {
+			t.Fatalf("expected ErrIdentityMismatch when refreshed token omits id_token/AccountID, got %v", err)
+		}
+		if verifyCalled {
+			t.Fatal("Verify callback should not run when refreshed identity evidence is missing")
+		}
+		loaded, _ := store.Load()
+		got := loaded.ByID(acct.ID)
+		if got.AuthData.RefreshToken != "ref-orig" || !got.IsAuthInvalid() {
+			t.Fatalf("tokens or invalid status corrupted on missing identity: ref=%q status=%q isInvalid=%v", got.AuthData.RefreshToken, got.AuthStatus, got.IsAuthInvalid())
+		}
+	})
+
+	t.Run("id_token_missing_workspace_claim", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "live"))
+		ws := "ws-require-ws"
+		expiredID := makeTestIDToken(t, "wsreq@example.com", "sub-wsreq", ws, "team", now.Add(-time.Hour))
+		noWSID := makeTestIDToken(t, "wsreq@example.com", "sub-wsreq", "", "team", now.Add(2*time.Hour))
+
+		acct, _, err := store.UpsertTokens(TokenData{
+			IDToken: expiredID, AccessToken: expiredID, RefreshToken: "ref-ws-orig", AccountID: &ws,
+		}, "SeatReqWS", false, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var calls atomic.Int32
+		oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"id_token":      noWSID,
+				"access_token":  noWSID,
+				"refresh_token": "ref-ws-new",
+			})
+		}))
+		defer oauthSrv.Close()
+
+		cfg := DefaultOAuthConfig()
+		cfg.Issuer = oauthSrv.URL
+
+		if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{
+			AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, Now: now,
+		}); !errors.Is(err, ErrRefreshRejected) {
+			t.Fatalf("initial refresh err = %v, want ErrRefreshRejected", err)
+		}
+
+		_, err = store.RefreshAccount(t.Context(), RefreshAccountOptions{
+			AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, RetryRejected: true, Now: now.Add(time.Minute),
+			Verify: func(context.Context, StoredAccount) error { return nil },
+		})
+		if !errors.Is(err, ErrIdentityMismatch) {
+			t.Fatalf("expected ErrIdentityMismatch when workspace claim is missing, got %v", err)
+		}
+		loaded, _ := store.Load()
+		got := loaded.ByID(acct.ID)
+		if got.AuthData.RefreshToken != "ref-ws-orig" || !got.IsAuthInvalid() {
+			t.Fatalf("tokens or invalid status corrupted on missing workspace: ref=%q status=%q isInvalid=%v", got.AuthData.RefreshToken, got.AuthStatus, got.IsAuthInvalid())
+		}
+	})
+}
