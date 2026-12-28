@@ -246,22 +246,30 @@ func transientQuotaCheck(err error) bool {
 	return healthClass(err) == "network" || (errors.As(err, &httpErr) && httpErr.Status >= 500)
 }
 
-func codexRetryAt(now time.Time, err error) time.Time {
+func codexExplicitRetryWait(now time.Time, err error) (time.Duration, bool) {
 	const maxWait = 7 * 24 * time.Hour
 	var failure *codexFailure
-	if errors.As(err, &failure) {
-		if n, e := strconv.ParseInt(failure.retryAfter, 10, 64); e == nil && n > 0 && n <= int64(maxWait/time.Second) {
-			return now.Add(time.Duration(n) * time.Second)
-		}
-		if date, e := http.ParseTime(failure.retryAfter); e == nil && date.After(now) && date.Sub(now) <= maxWait {
-			return date
-		}
-		if at := time.Unix(int64(failure.resetsAt), 0); at.After(now) && at.Sub(now) <= maxWait {
-			return at
-		}
-		if n := failure.resetsIn; n > 0 && n <= maxWait.Seconds() {
-			return now.Add(time.Duration(n * float64(time.Second)))
-		}
+	if !errors.As(err, &failure) {
+		return 0, false
+	}
+	if n, e := strconv.ParseInt(strings.TrimSpace(failure.retryAfter), 10, 64); e == nil && n > 0 && n <= int64(maxWait/time.Second) {
+		return time.Duration(n) * time.Second, true
+	}
+	if date, e := http.ParseTime(strings.TrimSpace(failure.retryAfter)); e == nil && date.After(now) && date.Sub(now) <= maxWait {
+		return date.Sub(now), true
+	}
+	if at := time.Unix(int64(failure.resetsAt), 0); at.After(now) && at.Sub(now) <= maxWait {
+		return at.Sub(now), true
+	}
+	if n := failure.resetsIn; n > 0 && n <= maxWait.Seconds() {
+		return time.Duration(n * float64(time.Second)), true
+	}
+	return 0, false
+}
+
+func codexRetryAt(now time.Time, err error) time.Time {
+	if d, ok := codexExplicitRetryWait(now, err); ok {
+		return now.Add(d)
 	}
 	return now.Add(seatZeroHeadroomTTL)
 }

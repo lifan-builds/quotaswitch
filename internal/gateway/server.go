@@ -33,11 +33,30 @@ type Server struct {
 	Metrics       LocalMetrics
 	// Logf receives request metadata only, never prompts, tool arguments, or tokens.
 	Logf func(string, ...any)
+	// Sleep optionally overrides backoff waiting (primarily for deterministic tests).
+	Sleep func(context.Context, time.Duration) error
 }
 
 func (s *Server) logf(format string, args ...any) {
 	if s.Logf != nil {
 		s.Logf(format, args...)
+	}
+}
+
+func (s *Server) sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	if s != nil && s.Sleep != nil {
+		return s.Sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 

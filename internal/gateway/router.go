@@ -560,8 +560,9 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 
 	primaryCodex, fastCodex := primaryAndFastCodex(LoadCodexModelEntries(codexHome))
 	codexOAuth, _ := p.CodexCandidatesForTier("", "oauth", TierPrimary)
+	now := p.now()
 	for _, seat := range codexOAuth {
-		if p.isCoolingDown(BackendCodex, seat.ID, p.now()) {
+		if p.isCoolingDown(BackendCodex, seat.ID, now) && !p.isCodexTransientRateLimited(seat.ID, now) {
 			continue
 		}
 		if e, known := p.codexHeadroom(seat.Account); !known || e.remainingPct > CodexSessionReservePct {

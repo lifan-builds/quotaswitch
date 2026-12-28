@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"sort"
@@ -22,10 +23,26 @@ import (
 )
 
 const (
-	defaultCooldown     = 2 * time.Minute
-	seatHeadroomTTL     = 10 * time.Minute
-	seatZeroHeadroomTTL = 5 * time.Minute
+	defaultCooldown              = 2 * time.Minute
+	seatHeadroomTTL              = 10 * time.Minute
+	seatZeroHeadroomTTL          = 5 * time.Minute
+	singleSeatDefaultConcurrency = 4
+	minPacedConcurrency          = 1
+	maxTransient429Retries       = 4
+	maxTransient429TotalWait     = 65 * time.Second
+	maxExplicitTransientWait     = 60 * time.Second
+	pacerSuccessStepUp           = 4
 )
+
+type codexSeatPacer struct {
+	inFlight        int
+	limit           int // 0 = uncapped unless scarce-seat concurrency cap applies
+	consecutiveOK   int
+	consecutive429  int
+	paceUntil       time.Time
+	lastRateLimitAt time.Time
+	notify          chan struct{}
+}
 
 type CodexCandidate struct {
 	Active      bool
@@ -76,6 +93,8 @@ type Pool struct {
 	preferredCodex    string
 	preferredAgy      string
 	cooldownUntil     map[string]time.Time
+	rateLimitUntil    map[string]time.Time
+	seatPacers        map[string]*codexSeatPacer
 	seatHeadroom      map[string]seatHeadroomEntry
 	quotaChecks       map[string]*nativeQuotaCheck
 	projectCache      map[string]string
@@ -97,6 +116,8 @@ func NewPool(codexStore *codex.Store, agyStore *registry.Store, agyStorage *agy.
 		AgyUsage:       agyUsage,
 		Now:            time.Now,
 		cooldownUntil:  make(map[string]time.Time),
+		rateLimitUntil: make(map[string]time.Time),
+		seatPacers:     make(map[string]*codexSeatPacer),
 		seatHeadroom:   make(map[string]seatHeadroomEntry),
 		projectCache:   make(map[string]string),
 		inFlightCredit: make(map[string]float64),
@@ -168,6 +189,12 @@ func (p *Pool) isCoolingDown(provider, id string, now time.Time) bool {
 	if p.seatHeadroom[key].retryAt.After(now) {
 		return true
 	}
+	if until, ok := p.rateLimitUntil[key]; ok {
+		if until.After(now) {
+			return true
+		}
+		delete(p.rateLimitUntil, key)
+	}
 	until, ok := p.cooldownUntil[key]
 	if !ok {
 		return false
@@ -177,6 +204,208 @@ func (p *Pool) isCoolingDown(provider, id string, now time.Time) bool {
 		return false
 	}
 	return true
+}
+
+func (p *Pool) isCodexTransientRateLimited(id string, now time.Time) bool {
+	if p == nil || id == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := p.cooldownKey(BackendCodex, id)
+	if p.seatHeadroom[key].retryAt.After(now) {
+		return false
+	}
+	if until, ok := p.cooldownUntil[key]; ok && until.After(now) {
+		return false
+	}
+	until, ok := p.rateLimitUntil[key]
+	if !ok {
+		return false
+	}
+	if !until.After(now) {
+		delete(p.rateLimitUntil, key)
+		return false
+	}
+	return true
+}
+
+func (p *Pool) markCodexRateLimited(id string, holdoffUntil time.Time, explicitWait time.Duration, attemptStartedAt time.Time) time.Duration {
+	if p == nil || id == "" {
+		return 0
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rateLimitUntil == nil {
+		p.rateLimitUntil = make(map[string]time.Time)
+	}
+	key := p.cooldownKey(BackendCodex, id)
+	if holdoffUntil.After(p.rateLimitUntil[key]) {
+		p.rateLimitUntil[key] = holdoffUntil
+	}
+	if p.seatPacers == nil {
+		p.seatPacers = make(map[string]*codexSeatPacer)
+	}
+	pacer := p.seatPacers[id]
+	if pacer == nil {
+		pacer = &codexSeatPacer{}
+		p.seatPacers[id] = pacer
+	}
+	pacer.consecutiveOK = 0
+	sameBurst := !pacer.lastRateLimitAt.IsZero() && !attemptStartedAt.IsZero() && !attemptStartedAt.After(pacer.lastRateLimitAt)
+	if !sameBurst {
+		pacer.consecutive429++
+		pacer.lastRateLimitAt = now
+		// Adaptive concurrency tightening (AIMD): immediately drop to 2 on first
+		// transient 429 burst, and to 1 if 429s persist under contention.
+		if pacer.consecutive429 == 1 {
+			nextLimit := 2
+			if pacer.inFlight > 1 && pacer.inFlight-1 < nextLimit {
+				nextLimit = pacer.inFlight - 1
+			}
+			if pacer.limit == 0 || nextLimit < pacer.limit {
+				pacer.limit = max(minPacedConcurrency, nextLimit)
+			}
+		} else {
+			pacer.limit = minPacedConcurrency
+		}
+	}
+
+	var wait time.Duration
+	if explicitWait > 0 && explicitWait <= maxExplicitTransientWait {
+		wait = explicitWait
+		if target := now.Add(explicitWait); target.After(pacer.paceUntil) {
+			pacer.paceUntil = target
+		}
+	} else if explicitWait == 0 {
+		if sameBurst && pacer.paceUntil.After(now) {
+			wait = pacer.paceUntil.Sub(now)
+		} else {
+			backoffs := [...]time.Duration{
+				500 * time.Millisecond,
+				1200 * time.Millisecond,
+				2500 * time.Millisecond,
+				5000 * time.Millisecond,
+			}
+			idx := max(0, min(pacer.consecutive429-1, len(backoffs)-1))
+			base := backoffs[idx]
+			jitter := time.Duration(rand.Int64N(int64(base / 4)))
+			wait = base + jitter
+			if target := now.Add(wait); target.After(pacer.paceUntil) {
+				pacer.paceUntil = target
+			}
+		}
+	}
+	return wait
+}
+
+func (p *Pool) recordCodexSeatSuccess(id string, attemptStartedAt time.Time) {
+	if p == nil || id == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pacer := p.seatPacers[id]
+	if pacer == nil {
+		return
+	}
+	pacer.consecutive429 = 0
+	pacer.consecutiveOK++
+	if !pacer.lastRateLimitAt.IsZero() && attemptStartedAt.After(pacer.lastRateLimitAt) {
+		delete(p.rateLimitUntil, p.cooldownKey(BackendCodex, id))
+		pacer.paceUntil = time.Time{}
+	}
+	if pacer.limit > 0 && pacer.consecutiveOK >= pacerSuccessStepUp {
+		pacer.consecutiveOK = 0
+		pacer.limit++
+		if pacer.limit >= singleSeatDefaultConcurrency {
+			pacer.limit = 0
+		}
+		if pacer.notify != nil {
+			close(pacer.notify)
+			pacer.notify = nil
+		}
+	}
+	if pacer.inFlight == 0 && pacer.limit == 0 && pacer.paceUntil.IsZero() {
+		delete(p.seatPacers, id)
+	}
+}
+
+func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool, sleepFn func(context.Context, time.Duration) error) (func(), error) {
+	if p == nil || id == "" {
+		return func() {}, nil
+	}
+	pacedOnce := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		now := p.now()
+		p.mu.Lock()
+		pacer := p.seatPacers[id]
+		if scarce && !pacedOnce && pacer != nil && pacer.paceUntil.After(now) {
+			wait := pacer.paceUntil.Sub(now)
+			p.mu.Unlock()
+			if err := sleepFn(ctx, wait); err != nil {
+				return nil, err
+			}
+			// Guard against a frozen test clock that does not advance across sleepFn.
+			if !p.now().After(now) {
+				pacedOnce = true
+			}
+			continue
+		}
+		effLimit := 0
+		if pacer != nil && pacer.limit > 0 {
+			effLimit = pacer.limit
+		}
+		if scarce && (effLimit == 0 || effLimit > singleSeatDefaultConcurrency) {
+			effLimit = singleSeatDefaultConcurrency
+		}
+		if effLimit > 0 && pacer != nil && pacer.inFlight >= effLimit {
+			if pacer.notify == nil {
+				pacer.notify = make(chan struct{})
+			}
+			ch := pacer.notify
+			p.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ch:
+				continue
+			}
+		}
+		if p.seatPacers == nil {
+			p.seatPacers = make(map[string]*codexSeatPacer)
+		}
+		if pacer == nil {
+			pacer = &codexSeatPacer{}
+			p.seatPacers[id] = pacer
+		}
+		pacer.inFlight++
+		p.mu.Unlock()
+
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				p.mu.Lock()
+				if cur := p.seatPacers[id]; cur != nil {
+					if cur.inFlight > 0 {
+						cur.inFlight--
+					}
+					if cur.notify != nil {
+						close(cur.notify)
+						cur.notify = nil
+					}
+					if cur.inFlight == 0 && cur.limit == 0 && !cur.paceUntil.After(p.now()) {
+						delete(p.seatPacers, id)
+					}
+				}
+				p.mu.Unlock()
+			})
+		}, nil
+	}
 }
 
 func (p *Pool) UpdateSeatHeadroom(provider, id string, remainingPct int) {
@@ -257,6 +486,9 @@ func (p *Pool) codexStickyTierLocked(id string, now time.Time) int {
 	}
 	key := p.cooldownKey(BackendCodex, id)
 	if until, ok := p.cooldownUntil[key]; ok && until.After(now) {
+		return 0
+	}
+	if until, ok := p.rateLimitUntil[key]; ok && until.After(now) {
 		return 0
 	}
 	e, ok := p.seatHeadroomEntryLocked(BackendCodex, id, now)
@@ -703,6 +935,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 	}
 
 	ready := make([]seatRank, 0, len(oauthAccts))
+	var rateLimitedOAuth []CodexCandidate
 	var coolingOAuth []CodexCandidate
 	exhaustedOAuth := false
 	for offset := range oauthAccts {
@@ -715,7 +948,9 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 			exhaustedOAuth = true
 			continue
 		}
-		if p.isCoolingDown(BackendCodex, acct.ID, now) {
+		if p.isCodexTransientRateLimited(acct.ID, now) {
+			rateLimitedOAuth = append(rateLimitedOAuth, buildCodexCandidate(*acct, active))
+		} else if p.isCoolingDown(BackendCodex, acct.ID, now) {
 			coolingOAuth = append(coolingOAuth, buildCodexCandidate(*acct, active))
 		} else {
 			ready = append(ready, rank)
@@ -723,10 +958,13 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 	}
 	sortReadySeats(ready, apiFirst || strings.EqualFold(strings.TrimSpace(tier), TierBackground))
 
-	out := make([]CodexCandidate, 0, len(readyAPI)+len(readyRelay)+len(ready)+len(coolingAPI)+len(coolingRelay)+len(coolingOAuth))
+	out := make([]CodexCandidate, 0, len(readyAPI)+len(readyRelay)+len(ready)+len(rateLimitedOAuth)+len(coolingAPI)+len(coolingRelay)+len(coolingOAuth))
 	appendOAuth := func() {
 		for _, rank := range ready {
 			out = append(out, buildCodexCandidate(data.Accounts[rank.index], rank.active))
+		}
+		if !apiFirst {
+			out = append(out, rateLimitedOAuth...)
 		}
 	}
 	if !apiFirst {
@@ -754,6 +992,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 
 	if apiFirst {
 		appendOAuth()
+		out = append(out, rateLimitedOAuth...)
 		out = append(out, readyRelay...)
 		out = append(out, coolingAPI...)
 		out = append(out, coolingOAuth...)

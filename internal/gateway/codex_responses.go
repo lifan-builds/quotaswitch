@@ -63,6 +63,20 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	var skippedRelayForModel bool
 	capture, _ := w.(*statusCaptureWriter)
 	initial := len(cfg.candidates)
+	hasOtherReadyOAuth := func(cur int) bool {
+		now := s.Pool.now()
+		for j := cur + 1; j < len(cfg.candidates); j++ {
+			other := cfg.candidates[j]
+			if other.AuthMode != codex.AuthModeChatGPT {
+				continue
+			}
+			if s.Pool.codexQuotaBlocked(other.Account, cfg.native) || s.Pool.isCoolingDown(BackendCodex, other.ID, now) {
+				continue
+			}
+			return true
+		}
+		return false
+	}
 	for i := 0; i < len(cfg.candidates); i++ {
 		if ctx.Err() != nil {
 			return true, 0, ctx.Err()
@@ -136,143 +150,188 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			}
 
 			resetAttempted := false
-		retryAfterReset:
-			if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
-				return false, false, 0, nil
-			}
-			if cfg.native && capture != nil {
-				capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
-			}
-			var resp *http.Response
-			var status int
-			var doErr error
-			if useRelayChat {
-				resp, status, doErr = cfg.relayChatRequest(r, cand, candModel)
-			} else {
-				resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
-			}
-			if cfg.logAttempt {
-				s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
-			}
-			if cand.AuthMode == codex.AuthModeChatGPT && healthClass(doErr) == "refresh_failed" {
-				s.Pool.observeCodexSeat(cand.Account, doErr, false, "gateway_responses")
-				lastStatus, lastErr = status, errors.New("OAuth seat refresh failed")
-				return false, false, 0, nil
-			}
-			if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
-				refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
-				if requestCanceled(ctx, refreshErr) {
-					return true, true, 0, ctx.Err()
+			transientRetries := 0
+			var transientWait time.Duration
+			for {
+				if cand.AuthMode == codex.AuthModeChatGPT && (s.Pool.codexQuotaBlocked(cand.Account, cfg.native) || (hasOtherReadyOAuth(i) && s.Pool.isCoolingDown(BackendCodex, cand.ID, s.Pool.now()))) {
+					return false, false, 0, nil
 				}
-				if refreshErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
-					resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
-				}
-			}
-			if doErr != nil {
-				if requestCanceled(ctx, doErr) {
-					return true, true, 0, ctx.Err()
-				}
-				if capture != nil && status == http.StatusTooManyRequests {
-					capture.upstream429++
-				}
-				if !cfg.native && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, doErr.Error()) {
-					resetAttempted = true
-					if s.tryRedeemCodexReset(ctx, &cand) {
-						goto retryAfterReset
+				scarceOAuth := cand.AuthMode == codex.AuthModeChatGPT && !hasOtherReadyOAuth(i)
+				releaseSlot := func() {}
+				if cand.AuthMode == codex.AuthModeChatGPT {
+					var slotErr error
+					releaseSlot, slotErr = s.Pool.acquireCodexSeatSlot(ctx, cand.ID, scarceOAuth, s.sleep)
+					if slotErr != nil {
+						return true, true, 0, slotErr
+					}
+					if s.Pool.codexQuotaBlocked(cand.Account, cfg.native) || (hasOtherReadyOAuth(i) && s.Pool.isCoolingDown(BackendCodex, cand.ID, s.Pool.now())) {
+						releaseSlot()
+						return false, false, 0, nil
 					}
 				}
-				lastStatus, lastErr = status, doErr
-				if isUnsupportedModelError(status, doErr.Error()) {
+				attemptStart := s.Pool.now()
+				if cfg.native && capture != nil {
+					capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
+				}
+				var resp *http.Response
+				var status int
+				var doErr error
+				if useRelayChat {
+					resp, status, doErr = cfg.relayChatRequest(r, cand, candModel)
+				} else {
+					resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
+				}
+				if cfg.logAttempt {
+					s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
+				}
+				if cand.AuthMode == codex.AuthModeChatGPT && healthClass(doErr) == "refresh_failed" {
+					releaseSlot()
+					s.Pool.observeCodexSeat(cand.Account, doErr, false, "gateway_responses")
+					lastStatus, lastErr = status, errors.New("OAuth seat refresh failed")
 					return false, false, 0, nil
 				}
-				if shouldFailoverStatus(status, doErr.Error()) {
-					s.coolCodexCandidate(cand, status, doErr)
-					return false, false, 0, nil
+				if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
+					refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
+					if requestCanceled(ctx, refreshErr) {
+						releaseSlot()
+						return true, true, 0, ctx.Err()
+					}
+					if refreshErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
+						attemptStart = s.Pool.now()
+						resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
+					}
 				}
-				writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", codex.RedactSecret(doErr.Error(), cand.APIKey))
-				return true, true, status, doErr
-			}
-			if ctx.Err() != nil {
-				_ = resp.Body.Close()
-				return true, true, 0, ctx.Err()
-			}
+				if doErr != nil {
+					releaseSlot()
+					if requestCanceled(ctx, doErr) {
+						return true, true, 0, ctx.Err()
+					}
+					if capture != nil && status == http.StatusTooManyRequests {
+						capture.upstream429++
+					}
+					if !cfg.native && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexHardQuotaError(doErr) {
+						resetAttempted = true
+						if s.tryRedeemCodexReset(ctx, &cand) {
+							continue
+						}
+					}
+					lastStatus, lastErr = status, doErr
+					if isUnsupportedModelError(status, doErr.Error()) {
+						return false, false, 0, nil
+					}
+					if shouldFailoverStatus(status, doErr.Error()) {
+						retryWait, transient := s.coolCodexCandidateAt(cand, status, doErr, attemptStart)
+						if transient && !hasOtherReadyOAuth(i) && s.canRetryTransientCodexSeat(cand, transientRetries, transientWait, retryWait) {
+							transientRetries++
+							transientWait += retryWait
+							if err := s.sleep(ctx, retryWait); err != nil {
+								return true, true, 0, err
+							}
+							continue
+						}
+						return false, false, 0, nil
+					}
+					writeOpenAIError(w, nonZeroStatus(status, http.StatusBadGateway), "upstream_error", codex.RedactSecret(doErr.Error(), cand.APIKey))
+					return true, true, status, doErr
+				}
+				if ctx.Err() != nil {
+					_ = resp.Body.Close()
+					releaseSlot()
+					return true, true, 0, ctx.Err()
+				}
 
-			var outcome codexResponseOutcome
-			if useRelayChat {
-				outcome = cfg.handleRelayChatResponse(resp, cand, candModel)
-			} else {
-				outcome = cfg.handleResponse(resp, cand, candModel, i+1 < len(cfg.candidates))
-			}
-			_ = resp.Body.Close()
-			if outcome.err != nil {
-				if cand.AuthMode == codex.AuthModeAPIKey && outcome.usage != nil &&
-					(outcome.usage.PromptTokens > 0 || outcome.usage.CompletionTokens > 0 || outcome.usage.TotalTokens > 0) {
+				canRetryStream := i+1 < len(cfg.candidates) || (cand.AuthMode == codex.AuthModeChatGPT && !hasOtherReadyOAuth(i) && s.canRetryTransientCodexSeat(cand, transientRetries, transientWait, time.Millisecond))
+				var outcome codexResponseOutcome
+				if useRelayChat {
+					outcome = cfg.handleRelayChatResponse(resp, cand, candModel)
+				} else {
+					outcome = cfg.handleResponse(resp, cand, candModel, canRetryStream)
+				}
+				_ = resp.Body.Close()
+				releaseSlot()
+				if outcome.err != nil {
+					if cand.AuthMode == codex.AuthModeAPIKey && outcome.usage != nil &&
+						(outcome.usage.PromptTokens > 0 || outcome.usage.CompletionTokens > 0 || outcome.usage.TotalTokens > 0) {
+						meterModel := ""
+						if cfg.meterAPIModel {
+							meterModel = candModel
+						}
+						s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
+					}
+					if requestCanceled(ctx, outcome.err) || errors.Is(outcome.err, errDownstreamWrite) {
+						return true, true, 0, outcome.err
+					}
+					var retryable bool
+					lastStatus, retryable = codexStreamFailureStatus(outcome.err)
+					if capture != nil && lastStatus == http.StatusTooManyRequests {
+						capture.upstream429++
+					}
+					if cfg.logAttempt {
+						s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", candModel, i+1, lastStatus, outcome.committed, fmt.Sprintf("%T", outcome.err))
+					}
+					lastErr = outcome.err
+					s.Pool.alertCodex(cand, lastStatus, outcome.err)
+					if cand.AuthMode == codex.AuthModeChatGPT && healthClass(outcome.err) == "refresh_failed" {
+						s.Pool.observeCodexSeat(cand.Account, outcome.err, false, "gateway_responses")
+					}
+					if !cfg.native && !outcome.committed && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexHardQuotaError(outcome.err) {
+						resetAttempted = true
+						if s.tryRedeemCodexReset(ctx, &cand) {
+							continue
+						}
+					}
+					var retryWait time.Duration
+					var transient bool
+					if (retryable && !isUnsupportedModelError(lastStatus, outcome.err.Error())) || lastStatus == http.StatusTooManyRequests {
+						retryWait, transient = s.coolCodexCandidateAt(cand, lastStatus, outcome.err, attemptStart)
+					}
+					if outcome.committed {
+						return true, true, lastStatus, outcome.err
+					}
+					clearQuotaswitchRouteHeaders(w)
+					if transient && !hasOtherReadyOAuth(i) && s.canRetryTransientCodexSeat(cand, transientRetries, transientWait, retryWait) {
+						transientRetries++
+						transientWait += retryWait
+						if err := s.sleep(ctx, retryWait); err != nil {
+							return true, true, 0, err
+						}
+						continue
+					}
+					if retryable {
+						return false, false, 0, nil
+					}
+					writeOpenAIError(w, lastStatus, "upstream_error", codex.RedactSecret(outcome.err.Error(), cand.APIKey))
+					return true, true, lastStatus, outcome.err
+				}
+
+				if outcome.complete {
+					if capture != nil {
+						capture.complete = true
+						capture.usage = outcome.usage
+						if !cand.Account.IsRelay() {
+							capture.codexModel = candModel
+							capture.subscription = cand.AuthMode != codex.AuthModeAPIKey
+						}
+					}
+					if cand.AuthMode == codex.AuthModeChatGPT {
+						s.Pool.recordCodexSeatSuccess(cand.ID, attemptStart)
+					}
+					s.Pool.markHealthy(BackendCodex, cand.ID, cfg.decision.Tier != TierBackground && cand.AuthMode != codex.AuthModeAPIKey)
+				}
+				creditFirst := cfg.candidates[0].AuthMode == codex.AuthModeAPIKey
+				if !cfg.native || cand.AuthMode == codex.AuthModeAPIKey || creditFirst {
+					usedFallback := cfg.promoFallback || (cand.AuthMode != codex.AuthModeAPIKey && (creditFirst || cfg.hadAPIKeyConfigured))
+					s.Stats.Record(cfg.decision.Tier, authHeaderValueForAccount(cand.Account), usedFallback)
+				}
+				if cand.AuthMode == codex.AuthModeAPIKey {
 					meterModel := ""
 					if cfg.meterAPIModel {
 						meterModel = candModel
 					}
 					s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
 				}
-				if requestCanceled(ctx, outcome.err) || errors.Is(outcome.err, errDownstreamWrite) {
-					return true, true, 0, outcome.err
-				}
-				var retryable bool
-				lastStatus, retryable = codexStreamFailureStatus(outcome.err)
-				if capture != nil && lastStatus == http.StatusTooManyRequests {
-					capture.upstream429++
-				}
-				if cfg.logAttempt {
-					s.logf("stream model=%q candidate=%d status=%d committed=%t error_type=%s", candModel, i+1, lastStatus, outcome.committed, fmt.Sprintf("%T", outcome.err))
-				}
-				lastErr = outcome.err
-				s.Pool.alertCodex(cand, lastStatus, outcome.err)
-				if cand.AuthMode == codex.AuthModeChatGPT && healthClass(outcome.err) == "refresh_failed" {
-					s.Pool.observeCodexSeat(cand.Account, outcome.err, false, "gateway_responses")
-				}
-				if !cfg.native && !outcome.committed && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(lastStatus, outcome.err.Error()) {
-					resetAttempted = true
-					if s.tryRedeemCodexReset(ctx, &cand) {
-						goto retryAfterReset
-					}
-				}
-				if (retryable && !isUnsupportedModelError(lastStatus, outcome.err.Error())) || lastStatus == http.StatusTooManyRequests {
-					s.coolCodexCandidate(cand, lastStatus, outcome.err)
-				}
-				if outcome.committed {
-					return true, true, lastStatus, outcome.err
-				}
-				clearQuotaswitchRouteHeaders(w)
-				if retryable {
-					return false, false, 0, nil
-				}
-				writeOpenAIError(w, lastStatus, "upstream_error", codex.RedactSecret(outcome.err.Error(), cand.APIKey))
-				return true, true, lastStatus, outcome.err
+				return true, true, http.StatusOK, nil
 			}
-
-			if outcome.complete {
-				if capture != nil {
-					capture.complete = true
-					capture.usage = outcome.usage
-					if !cand.Account.IsRelay() {
-						capture.codexModel = candModel
-						capture.subscription = cand.AuthMode != codex.AuthModeAPIKey
-					}
-				}
-				s.Pool.markHealthy(BackendCodex, cand.ID, cfg.decision.Tier != TierBackground && cand.AuthMode != codex.AuthModeAPIKey)
-			}
-			creditFirst := cfg.candidates[0].AuthMode == codex.AuthModeAPIKey
-			if !cfg.native || cand.AuthMode == codex.AuthModeAPIKey || creditFirst {
-				usedFallback := cfg.promoFallback || (cand.AuthMode != codex.AuthModeAPIKey && (creditFirst || cfg.hadAPIKeyConfigured))
-				s.Stats.Record(cfg.decision.Tier, authHeaderValueForAccount(cand.Account), usedFallback)
-			}
-			if cand.AuthMode == codex.AuthModeAPIKey {
-				meterModel := ""
-				if cfg.meterAPIModel {
-					meterModel = candModel
-				}
-				s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
-			}
-			return true, true, http.StatusOK, nil
 		}()
 		if done {
 			return handled, retStatus, retErr
@@ -308,18 +367,64 @@ func replaceJSONModel(rawBody []byte, model string) []byte {
 	return updated
 }
 
-func (s *Server) coolCodexCandidate(cand CodexCandidate, status int, err error) {
+func (s *Server) isTransientCodexRateLimit(cand CodexCandidate, status int, err error) (time.Duration, bool) {
+	if cand.AuthMode == codex.AuthModeAPIKey || status != http.StatusTooManyRequests || err == nil {
+		return 0, false
+	}
+	now := s.Pool.now()
+	explicitWait, hasExplicit := codexExplicitRetryWait(now, err)
+	if !isCodexHardQuotaError(err) {
+		return explicitWait, true
+	}
+	// A weekly-only seat (e.g. self_serve_business_prolite) with known positive
+	// weekly headroom returning a <=60s reset is hitting a short-window RPM/burst
+	// limit, not exhausting its weekly quota.
+	if hasExplicit && explicitWait > 0 && explicitWait <= maxExplicitTransientWait {
+		if e, known := s.Pool.codexHeadroom(cand.Account); known && e.remainingPct > CodexSessionReservePct && e.hasFiveHour != nil && !*e.hasFiveHour {
+			return explicitWait, true
+		}
+	}
+	return 0, false
+}
+
+func (s *Server) coolCodexCandidate(cand CodexCandidate, status int, err error) (time.Duration, bool) {
+	return s.coolCodexCandidateAt(cand, status, err, s.Pool.now())
+}
+
+func (s *Server) coolCodexCandidateAt(cand CodexCandidate, status int, err error, attemptStartedAt time.Time) (time.Duration, bool) {
 	if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(err.Error()) {
 		s.Pool.MarkAPIKeyExhausted(cand.Account)
-	} else if cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(status, err.Error()) {
-		entry := seatHeadroomEntry{retryAt: codexRetryAt(s.Pool.now(), err)}
-		if cand.Account.ID != "" {
-			entry.owner = cand.Account.SeatDigest()
+		s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, err.Error()))
+		return 0, false
+	}
+	if cand.AuthMode != codex.AuthModeAPIKey {
+		if explicitWait, transient := s.isTransientCodexRateLimit(cand, status, err); transient {
+			now := s.Pool.now()
+			wait := s.Pool.markCodexRateLimited(cand.ID, codexRetryAt(now, err), explicitWait, attemptStartedAt)
+			return wait, true
 		}
-		s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, entry)
-		return
+		if isCodexQuotaLimitError(status, err.Error()) {
+			entry := seatHeadroomEntry{retryAt: codexRetryAt(s.Pool.now(), err)}
+			if cand.Account.ID != "" {
+				entry.owner = cand.Account.SeatDigest()
+			}
+			s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, entry)
+			return 0, false
+		}
 	}
 	s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, err.Error()))
+	return 0, false
+}
+
+func (s *Server) canRetryTransientCodexSeat(cand CodexCandidate, retries int, totalWait, nextWait time.Duration) bool {
+	if cand.AuthMode != codex.AuthModeChatGPT || retries >= maxTransient429Retries || nextWait <= 0 {
+		return false
+	}
+	if totalWait+nextWait > maxTransient429TotalWait {
+		return false
+	}
+	e, known := s.Pool.codexHeadroom(cand.Account)
+	return known && e.remainingPct > CodexSessionReservePct
 }
 
 func (s *Server) completeAPIKeyTokenUsage(res *creditReservation, acct codex.StoredAccount, model string, usage *ChatCompletionUsage) {
@@ -823,6 +928,30 @@ func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandi
 		return nil, resp.StatusCode, failure
 	}
 	return resp, resp.StatusCode, nil
+}
+
+func isCodexHardQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if isQuotaHardExhausted(msg) {
+		return true
+	}
+	for _, tok := range []string{
+		"usage_limit",
+		"usage limit",
+		"out of credits",
+		"out of quota",
+		"quota unavailable",
+		"quota_exhausted",
+		"quota_exceeded",
+	} {
+		if strings.Contains(msg, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 func isCodexQuotaLimitError(status int, errMsg string) bool {
