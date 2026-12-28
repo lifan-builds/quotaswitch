@@ -400,6 +400,7 @@ class WorkflowTests(unittest.TestCase):
             "https://localhost:1455/auth/callback",
             "http://localhost:notaport/auth/callback",
             "http://localhost:99999/auth/callback",
+            "http://[::1/auth/callback",
             "http://localhost:1455/other",
         ):
             auth_url = f"https://auth.openai.com/oauth/authorize?redirect_uri={quote(bad, safe='')}&state=abc"
@@ -426,6 +427,7 @@ class WorkflowTests(unittest.TestCase):
             with patch.dict(os.environ, {"QUOTASWITCH_BIN": str(fake_qs)}):
                 for idx, bad_redirect in enumerate((
                     "http://localhost:notaport/auth/callback",
+                    "http://[::1/auth/callback",
                     "http://evil.example:1455/auth/callback",
                     "https://localhost:1455/auth/callback",
                 )):

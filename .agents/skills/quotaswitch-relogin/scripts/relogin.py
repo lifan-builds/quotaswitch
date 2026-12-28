@@ -958,10 +958,10 @@ LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def _validate_callback_redirect_uri(auth_url, expected_port=DEFAULT_CALLBACK_PORT):
-    params = dict(parse_qsl(urlparse(auth_url).query, keep_blank_values=True))
-    redirect_uri = params.get("redirect_uri") or ""
-    parsed = urlparse(redirect_uri)
     try:
+        params = dict(parse_qsl(urlparse(auth_url).query, keep_blank_values=True))
+        redirect_uri = params.get("redirect_uri") or ""
+        parsed = urlparse(redirect_uri)
         port = parsed.port
     except ValueError as error:
         raise WorkflowError("oauth_authorize_url_unavailable") from error
