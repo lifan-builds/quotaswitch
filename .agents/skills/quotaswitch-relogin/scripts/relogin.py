@@ -55,7 +55,18 @@ RESEND_COOLDOWN_SECONDS = 60
 RESEND_WINDOW_SECONDS = 600
 MAX_RESENDS_PER_WINDOW = 2
 DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 120
+DEFAULT_INTER_ACCOUNT_DELAY_SECONDS = 3.0
 CONSUMED_OTP_RETENTION_SECONDS = 3600
+UNHEALTHY_AUTH_STATUSES = frozenset({"invalid", "expired", "transient"})
+LEGACY_AUTH_STATUS_KEYS = (
+    "auth_status",
+    "auth_status_reason",
+    "auth_status_code",
+    "auth_status_checked_at",
+    "auth_status_retry_at",
+    "auth_status_failures",
+    "auth_status_token_hash",
+)
 
 
 class WorkflowError(Exception):
@@ -499,6 +510,8 @@ def build_relogin_plan(accounts_doc, usage_rows, account_query=""):
         name = str(acct.get("name") or email or row_id).strip()
         alias = str(u.get("alias") or name).strip()
         usage_error = str(u.get("usage_error") or "").strip()
+        auth_status = str(u.get("auth_status") or acct.get("auth_status") or "").strip().lower()
+        auth_reason = str(u.get("auth_reason") or acct.get("auth_reason") or "").strip()
         rem = min_remaining_percent(u.get("usage"))
         resets = int(((u.get("reset_credits") or {}).get("available_count")) or 0)
         is_active = row_id == active_id or bool(u.get("active"))
@@ -513,12 +526,18 @@ def build_relogin_plan(accounts_doc, usage_rows, account_query=""):
             "active": is_active,
             "plan": str(u.get("plan") or acct.get("plan_type") or ""),
             "usage_error": usage_error,
+            "auth_status": auth_status,
+            "auth_reason": auth_reason,
             "remaining_percent": rem,
             "reset_credits": resets,
         }
-        if not usage_error and (rem >= 2 or resets > 0):
+        needs_relogin = (
+            auth_status == "invalid"
+            or (auth_status not in ("valid", "quota_exhausted", "transient") and usage_error in LOGGED_OUT_ERRORS)
+        )
+        if not usage_error and auth_status not in UNHEALTHY_AUTH_STATUSES and (rem >= 2 or resets > 0):
             healthy_candidates.append(meta)
-        elif usage_error in LOGGED_OUT_ERRORS and match_account_query(meta, account_query):
+        elif needs_relogin and match_account_query(meta, account_query):
             raw_logged_out.append(meta)
 
     healthy_candidates.sort(key=lambda m: (not m["active"], -m["remaining_percent"], -m["reset_credits"]))
@@ -1170,6 +1189,8 @@ def merge_staged_account(accounts_path, codex_home, row, staged_accounts_path):
                 if fresh.get("subscription_expires_at"):
                     acct["subscription_expires_at"] = fresh["subscription_expires_at"]
                 acct["last_refresh"] = now_iso
+                for key in LEGACY_AUTH_STATUS_KEYS:
+                    acct.pop(key, None)
                 matched = True
                 break
         if not matched:
@@ -1298,6 +1319,9 @@ def verify_renewed_row(row_id):
     rows = ((doc.get("data") or {}).get("accounts")) or []
     if len(rows) != 1 or rows[0].get("usage_error"):
         raise WorkflowError("post_login_still_unhealthy")
+    auth_status = str(rows[0].get("auth_status") or "").strip().lower()
+    if auth_status in UNHEALTHY_AUTH_STATUSES:
+        raise WorkflowError("post_login_still_unhealthy")
     u = rows[0].get("usage") or {}
     return {
         "id": row_id,
@@ -1309,7 +1333,35 @@ def verify_renewed_row(row_id):
     }
 
 
-def run_relogin(account_query="", model=DEFAULT_HELPER_MODEL, dry_run=False, home=None):
+def pace_before_account(
+    index,
+    row,
+    otp_state,
+    *,
+    inter_account_delay=DEFAULT_INTER_ACCOUNT_DELAY_SECONDS,
+    max_rate_limit_wait=DEFAULT_RATE_LIMIT_BACKOFF_SECONDS,
+    now_fn=None,
+    sleep_fn=time.sleep,
+):
+    if index > 0 and inter_account_delay and inter_account_delay > 0:
+        sleep_fn(float(inter_account_delay))
+    if row.get("provider") == "auth0" and otp_state is not None and row.get("email"):
+        get_now = now_fn or (lambda: datetime.now(timezone.utc))
+        retry_wait, _, _ = otp_state.resend_status(row["email"], get_now())
+        if retry_wait > 0:
+            if retry_wait > max_rate_limit_wait:
+                raise WorkflowError("otp_resend_rate_limited", retry_after_seconds=math.ceil(retry_wait))
+            sleep_fn(retry_wait)
+
+
+def run_relogin(
+    account_query="",
+    model=DEFAULT_HELPER_MODEL,
+    dry_run=False,
+    home=None,
+    inter_account_delay=DEFAULT_INTER_ACCOUNT_DELAY_SECONDS,
+    sleep_fn=time.sleep,
+):
     _, config_home, accounts_path, codex_home = resolve_paths(home)
     if not accounts_path.is_file():
         raise WorkflowError("codex_accounts_missing")
@@ -1353,10 +1405,17 @@ def run_relogin(account_query="", model=DEFAULT_HELPER_MODEL, dry_run=False, hom
     script_path = Path(__file__).resolve()
 
     with helper_codex_env(accounts_doc, helper, codex_home) as worker_env:
-        for row in plan_data["logged_out"]:
+        for idx, row in enumerate(plan_data["logged_out"]):
             row_id = row["id"]
             tab_id = None
             try:
+                pace_before_account(
+                    idx,
+                    row,
+                    otp_state,
+                    inter_account_delay=inter_account_delay,
+                    sleep_fn=sleep_fn,
+                )
                 if row["provider"] == "auth0":
                     match(row["email"])
                 with tempfile.TemporaryDirectory(prefix="qs-relogin-stage-") as stage_dir:

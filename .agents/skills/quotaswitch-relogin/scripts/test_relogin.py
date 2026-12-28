@@ -743,6 +743,66 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("654321", json.dumps(res))
         self.assertEqual(len(cua_payloads), 1)
 
+    def test_build_relogin_plan_respects_auth_status_invalid_transient_and_exhausted(self):
+        accounts_doc = {
+            "active_account_id": "a-valid",
+            "accounts": [
+                {"id": "a-valid", "name": "Valid", "email": "ok@example.test", "auth_mode": "chat_g_p_t", "auth_data": {"account_id": "ws-ok"}},
+                {"id": "a-invalid-no-err", "name": "InvalidOnly", "email": "inv@example.test", "auth_mode": "chat_g_p_t", "auth_data": {"account_id": "ws-inv"}},
+                {"id": "a-transient", "name": "RateLimited", "email": "rl@example.test", "auth_mode": "chat_g_p_t", "auth_data": {"account_id": "ws-rl"}},
+                {"id": "a-exhausted", "name": "Exhausted", "email": "exh@example.test", "auth_mode": "chat_g_p_t", "auth_data": {"account_id": "ws-exh"}},
+            ],
+        }
+        usage_rows = [
+            {"id": "a-valid", "auth_status": "valid", "usage": {"five_hour": {"remaining_percent": 80}, "weekly": {"remaining_percent": 90}}},
+            {"id": "a-invalid-no-err", "auth_status": "invalid", "auth_reason": "relogin required: refresh_token_reused", "usage_error": ""},
+            {"id": "a-transient", "auth_status": "transient", "auth_reason": "rate limited (HTTP 429)", "usage_error": "refresh_failed"},
+            {"id": "a-exhausted", "auth_status": "quota_exhausted", "auth_reason": "OAuth healthy; quota exhausted", "usage": {"five_hour": {"remaining_percent": 0}, "weekly": {"remaining_percent": 0}}},
+        ]
+        planned = relogin.build_relogin_plan(accounts_doc, usage_rows)
+        self.assertEqual(planned["helper_account"]["id"], "a-valid")
+        self.assertEqual([r["id"] for r in planned["logged_out"]], ["a-invalid-no-err"])
+        self.assertEqual(planned["logged_out"][0]["auth_status"], "invalid")
+
+    def test_verify_renewed_row_rejects_unhealthy_auth_status(self):
+        fake = subprocess.CompletedProcess(
+            args=["quotaswitch"],
+            returncode=0,
+            stdout=json.dumps({"data": {"accounts": [{"id": "a-1", "auth_status": "invalid", "usage_error": ""}]}}),
+            stderr="",
+        )
+        with unittest.mock.patch.object(relogin.subprocess, "run", return_value=fake):
+            with self.assertRaisesRegex(relogin.WorkflowError, "post_login_still_unhealthy"):
+                relogin.verify_renewed_row("a-1")
+
+    def test_pace_before_account_spaces_accounts_and_honors_429_cooldown(self):
+        now = datetime(2026, 12, 27, 20, 0, 0, tzinfo=timezone.utc)
+        state = relogin.OtpStateStore(None)
+        state.record_rate_limit("rl@example.test", now, 25)
+        slept = []
+        relogin.pace_before_account(
+            1,
+            {"provider": "auth0", "email": "rl@example.test"},
+            state,
+            inter_account_delay=3.0,
+            max_rate_limit_wait=60,
+            now_fn=lambda: now,
+            sleep_fn=slept.append,
+        )
+        self.assertEqual(slept, [3.0, 25.0])
+
+        state.record_rate_limit("long@example.test", now, 300)
+        with self.assertRaisesRegex(relogin.WorkflowError, "otp_resend_rate_limited"):
+            relogin.pace_before_account(
+                0,
+                {"provider": "auth0", "email": "long@example.test"},
+                state,
+                inter_account_delay=3.0,
+                max_rate_limit_wait=120,
+                now_fn=lambda: now,
+                sleep_fn=slept.append,
+            )
+
 
 @unittest.skipIf(Broker is None, "Run with installed Agent Autofill Python for broker integration")
 class InstalledBrokerTests(unittest.TestCase):
