@@ -133,20 +133,25 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 			expiresAt = &t
 			expired = !t.After(now)
 		}
+		authStatus, authReason, authCheckedAt, authRetryAt := codex.BaselineAuthStatus(acct, now)
 		created := acct.CreatedAt
 		rows[i] = accountRow{
-			Number:     i + 1,
-			ID:         acct.ID,
-			Active:     acct.ID == activeID,
-			Stored:     true,
-			Email:      email,
-			Alias:      alias,
-			AuthMethod: acct.AuthMode,
-			ExpiresAt:  expiresAt,
-			Expired:    expired,
-			AddedAt:    &created,
-			LastUsedAt: acct.LastUsedAt,
-			Plan:       acct.PlanString(),
+			Number:        i + 1,
+			ID:            acct.ID,
+			Active:        acct.ID == activeID,
+			Stored:        true,
+			Email:         email,
+			Alias:         alias,
+			AuthMethod:    acct.AuthMode,
+			ExpiresAt:     expiresAt,
+			Expired:       expired,
+			AddedAt:       &created,
+			LastUsedAt:    acct.LastUsedAt,
+			Plan:          acct.PlanString(),
+			AuthStatus:    authStatus,
+			AuthReason:    authReason,
+			AuthCheckedAt: authCheckedAt,
+			AuthRetryAt:   authRetryAt,
 		}
 		if rows[i].Active {
 			rows[i].Source = "auth.json"
@@ -171,6 +176,12 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 					snap, err := a.CodexUsage.FetchUsageWithResets(ctx, store, acct, rows[idx].Active && codexRunning)
 					if err != nil {
 						rows[idx].UsageError = usage.ShortError(err)
+						if acct.AuthMode == codex.AuthModeChatGPT {
+							status, reason, retryAt := codex.AuthStatusForErrorAt(err, a.now())
+							checked := a.now().UTC()
+							rows[idx].AuthStatus, rows[idx].AuthReason = status, reason
+							rows[idx].AuthCheckedAt, rows[idx].AuthRetryAt = &checked, retryAt
+						}
 						continue
 					}
 					if snap.Plan != "" {
@@ -179,6 +190,12 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 					uSnap := snap.ToUsageSnapshot()
 					rows[idx].Usage = &uSnap
 					rows[idx].ResetCredits = snap.ResetCredits
+					if acct.AuthMode == codex.AuthModeChatGPT {
+						status, reason := codex.AuthStatusForUsage(snap)
+						checked := a.now().UTC()
+						rows[idx].AuthStatus, rows[idx].AuthReason = status, reason
+						rows[idx].AuthCheckedAt, rows[idx].AuthRetryAt = &checked, nil
+					}
 				}
 			}()
 		}
@@ -187,6 +204,33 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 		}
 		close(jobs)
 		wg.Wait()
+
+		// Sync persisted auth status and refreshed token expiry back onto rows.
+		if store != nil {
+			if latest, err := store.Load(); err == nil {
+				checkNow := a.now()
+				for i := range rows {
+					if rows[i].AuthMethod != codex.AuthModeChatGPT {
+						continue
+					}
+					persisted := latest.ByID(rows[i].ID)
+					if persisted == nil {
+						continue
+					}
+					if claims := codex.ParseIDTokenClaims(persisted.AuthData.IDToken); claims.ExpiresAt != nil {
+						t := *claims.ExpiresAt
+						rows[i].ExpiresAt = &t
+						rows[i].Expired = !t.After(checkNow)
+					}
+					if persisted.AuthStatusMatchesCurrentToken() {
+						rows[i].AuthStatus = persisted.AuthStatus
+						rows[i].AuthReason = persisted.AuthStatusReason
+						rows[i].AuthCheckedAt = persisted.AuthStatusCheckedAt
+						rows[i].AuthRetryAt = persisted.AuthStatusRetryAt
+					}
+				}
+			}
+		}
 	}
 
 	return rows
@@ -356,11 +400,15 @@ func (a *App) cmdCodexLogin(args []string) int {
 	alias := fs.String("alias", "", "display name for the Codex account")
 	noBrowser := fs.Bool("no-browser", false, "print the OpenAI authorization URL without opening a browser")
 	noActivate := fs.Bool("no-activate", false, "save the signed-in account without changing the live Codex session")
+	timeout := fs.Duration("timeout", 10*time.Minute, "maximum time to wait for the OAuth browser callback")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("codex", "codex login takes no positional arguments")
+		return a.usageFor("codex", "codex login takes no arguments")
+	}
+	if *timeout <= 0 {
+		return a.usageFor("codex", "--timeout must be positive")
 	}
 	store, code := a.requireCodexStore()
 	if code != 0 {
@@ -383,7 +431,7 @@ func (a *App) cmdCodexLogin(args []string) int {
 		_ = openBrowser(session.AuthorizeURL)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	tokens, err := session.Wait(ctx)
 	if err != nil {

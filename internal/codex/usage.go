@@ -282,8 +282,6 @@ type UsageClient struct {
 	OAuth                 OAuthConfig
 	HTTPClient            *http.Client
 	Now                   func() time.Time
-
-	mu sync.Mutex
 }
 
 func NewUsageClient() *UsageClient {
@@ -322,16 +320,22 @@ func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account *Sto
 	if account.AuthMode == AuthModeAPIKey {
 		return c.fetchAPIKeyCreditSnapshot(ctx, store, *account, now), nil
 	}
-	if strings.TrimSpace(account.AuthData.AccessToken) == "" {
+	hasRefresh := strings.TrimSpace(account.AuthData.RefreshToken) != ""
+	if strings.TrimSpace(account.AuthData.AccessToken) == "" && (!hasRefresh || activeRunning) {
+		if store != nil && !hasRefresh {
+			_ = store.UpdateAuthStatus(account.ID, AuthStatusInvalid, "relogin required: missing OAuth tokens", now, nil)
+		}
 		return QuotaSnapshot{}, usage.ErrMissingAuth
 	}
 
-	if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
+	refreshedThisCall := false
+	if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && hasRefresh {
 		refreshed, err := c.refreshAndPersist(ctx, store, *account, false)
 		if err != nil {
 			return QuotaSnapshot{}, err
 		}
 		*account = *refreshed
+		refreshedThisCall = true
 	}
 
 	var (
@@ -358,21 +362,40 @@ func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account *Sto
 		snap, status, err = c.requestUsage(ctx, *account, now)
 	}
 
-	if status == http.StatusUnauthorized && !activeRunning && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
+	if status == http.StatusUnauthorized && !activeRunning && !refreshedThisCall && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
 		refreshed, rErr := c.refreshAndPersist(ctx, store, *account, true)
 		if rErr != nil {
 			return QuotaSnapshot{}, rErr
 		}
 		*account = *refreshed
-		snap, _, err = c.requestUsage(ctx, *account, now)
+		refreshedThisCall = true
+		snap, status, err = c.requestUsage(ctx, *account, now)
 		if err == nil && includeResets && c.resetCreditsEndpoint() != "" {
 			if rc, _, rcErr := c.requestResetCredits(ctx, *account); rcErr == nil {
 				resets = rc
 			}
 		}
 	}
-	if err == nil && resets != nil {
-		snap.ResetCredits = resets
+	if err == nil {
+		if resets != nil {
+			snap.ResetCredits = resets
+		}
+		if store != nil {
+			authStatus, authReason := AuthStatusForUsage(snap)
+			_ = store.UpdateAuthStatus(account.ID, authStatus, authReason, now, nil)
+		}
+		return snap, nil
+	}
+	if store != nil {
+		switch {
+		case status == http.StatusUnauthorized && refreshedThisCall:
+			_ = store.UpdateAuthStatus(account.ID, AuthStatusInvalid, "relogin required: provider returned 401 after refresh", now, nil)
+		case status == http.StatusUnauthorized && activeRunning:
+			_ = store.UpdateAuthStatus(account.ID, AuthStatusExpired, "access token rejected while Codex is running; refresh deferred", now, nil)
+		default:
+			authStatus, authReason, retryAt := AuthStatusForErrorAt(err, now)
+			_ = store.UpdateAuthStatus(account.ID, authStatus, authReason, now, retryAt)
+		}
 	}
 	return snap, err
 }
@@ -757,9 +780,6 @@ func (c *UsageClient) SyncOrgCosts(ctx context.Context, store *Store, account St
 }
 
 func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, account StoredAccount, force bool) (*StoredAccount, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if store == nil {
 		return nil, errors.New("missing Codex store")
 	}
@@ -774,7 +794,7 @@ func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, accou
 		PreviousRefresh:  account.AuthData.RefreshToken,
 	})
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrIdentityMismatch) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %w", usage.ErrRefresh, err)
@@ -814,7 +834,10 @@ func (c *UsageClient) requestUsage(ctx context.Context, account StoredAccount, n
 		return QuotaSnapshot{}, resp.StatusCode, usage.ErrForbidden
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return QuotaSnapshot{}, resp.StatusCode, &usage.HTTPError{Status: resp.StatusCode}
+		return QuotaSnapshot{}, resp.StatusCode, &usage.HTTPError{
+			Status:     resp.StatusCode,
+			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), now),
+		}
 	}
 
 	snap, err := parseWhamUsage(body, account.PlanString(), now)

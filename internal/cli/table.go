@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lifan-builds/quotaswitch/internal/codex"
 	"golang.org/x/term"
 )
 
@@ -29,11 +30,27 @@ type tableRow struct {
 	Spacer    bool
 }
 
-func accountTableLayout(rows []accountRow, compactReset bool) ([]tableColumn, bool, bool) {
+func rowsHaveStatusColumn(rows []accountRow) bool {
+	for _, row := range rows {
+		if row.AuthMethod == codex.AuthModeChatGPT {
+			return true
+		}
+		if row.AuthStatus != "" && row.AuthStatus != codex.AuthStatusValid && row.AuthStatus != codex.AuthStatusQuotaExhausted {
+			return true
+		}
+	}
+	return false
+}
+
+func accountTableLayout(rows []accountRow, compactReset bool) ([]tableColumn, bool, bool, bool) {
 	base := []tableColumn{
 		{Header: "#", Min: 2, Max: 2, Priority: 0, Right: true, Required: true},
 		{Header: "", Min: 1, Max: 1, Priority: 0, Required: true},
 		{Header: "ACCOUNT", Min: 12, Max: 48, Priority: 1, Required: true, Flex: true},
+	}
+	withStatus := rowsHaveStatusColumn(rows)
+	if withStatus {
+		base = append(base, tableColumn{Header: "STATUS", Min: 12, Max: 60, Priority: 2, Required: true, Flex: true})
 	}
 	withUsage := false
 	withResets := false
@@ -50,14 +67,14 @@ func accountTableLayout(rows []accountRow, compactReset bool) ([]tableColumn, bo
 		}
 	}
 	if !withUsage {
-		return base, false, false
+		return base, withStatus, false, false
 	}
 	columns := append(base,
-		tableColumn{Header: "PLAN", Min: 4, Max: 8, Priority: 2},
-		tableColumn{Header: "5H", Min: 4, Max: 5, Priority: 3, Right: true},
-		tableColumn{Header: "WEEKLY", Min: 6, Max: 10, Priority: 4, Right: true},
+		tableColumn{Header: "PLAN", Min: 4, Max: 8, Priority: 3},
+		tableColumn{Header: "5H", Min: 4, Max: 5, Priority: 4, Right: true},
+		tableColumn{Header: "WEEKLY", Min: 6, Max: 10, Priority: 5, Right: true},
 	)
-	nextPriority := 5
+	nextPriority := 6
 	if withResets {
 		columns = append(columns, tableColumn{Header: "RESETS", Min: 6, Max: 11, Priority: nextPriority, Right: true})
 		nextPriority++
@@ -75,7 +92,7 @@ func accountTableLayout(rows []accountRow, compactReset bool) ([]tableColumn, bo
 			tableColumn{Header: "WEEKLY RESET", Min: 16, Max: 16, Priority: nextPriority + 2},
 		)
 	}
-	return columns, true, withResets
+	return columns, withStatus, true, withResets
 }
 
 func tableHasSelectedColumn(columns []tableColumn, selected []int, header string) bool {
@@ -221,27 +238,44 @@ func fitTableColumns(width int, columns []tableColumn, rows []tableRow) ([]int, 
 		}
 	}
 
-	for flexIndex, column := range columns {
-		if !column.Flex {
-			continue
+	var flexIndices []int
+	for i, column := range columns {
+		if chosen[i] && column.Flex {
+			flexIndices = append(flexIndices, i)
 		}
+	}
+	if len(flexIndices) > 0 {
 		if total := chosenTotal(chosen, widths); total < width {
-			grow := width - total
-			if remaining := natural[flexIndex] - widths[flexIndex]; grow > remaining {
-				grow = remaining
-			}
-			if grow > 0 {
-				widths[flexIndex] += grow
+			remaining := width - total
+			for remaining > 0 {
+				grew := false
+				for _, idx := range flexIndices {
+					if widths[idx] < natural[idx] && remaining > 0 {
+						widths[idx]++
+						remaining--
+						grew = true
+					}
+				}
+				if !grew {
+					break
+				}
 			}
 		} else if total > width {
 			over := total - width
-			if widths[flexIndex] > over+1 {
-				widths[flexIndex] -= over
-			} else {
-				widths[flexIndex] = 1
+			for over > 0 {
+				shrunk := false
+				for _, idx := range flexIndices {
+					if widths[idx] > 1 && over > 0 {
+						widths[idx]--
+						over--
+						shrunk = true
+					}
+				}
+				if !shrunk {
+					break
+				}
 			}
 		}
-		break
 	}
 
 	selected := make([]int, 0, len(columns))

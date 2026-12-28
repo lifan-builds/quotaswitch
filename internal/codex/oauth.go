@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,6 +34,119 @@ type OAuthConfig struct {
 
 var ErrRefreshRejected = errors.New("Codex token refresh rejected")
 var ErrRefreshUnavailable = errors.New("Codex token refresh unavailable")
+
+type RefreshError struct {
+	Code        string
+	Description string
+	Status      int
+	RetryAfter  time.Duration
+	Cause       error
+}
+
+func (e *RefreshError) Error() string {
+	detail := strings.TrimSpace(e.Code)
+	if detail == "" {
+		detail = strings.TrimSpace(e.Description)
+	}
+	if detail != "" {
+		return fmt.Sprintf("%v: %s (HTTP %d)", e.Cause, detail, e.Status)
+	}
+	return fmt.Sprintf("%v (HTTP %d)", e.Cause, e.Status)
+}
+
+func (e *RefreshError) Unwrap() error { return e.Cause }
+
+func (e *RefreshError) Permanent() bool {
+	if e == nil {
+		return false
+	}
+	return isPermanentOAuthCode(e.Code)
+}
+
+func isPermanentOAuthCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "invalid_grant",
+		"refresh_token_reused",
+		"refresh_token_expired",
+		"refresh_token_invalidated",
+		"token_revoked",
+		"invalid_token",
+		"unauthorized_client",
+		"invalid_client",
+		"access_denied":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseOAuthErrorPayload parses both standard OAuth2 error bodies
+// ({"error":"invalid_grant","error_description":"..."}) and OpenAI nested
+// error bodies ({"error":{"code":"refresh_token_reused","message":"..."}}).
+func parseOAuthErrorPayload(body []byte) (code, description string) {
+	var raw struct {
+		Error       json.RawMessage `json:"error"`
+		Description string          `json:"error_description"`
+		Code        string          `json:"code"`
+		Message     string          `json:"message"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return "", ""
+	}
+	description = strings.TrimSpace(raw.Description)
+	if description == "" {
+		description = strings.TrimSpace(raw.Message)
+	}
+	code = strings.TrimSpace(raw.Code)
+	if len(raw.Error) > 0 {
+		var errStr string
+		if err := json.Unmarshal(raw.Error, &errStr); err == nil {
+			if code == "" {
+				code = strings.TrimSpace(errStr)
+			}
+		} else {
+			var nested struct {
+				Code    string `json:"code"`
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal(raw.Error, &nested); err == nil {
+				if strings.TrimSpace(nested.Code) != "" {
+					code = strings.TrimSpace(nested.Code)
+				} else if code == "" && strings.TrimSpace(nested.Type) != "" {
+					code = strings.TrimSpace(nested.Type)
+				}
+				if description == "" {
+					description = strings.TrimSpace(nested.Message)
+				}
+			}
+		}
+	}
+	return code, description
+}
+
+func refreshRetryAfter(resp *http.Response, now time.Time) time.Duration {
+	if resp == nil {
+		return 0
+	}
+	return parseRetryAfterHeader(resp.Header.Get("Retry-After"), now)
+}
+
+func parseRetryAfterHeader(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		if d := when.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
 
 var errCrossOriginRedirect = errors.New("refusing cross-origin redirect from OAuth token endpoint")
 
@@ -147,11 +261,23 @@ func RefreshTokens(ctx context.Context, cfg OAuthConfig, refreshToken string) (T
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
 
+	code, desc := parseOAuthErrorPayload(body)
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-		return TokenData{}, fmt.Errorf("%w (HTTP %d)", ErrRefreshUnavailable, resp.StatusCode)
+		return TokenData{}, &RefreshError{
+			Code:        code,
+			Description: desc,
+			Status:      resp.StatusCode,
+			RetryAfter:  refreshRetryAfter(resp, time.Now()),
+			Cause:       ErrRefreshUnavailable,
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return TokenData{}, fmt.Errorf("%w (HTTP %d)", ErrRefreshRejected, resp.StatusCode)
+		return TokenData{}, &RefreshError{
+			Code:        code,
+			Description: desc,
+			Status:      resp.StatusCode,
+			Cause:       ErrRefreshRejected,
+		}
 	}
 
 	var payload struct {
@@ -210,14 +336,18 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 		return nil, err
 	}
 
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", DefaultAuthPort))
+	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", DefaultAuthPort))
 	if err != nil {
-		listener, err = net.Listen("tcp", "127.0.0.1:0")
+		listener, err = net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			return nil, err
 		}
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
+	listeners := []net.Listener{listener}
+	if v6, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port)); err == nil {
+		listeners = append(listeners, v6)
+	}
 	redirectURI := fmt.Sprintf("http://localhost:%d/auth/callback", port)
 
 	q := url.Values{}
@@ -241,33 +371,38 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth/callback", func(w http.ResponseWriter, r *http.Request) {
-		if errParam := r.URL.Query().Get("error"); errParam != "" {
+		gotState := r.URL.Query().Get("state")
+		if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
+			if gotState != "" && gotState != state {
+				http.Error(w, "Ignored stale OAuth callback", http.StatusBadRequest)
+				return
+			}
 			http.Error(w, "OAuth authorization failed: "+errParam, http.StatusBadRequest)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
 			select {
 			case resCh <- callbackResult{err: fmt.Errorf("OAuth error: %s", errParam)}:
 			default:
 			}
 			return
 		}
-		if r.URL.Query().Get("state") != state {
-			http.Error(w, "Invalid OAuth state", http.StatusBadRequest)
-			select {
-			case resCh <- callbackResult{err: errors.New("OAuth state mismatch")}:
-			default:
-			}
+		if gotState != state {
+			// A stale browser tab reloading an earlier callback URL must not
+			// terminate the active listener before the real redirect arrives.
+			http.Error(w, "Invalid OAuth state; waiting for matching login callback", http.StatusBadRequest)
 			return
 		}
 		code := strings.TrimSpace(r.URL.Query().Get("code"))
 		if code == "" {
 			http.Error(w, "Missing authorization code", http.StatusBadRequest)
-			select {
-			case resCh <- callbackResult{err: errors.New("missing authorization code")}:
-			default:
-			}
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, "<html><body><h2>Codex sign-in complete</h2><p>You can close this tab and return to your terminal.</p></body></html>")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
 		select {
 		case resCh <- callbackResult{code: code}:
 		default:
@@ -275,9 +410,18 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 	})
 
 	srv := &http.Server{Handler: mux}
-	go func() {
-		_ = srv.Serve(listener)
-	}()
+	for _, ln := range listeners {
+		l := ln
+		go func() {
+			_ = srv.Serve(l)
+		}()
+	}
+
+	shutdownServer := func() error {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		return srv.Shutdown(shutCtx)
+	}
 
 	return &PKCESession{
 		AuthorizeURL: authURL,
@@ -286,7 +430,7 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 			return srv.Close()
 		},
 		Wait: func(ctx context.Context) (TokenData, error) {
-			defer func() { _ = srv.Close() }()
+			defer func() { _ = shutdownServer() }()
 			select {
 			case <-ctx.Done():
 				return TokenData{}, ctx.Err()
@@ -301,56 +445,92 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 }
 
 func exchangeAuthorizationCode(ctx context.Context, client *http.Client, issuer, clientID, redirectURI, verifier, code string) (TokenData, error) {
-	exCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
+	httpClient := oauthTokenHTTPClient(client)
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", code)
 	form.Set("redirect_uri", redirectURI)
 	form.Set("client_id", clientID)
 	form.Set("code_verifier", verifier)
+	encodedForm := form.Encode()
 
-	req, err := http.NewRequestWithContext(exCtx, http.MethodPost, issuer+"/oauth/token", strings.NewReader(form.Encode()))
-	if err != nil {
-		return TokenData{}, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
+	for attempt := 0; attempt < 2; attempt++ {
+		exCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		req, err := http.NewRequestWithContext(exCtx, http.MethodPost, issuer+"/oauth/token", strings.NewReader(encodedForm))
+		if err != nil {
+			cancel()
+			return TokenData{}, err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
 
-	resp, err := oauthTokenHTTPClient(client).Do(req)
-	if err != nil {
-		return TokenData{}, err
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	_ = resp.Body.Close()
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			cancel()
+			return TokenData{}, err
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		cancel()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return TokenData{}, fmt.Errorf("Codex code exchange failed (HTTP %d)", resp.StatusCode)
+		if resp.StatusCode == http.StatusTooManyRequests && attempt == 0 {
+			wait := refreshRetryAfter(resp, time.Now())
+			if wait <= 0 {
+				wait = 2 * time.Second
+			}
+			if wait > 15*time.Second {
+				wait = 15 * time.Second
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return TokenData{}, ctx.Err()
+			case <-timer.C:
+				continue
+			}
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			errCode, errDesc := parseOAuthErrorPayload(body)
+			cause := ErrRefreshRejected
+			if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+				cause = ErrRefreshUnavailable
+			}
+			return TokenData{}, &RefreshError{
+				Code:        errCode,
+				Description: errDesc,
+				Status:      resp.StatusCode,
+				RetryAfter:  refreshRetryAfter(resp, time.Now()),
+				Cause:       cause,
+			}
+		}
+
+		var payload struct {
+			IDToken      string `json:"id_token"`
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return TokenData{}, fmt.Errorf("invalid Codex token response: %w", err)
+		}
+		if strings.TrimSpace(payload.AccessToken) == "" || strings.TrimSpace(payload.RefreshToken) == "" {
+			return TokenData{}, errors.New("Codex token response missing access or refresh token")
+		}
+		claims := ParseIDTokenClaims(payload.IDToken)
+		var acctIDPtr *string
+		if claims.ChatGPTAccountID != "" {
+			v := claims.ChatGPTAccountID
+			acctIDPtr = &v
+		}
+		return TokenData{
+			IDToken:      payload.IDToken,
+			AccessToken:  payload.AccessToken,
+			RefreshToken: payload.RefreshToken,
+			AccountID:    acctIDPtr,
+		}, nil
 	}
-	var payload struct {
-		IDToken      string `json:"id_token"`
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return TokenData{}, fmt.Errorf("invalid Codex token response: %w", err)
-	}
-	if strings.TrimSpace(payload.AccessToken) == "" || strings.TrimSpace(payload.RefreshToken) == "" {
-		return TokenData{}, errors.New("Codex token response missing access or refresh token")
-	}
-	claims := ParseIDTokenClaims(payload.IDToken)
-	var acctIDPtr *string
-	if claims.ChatGPTAccountID != "" {
-		v := claims.ChatGPTAccountID
-		acctIDPtr = &v
-	}
-	return TokenData{
-		IDToken:      payload.IDToken,
-		AccessToken:  payload.AccessToken,
-		RefreshToken: payload.RefreshToken,
-		AccountID:    acctIDPtr,
-	}, nil
+	return TokenData{}, &RefreshError{Status: http.StatusTooManyRequests, Cause: ErrRefreshUnavailable}
 }
 
 func generatePKCE() (string, string, error) {

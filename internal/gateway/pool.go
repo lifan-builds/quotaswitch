@@ -647,7 +647,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 			}
 			officialAPIAccts = append(officialAPIAccts, acct)
 		} else if useOAuth && acct.AuthMode == codex.AuthModeChatGPT {
-			if p.health.auth(registry.SafeAlias(acct.Name, acct.ID), BackendCodex).State != "" {
+			if p.health.auth(registry.SafeAlias(acct.Name, acct.ID), BackendCodex).State != "" || acct.IsAuthInvalid() {
 				isolatedOAuth = true
 				continue
 			}
@@ -816,6 +816,7 @@ func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force
 	if p.CodexStore != nil {
 		refreshed, err := p.CodexStore.RefreshAccount(ctx, codex.RefreshAccountOptions{
 			AccountID:        cand.ID,
+			ExpectedSeat:     &cand.Account,
 			OAuth:            p.CodexOAuth,
 			Force:            force,
 			Now:              now,

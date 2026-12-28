@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/agy"
+	"github.com/lifan-builds/quotaswitch/internal/codex"
 	"github.com/lifan-builds/quotaswitch/internal/registry"
 	"golang.org/x/term"
 )
@@ -79,12 +80,16 @@ func (a *App) pickerRows(accounts []registry.Account, activeID string, numbers m
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				row.UsageError = "corrupt_snapshot"
+				row.AuthStatus = codex.AuthStatusInvalid
+				row.AuthReason = "relogin required: unreadable credential snapshot"
 				if !a.JSON {
 					a.warn("could not read stored snapshot for %s: %v", account.DisplayName(), err)
 				}
 			}
 		} else if tf, err := agy.ParseTokenFile(raw); err != nil {
 			row.UsageError = "corrupt_snapshot"
+			row.AuthStatus = codex.AuthStatusInvalid
+			row.AuthReason = "relogin required: invalid credential snapshot"
 			if !a.JSON {
 				a.warn("stored snapshot for %s is invalid: %v", account.DisplayName(), err)
 			}
@@ -100,6 +105,17 @@ func (a *App) pickerRows(accounts []registry.Account, activeID string, numbers m
 			}
 			if row.AuthMethod == "" {
 				row.AuthMethod = tf.AuthMethod
+			}
+			switch {
+			case !tf.HasRefreshToken() && row.Expired:
+				row.AuthStatus = codex.AuthStatusInvalid
+				row.AuthReason = "relogin required: expired without refresh token"
+			case row.Expired:
+				row.AuthStatus = codex.AuthStatusExpired
+				row.AuthReason = "access token expired; refreshable"
+			default:
+				row.AuthStatus = codex.AuthStatusValid
+				row.AuthReason = "OAuth credentials present"
 			}
 		}
 		rows[i] = row

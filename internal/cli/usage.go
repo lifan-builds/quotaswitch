@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/agy"
+	"github.com/lifan-builds/quotaswitch/internal/codex"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
@@ -129,12 +130,35 @@ func (a *App) enrichRows(rows []accountRow, model string, fetch usageFetcher) ma
 				if result.err != nil {
 					code := usage.ShortError(result.err)
 					rows[job.index].UsageError = code
+					checked := a.now().UTC()
+					status, reason, retryAt := codex.AuthStatusForErrorAt(result.err, checked)
+					rows[job.index].AuthStatus = status
+					rows[job.index].AuthReason = reason
+					rows[job.index].AuthCheckedAt = &checked
+					rows[job.index].AuthRetryAt = retryAt
 					mu.Lock()
 					failures[code]++
 					mu.Unlock()
 					continue
 				}
 				rows[job.index].UsageError = ""
+				checked := a.now().UTC()
+				rows[job.index].AuthCheckedAt = &checked
+				rows[job.index].AuthRetryAt = nil
+				exhausted := false
+				if min, ok := result.snapshot.PrimaryHeadroom(); ok {
+					exhausted = min == 0
+				} else {
+					exhausted = (result.snapshot.FiveHour != nil && result.snapshot.FiveHour.RemainingPercent == 0) ||
+						(result.snapshot.Weekly != nil && result.snapshot.Weekly.RemainingPercent == 0)
+				}
+				if exhausted {
+					rows[job.index].AuthStatus = codex.AuthStatusQuotaExhausted
+					rows[job.index].AuthReason = "OAuth healthy; quota exhausted"
+				} else {
+					rows[job.index].AuthStatus = codex.AuthStatusValid
+					rows[job.index].AuthReason = "OAuth healthy"
+				}
 			}
 		}()
 	}

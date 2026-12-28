@@ -273,6 +273,12 @@ func (a *App) dashLines(r dashReport) []string {
 	if o.SeatsExhausted > 0 {
 		detail += fmt.Sprintf(" · %d exhausted", o.SeatsExhausted)
 	}
+	if o.SeatsInvalid > 0 {
+		detail += fmt.Sprintf(" · %d invalid", o.SeatsInvalid)
+	}
+	if o.SeatsTransient > 0 {
+		detail += fmt.Sprintf(" · %d transient", o.SeatsTransient)
+	}
 	if o.SeatsUnknown > 0 {
 		detail += fmt.Sprintf(" · %d unknown", o.SeatsUnknown)
 	}
@@ -386,6 +392,10 @@ func (a *App) renderDashSeats(buf *bytes.Buffer, width int, rows []accountRow, n
 		{Header: "ACCOUNT", Min: 12, Max: 48, Required: true, Flex: true},
 		{Header: "PLAN", Min: 4, Max: 12, Priority: 3},
 	}
+	withStatus := rowsHaveStatusColumn(rows)
+	if withStatus {
+		columns = append(columns[:3], append([]tableColumn{{Header: "STATUS", Min: 12, Max: 54, Priority: 2, Required: true, Flex: true}}, columns[3:]...)...)
+	}
 	if withGroups {
 		columns = append(columns, tableColumn{Header: "GROUP", Min: 6, Max: 18, Required: true})
 	}
@@ -401,8 +411,9 @@ func (a *App) renderDashSeats(buf *bytes.Buffer, width int, rows []accountRow, n
 	if !withGroups {
 		table := make([]tableRow, len(rows))
 		for i, row := range rows {
-			base := a.accountTableRow(row, now, nil, false, false, false, false)
-			cells := append(base.Cells, a.planCell(row), a.usageCell(row, false), a.usageCell(row, true))
+			base := a.accountTableRow(row, now, nil, false, withStatus, false, false, false)
+			cells := append([]string{}, base.Cells...)
+			cells = append(cells, a.planCell(row), a.usageCell(row, false), a.usageCell(row, true))
 			if withResets {
 				cells = append(cells, a.resetCreditsCell(row))
 			}
@@ -415,7 +426,7 @@ func (a *App) renderDashSeats(buf *bytes.Buffer, width int, rows []accountRow, n
 
 	table := make([]tableRow, 0, len(rows)*2)
 	for _, row := range rows {
-		base := a.accountTableRow(row, now, nil, false, false, false, false)
+		base := a.accountTableRow(row, now, nil, false, withStatus, false, false, false)
 		if row.Usage == nil || len(row.Usage.Groups) == 0 {
 			cells := append(base.Cells, a.planCell(row), "-", a.usageCell(row, false), a.usageCell(row, true))
 			if withResets {
@@ -431,7 +442,11 @@ func (a *App) renderDashSeats(buf *bytes.Buffer, width int, rows []accountRow, n
 				cells = append(cells, base.Cells...)
 				cells = append(cells, a.planCell(row))
 			} else {
-				cells = append(cells, "", " ", "", "")
+				if withStatus {
+					cells = append(cells, "", " ", "", "", "")
+				} else {
+					cells = append(cells, "", " ", "", "")
+				}
 			}
 			cells = append(cells,
 				shortQuotaGroupName(quotaGroupLabel(g.Name, g.ModelGroup)),

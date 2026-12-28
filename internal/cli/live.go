@@ -851,7 +851,7 @@ func (a *App) liveFrameLines(state *liveState, mode liveMode) []string {
 		start, end := state.viewport(a.tableHeight())
 		selected := state.selectedIndex()
 		buildLive := func(compactReset bool) ([]tableColumn, []tableRow, bool) {
-			columns, withUsage, withResets := accountTableLayout(state.rows, compactReset)
+			columns, withStatus, withUsage, withResets := accountTableLayout(state.rows, compactReset)
 			allRows := make([]tableRow, len(state.rows))
 			for i, row := range state.rows {
 				var checked *bool
@@ -859,7 +859,7 @@ func (a *App) liveFrameLines(state *liveState, mode liveMode) []string {
 					value := state.checked[row.ID]
 					checked = &value
 				}
-				allRows[i] = a.accountTableRow(row, now, checked, false, withUsage, withResets, compactReset)
+				allRows[i] = a.accountTableRow(row, now, checked, false, withStatus, withUsage, withResets, compactReset)
 			}
 			return columns, allRows, withUsage
 		}

@@ -171,7 +171,7 @@ func healthClass(err error) string {
 		return ""
 	case errors.As(err, &transport), errors.Is(err, usage.ErrNetwork), errors.Is(err, usage.ErrTimeout), errors.Is(err, codex.ErrRefreshUnavailable):
 		return "network"
-	case errors.Is(err, usage.ErrRefresh), errors.Is(err, codex.ErrRefreshRejected), errors.Is(err, codex.ErrMissingTokens):
+	case errors.Is(err, usage.ErrRefresh), errors.Is(err, codex.ErrRefreshRejected), errors.Is(err, codex.ErrMissingTokens), errors.Is(err, codex.ErrIdentityMismatch):
 		return "refresh_failed"
 	case strings.Contains(err.Error(), "refresh_failed"):
 		return "refresh_failed"
@@ -216,8 +216,8 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 		failure.State = "retrying"
 		p.health.transition(failure)
 		refreshed, err := p.CodexStore.RefreshAccount(ctx, codex.RefreshAccountOptions{
-			AccountID: acct.ID, OAuth: c.OAuth, Now: p.now(), Force: true, PreviousAccess: acct.AuthData.AccessToken,
-			PreviousRefresh: acct.AuthData.RefreshToken, ActiveCodexInUse: p.CodexRunning,
+			AccountID: acct.ID, ExpectedSeat: &acct, OAuth: c.OAuth, Now: p.now(), Force: true, RetryRejected: true,
+			PreviousAccess: acct.AuthData.AccessToken, PreviousRefresh: acct.AuthData.RefreshToken, ActiveCodexInUse: p.CodexRunning,
 		})
 		if err != nil {
 			p.observeSeat(alias, BackendCodex, err, true)
@@ -228,8 +228,9 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 	}
 	// After escalation only verify the current access token. Re-authorization
 	// can recover the seat without repeatedly exchanging a single-use grant.
-	snap, err := c.FetchUsage(ctx, p.CodexStore, acct, activeRunning || isolated)
+	snap, err := c.FetchUsage(ctx, p.CodexStore, acct, activeRunning || isolated || acct.IsAuthInvalid())
 	if failure.State == "refreshed" && errors.Is(err, usage.ErrAuth) {
+		_ = p.CodexStore.UpdateAuthStatus(acct.ID, codex.AuthStatusInvalid, "relogin required: provider returned 401 after refresh", p.now(), nil)
 		err = usage.ErrRefresh
 	}
 	p.observeSeat(alias, BackendCodex, err, isolated)

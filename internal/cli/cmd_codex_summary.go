@@ -32,6 +32,8 @@ type oauthSeatSummary struct {
 	Seats                   int               `json:"seats"`
 	SeatsWithHeadroom       int               `json:"seats_with_headroom"`
 	SeatsExhausted          int               `json:"seats_exhausted"`
+	SeatsInvalid            int               `json:"seats_invalid,omitempty"`
+	SeatsTransient          int               `json:"seats_transient,omitempty"`
 	PartialVisibility       bool              `json:"partial_visibility"`
 	SeatsMissingFiveHour    int               `json:"seats_missing_five_hour"`
 	FullWindowHeadroomSeats float64           `json:"full_window_headroom_seats"`
@@ -140,6 +142,12 @@ func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.
 			continue
 		}
 		out.OAuth.Seats++
+		switch row.AuthStatus {
+		case codex.AuthStatusInvalid:
+			out.OAuth.SeatsInvalid++
+		case codex.AuthStatusTransient:
+			out.OAuth.SeatsTransient++
+		}
 		if row.Usage == nil || row.Usage.FiveHour == nil {
 			out.OAuth.SeatsMissingFiveHour++
 		}

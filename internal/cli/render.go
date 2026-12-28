@@ -61,22 +61,26 @@ func (a *App) commandName() string {
 }
 
 type accountRow struct {
-	Number       int                 `json:"number"`
-	ID           string              `json:"id,omitempty"`
-	Active       bool                `json:"active"`
-	Stored       bool                `json:"stored"`
-	Email        string              `json:"email,omitempty"`
-	Alias        string              `json:"alias,omitempty"`
-	AuthMethod   string              `json:"auth_method,omitempty"`
-	ExpiresAt    *time.Time          `json:"expires_at,omitempty"`
-	Expired      bool                `json:"expired"`
-	AddedAt      *time.Time          `json:"added_at,omitempty"`
-	LastUsedAt   *time.Time          `json:"last_used_at,omitempty"`
-	Source       string              `json:"source,omitempty"`
-	Plan         string              `json:"plan,omitempty"`
-	Usage        *usage.Snapshot     `json:"usage,omitempty"`
-	ResetCredits *codex.ResetCredits `json:"reset_credits,omitempty"`
-	UsageError   string              `json:"usage_error,omitempty"`
+	Number        int                 `json:"number"`
+	ID            string              `json:"id,omitempty"`
+	Active        bool                `json:"active"`
+	Stored        bool                `json:"stored"`
+	Email         string              `json:"email,omitempty"`
+	Alias         string              `json:"alias,omitempty"`
+	AuthMethod    string              `json:"auth_method,omitempty"`
+	ExpiresAt     *time.Time          `json:"expires_at,omitempty"`
+	Expired       bool                `json:"expired"`
+	AddedAt       *time.Time          `json:"added_at,omitempty"`
+	LastUsedAt    *time.Time          `json:"last_used_at,omitempty"`
+	Source        string              `json:"source,omitempty"`
+	Plan          string              `json:"plan,omitempty"`
+	Usage         *usage.Snapshot     `json:"usage,omitempty"`
+	ResetCredits  *codex.ResetCredits `json:"reset_credits,omitempty"`
+	UsageError    string              `json:"usage_error,omitempty"`
+	AuthStatus    string              `json:"auth_status,omitempty"`
+	AuthReason    string              `json:"auth_reason,omitempty"`
+	AuthCheckedAt *time.Time          `json:"auth_checked_at,omitempty"`
+	AuthRetryAt   *time.Time          `json:"auth_retry_at,omitempty"`
 
 	token  *agy.TokenFile
 	detail *usage.Detail
@@ -160,7 +164,7 @@ func (a *App) renderAccountTable(rows []accountRow, now time.Time, highlight int
 	width := a.tableWidth()
 	displayRows := groupDisplayRows(rows)
 	build := func(compactReset bool) ([]tableColumn, []tableRow, bool) {
-		columns, withUsage, withResets := accountTableLayout(rows, compactReset)
+		columns, withStatus, withUsage, withResets := accountTableLayout(rows, compactReset)
 		tableRows := make([]tableRow, 0, len(displayRows))
 		for _, display := range displayRows {
 			if display.Header != "" {
@@ -172,10 +176,10 @@ func (a *App) renderAccountTable(rows []accountRow, now time.Time, highlight int
 				continue
 			}
 			if withUsage && display.Row.Usage != nil && len(display.Row.Usage.Groups) > 1 {
-				tableRows = append(tableRows, a.accountGroupTableRows(*display.Row, now, display.Indent, withResets, compactReset, display.Index == highlight)...)
+				tableRows = append(tableRows, a.accountGroupTableRows(*display.Row, now, display.Indent, withStatus, withResets, compactReset, display.Index == highlight)...)
 				continue
 			}
-			row := a.accountTableRow(*display.Row, now, nil, display.Indent, withUsage, withResets, compactReset)
+			row := a.accountTableRow(*display.Row, now, nil, display.Indent, withStatus, withUsage, withResets, compactReset)
 			row.Highlight = display.Index == highlight
 			tableRows = append(tableRows, row)
 		}
@@ -198,7 +202,7 @@ func (a *App) renderAccountTable(rows []accountRow, now time.Time, highlight int
 	a.renderTable(a.Out, width, columns, tableRows, newline)
 }
 
-func (a *App) accountTableRow(row accountRow, now time.Time, checked *bool, indent, withUsage, withResets, compactReset bool) tableRow {
+func (a *App) accountTableRow(row accountRow, now time.Time, checked *bool, indent, withStatus, withUsage, withResets, compactReset bool) tableRow {
 	number := "-"
 	if row.Number > 0 {
 		number = fmt.Sprintf("%02d", row.Number)
@@ -222,6 +226,9 @@ func (a *App) accountTableRow(row accountRow, now time.Time, checked *bool, inde
 		account += " (not stored)"
 	}
 	cells := []string{number, marker, account}
+	if withStatus {
+		cells = append(cells, a.authStatusCell(row, now))
+	}
 	if withUsage {
 		cells = append(cells,
 			a.planCell(row),
@@ -248,17 +255,85 @@ func (a *App) accountTableRow(row accountRow, now time.Time, checked *bool, inde
 	return tableRow{Cells: cells}
 }
 
-func (a *App) accountGroupTableRows(row accountRow, now time.Time, indent, withResets, compactReset, highlighted bool) []tableRow {
+func compactAuthReason(status, reason string) string {
+	reason = strings.TrimSpace(reason)
+	if idx := strings.Index(reason, "; retry after "); idx > 0 {
+		reason = reason[:idx]
+	}
+	switch status {
+	case codex.AuthStatusQuotaExhausted:
+		if strings.EqualFold(reason, "OAuth healthy; quota exhausted") {
+			return "OAuth healthy"
+		}
+	case codex.AuthStatusInvalid:
+		if strings.HasPrefix(reason, "relogin required: ") {
+			detail := strings.TrimSpace(strings.TrimPrefix(reason, "relogin required: "))
+			if detail != "" {
+				return detail
+			}
+			return "relogin required"
+		}
+	case codex.AuthStatusExpired:
+		if strings.EqualFold(reason, "access token expired; refreshable") {
+			return "refreshable"
+		}
+	case codex.AuthStatusTransient:
+		if strings.HasPrefix(reason, "rate limited (HTTP 429)") {
+			return "HTTP 429"
+		}
+		if strings.HasPrefix(reason, "refresh temporarily unavailable (") && strings.HasSuffix(reason, ")") {
+			return strings.TrimSuffix(strings.TrimPrefix(reason, "refresh temporarily unavailable ("), ")")
+		}
+	}
+	return reason
+}
+
+func (a *App) authStatusCell(row accountRow, now time.Time) string {
+	status := row.AuthStatus
+	if status == "" {
+		return "-"
+	}
+	label := status
+	reason := compactAuthReason(status, row.AuthReason)
+	if status == codex.AuthStatusTransient && row.AuthRetryAt != nil && row.AuthRetryAt.After(now) {
+		if reason != "" {
+			label += ": " + reason + " (" + humanUntil(*row.AuthRetryAt, now) + ")"
+		} else {
+			label += ": retry " + humanUntil(*row.AuthRetryAt, now)
+		}
+	} else if reason != "" && status != codex.AuthStatusValid {
+		label += ": " + reason
+	}
+	if row.AuthCheckedAt != nil {
+		label += " (" + row.AuthCheckedAt.Local().Format("15:04") + ")"
+	}
+	switch status {
+	case codex.AuthStatusValid:
+		return a.green(label)
+	case codex.AuthStatusInvalid:
+		return a.red(label)
+	case codex.AuthStatusExpired, codex.AuthStatusTransient, codex.AuthStatusQuotaExhausted:
+		return a.yellow(label)
+	default:
+		return a.yellow(label)
+	}
+}
+
+func (a *App) accountGroupTableRows(row accountRow, now time.Time, indent, withStatus, withResets, compactReset, highlighted bool) []tableRow {
 	groups := row.Usage.Groups
 	out := make([]tableRow, 0, len(groups))
-	base := a.accountTableRow(row, now, nil, indent, false, false, false)
+	base := a.accountTableRow(row, now, nil, indent, withStatus, false, false, false)
 	for i, g := range groups {
 		var cells []string
 		if i == 0 {
 			cells = append(cells, base.Cells...)
 			cells = append(cells, a.planCell(row))
 		} else {
-			cells = append(cells, "", " ", "", "")
+			if withStatus {
+				cells = append(cells, "", " ", "", "", "")
+			} else {
+				cells = append(cells, "", " ", "", "")
+			}
 		}
 		cells = append(cells,
 			a.windowUsageCell(g.FiveHour, row.Usage.Stale),

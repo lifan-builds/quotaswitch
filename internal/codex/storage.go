@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
 const (
@@ -59,6 +61,42 @@ type StoredAccount struct {
 	CreatedAt             time.Time  `json:"created_at"`
 	LastUsedAt            *time.Time `json:"last_used_at"`
 	LastRefresh           *time.Time `json:"last_refresh,omitempty"`
+	AuthStatus            string     `json:"auth_status,omitempty"`
+	AuthStatusReason      string     `json:"auth_status_reason,omitempty"`
+	AuthStatusCode        string     `json:"auth_status_code,omitempty"`
+	AuthStatusCheckedAt   *time.Time `json:"auth_status_checked_at,omitempty"`
+	AuthStatusRetryAt     *time.Time `json:"auth_status_retry_at,omitempty"`
+	AuthStatusFailures    int        `json:"auth_status_failures,omitempty"`
+	AuthStatusTokenHash   string     `json:"auth_status_token_hash,omitempty"`
+}
+
+// AuthStatusMatchesCurrentToken reports whether the persisted auth status
+// belongs to the account's current refresh token. External credential writes
+// (e.g. relogin) automatically invalidate stale status metadata.
+func (a StoredAccount) AuthStatusMatchesCurrentToken() bool {
+	if strings.TrimSpace(a.AuthStatus) == "" {
+		return false
+	}
+	if a.AuthStatusTokenHash == "" {
+		return true
+	}
+	return a.AuthStatusTokenHash == authTokenFingerprint(a.AuthData.RefreshToken)
+}
+
+// IsAuthInvalid reports whether this ChatGPT OAuth seat is persistently marked
+// invalid for its current credentials and requires re-authentication.
+func (a StoredAccount) IsAuthInvalid() bool {
+	return a.AuthMode == AuthModeChatGPT && a.AuthStatus == AuthStatusInvalid && a.AuthStatusMatchesCurrentToken()
+}
+
+func (a *StoredAccount) clearAuthStatus() {
+	a.AuthStatus = ""
+	a.AuthStatusReason = ""
+	a.AuthStatusCode = ""
+	a.AuthStatusCheckedAt = nil
+	a.AuthStatusRetryAt = nil
+	a.AuthStatusFailures = 0
+	a.AuthStatusTokenHash = ""
 }
 
 func (a StoredAccount) DisplayName() string {
@@ -234,6 +272,7 @@ func (s *Store) loadIfChanged(known *AccountsStore) (*AccountsStore, error) {
 	}
 	revision := sha256.Sum256(raw)
 	if known != nil && len(raw) != 0 && revision == known.revision {
+		s.mergeAuthStatus(known)
 		return known, nil
 	}
 	var data AccountsStore
@@ -247,6 +286,7 @@ func (s *Store) loadIfChanged(known *AccountsStore) (*AccountsStore, error) {
 		data.Accounts = []StoredAccount{}
 	}
 	data.revision = revision
+	s.mergeAuthStatus(&data)
 	return &data, nil
 }
 
@@ -564,6 +604,8 @@ func (s *Store) syncActiveLocked(data *AccountsStore, now time.Time) (bool, erro
 		if liveClaims.SubscriptionExpiresAt != nil {
 			acct.SubscriptionExpiresAt = liveClaims.SubscriptionExpiresAt
 		}
+		acct.clearAuthStatus()
+		_ = s.deleteAuthStatus(acct.ID)
 		changed = true
 	}
 
@@ -607,57 +649,406 @@ func olderLiveTokens(live *AuthDotJson, acct *StoredAccount, liveClaims IDTokenC
 
 const refreshLockTimeout = 30 * time.Second
 
+var seatRefreshLocks sync.Map
+
+func (s *Store) lockSeatRefresh(seatKey string) (func(), error) {
+	if seatKey == "" {
+		seatKey = "default"
+	}
+	muKey := filepath.Clean(s.SwitcherDir) + "\x00" + seatKey
+	val, _ := seatRefreshLocks.LoadOrStore(muKey, new(sync.Mutex))
+	mu := val.(*sync.Mutex)
+	lockPath := filepath.Join(s.SwitcherDir, "locks", seatKey+".lock")
+	return lockFile(lockPath, mu)
+}
+
 type RefreshAccountOptions struct {
 	ExpectedSeat     *StoredAccount
 	AccountID        string
 	OAuth            OAuthConfig
 	Force            bool
+	RetryRejected    bool
 	Now              time.Time
 	PreviousAccess   string
 	PreviousRefresh  string
 	ActiveCodexInUse func() bool
+	Verify           func(ctx context.Context, candidate StoredAccount) error
 }
 
-// RefreshAccount serializes single-use OAuth refresh token redemption with the
-// Store file lock across concurrent callers and processes:
-// lock -> reload -> recheck -> bounded OAuth refresh -> atomic save.
+var authStatusMu sync.Mutex
+
+type authStatusRecord struct {
+	Status    string     `json:"status,omitempty"`
+	Reason    string     `json:"reason,omitempty"`
+	Code      string     `json:"code,omitempty"`
+	CheckedAt *time.Time `json:"checked_at,omitempty"`
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
+	Failures  int        `json:"failures,omitempty"`
+	TokenHash string     `json:"token_hash,omitempty"`
+}
+
+type authStatusFile struct {
+	Version  int                         `json:"version"`
+	Accounts map[string]authStatusRecord `json:"accounts,omitempty"`
+}
+
+func (s *Store) AuthStatusPath() string {
+	return filepath.Join(s.SwitcherDir, "auth_status.json")
+}
+
+func (s *Store) lockAuthStatus() (func(), error) {
+	return lockFile(filepath.Join(s.SwitcherDir, "auth_status.lock"), &authStatusMu)
+}
+
+func (s *Store) loadAuthStatusFile() (*authStatusFile, error) {
+	raw, err := os.ReadFile(s.AuthStatusPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return &authStatusFile{Version: 1, Accounts: map[string]authStatusRecord{}}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var file authStatusFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return nil, fmt.Errorf("invalid Codex auth_status.json: %w", err)
+	}
+	if file.Version == 0 {
+		file.Version = 1
+	}
+	if file.Accounts == nil {
+		file.Accounts = map[string]authStatusRecord{}
+	}
+	return &file, nil
+}
+
+func (s *Store) saveAuthStatusFile(file *authStatusFile) error {
+	if file.Version == 0 {
+		file.Version = 1
+	}
+	encoded, err := json.MarshalIndent(file, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return backup.WriteFileAtomic(s.AuthStatusPath(), encoded, 0o600)
+}
+
+func (s *Store) mergeAuthStatus(data *AccountsStore) {
+	if data == nil || len(data.Accounts) == 0 {
+		return
+	}
+	file, err := s.loadAuthStatusFile()
+	if err != nil || len(file.Accounts) == 0 {
+		return
+	}
+	for i := range data.Accounts {
+		acct := &data.Accounts[i]
+		rec, ok := file.Accounts[acct.ID]
+		if !ok || strings.TrimSpace(rec.Status) == "" {
+			continue
+		}
+		curHash := authTokenFingerprint(acct.AuthData.RefreshToken)
+		if rec.TokenHash != "" && rec.TokenHash != curHash {
+			continue
+		}
+		if acct.AuthStatus != "" && acct.AuthStatusMatchesCurrentToken() &&
+			acct.AuthStatusCheckedAt != nil && rec.CheckedAt != nil &&
+			rec.CheckedAt.Before(*acct.AuthStatusCheckedAt) {
+			continue
+		}
+		acct.AuthStatus = rec.Status
+		acct.AuthStatusReason = rec.Reason
+		acct.AuthStatusCode = rec.Code
+		acct.AuthStatusCheckedAt = rec.CheckedAt
+		acct.AuthStatusRetryAt = rec.RetryAt
+		acct.AuthStatusFailures = rec.Failures
+		acct.AuthStatusTokenHash = rec.TokenHash
+	}
+}
+
+func authStatusRecordFromAccount(acct StoredAccount) authStatusRecord {
+	return authStatusRecord{
+		Status:    acct.AuthStatus,
+		Reason:    acct.AuthStatusReason,
+		Code:      acct.AuthStatusCode,
+		CheckedAt: acct.AuthStatusCheckedAt,
+		RetryAt:   acct.AuthStatusRetryAt,
+		Failures:  acct.AuthStatusFailures,
+		TokenHash: acct.AuthStatusTokenHash,
+	}
+}
+
+func (s *Store) saveAuthStatusRecord(accountID string, rec authStatusRecord) error {
+	unlock, err := s.lockAuthStatus()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	file, err := s.loadAuthStatusFile()
+	if err != nil {
+		file = &authStatusFile{Version: 1, Accounts: map[string]authStatusRecord{}}
+	}
+	if strings.TrimSpace(rec.Status) == "" {
+		delete(file.Accounts, accountID)
+	} else {
+		file.Accounts[accountID] = rec
+	}
+	return s.saveAuthStatusFile(file)
+}
+
+func (s *Store) deleteAuthStatus(accountID string) error {
+	unlock, err := s.lockAuthStatus()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	file, err := s.loadAuthStatusFile()
+	if err != nil {
+		return nil
+	}
+	if _, ok := file.Accounts[accountID]; !ok {
+		return nil
+	}
+	delete(file.Accounts, accountID)
+	return s.saveAuthStatusFile(file)
+}
+
+func (s *Store) recordAuthStatusError(accountID, tokenHash string, recordErr error, now time.Time) error {
+	unlock, err := s.lockAuthStatus()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	file, err := s.loadAuthStatusFile()
+	if err != nil {
+		file = &authStatusFile{Version: 1, Accounts: map[string]authStatusRecord{}}
+	}
+	prev := file.Accounts[accountID]
+	prevFailures := 0
+	if prev.TokenHash == "" || prev.TokenHash == tokenHash {
+		prevFailures = prev.Failures
+	}
+	status, reason, retryAt := AuthStatusForErrorAt(recordErr, now)
+	code := ""
+	var rErr *RefreshError
+	if errors.As(recordErr, &rErr) {
+		code = rErr.Code
+		if status == AuthStatusTransient && rErr.RetryAfter <= 0 {
+			nextBackoff := transientBackoffDuration(prevFailures + 1)
+			if rErr.Status == http.StatusTooManyRequests && nextBackoff < defaultRateLimitBackoff {
+				nextBackoff = defaultRateLimitBackoff
+			}
+			t := now.UTC().Add(nextBackoff)
+			retryAt = &t
+			reason = fmt.Sprintf("refresh temporarily unavailable (HTTP %d); retry after %s", rErr.Status, t.Format(time.RFC3339))
+		}
+	} else if status == AuthStatusTransient {
+		var httpErr *usage.HTTPError
+		if !(errors.As(recordErr, &httpErr) && httpErr.RetryAfter > 0) {
+			nextBackoff := transientBackoffDuration(prevFailures + 1)
+			t := now.UTC().Add(nextBackoff)
+			retryAt = &t
+		}
+	}
+	ts := now.UTC()
+	rec := authStatusRecord{
+		Status:    strings.TrimSpace(status),
+		Reason:    strings.TrimSpace(reason),
+		Code:      strings.TrimSpace(code),
+		CheckedAt: &ts,
+		TokenHash: tokenHash,
+	}
+	if retryAt != nil {
+		rt := retryAt.UTC()
+		rec.RetryAt = &rt
+	}
+	if rec.Status == AuthStatusValid || rec.Status == AuthStatusQuotaExhausted {
+		rec.Failures = 0
+		rec.Code = ""
+		rec.RetryAt = nil
+	} else if rec.Status == AuthStatusTransient {
+		rec.Failures = prevFailures + 1
+	}
+	file.Accounts[accountID] = rec
+	return s.saveAuthStatusFile(file)
+}
+
+// UpdateAuthStatus records the last provider check in auth_status.json without
+// mutating accounts.json or its optimistic concurrency revision.
+func (s *Store) UpdateAuthStatus(accountID, status, reason string, checkedAt time.Time, retryAt *time.Time) error {
+	data, err := s.Load()
+	if err != nil {
+		return err
+	}
+	acct := data.ByID(accountID)
+	if acct == nil {
+		return ErrNotFound
+	}
+	tokenHash := authTokenFingerprint(acct.AuthData.RefreshToken)
+	unlock, err := s.lockAuthStatus()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	file, err := s.loadAuthStatusFile()
+	if err != nil {
+		file = &authStatusFile{Version: 1, Accounts: map[string]authStatusRecord{}}
+	}
+	prev := file.Accounts[accountID]
+	prevFailures := 0
+	if prev.TokenHash == "" || prev.TokenHash == tokenHash {
+		prevFailures = prev.Failures
+	}
+	ts := checkedAt.UTC()
+	rec := authStatusRecord{
+		Status:    strings.TrimSpace(status),
+		Reason:    strings.TrimSpace(reason),
+		CheckedAt: &ts,
+		TokenHash: tokenHash,
+	}
+	if retryAt != nil {
+		rt := retryAt.UTC()
+		rec.RetryAt = &rt
+	}
+	if rec.Status == AuthStatusValid || rec.Status == AuthStatusQuotaExhausted {
+		rec.Failures = 0
+		rec.Code = ""
+		rec.RetryAt = nil
+	} else if rec.Status == AuthStatusTransient {
+		rec.Failures = prevFailures + 1
+	}
+	file.Accounts[accountID] = rec
+	return s.saveAuthStatusFile(file)
+}
+
+func applyAuthStatus(acct *StoredAccount, status, reason, code string, checkedAt time.Time, retryAt *time.Time) {
+	ts := checkedAt.UTC()
+	status = strings.TrimSpace(status)
+	acct.AuthStatus = status
+	acct.AuthStatusReason = strings.TrimSpace(reason)
+	acct.AuthStatusCode = strings.TrimSpace(code)
+	acct.AuthStatusCheckedAt = &ts
+	if retryAt != nil {
+		rt := retryAt.UTC()
+		acct.AuthStatusRetryAt = &rt
+	} else {
+		acct.AuthStatusRetryAt = nil
+	}
+	if status == AuthStatusValid || status == AuthStatusQuotaExhausted {
+		acct.AuthStatusFailures = 0
+		acct.AuthStatusCode = ""
+		acct.AuthStatusRetryAt = nil
+	} else if status == AuthStatusTransient {
+		acct.AuthStatusFailures++
+	}
+	acct.AuthStatusTokenHash = authTokenFingerprint(acct.AuthData.RefreshToken)
+}
+
+func verifyRefreshedIdentity(expected StoredAccount, refreshed TokenData) error {
+	if expected.AuthMode != AuthModeChatGPT {
+		return nil
+	}
+	expClaims := ParseIDTokenClaims(expected.AuthData.IDToken)
+	expWS := expected.workspaceID(expClaims)
+	expSub := expClaims.Sub
+	expEmail := expClaims.Email
+	if expEmail == "" {
+		expEmail = expected.EmailString()
+	}
+
+	gotClaims := ParseIDTokenClaims(refreshed.IDToken)
+	gotWS := ""
+	if refreshed.AccountID != nil {
+		gotWS = strings.TrimSpace(*refreshed.AccountID)
+	}
+	if gotWS != "" && gotClaims.ChatGPTAccountID != "" && !strings.EqualFold(gotWS, gotClaims.ChatGPTAccountID) {
+		return fmt.Errorf("%w: token workspace %q conflicts with account_id %q", ErrIdentityMismatch, gotClaims.ChatGPTAccountID, gotWS)
+	}
+	if gotWS == "" {
+		gotWS = gotClaims.ChatGPTAccountID
+	}
+	if expWS != "" && gotWS != "" && !strings.EqualFold(expWS, gotWS) {
+		return fmt.Errorf("%w: expected workspace %q, got %q", ErrIdentityMismatch, expWS, gotWS)
+	}
+	if expSub != "" && gotClaims.Sub != "" && expSub != gotClaims.Sub {
+		return fmt.Errorf("%w: expected subject %q, got %q", ErrIdentityMismatch, expSub, gotClaims.Sub)
+	}
+	if expEmail != "" && gotClaims.Email != "" && !strings.EqualFold(expEmail, gotClaims.Email) {
+		return fmt.Errorf("%w: expected email %q, got %q", ErrIdentityMismatch, expEmail, gotClaims.Email)
+	}
+	return nil
+}
+
+// RefreshAccount serializes single-use OAuth refresh token redemption per
+// stable seat identity across concurrent callers and OS processes:
+// seat-lock -> reload -> recheck/cooldown -> bounded OAuth refresh ->
+// identity/provider verification -> atomic save.
 func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) (StoredAccount, error) {
 	if err := ctx.Err(); err != nil {
 		return StoredAccount{}, err
 	}
-	unlock, err := s.lockAccounts()
+	var seatKey string
+	if opts.ExpectedSeat != nil {
+		seatKey = opts.ExpectedSeat.SeatDigest()
+	} else {
+		preview, err := s.Load()
+		if err != nil {
+			return StoredAccount{}, err
+		}
+		if acct := preview.ByID(opts.AccountID); acct != nil {
+			seatKey = acct.SeatDigest()
+		} else {
+			return StoredAccount{}, ErrNotFound
+		}
+	}
+
+	seatUnlock, err := s.lockSeatRefresh(seatKey)
 	if err != nil {
 		return StoredAccount{}, err
 	}
-	defer unlock()
+	defer seatUnlock()
 	if err := ctx.Err(); err != nil {
 		return StoredAccount{}, err
 	}
 
-	data, err := s.Load()
-	if err != nil {
-		return StoredAccount{}, err
-	}
-	if s.RotationSource != nil {
-		if _, err := s.syncActiveLocked(data, opts.Now); err != nil {
-			return StoredAccount{}, err
-		}
-	}
-	idx := slices.IndexFunc(data.Accounts, func(account StoredAccount) bool {
-		return account.ID == opts.AccountID
-	})
-	if idx < 0 {
-		return StoredAccount{}, ErrNotFound
-	}
-
-	acct := data.Accounts[idx]
-	if opts.ExpectedSeat != nil && !acct.sameSeat(*opts.ExpectedSeat) {
-		return StoredAccount{}, ErrNotFound
-	}
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+
+	readState := func() (*AccountsStore, int, StoredAccount, error) {
+		unlock, err := s.lockAccounts()
+		if err != nil {
+			return nil, -1, StoredAccount{}, err
+		}
+		defer unlock()
+		data, err := s.Load()
+		if err != nil {
+			return nil, -1, StoredAccount{}, err
+		}
+		if s.RotationSource != nil {
+			if _, err := s.syncActiveLocked(data, now); err != nil {
+				return nil, -1, StoredAccount{}, err
+			}
+		}
+		idx := slices.IndexFunc(data.Accounts, func(account StoredAccount) bool {
+			return account.ID == opts.AccountID
+		})
+		if idx < 0 {
+			return nil, -1, StoredAccount{}, ErrNotFound
+		}
+		acct := data.Accounts[idx]
+		if opts.ExpectedSeat != nil && !acct.sameSeat(*opts.ExpectedSeat) {
+			return nil, -1, StoredAccount{}, ErrNotFound
+		}
+		return data, idx, acct, nil
+	}
+
+	data, _, acct, err := readState()
+	if err != nil {
+		return StoredAccount{}, err
+	}
+
 	curAccess := strings.TrimSpace(acct.AuthData.AccessToken)
 	curRefresh := strings.TrimSpace(acct.AuthData.RefreshToken)
 	prevAccess := strings.TrimSpace(opts.PreviousAccess)
@@ -671,6 +1062,24 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 	if !opts.Force && !NeedsRefresh(acct.AuthData.IDToken, curAccess, now) {
 		return acct, nil
 	}
+	if acct.AuthStatusMatchesCurrentToken() {
+		if acct.AuthStatus == AuthStatusInvalid && !(opts.RetryRejected && !isPermanentOAuthCode(acct.AuthStatusCode)) {
+			return StoredAccount{}, &RefreshError{
+				Code:        acct.AuthStatusCode,
+				Description: acct.AuthStatusReason,
+				Cause:       ErrRefreshRejected,
+			}
+		}
+		if acct.AuthStatus == AuthStatusTransient && acct.AuthStatusRetryAt != nil && now.Before(*acct.AuthStatusRetryAt) {
+			return StoredAccount{}, &RefreshError{
+				Code:        acct.AuthStatusCode,
+				Description: acct.AuthStatusReason,
+				Status:      http.StatusTooManyRequests,
+				RetryAfter:  acct.AuthStatusRetryAt.Sub(now),
+				Cause:       ErrRefreshUnavailable,
+			}
+		}
+	}
 	if opts.ActiveCodexInUse != nil && data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID && opts.ActiveCodexInUse() {
 		if curAccess != "" && !opts.Force && !TokenExpiresWithin(curAccess, now, 0) {
 			return acct, nil
@@ -681,6 +1090,7 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 		if curAccess != "" && !opts.Force {
 			return acct, nil
 		}
+		_ = s.UpdateAuthStatus(acct.ID, AuthStatusInvalid, "relogin required: missing refresh token", now, nil)
 		return StoredAccount{}, ErrMissingTokens
 	}
 
@@ -689,14 +1099,130 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 		cfg = DefaultOAuthConfig()
 	}
 	refreshCtx, cancel := context.WithTimeout(ctx, refreshLockTimeout)
-	refreshed, err := RefreshTokens(refreshCtx, cfg, curRefresh)
+	refreshed, refreshErr := RefreshTokens(refreshCtx, cfg, curRefresh)
 	cancel()
+
+	persistError := func(recordErr error, preserveTokens *TokenData) error {
+		tokenHash := authTokenFingerprint(curRefresh)
+		if preserveTokens != nil {
+			unlock, lErr := s.lockAccounts()
+			if lErr != nil {
+				return recordErr
+			}
+			latest, lErr := s.Load()
+			if lErr == nil {
+				latestIdx := slices.IndexFunc(latest.Accounts, func(account StoredAccount) bool {
+					return account.ID == opts.AccountID
+				})
+				if latestIdx >= 0 {
+					target := &latest.Accounts[latestIdx]
+					if strings.TrimSpace(target.AuthData.RefreshToken) == curRefresh {
+						target.AuthData.AccessToken = strings.TrimSpace(preserveTokens.AccessToken)
+						target.AuthData.RefreshToken = preserveTokens.RefreshToken
+						if preserveTokens.IDToken != "" {
+							target.AuthData.IDToken = preserveTokens.IDToken
+						}
+						if preserveTokens.AccountID != nil && strings.TrimSpace(*preserveTokens.AccountID) != "" {
+							val := strings.TrimSpace(*preserveTokens.AccountID)
+							target.AuthData.AccountID = &val
+						}
+						ts := now.UTC()
+						target.LastRefresh = &ts
+						tokenHash = authTokenFingerprint(target.AuthData.RefreshToken)
+						if saveErr := s.saveAccounts(latest); saveErr != nil {
+							unlock()
+							return errors.Join(recordErr, saveErr)
+						}
+						if latest.ActiveAccountID != nil && *latest.ActiveAccountID == target.ID {
+							_ = s.WriteLiveAuth(*target, now)
+						}
+					}
+				}
+			}
+			unlock()
+		}
+		if saveErr := s.recordAuthStatusError(opts.AccountID, tokenHash, recordErr, now); saveErr != nil {
+			return errors.Join(recordErr, saveErr)
+		}
+		return recordErr
+	}
+
+	if refreshErr != nil {
+		return StoredAccount{}, persistError(refreshErr, nil)
+	}
+
+	if idErr := verifyRefreshedIdentity(acct, refreshed); idErr != nil {
+		return StoredAccount{}, persistError(idErr, nil)
+	}
+	if opts.ExpectedSeat != nil {
+		if idErr := verifyRefreshedIdentity(*opts.ExpectedSeat, refreshed); idErr != nil {
+			return StoredAccount{}, persistError(idErr, nil)
+		}
+	}
+
+	candidate := acct
+	candidate.AuthData.AccessToken = strings.TrimSpace(refreshed.AccessToken)
+	candidate.AuthData.RefreshToken = refreshed.RefreshToken
+	if refreshed.IDToken != "" {
+		candidate.AuthData.IDToken = refreshed.IDToken
+	}
+	if refreshed.AccountID != nil && strings.TrimSpace(*refreshed.AccountID) != "" {
+		val := strings.TrimSpace(*refreshed.AccountID)
+		candidate.AuthData.AccountID = &val
+	}
+	if opts.ExpectedSeat != nil && !candidate.sameSeat(*opts.ExpectedSeat) {
+		return StoredAccount{}, persistError(ErrIdentityMismatch, nil)
+	}
+
+	verified := false
+	if opts.Verify != nil {
+		if vErr := opts.Verify(ctx, candidate); vErr != nil {
+			if errors.Is(vErr, ErrIdentityMismatch) {
+				return StoredAccount{}, persistError(vErr, nil)
+			}
+			// Preserve rotated single-use refresh token for same identity,
+			// but never restore valid status or eligibility on failed verify.
+			return StoredAccount{}, persistError(vErr, &refreshed)
+		}
+		verified = true
+	}
+
+	unlock, err := s.lockAccounts()
 	if err != nil {
 		return StoredAccount{}, err
 	}
-	updated, err := s.persistRefreshedAccountLocked(data, idx, refreshed, curRefresh, now)
-	if err == nil && opts.ExpectedSeat != nil && !updated.sameSeat(*opts.ExpectedSeat) {
+	defer unlock()
+	latest, err := s.Load()
+	if err != nil {
+		return StoredAccount{}, err
+	}
+	latestIdx := slices.IndexFunc(latest.Accounts, func(account StoredAccount) bool {
+		return account.ID == opts.AccountID
+	})
+	if latestIdx < 0 {
 		return StoredAccount{}, ErrNotFound
+	}
+	if opts.ExpectedSeat != nil && !latest.Accounts[latestIdx].sameSeat(*opts.ExpectedSeat) {
+		return StoredAccount{}, ErrNotFound
+	}
+	if verified {
+		applyAuthStatus(&latest.Accounts[latestIdx], AuthStatusValid, "OAuth recovery verified", "", now, nil)
+		latest.Accounts[latestIdx].AuthStatusTokenHash = authTokenFingerprint(refreshed.RefreshToken)
+	} else {
+		latest.Accounts[latestIdx].AuthStatusRetryAt = nil
+		latest.Accounts[latestIdx].AuthStatusFailures = 0
+		latest.Accounts[latestIdx].AuthStatusCode = ""
+		latest.Accounts[latestIdx].AuthStatusTokenHash = authTokenFingerprint(refreshed.RefreshToken)
+		if latest.Accounts[latestIdx].AuthStatus == AuthStatusInvalid || latest.Accounts[latestIdx].AuthStatus == AuthStatusTransient {
+			latest.Accounts[latestIdx].AuthStatus = AuthStatusExpired
+			latest.Accounts[latestIdx].AuthStatusReason = "refreshed; awaiting provider verification"
+			ts := now.UTC()
+			latest.Accounts[latestIdx].AuthStatusCheckedAt = &ts
+		}
+	}
+	updated, err := s.persistRefreshedAccountLocked(latest, latestIdx, refreshed, curRefresh, now)
+	if err == nil {
+		_ = s.saveAuthStatusRecord(updated.ID, authStatusRecordFromAccount(updated))
 	}
 	return updated, err
 }
@@ -915,9 +1441,11 @@ func (s *Store) upsertTokens(tokens TokenData, alias string, activate bool, now 
 	}
 
 	data.Accounts[idx].LastRefresh = &ts
+	applyAuthStatus(&data.Accounts[idx], AuthStatusValid, "signed in", "", ts, nil)
 	if err := s.saveAccounts(data); err != nil {
 		return nil, false, err
 	}
+	_ = s.saveAuthStatusRecord(data.Accounts[idx].ID, authStatusRecordFromAccount(data.Accounts[idx]))
 	if activate {
 		if err := s.WriteLiveAuth(data.Accounts[idx], now); err != nil {
 			return nil, false, err

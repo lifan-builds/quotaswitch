@@ -764,7 +764,8 @@ func transportError(err error) error {
 }
 
 type HTTPError struct {
-	Status int
+	Status     int
+	RetryAfter time.Duration
 }
 
 func (e *HTTPError) Error() string {
