@@ -414,10 +414,12 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 		}()
 	}
 
-	shutdownServer := func() error {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	shutdownServer := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
 	}
 
 	return &PKCESession{
@@ -427,7 +429,7 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 			return srv.Close()
 		},
 		Wait: func(ctx context.Context) (TokenData, error) {
-			defer func() { _ = shutdownServer() }()
+			defer shutdownServer()
 			select {
 			case <-ctx.Done():
 				return TokenData{}, ctx.Err()

@@ -428,3 +428,131 @@ func TestUsageRefreshDeduplicatesStaleAccountSnapshot(t *testing.T) {
 		t.Fatalf("OAuth redemptions = %d, want 1", got)
 	}
 }
+
+func TestStartPKCELoginIgnoresStrayCallbacksUntilValidState(t *testing.T) {
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/token" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.FormValue("code") != "valid-code" {
+			http.Error(w, "unexpected code", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"access_token":  "pkce-access",
+			"refresh_token": "pkce-refresh",
+		})
+	}))
+	defer issuer.Close()
+
+	cfg := DefaultOAuthConfig()
+	cfg.Issuer = issuer.URL
+	session, err := StartPKCELogin(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = session.Close() }()
+
+	authURL, err := url.Parse(session.AuthorizeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := authURL.Query().Get("state")
+
+	waitErr := make(chan error, 1)
+	waitTok := make(chan TokenData, 1)
+	go func() {
+		toks, err := session.Wait(t.Context())
+		if err != nil {
+			waitErr <- err
+			return
+		}
+		waitTok <- toks
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, rawQuery := range []string{
+		"state=stale-state&code=old-code",
+		"state=stale-state&error=access_denied",
+		"error=access_denied",
+		"state=&error=access_denied",
+		"state=" + url.QueryEscape(state),
+	} {
+		resp, err := client.Get(session.RedirectURI + "?" + rawQuery)
+		if err != nil {
+			t.Fatalf("stray callback %q failed: %v", rawQuery, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("stray callback %q status = %d, want 400", rawQuery, resp.StatusCode)
+		}
+	}
+
+	select {
+	case err := <-waitErr:
+		t.Fatalf("listener exited prematurely on stray callback: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	resp, err := client.Get(session.RedirectURI + "?state=" + url.QueryEscape(state) + "&code=valid-code")
+	if err != nil {
+		t.Fatalf("valid callback failed after stray callbacks: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("Codex sign-in complete")) {
+		t.Fatalf("valid callback got status %d body %q", resp.StatusCode, string(body))
+	}
+
+	select {
+	case err := <-waitErr:
+		t.Fatalf("Wait returned error: %v", err)
+	case toks := <-waitTok:
+		if toks.AccessToken != "pkce-access" || toks.RefreshToken != "pkce-refresh" {
+			t.Fatalf("unexpected tokens: %+v", toks)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PKCE token exchange")
+	}
+}
+
+func TestStartPKCELoginReturnsMatchingStateError(t *testing.T) {
+	cfg := DefaultOAuthConfig()
+	session, err := StartPKCELogin(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = session.Close() }()
+
+	authURL, err := url.Parse(session.AuthorizeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := authURL.Query().Get("state")
+
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := session.Wait(t.Context())
+		waitErr <- err
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(session.RedirectURI + "?state=" + url.QueryEscape(state) + "&error=access_denied")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+
+	select {
+	case err := <-waitErr:
+		if err == nil || !bytes.Contains([]byte(err.Error()), []byte("access_denied")) {
+			t.Fatalf("expected access_denied error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OAuth error")
+	}
+}
