@@ -120,6 +120,7 @@ func (a *App) cmdRotate(args []string) int {
 		}
 		watchStep := func() int {
 			a.maybeNotifyUpdate()
+			a.ensureGatewayWatchHealthy()
 			code := runCycle()
 			if !*noIgnite && watchCtx.Err() == nil {
 				now := a.now()
@@ -140,6 +141,38 @@ func (a *App) cmdRotate(args []string) int {
 	}
 
 	return runCycle()
+}
+
+// ensureGatewayWatchHealthy keeps the shared gateway alive while autoswitch is
+// running. launchd reports a job as loaded even when its listener has died, so
+// probe the actual health endpoint on every cycle and recover the LaunchAgent.
+func (a *App) ensureGatewayWatchHealthy() {
+	cfg, err := gateway.LoadAntigravitySettings(a.gatewaySettingsPath(""))
+	if err != nil || cfg.Gateway == nil || !cfg.Gateway.Enabled || strings.TrimSpace(cfg.Gateway.URL) == "" {
+		return
+	}
+	if nativeCodexGatewayReady(strings.TrimRight(cfg.Gateway.URL, "/"), 0) {
+		return
+	}
+	domain := launchctlDomain()
+	target := domain + "/" + gatewayLaunchAgentLabel
+	if out, printErr := exec.Command("launchctl", "print", target).Output(); printErr == nil {
+		info := parseLaunchctlPrint(string(out))
+		if _, _, _, restartErr := restartLaunchAgent(domain, gatewayLaunchAgentLabel, info); restartErr != nil {
+			a.warn("gateway health recovery failed: %v", restartErr)
+		}
+		if nativeCodexGatewayReady(strings.TrimRight(cfg.Gateway.URL, "/"), 5*time.Second) {
+			return
+		}
+	}
+	listen := strings.TrimPrefix(strings.TrimRight(cfg.Gateway.URL, "/"), "http://")
+	apiKey := cfg.Gateway.APIKey
+	if apiKey == "" {
+		apiKey = gateway.DefaultAPIKey
+	}
+	if !a.ensureGatewayLaunchAgent(listen, apiKey) {
+		a.warn("gateway health probe failed and LaunchAgent recovery failed")
+	}
 }
 
 func (a *App) runWatchLoop(ctx context.Context, interval time.Duration, title, message string, step func() int) int {

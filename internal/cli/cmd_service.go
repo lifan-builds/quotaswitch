@@ -163,6 +163,27 @@ func formatCmdErr(desc string, err error, out []byte) error {
 	return fmt.Errorf("%s: %v", desc, err)
 }
 
+// launchd can briefly retain a job after bootout and reject the next
+// bootstrap with status 5. Wait for the old label to disappear, then retry.
+func bootstrapLaunchAgent(domain, label, plistPath string) error {
+	target := domain + "/" + label
+	out, err := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	msg := strings.ToLower(string(out))
+	if exitCodeOf(err, 1) != 5 && !strings.Contains(msg, "already bootstrapped") && !strings.Contains(msg, "service already loaded") {
+		return formatCmdErr("launchctl bootstrap "+domain+" "+plistPath, err, out)
+	}
+	_ = exec.Command("launchctl", "bootout", target).Run()
+	waitForServiceUnloaded(target)
+	retryOut, retryErr := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput()
+	if retryErr != nil {
+		return formatCmdErr("launchctl bootstrap "+domain+" "+plistPath, retryErr, retryOut)
+	}
+	return nil
+}
+
 func waitForServiceRunning(target string) (launchdServiceInfo, bool, error) {
 	if serviceVerifySettle > 0 {
 		time.Sleep(serviceVerifySettle)
@@ -231,9 +252,8 @@ func restartLaunchAgent(domain, label string, beforeInfo launchdServiceInfo) (la
 
 	_ = exec.Command("launchctl", "bootout", target).Run()
 	waitForServiceUnloaded(target)
-	bootOut, bootErr := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput()
-	if bootErr != nil {
-		return postInfo, false, exitCodeOf(bootErr, 1), formatCmdErr("launchctl bootstrap "+domain+" "+plistPath, bootErr, bootOut)
+	if bootErr := bootstrapLaunchAgent(domain, label, plistPath); bootErr != nil {
+		return postInfo, false, exitCodeOf(bootErr, 1), bootErr
 	}
 	postInfo, running, printErr := waitForServiceRunning(target)
 	if !running {

@@ -86,6 +86,42 @@ func TestParseLaunchctlPrintIgnoresNestedCoalitionState(t *testing.T) {
 	}
 }
 
+func TestBootstrapLaunchAgentRetriesAlreadyBootstrapped(t *testing.T) {
+	env := newTestEnv(t, false)
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	t.Setenv("PATH", dir)
+	t.Setenv("CALLS", log)
+	if err := os.WriteFile(filepath.Join(dir, "launchctl"), []byte(`#!/bin/sh
+echo "$*" >> "$CALLS"
+case "$1" in
+  bootstrap)
+    if [ ! -f "$CALLS.ready" ]; then
+      : > "$CALLS.ready"
+      echo 'Service already bootstrapped' >&2
+      exit 5
+    fi
+    exit 0 ;;
+  bootout) exit 0 ;;
+  print) exit 113 ;;
+esac
+exit 2
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	withFastServiceTiming(t)
+	if err := bootstrapLaunchAgent("gui/501", "com.lfan.quotaswitch-gateway", filepath.Join(env.dir, "gateway.plist")); err != nil {
+		t.Fatalf("bootstrap recovery failed: %v", err)
+	}
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(raw); !strings.Contains(got, "bootstrap gui/501 "+filepath.Join(env.dir, "gateway.plist")) || strings.Count(got, "bootstrap gui/501") != 2 || !strings.Contains(got, "bootout gui/501/com.lfan.quotaswitch-gateway") {
+		t.Fatalf("launchctl calls = %q", got)
+	}
+}
+
 func TestServiceLaunchAgents(t *testing.T) {
 	withFastServiceTiming(t)
 	env := newTestEnv(t, false)

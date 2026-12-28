@@ -269,9 +269,11 @@ func (a *App) ensureGatewayLaunchAgent(listen, apiKey string) bool {
 	if err := os.WriteFile(plistPath, []byte(gatewayLaunchAgentPlist(binary, listen, apiKey)), 0o644); err != nil {
 		return false
 	}
-	_ = exec.Command("launchctl", "bootout", launchctlDomain()+"/"+gatewayLaunchAgentLabel).Run()
-	if out, err := exec.Command("launchctl", "bootstrap", launchctlDomain(), plistPath).CombinedOutput(); err != nil {
-		a.warn("could not load gateway LaunchAgent: %v %s", err, strings.TrimSpace(string(out)))
+	domain := launchctlDomain()
+	_ = exec.Command("launchctl", "bootout", domain+"/"+gatewayLaunchAgentLabel).Run()
+	waitForServiceUnloaded(domain + "/" + gatewayLaunchAgentLabel)
+	if err := bootstrapLaunchAgent(domain, gatewayLaunchAgentLabel, plistPath); err != nil {
+		a.warn("could not load gateway LaunchAgent: %v", err)
 		return false
 	}
 	return true
