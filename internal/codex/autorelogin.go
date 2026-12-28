@@ -26,7 +26,7 @@ const (
 	defaultAutoReloginInterSeatDelay = 12 * time.Second
 	defaultAutoReloginTimeout        = 5 * time.Minute
 	autoReloginStateFilename         = "auto_relogin_state.json"
-	autoReloginLockFilename          = "auto_relogin_runner.lock"
+	autoReloginLockFilename          = "relogin.lock"
 	autoReloginStateVersion          = 1
 )
 
@@ -99,7 +99,7 @@ type AutoReloginer struct {
 // Set QUOTASWITCH_AUTO_RELOGIN=0 to disable automatic background relogin.
 func NewAutoReloginer(store *Store, stateDir string, logf func(string, ...any)) *AutoReloginer {
 	if strings.TrimSpace(stateDir) == "" && store != nil {
-		stateDir = store.SwitcherDir
+		stateDir = defaultAutoReloginStateDir(store.SwitcherDir)
 	}
 	scriptPath := resolveReloginScriptPath()
 	enabled := !envDisabled(os.Getenv("QUOTASWITCH_AUTO_RELOGIN")) && scriptPath != ""
@@ -219,12 +219,23 @@ func (a *AutoReloginer) attemptTimeout() time.Duration {
 	return defaultAutoReloginTimeout
 }
 
+func defaultAutoReloginStateDir(switcherDir string) string {
+	dir := strings.TrimSpace(switcherDir)
+	if dir == "" {
+		return ""
+	}
+	if filepath.Base(dir) == "codex" {
+		return filepath.Dir(dir)
+	}
+	return dir
+}
+
 func (a *AutoReloginer) stateDir() string {
 	if strings.TrimSpace(a.StateDir) != "" {
 		return a.StateDir
 	}
 	if a.Store != nil {
-		return a.Store.SwitcherDir
+		return defaultAutoReloginStateDir(a.Store.SwitcherDir)
 	}
 	return ""
 }
@@ -336,7 +347,24 @@ func (a *AutoReloginer) WaitIdle(ctx context.Context) error {
 }
 
 func (a *AutoReloginer) worker(ctx context.Context) {
+	defer func() {
+		a.mu.Lock()
+		a.started = false
+		a.queue = nil
+		a.queued = make(map[string]struct{})
+		a.runningID = ""
+		ch := a.idleCh
+		a.idleCh = nil
+		a.mu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+	}()
+
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		req, ok := a.nextRequest()
 		if !ok {
 			a.signalIdle()
@@ -350,8 +378,6 @@ func (a *AutoReloginer) worker(ctx context.Context) {
 		a.processRequest(ctx, req)
 		a.finishRequest()
 		if ctx.Err() != nil {
-			a.clearQueue()
-			a.signalIdle()
 			return
 		}
 	}
@@ -383,14 +409,6 @@ func (a *AutoReloginer) finishRequest() {
 	if ch != nil {
 		close(ch)
 	}
-}
-
-func (a *AutoReloginer) clearQueue() {
-	a.mu.Lock()
-	a.queue = nil
-	a.queued = make(map[string]struct{})
-	a.runningID = ""
-	a.mu.Unlock()
 }
 
 func (a *AutoReloginer) signalIdle() {
@@ -455,18 +473,27 @@ func saveAutoReloginState(stateDir string, state *AutoReloginStateFile) error {
 }
 
 func (a *AutoReloginer) processRequest(ctx context.Context, req AutoReloginRequest) AutoReloginResult {
+	if ctx.Err() != nil {
+		return AutoReloginResult{Outcome: "skipped", Reason: "canceled"}
+	}
 	dir := a.stateDir()
 	if dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			a.logf("auto_relogin seat=%s id=%s outcome=failed reason=%q", req.Seat, req.AccountID, "state_dir_error")
 			return AutoReloginResult{Outcome: "failed", Reason: err.Error()}
 		}
-		unlock, err := filelock.Acquire(filepath.Join(dir, autoReloginLockFilename))
+		unlock, err := filelock.AcquireContext(ctx, filepath.Join(dir, autoReloginLockFilename))
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return AutoReloginResult{Outcome: "skipped", Reason: "canceled"}
+			}
 			a.logf("auto_relogin seat=%s id=%s outcome=failed reason=%q", req.Seat, req.AccountID, "lock_error")
 			return AutoReloginResult{Outcome: "failed", Reason: err.Error()}
 		}
 		defer unlock()
+	}
+	if ctx.Err() != nil {
+		return AutoReloginResult{Outcome: "skipped", Reason: "canceled"}
 	}
 
 	now := a.now()
@@ -536,8 +563,13 @@ func (a *AutoReloginer) processRequest(ctx context.Context, req AutoReloginReque
 			now = a.now()
 		}
 	}
+	if ctx.Err() != nil {
+		return AutoReloginResult{Outcome: "skipped", Reason: "canceled"}
+	}
 
-	attempt := seatState.Attempts + 1
+	prevAttempts := seatState.Attempts
+	prevNextAllowedAt := seatState.NextAllowedAt
+	attempt := prevAttempts + 1
 	seatState.TokenFingerprint = tokenFP
 	seatState.Attempts = attempt
 	seatState.LastOutcome = "running"
@@ -559,9 +591,38 @@ func (a *AutoReloginer) processRequest(ctx context.Context, req AutoReloginReque
 	}
 	cancel()
 
+	// Daemon shutdown/restart canceled the parent context: abort cleanly without
+	// burning retry budget or applying a failure cooldown.
+	if ctx.Err() != nil {
+		seatState.Attempts = prevAttempts
+		seatState.NextAllowedAt = prevNextAllowedAt
+		seatState.LastOutcome = "canceled"
+		seatState.LastReason = "canceled"
+		state.Seats[req.AccountID] = seatState
+		_ = saveAutoReloginState(dir, state)
+		a.logf("auto_relogin seat=%s id=%s source=%s outcome=skipped attempt=%d reason=%q", seatLabel, req.AccountID, req.Source, prevAttempts, "canceled")
+		return AutoReloginResult{Outcome: "skipped", Reason: "canceled"}
+	}
+
 	finished := a.now()
 	if res.Outcome == "" {
 		res.Outcome = "failed"
+	}
+
+	if res.Outcome == "noop" {
+		if a.Store != nil {
+			if fresh, lErr := a.Store.Load(); lErr == nil {
+				if acct := fresh.ByID(req.AccountID); acct != nil && !acct.IsAuthInvalid() {
+					res = AutoReloginResult{Outcome: "skipped", Reason: "already_recovered"}
+				} else {
+					res = AutoReloginResult{Outcome: "failed", Reason: "relogin_noop_seat_still_invalid"}
+				}
+			} else {
+				res = AutoReloginResult{Outcome: "failed", Reason: "relogin_noop_seat_still_invalid"}
+			}
+		} else {
+			res = AutoReloginResult{Outcome: "failed", Reason: "relogin_noop"}
+		}
 	}
 
 	// Reload store to confirm new token fingerprint on recovery.
@@ -578,22 +639,28 @@ func (a *AutoReloginer) processRequest(ctx context.Context, req AutoReloginReque
 		seatState.Attempts = 0
 		seatState.NextAllowedAt = nil
 		seatState.LastRecoveredAt = &finished
+		state.LastFinishedAt = &finished
+	case "skipped":
+		// Do not burn retry budget or cooldown on lock contention or already-recovered no-ops.
+		seatState.Attempts = prevAttempts
+		seatState.NextAllowedAt = prevNextAllowedAt
 	case "hard_stopped":
 		// Exhaust the budget for this token so genuinely blocked seats do not loop.
 		seatState.Attempts = maxAttempts
 		next := finished.Add(a.cooldown())
 		seatState.NextAllowedAt = &next
+		state.LastFinishedAt = &finished
 	default:
 		next := finished.Add(a.cooldown())
 		seatState.NextAllowedAt = &next
+		state.LastFinishedAt = &finished
 	}
 	seatState.LastOutcome = res.Outcome
 	seatState.LastReason = strings.TrimSpace(res.Reason)
 	state.Seats[req.AccountID] = seatState
-	state.LastFinishedAt = &finished
 	_ = saveAutoReloginState(dir, state)
 
-	a.logf("auto_relogin seat=%s id=%s source=%s outcome=%s attempt=%d reason=%q", seatLabel, req.AccountID, req.Source, res.Outcome, attempt, res.Reason)
+	a.logf("auto_relogin seat=%s id=%s source=%s outcome=%s attempt=%d reason=%q", seatLabel, req.AccountID, req.Source, res.Outcome, seatState.Attempts, res.Reason)
 
 	if res.Outcome == "recovered" && a.OnRecovered != nil {
 		a.OnRecovered(req)
@@ -605,16 +672,122 @@ type reloginScriptReport struct {
 	Status      string              `json:"status"`
 	Error       string              `json:"error"`
 	Reason      string              `json:"reason"`
+	Total       int                 `json:"total"`
 	Recovered   []reloginScriptItem `json:"recovered"`
 	Renewed     []reloginScriptItem `json:"renewed"`
 	HardStopped []reloginScriptItem `json:"hard_stopped"`
+	Failed      []reloginScriptItem `json:"failed"`
 	Blocked     []reloginScriptItem `json:"blocked"`
 }
 
 type reloginScriptItem struct {
 	AccountID string `json:"account_id"`
+	ID        string `json:"id"`
 	Reason    string `json:"reason"`
 	Status    string `json:"status"`
+}
+
+func (item reloginScriptItem) matchesAccount(accountID string) bool {
+	if accountID == "" {
+		return true
+	}
+	return item.AccountID == accountID || item.ID == accountID
+}
+
+func (item reloginScriptItem) matchesOrUnspecified(accountID string) bool {
+	if item.AccountID == "" && item.ID == "" {
+		return true
+	}
+	return item.matchesAccount(accountID)
+}
+
+func (a *AutoReloginer) buildReloginScriptEnv(baseEnv []string) []string {
+	env := append([]string(nil), baseEnv...)
+	home := getEnvVar(env, "HOME")
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+	}
+	if home != "" {
+		localBin := filepath.Join(home, ".local", "bin")
+		env = ensurePathEntry(env, localBin)
+		if strings.TrimSpace(getEnvVar(env, "FMU_BIN")) == "" {
+			fmuCandidate := filepath.Join(localBin, "fmu")
+			if info, err := os.Stat(fmuCandidate); err == nil && !info.IsDir() {
+				env = setEnvVar(env, "FMU_BIN", fmuCandidate)
+			}
+		}
+	}
+	if a.Store != nil {
+		if a.Store.SwitcherDir != "" {
+			if filepath.Base(a.Store.SwitcherDir) == "codex" {
+				env = setEnvVar(env, "QUOTASWITCH_HOME", filepath.Dir(a.Store.SwitcherDir))
+				env = unsetEnvVar(env, "CODEX_SWITCHER_HOME")
+			} else {
+				env = setEnvVar(env, "CODEX_SWITCHER_HOME", a.Store.SwitcherDir)
+				if dir := a.stateDir(); dir != "" {
+					env = setEnvVar(env, "QUOTASWITCH_HOME", dir)
+				}
+			}
+		} else if dir := a.stateDir(); dir != "" {
+			env = setEnvVar(env, "QUOTASWITCH_HOME", dir)
+		}
+		if a.Store.CodexHome != "" {
+			env = setEnvVar(env, "CODEX_HOME", a.Store.CodexHome)
+		}
+	} else if dir := a.stateDir(); dir != "" {
+		env = setEnvVar(env, "QUOTASWITCH_HOME", dir)
+	}
+	return env
+}
+
+func getEnvVar(env []string, key string) string {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return strings.TrimPrefix(env[i], prefix)
+		}
+	}
+	return ""
+}
+
+func setEnvVar(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, prefix) {
+			out = append(out, entry)
+		}
+	}
+	return append(out, prefix+value)
+}
+
+func unsetEnvVar(env []string, key string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, prefix) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func ensurePathEntry(env []string, dir string) []string {
+	if strings.TrimSpace(dir) == "" {
+		return env
+	}
+	cur := getEnvVar(env, "PATH")
+	for _, part := range filepath.SplitList(cur) {
+		if part == dir {
+			return env
+		}
+	}
+	if cur == "" {
+		return setEnvVar(env, "PATH", dir)
+	}
+	return setEnvVar(env, "PATH", dir+string(os.PathListSeparator)+cur)
 }
 
 func (a *AutoReloginer) runReloginScript(ctx context.Context, req AutoReloginRequest) AutoReloginResult {
@@ -627,27 +800,20 @@ func (a *AutoReloginer) runReloginScript(ctx context.Context, req AutoReloginReq
 		py = "python3"
 	}
 	args := []string{script, "run", "--account", req.AccountID, "--no-activate"}
-	cmd := exec.CommandContext(ctx, py, args...)
-	env := os.Environ()
-	if a.Store != nil {
-		if a.Store.SwitcherDir != "" {
-			configHome := a.Store.SwitcherDir
-			if filepath.Base(configHome) == "codex" {
-				configHome = filepath.Dir(configHome)
-			}
-			env = append(env, "QUOTASWITCH_HOME="+configHome)
-		}
-		if a.Store.CodexHome != "" {
-			env = append(env, "CODEX_HOME="+a.Store.CodexHome)
-		}
+	if a.stateDir() != "" {
+		args = append(args, "--lock-held")
 	}
-	cmd.Env = env
+	cmd := exec.CommandContext(ctx, py, args...)
+	cmd.Env = a.buildReloginScriptEnv(os.Environ())
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return AutoReloginResult{Outcome: "skipped", Reason: "canceled"}
+	}
 	if report, ok := parseReloginScriptReport(stdout.Bytes()); ok {
 		return classifyReloginScriptReport(report, req.AccountID, runErr)
 	}
@@ -667,44 +833,94 @@ func (a *AutoReloginer) runReloginScript(ctx context.Context, req AutoReloginReq
 	return AutoReloginResult{Outcome: "failed", Reason: "relogin_unparseable_output"}
 }
 
+func hasReloginReportFields(report reloginScriptReport) bool {
+	return report.Status != "" ||
+		len(report.Recovered) > 0 ||
+		len(report.Renewed) > 0 ||
+		len(report.HardStopped) > 0 ||
+		len(report.Failed) > 0 ||
+		len(report.Blocked) > 0 ||
+		report.Error != "" ||
+		report.Reason != ""
+}
+
 func parseReloginScriptReport(raw []byte) (reloginScriptReport, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return reloginScriptReport{}, false
 	}
 	var report reloginScriptReport
-	if err := json.Unmarshal(trimmed, &report); err == nil && (report.Status != "" || len(report.Recovered) > 0 || len(report.Renewed) > 0 || len(report.HardStopped) > 0 || len(report.Blocked) > 0 || report.Error != "") {
+	if err := json.Unmarshal(trimmed, &report); err == nil && hasReloginReportFields(report) {
 		return report, true
 	}
-	// Fallback: parse from last top-level '{' in case warnings preceded JSON.
-	if idx := bytes.LastIndexByte(trimmed, '{'); idx > 0 {
-		if err := json.Unmarshal(trimmed[idx:], &report); err == nil && (report.Status != "" || len(report.Recovered) > 0 || len(report.Renewed) > 0 || len(report.HardStopped) > 0 || len(report.Blocked) > 0 || report.Error != "") {
-			return report, true
+	// If warnings preceded the JSON report on stdout, scan complete lines from the
+	// bottom up and decode the final top-level JSON object (never LastIndexByte('{')).
+	lines := bytes.Split(trimmed, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var candidate reloginScriptReport
+		if err := json.Unmarshal(line, &candidate); err == nil && hasReloginReportFields(candidate) {
+			return candidate, true
 		}
 	}
 	return reloginScriptReport{}, false
 }
 
 func classifyReloginScriptReport(report reloginScriptReport, accountID string, runErr error) AutoReloginResult {
-	for _, item := range append(report.Recovered, report.Renewed...) {
-		if item.AccountID == "" || item.AccountID == accountID {
+	for _, item := range append(append([]reloginScriptItem(nil), report.Recovered...), report.Renewed...) {
+		if item.matchesAccount(accountID) {
 			return AutoReloginResult{Outcome: "recovered", Reason: "relogin_succeeded"}
 		}
 	}
-	if (report.Status == "ok" || report.Status == "completed") && runErr == nil {
-		return AutoReloginResult{Outcome: "recovered", Reason: "relogin_succeeded"}
-	}
-	for _, item := range append(report.HardStopped, report.Blocked...) {
-		if item.AccountID == "" || item.AccountID == accountID {
+	for _, item := range report.HardStopped {
+		if item.matchesOrUnspecified(accountID) {
 			reason := strings.TrimSpace(item.Reason)
 			if reason == "" {
-				reason = "relogin_blocked"
+				reason = "relogin_hard_stopped"
+			}
+			if reason == "relogin_already_running" {
+				return AutoReloginResult{Outcome: "skipped", Reason: reason}
+			}
+			return AutoReloginResult{Outcome: "hard_stopped", Reason: reason}
+		}
+	}
+	for _, item := range report.Failed {
+		if item.matchesOrUnspecified(accountID) {
+			reason := strings.TrimSpace(item.Reason)
+			if reason == "" {
+				reason = "relogin_failed"
+			}
+			if reason == "relogin_already_running" {
+				return AutoReloginResult{Outcome: "skipped", Reason: reason}
 			}
 			if isReloginHardStopReason(reason) {
 				return AutoReloginResult{Outcome: "hard_stopped", Reason: reason}
 			}
 			return AutoReloginResult{Outcome: "failed", Reason: reason}
 		}
+	}
+	for _, item := range report.Blocked {
+		if item.matchesOrUnspecified(accountID) {
+			reason := strings.TrimSpace(item.Reason)
+			if reason == "" {
+				reason = "relogin_blocked"
+			}
+			if reason == "relogin_already_running" {
+				return AutoReloginResult{Outcome: "skipped", Reason: reason}
+			}
+			if isReloginHardStopReason(reason) {
+				return AutoReloginResult{Outcome: "hard_stopped", Reason: reason}
+			}
+			return AutoReloginResult{Outcome: "failed", Reason: reason}
+		}
+	}
+	if (report.Status == "ok" || report.Status == "completed") && runErr == nil &&
+		len(report.Recovered) == 0 && len(report.Renewed) == 0 &&
+		len(report.HardStopped) == 0 && len(report.Failed) == 0 && len(report.Blocked) == 0 {
+		return AutoReloginResult{Outcome: "noop", Reason: "no_seat_relogged"}
 	}
 	reason := strings.TrimSpace(report.Reason)
 	if reason == "" {
@@ -715,6 +931,9 @@ func classifyReloginScriptReport(report reloginScriptReport, accountID string, r
 	}
 	if reason == "" {
 		reason = fmt.Sprintf("relogin_status_%s", report.Status)
+	}
+	if reason == "relogin_already_running" {
+		return AutoReloginResult{Outcome: "skipped", Reason: reason}
 	}
 	if isReloginHardStopReason(reason) {
 		return AutoReloginResult{Outcome: "hard_stopped", Reason: reason}

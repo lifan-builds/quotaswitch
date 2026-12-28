@@ -7,7 +7,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -360,5 +364,245 @@ func TestAutoReloginerCooldownBudgetHardStopAndTokenReset(t *testing.T) {
 	triggerAndWait()
 	if runs != 3 {
 		t.Fatalf("hard_stopped seat must not retry, runs = %d, want 3", runs)
+	}
+}
+
+func TestParseAndClassifyReloginScriptReport(t *testing.T) {
+	// Warning lines before a nested JSON report must parse cleanly (no LastIndexByte('{') truncation).
+	raw := []byte("WARN: benign startup notice\n" +
+		`{"status":"partial","total":2,"recovered":[{"account_id":"seat-1","meta":{"ws":"w1"}}],"failed":[{"id":"seat-2","reason":"broker_timeout"}],"hard_stopped":[]}` + "\n")
+	report, ok := parseReloginScriptReport(raw)
+	if !ok {
+		t.Fatal("expected nested JSON report after warning line to parse")
+	}
+	if res := classifyReloginScriptReport(report, "seat-1", nil); res.Outcome != "recovered" {
+		t.Fatalf("seat-1 classify = %+v, want recovered", res)
+	}
+	if res := classifyReloginScriptReport(report, "seat-2", nil); res.Outcome != "failed" || res.Reason != "broker_timeout" {
+		t.Fatalf("seat-2 classify = %+v, want failed/broker_timeout", res)
+	}
+
+	// 0-seat completed report must NOT falsely claim recovery.
+	noopRaw := []byte(`{"status":"completed","total":0,"recovered":[],"renewed":[],"hard_stopped":[],"failed":[],"blocked":[]}`)
+	noopReport, ok := parseReloginScriptReport(noopRaw)
+	if !ok {
+		t.Fatal("expected 0-seat report to parse")
+	}
+	if res := classifyReloginScriptReport(noopReport, "seat-1", nil); res.Outcome != "noop" {
+		t.Fatalf("0-seat completed classify = %+v, want noop", res)
+	}
+
+	// Another seat recovering must not classify target seat as recovered.
+	if res := classifyReloginScriptReport(report, "seat-other", nil); res.Outcome == "recovered" {
+		t.Fatalf("unmatched seat must not classify as recovered: %+v", res)
+	}
+
+	// Lock contention report must skip without burning budget.
+	lockReport, ok := parseReloginScriptReport([]byte(`{"status":"blocked","reason":"relogin_already_running"}`))
+	if !ok {
+		t.Fatal("expected lock contention report to parse")
+	}
+	if res := classifyReloginScriptReport(lockReport, "seat-1", errors.New("exit status 1")); res.Outcome != "skipped" || res.Reason != "relogin_already_running" {
+		t.Fatalf("lock contention classify = %+v, want skipped/relogin_already_running", res)
+	}
+}
+
+func TestAutoReloginerScriptEnvLegacyStoreAndNoopHandling(t *testing.T) {
+	now := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	fakeHome := filepath.Join(root, "home")
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeFMU := filepath.Join(localBin, "fmu")
+	if err := os.WriteFile(fakeFMU, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy SwitcherDir whose basename is NOT "codex".
+	legacySwitcherDir := filepath.Join(root, ".codex-switcher")
+	stateDir := filepath.Join(root, "qs-state")
+	codexHome := filepath.Join(root, ".codex")
+	store := NewStore(legacySwitcherDir, codexHome)
+	ws := "ws-legacy"
+	acct, _, err := store.UpsertTokens(TokenData{
+		IDToken:      makeAutoReloginTestJWT(t, "legacy@example.com", "sub-legacy", ws, now.Add(time.Hour)),
+		AccessToken:  makeAutoReloginTestJWT(t, "legacy@example.com", "sub-legacy", ws, now.Add(24*time.Hour)),
+		RefreshToken: "ref-legacy",
+		AccountID:    &ws,
+	}, "legacy-seat", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAuthStatus(acct.ID, AuthStatusInvalid, "relogin required: token_revoked", now, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	relog := &AutoReloginer{
+		Store:    store,
+		StateDir: stateDir,
+	}
+	env := relog.buildReloginScriptEnv([]string{"HOME=" + fakeHome, "PATH=/usr/bin:/bin"})
+	if got := getEnvVar(env, "CODEX_SWITCHER_HOME"); got != legacySwitcherDir {
+		t.Fatalf("CODEX_SWITCHER_HOME = %q, want %q", got, legacySwitcherDir)
+	}
+	if got := getEnvVar(env, "QUOTASWITCH_HOME"); got != stateDir {
+		t.Fatalf("QUOTASWITCH_HOME = %q, want %q", got, stateDir)
+	}
+	if got := getEnvVar(env, "FMU_BIN"); got != fakeFMU {
+		t.Fatalf("FMU_BIN = %q, want %q", got, fakeFMU)
+	}
+	if got := getEnvVar(env, "PATH"); !strings.Contains(got, localBin) {
+		t.Fatalf("PATH = %q, want %q included", got, localBin)
+	}
+
+	// Run against a real fake python script that verifies --lock-held and emits a 0-seat completed no-op.
+	argsFile := filepath.Join(root, "args.txt")
+	scriptPath := filepath.Join(root, "fake_relogin.py")
+	scriptBody := fmt.Sprintf(`import json, os, sys
+with open(%q, "w") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n" + os.environ.get("CODEX_SWITCHER_HOME", ""))
+print("WARN: simulated stderr-on-stdout warning")
+print(json.dumps({"status": "completed", "total": 0, "recovered": [], "renewed": [], "hard_stopped": [], "failed": [], "blocked": []}))
+`, argsFile)
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	relog = &AutoReloginer{
+		Store:          store,
+		StateDir:       stateDir,
+		ScriptPath:     scriptPath,
+		PythonBin:      "python3",
+		Enabled:        true,
+		Cooldown:       15 * time.Minute,
+		MaxAttempts:    2,
+		InterSeatDelay: -1,
+		Now:            func() time.Time { return now },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	relog.Start(ctx)
+	relog.Trigger(AutoReloginRequest{AccountID: acct.ID, Seat: "legacy-seat", Reason: "token_revoked", Source: "test"})
+	wctx, wcancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer wcancel()
+	if err := relog.WaitIdle(wctx); err != nil {
+		t.Fatal(err)
+	}
+
+	captured, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(captured), "--lock-held") || !strings.Contains(string(captured), legacySwitcherDir) {
+		t.Fatalf("unexpected script args/env capture: %q", string(captured))
+	}
+
+	// Because seat is still invalid on disk, 0-seat no-op must record failure + cooldown (NOT recovered!).
+	state, err := LoadAutoReloginState(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seatState := state.Seats[acct.ID]
+	if seatState.LastOutcome != "failed" || seatState.LastReason != "relogin_noop_seat_still_invalid" {
+		t.Fatalf("0-seat noop seatState = %+v, want failed/relogin_noop_seat_still_invalid", seatState)
+	}
+	if seatState.Attempts != 1 || seatState.NextAllowedAt == nil {
+		t.Fatalf("0-seat noop must increment attempts and apply cooldown, got %+v", seatState)
+	}
+}
+
+func TestAutoReloginerShutdownAbortsLockAndRunWithoutBurningBudget(t *testing.T) {
+	now := time.Date(2026, 12, 27, 19, 0, 0, 0, time.UTC)
+	stateDir := t.TempDir()
+	store := NewStore(filepath.Join(stateDir, "codex"), t.TempDir())
+	ws := "ws-shutdown"
+	acct, _, err := store.UpsertTokens(TokenData{
+		IDToken:      makeAutoReloginTestJWT(t, "sd@example.com", "sub-sd", ws, now.Add(time.Hour)),
+		AccessToken:  makeAutoReloginTestJWT(t, "sd@example.com", "sub-sd", ws, now.Add(24*time.Hour)),
+		RefreshToken: "ref-sd",
+		AccountID:    &ws,
+	}, "sd-seat", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.UpdateAuthStatus(acct.ID, AuthStatusInvalid, "relogin required: token_revoked", now, nil)
+
+	// Case 1: External holder holds shared relogin.lock; canceling ctx must abort lock wait cleanly.
+	unlock, err := filelock.Acquire(filepath.Join(stateDir, autoReloginLockFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ran atomic.Int32
+	relog := &AutoReloginer{
+		Store:          store,
+		StateDir:       stateDir,
+		Enabled:        true,
+		Cooldown:       15 * time.Minute,
+		MaxAttempts:    2,
+		InterSeatDelay: -1,
+		Now:            func() time.Time { return now },
+		Run: func(_ context.Context, _ AutoReloginRequest) AutoReloginResult {
+			ran.Add(1)
+			return AutoReloginResult{Outcome: "failed", Reason: "should_not_run"}
+		},
+	}
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	relog.Start(ctx1)
+	if !relog.Trigger(AutoReloginRequest{AccountID: acct.ID, Seat: "sd-seat", Reason: "token_revoked", Source: "test"}) {
+		t.Fatal("expected trigger to enqueue")
+	}
+	time.Sleep(60 * time.Millisecond)
+	cancel1()
+
+	wctx, wcancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer wcancel()
+	if err := relog.WaitIdle(wctx); err != nil {
+		t.Fatalf("WaitIdle hung after cancel during lock wait: %v", err)
+	}
+	unlock()
+	if ran.Load() != 0 {
+		t.Fatalf("Run should not execute while lock held and canceled, ran=%d", ran.Load())
+	}
+	// Late Trigger after worker exit must return false and WaitIdle must return immediately.
+	if relog.Trigger(AutoReloginRequest{AccountID: acct.ID, Seat: "sd-seat", Reason: "late", Source: "test"}) {
+		t.Fatal("late Trigger after worker shutdown must return false")
+	}
+	if err := relog.WaitIdle(wctx); err != nil {
+		t.Fatalf("WaitIdle after late Trigger must not hang: %v", err)
+	}
+
+	// Case 2: Cancel mid-Run must not burn retry budget or cooldown.
+	runStarted := make(chan struct{})
+	relog2 := &AutoReloginer{
+		Store:          store,
+		StateDir:       stateDir,
+		Enabled:        true,
+		Cooldown:       15 * time.Minute,
+		MaxAttempts:    2,
+		InterSeatDelay: -1,
+		Now:            func() time.Time { return now },
+		Run: func(rctx context.Context, _ AutoReloginRequest) AutoReloginResult {
+			close(runStarted)
+			<-rctx.Done()
+			return AutoReloginResult{Outcome: "failed", Reason: "killed_by_sigterm"}
+		},
+	}
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	relog2.Start(ctx2)
+	relog2.Trigger(AutoReloginRequest{AccountID: acct.ID, Seat: "sd-seat", Reason: "token_revoked", Source: "test"})
+	<-runStarted
+	cancel2()
+	if err := relog2.WaitIdle(wctx); err != nil {
+		t.Fatalf("WaitIdle after mid-run cancel failed: %v", err)
+	}
+	state, err := LoadAutoReloginState(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seatState := state.Seats[acct.ID]
+	if seatState.Attempts != 0 || seatState.NextAllowedAt != nil || seatState.LastOutcome != "canceled" {
+		t.Fatalf("mid-run cancel must not burn budget or cooldown, got %+v", seatState)
 	}
 }

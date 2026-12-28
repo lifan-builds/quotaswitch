@@ -704,7 +704,7 @@ func (a *App) cmdCodexRotate(args []string) int {
 		}
 		watchStep := func() int {
 			code := step()
-			if !*noIgnite {
+			if !*noIgnite && watchCtx.Err() == nil {
 				now := a.now()
 				if lastIgnite.IsZero() || now.Sub(lastIgnite) >= ignEvery {
 					lastIgnite = now
@@ -714,6 +714,7 @@ func (a *App) cmdCodexRotate(args []string) int {
 			return code
 		}
 		return a.runWatchLoop(
+			watchCtx,
 			*interval,
 			"quotaswitch (Codex)",
 			"No Codex account has available quota. Re-login or wait for a window reset.",

@@ -276,6 +276,91 @@ func TestHealthInvalidPollBackoffAndImmediateAutoRelogin(t *testing.T) {
 	}
 }
 
+func TestHealthImmediateOnRecoveredBypassesMinuteIsolationGuard(t *testing.T) {
+	var tokenRevoked atomic.Bool
+	tokenRevoked.Store(true)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"token_revoked","message":"revoked"}}`))
+			return
+		}
+		if tokenRevoked.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprint(w, `{"rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000}}}`)
+	}))
+	defer up.Close()
+
+	now := time.Date(2026, 12, 27, 17, 30, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := codex.NewStore(filepath.Join(dir, "codex"), t.TempDir())
+	ws := "ws-fast-recover"
+	makeSeatJWT := func(exp time.Time) string {
+		return makeGatewaySeatJWT(t, "fast@example.com", "sub-fast", ws, exp)
+	}
+	acct, _, err := store.UpsertTokens(codex.TokenData{
+		IDToken:      makeSeatJWT(now.Add(time.Hour)),
+		AccessToken:  makeSeatJWT(now.Add(24 * time.Hour)),
+		RefreshToken: "ref-fast-old",
+		AccountID:    &ws,
+	}, "fast-seat", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewPool(store, nil, nil, nil)
+	p.Now = func() time.Time { return now }
+	if err := p.EnableHealth(dir); err != nil {
+		t.Fatal(err)
+	}
+	c := codex.NewUsageClient()
+	c.OAuth.Issuer = up.URL
+	c.UsageURL = up.URL + "/usage"
+	c.Now = p.Now
+
+	relog := &codex.AutoReloginer{
+		Store:          store,
+		StateDir:       dir,
+		Enabled:        true,
+		InterSeatDelay: -1,
+		Now:            p.Now,
+		Run: func(_ context.Context, _ codex.AutoReloginRequest) codex.AutoReloginResult {
+			tokenRevoked.Store(false)
+			now = now.Add(5 * time.Second) // Recovery finishes well under 60s.
+			_, _, _ = store.UpsertTokens(codex.TokenData{
+				IDToken:      makeSeatJWT(now.Add(time.Hour)),
+				AccessToken:  makeSeatJWT(now.Add(24 * time.Hour)),
+				RefreshToken: "ref-fast-new",
+				AccountID:    &ws,
+			}, "fast-seat", false, now)
+			return codex.AutoReloginResult{Outcome: "recovered", Reason: "relogin_succeeded"}
+		},
+		OnRecovered: func(codex.AutoReloginRequest) {
+			p.SyncSeatHeadroom(t.Context(), c)
+		},
+	}
+	relog.Start(t.Context())
+	p.AutoRelogin = relog
+
+	p.SyncSeatHeadroom(t.Context(), c)
+	wctx, wcancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer wcancel()
+	if err := relog.WaitIdle(wctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without advancing clock past 1 minute, OnRecovered must have cleared isolation immediately.
+	if cands, err := p.CodexCandidatesWithMode("", "oauth"); err != nil || len(cands) != 1 || cands[0].ID != acct.ID {
+		t.Fatalf("seat must recover immediately (<60s) via OnRecovered, cands=%+v err=%v", cands, err)
+	}
+	events := drain(t, dir)
+	if len(events) != 2 || events[0].State != "reauth_needed" || events[1].State != "recovered" {
+		t.Fatalf("expected [reauth_needed, recovered] events, got %+v", events)
+	}
+}
+
 func TestHealthAgyQuarantine(t *testing.T) {
 	dir := t.TempDir()
 	store := registry.NewStore(dir)

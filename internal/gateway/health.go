@@ -5,6 +5,8 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -84,10 +86,11 @@ func ConsumeHealthEvents(dir string, send func([]HealthEvent) error) error {
 }
 
 type healthTracker struct {
-	mu          sync.Mutex
-	dir         string
-	active      map[string]HealthEvent
-	writeFailed bool
+	mu             sync.Mutex
+	dir            string
+	active         map[string]HealthEvent
+	codexTokenHash map[string]string
+	writeFailed    bool
 }
 
 func (p *Pool) EnableHealth(dir string) error {
@@ -102,6 +105,43 @@ func (h *healthTracker) auth(alias, bucket string) HealthEvent {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.active[alias+"/"+bucket+"/refresh_failed"]
+}
+
+func (h *healthTracker) setCodexTokenHash(alias, hash string) {
+	if alias == "" || hash == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.codexTokenHash == nil {
+		h.codexTokenHash = make(map[string]string)
+	}
+	h.codexTokenHash[alias] = hash
+}
+
+func (h *healthTracker) clearCodexTokenHash(alias string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.codexTokenHash, alias)
+}
+
+func (h *healthTracker) codexTokenChanged(alias, curHash string) bool {
+	if alias == "" || curHash == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	prev := h.codexTokenHash[alias]
+	return prev != "" && prev != curHash
+}
+
+func codexCredentialHash(acct codex.StoredAccount) string {
+	raw := strings.TrimSpace(acct.AuthData.AccessToken) + "\x00" + strings.TrimSpace(acct.AuthData.RefreshToken)
+	if raw == "\x00" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:16])
 }
 
 func (h *healthTracker) transition(e HealthEvent) {
@@ -226,10 +266,15 @@ func (p *Pool) triggerCodexAutoRelogin(acct codex.StoredAccount, err error, sour
 func (p *Pool) observeCodexSeat(acct codex.StoredAccount, err error, retry bool, source string) {
 	alias := registry.SafeAlias(acct.Name, acct.ID)
 	p.observeSeat(alias, BackendCodex, err, retry)
-	if err == nil || acct.AuthMode != codex.AuthModeChatGPT {
+	if err == nil {
+		p.health.clearCodexTokenHash(alias)
+		return
+	}
+	if acct.AuthMode != codex.AuthModeChatGPT {
 		return
 	}
 	if healthClass(err) == "refresh_failed" || codex.IsPermanentAuthError(err) {
+		p.health.setCodexTokenHash(alias, codexCredentialHash(acct))
 		if retry || codex.IsPermanentAuthError(err) || acct.IsAuthInvalid() {
 			p.triggerCodexAutoRelogin(acct, err, source)
 		}
@@ -242,6 +287,14 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 	alias := registry.SafeAlias(acct.Name, acct.ID)
 	failure := p.health.auth(alias, BackendCodex)
 	isolated := failure.State != ""
+	curTokenHash := codexCredentialHash(acct)
+	tokenChanged := isolated && p.health.codexTokenChanged(alias, curTokenHash)
+	if isolated && !tokenChanged && !acct.IsAuthInvalid() && acct.LastRefresh != nil && acct.LastRefresh.After(failure.At) {
+		tokenChanged = true
+	}
+	if isolated && !tokenChanged && curTokenHash != "" {
+		p.health.setCodexTokenHash(alias, curTokenHash)
+	}
 	if acct.IsAuthInvalid() {
 		p.triggerCodexAutoRelogin(acct, nil, "gateway_sampler")
 	}
@@ -251,7 +304,7 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 	if e, ok := p.codexHeadroom(acct); !isolated && ok && !e.retryAt.IsZero() {
 		return
 	}
-	if isolated && p.now().Sub(failure.At) < time.Minute {
+	if isolated && !tokenChanged && p.now().Sub(failure.At) < time.Minute {
 		return
 	}
 	if failure.State == "failed" && !activeRunning {

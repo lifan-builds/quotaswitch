@@ -498,6 +498,33 @@ func TestMaintainPooledCodexBackoffAndTriggersAutoRelogin(t *testing.T) {
 	_ = acct
 }
 
+func TestRunWatchLoopExitsPromptlyOnContextCancel(t *testing.T) {
+	env := newTestEnv(t, false)
+	app, _, _ := env.app("")
+	ctx, cancel := context.WithCancel(t.Context())
+	var steps atomic.Int32
+	done := make(chan int, 1)
+	go func() {
+		done <- app.runWatchLoop(ctx, time.Hour, "test", "msg", func() int {
+			if steps.Add(1) == 1 {
+				cancel()
+			}
+			return 0
+		})
+	}()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("runWatchLoop exit code = %d, want 0", code)
+		}
+		if steps.Load() != 1 {
+			t.Fatalf("runWatchLoop steps = %d, want 1", steps.Load())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runWatchLoop did not exit promptly after ctx cancel")
+	}
+}
+
 func TestIgniteScheduledAndSuddenResetCoverageAcrossPools(t *testing.T) {
 	now := time.Date(2026, 12, 24, 17, 0, 0, 0, time.UTC)
 	env := newTestEnv(t, false)

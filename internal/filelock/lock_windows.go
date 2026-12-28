@@ -6,8 +6,11 @@
 package filelock
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -34,4 +37,43 @@ func Acquire(path string) (func(), error) {
 		windows.UnlockFileEx(handle, 0, lockLength, 0, &windows.Overlapped{})
 		file.Close()
 	}, nil
+}
+
+// AcquireContext acquires an exclusive lock, aborting promptly if ctx is canceled.
+func AcquireContext(ctx context.Context, path string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	file, err := root.OpenFile(filepath.Base(path), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	handle := windows.Handle(file.Fd())
+	flags := uint32(windows.LOCKFILE_EXCLUSIVE_LOCK | windows.LOCKFILE_FAIL_IMMEDIATELY)
+	for {
+		err := windows.LockFileEx(handle, flags, 0, lockLength, 0, &windows.Overlapped{})
+		if err == nil {
+			return func() {
+				windows.UnlockFileEx(handle, 0, lockLength, 0, &windows.Overlapped{})
+				file.Close()
+			}, nil
+		}
+		if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			file.Close()
+			return nil, &os.PathError{Op: "LockFileEx", Path: path, Err: err}
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			file.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }

@@ -121,7 +121,7 @@ func (a *App) cmdRotate(args []string) int {
 		watchStep := func() int {
 			a.maybeNotifyUpdate()
 			code := runCycle()
-			if !*noIgnite {
+			if !*noIgnite && watchCtx.Err() == nil {
 				now := a.now()
 				if lastIgnite.IsZero() || now.Sub(lastIgnite) >= ignEvery {
 					lastIgnite = now
@@ -131,6 +131,7 @@ func (a *App) cmdRotate(args []string) int {
 			return code
 		}
 		return a.runWatchLoop(
+			watchCtx,
 			*interval,
 			"quotaswitch",
 			"One or more providers have no account with available quota. Sign in or wait for a reset.",
@@ -141,7 +142,10 @@ func (a *App) cmdRotate(args []string) int {
 	return runCycle()
 }
 
-func (a *App) runWatchLoop(interval time.Duration, title, message string, step func() int) int {
+func (a *App) runWatchLoop(ctx context.Context, interval time.Duration, title, message string, step func() int) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	poll := interval
 	if poll < 10*time.Second {
 		poll = 10 * time.Second
@@ -157,12 +161,21 @@ func (a *App) runWatchLoop(interval time.Duration, title, message string, step f
 	a.Err = &timestampWriter{w: a.Err, now: a.now}
 	lastCode := 0
 	for {
+		if ctx.Err() != nil {
+			return 0
+		}
 		code := step()
 		if code != 0 && lastCode == 0 {
 			notifyDesktop(title, message)
 		}
 		lastCode = code
-		time.Sleep(poll)
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0
+		case <-timer.C:
+		}
 	}
 }
 

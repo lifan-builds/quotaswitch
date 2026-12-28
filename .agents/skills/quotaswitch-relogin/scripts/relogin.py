@@ -3,7 +3,7 @@
 import argparse
 import base64
 import binascii
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import email.utils
 import fcntl
@@ -52,7 +52,30 @@ DEFAULT_CALLBACK_PORT = 1455
 DEFAULT_WORKER_TIMEOUT_SECONDS = 360
 DEFAULT_DRIVER_TIMEOUT_SECONDS = 240
 DEFAULT_DRIVER_STEP_INTERVAL_SECONDS = 1.5
+DEFAULT_OTP_POST_SUBMIT_GRACE_SECONDS = 15.0
 DEFAULT_LOGIN_TIMEOUT_SECONDS = 600
+HARD_STOP_REASONS = frozenset({
+    "human_verification_required",
+    "google_2fa_required",
+    "password_required",
+    "workspace_selection_ambiguous",
+    "google_account_not_in_chooser",
+    "otp_resend_limit_reached",
+    "otp_resend_rate_limited",
+    "mailbox_missing_or_ambiguous",
+    "broker_email_auth_failed",
+    "broker_auth_denied",
+    "keychain_cancelled",
+    "keychain_item_not_found",
+    "unsupported_auth_method",
+})
+KEEP_TAB_OPEN_REASONS = frozenset({
+    "human_verification_required",
+    "google_2fa_required",
+    "password_required",
+    "workspace_selection_ambiguous",
+    "google_account_not_in_chooser",
+})
 DEFAULT_POST_WORKER_CALLBACK_WAIT_SECONDS = 30
 DEFAULT_LOCK_TIMEOUT_SECONDS = 30.0
 RESEND_COOLDOWN_SECONDS = 60
@@ -694,20 +717,38 @@ def decorate_authorize_url(auth_url, email, prompt_login):
     return urlunparse(parsed._replace(query=urlencode(params)))
 
 
+def resolve_fmu_bin():
+    explicit = str(os.environ.get("FMU_BIN") or "").strip()
+    if explicit:
+        return explicit
+    found = shutil.which(DEFAULT_FMU)
+    if found:
+        return found
+    local_bin = Path.home() / ".local" / "bin" / DEFAULT_FMU
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return DEFAULT_FMU
+
+
 def cua_stdin(payload, *, log=False, timeout=45):
-    cua_bin = os.environ.get("FMU_BIN") or DEFAULT_FMU
+    cua_bin = resolve_fmu_bin()
     env = dict(os.environ)
     if not log:
         env["FMU_LOG"] = "0"
-    res = subprocess.run(
-        [cua_bin],
-        input=json.dumps(payload),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-        env=env,
-    )
+    try:
+        res = subprocess.run(
+            [cua_bin],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        raise WorkflowError("cua_timeout") from None
+    except OSError:
+        raise WorkflowError("fmu_unavailable") from None
     if res.returncode != 0:
         raise WorkflowError("cua_invocation_failed")
     return res.stdout
@@ -1747,8 +1788,10 @@ def drive_oauth_login_fmu(
     cua_call=cua_stdin,
     timeout=DEFAULT_DRIVER_TIMEOUT_SECONDS,
     step_interval=DEFAULT_DRIVER_STEP_INTERVAL_SECONDS,
+    otp_post_submit_grace=DEFAULT_OTP_POST_SUBMIT_GRACE_SECONDS,
     max_steps=30,
     now_fn=None,
+    monotonic_fn=time.monotonic,
     sleep_fn=time.sleep,
 ):
     """Deterministic in-process FMU driver for OpenAI OAuth + OTP relogin.
@@ -1765,14 +1808,15 @@ def drive_oauth_login_fmu(
     resends_used = 0
     email_submitted = False
     google_clicked = False
-    deadline = time.monotonic() + float(timeout)
+    otp_submitted_at = None
+    deadline = monotonic_fn() + float(timeout)
 
     for _ in range(max_steps):
         if staged.completed():
             return {"status": "completed", "summary": "oauth callback completed"}
         if not staged.is_alive():
             raise WorkflowError("oauth_callback_listener_exited_early")
-        if time.monotonic() >= deadline:
+        if monotonic_fn() >= deadline:
             raise WorkflowError("relogin_driver_timeout")
 
         snap = _run_tab_js_json(
@@ -1782,6 +1826,8 @@ def drive_oauth_login_fmu(
             cua_call=cua_call,
         )
         state = str(snap.get("state") or "loading")
+        if state != "otp_screen":
+            otp_submitted_at = None
 
         if state == "callback_complete":
             return {"status": "completed", "summary": "oauth callback rendered"}
@@ -1866,6 +1912,13 @@ def drive_oauth_login_fmu(
             raise WorkflowError("password_required")
 
         if state == "otp_screen":
+            if otp_submitted_at is not None:
+                if (monotonic_fn() - otp_submitted_at) < float(otp_post_submit_grace):
+                    sleep_fn(step_interval)
+                    continue
+                otp_submitted_at = None
+                if staged.completed():
+                    return {"status": "completed", "summary": "oauth callback completed"}
             try:
                 fill_otp(
                     email,
@@ -1877,8 +1930,20 @@ def drive_oauth_login_fmu(
                     now_fn=now_fn,
                     sleep_fn=sleep_fn,
                 )
+                otp_submitted_at = monotonic_fn()
             except WorkflowError as exc:
+                if staged.completed():
+                    return {"status": "completed", "summary": "oauth callback completed"}
                 if exc.reason in POLLABLE_OTP_REASONS and resends_used < 1:
+                    recheck = _run_tab_js_json(
+                        chrome_tab_id,
+                        _inspect_relogin_page_js(email, ws_id),
+                        "PAGE_STATE=",
+                        cua_call=cua_call,
+                    )
+                    if str(recheck.get("state") or "loading") != "otp_screen":
+                        sleep_fn(step_interval)
+                        continue
                     resends_used += 1
                     resent = resend_otp(
                         email,
@@ -1899,6 +1964,7 @@ def drive_oauth_login_fmu(
                         now_fn=now_fn,
                         sleep_fn=sleep_fn,
                     )
+                    otp_submitted_at = monotonic_fn()
                 else:
                     raise
             sleep_fn(step_interval)
@@ -1925,6 +1991,11 @@ def drive_oauth_login_fmu(
     raise WorkflowError("relogin_driver_step_limit")
 
 
+def is_hard_stop_reason(reason):
+    text = str(reason or "").strip()
+    return text in HARD_STOP_REASONS or text.startswith("identity_mismatch_")
+
+
 def run_relogin(
     account_query="",
     model=DEFAULT_HELPER_MODEL,
@@ -1936,6 +2007,7 @@ def run_relogin(
     no_activate=False,
     all_invalid=False,
     lock_timeout=DEFAULT_LOCK_TIMEOUT_SECONDS,
+    lock_held=False,
     cua_call=cua_stdin,
     rpc_call=rpc,
 ):
@@ -1947,7 +2019,8 @@ def run_relogin(
     _, config_home, accounts_path, codex_home = resolve_paths(home)
     mode = "single" if account_query else "all_invalid"
 
-    with lock_relogin(config_home, timeout=lock_timeout, sleep_fn=sleep_fn):
+    lock_ctx = nullcontext() if lock_held else lock_relogin(config_home, timeout=lock_timeout, sleep_fn=sleep_fn)
+    with lock_ctx:
         if not accounts_path.is_file():
             raise WorkflowError("codex_accounts_missing")
         accounts_doc = json.loads(accounts_path.read_text(encoding="utf-8"))
@@ -1995,10 +2068,12 @@ def run_relogin(
                 "total": len(logged_out),
                 "recovered_count": 0,
                 "hard_stopped_count": 0,
+                "failed_count": 0,
                 "helper_account": plan_data["helper_account"],
                 "logged_out": logged_out,
                 "recovered": [],
                 "hard_stopped": [],
+                "failed": [],
                 "renewed": [],
                 "blocked": [],
             }
@@ -2031,6 +2106,8 @@ def run_relogin(
         write_private_json_atomic(checkpoint_path, checkpoint)
 
         renewed = []
+        hard_stopped = []
+        failed = []
         blocked = []
         script_path = Path(__file__).resolve()
 
@@ -2114,18 +2191,30 @@ def run_relogin(
                         renewed.append(verified)
                 except WorkflowError as exc:
                     reason = exc.reason
-                    checkpoint["rows"][row_id]["status"] = "blocked"
+                    if tab_id is not None and reason not in KEEP_TAB_OPEN_REASONS:
+                        close_relogin_tab(tab_id)
+                        tab_id = None
+                    hard_stop = is_hard_stop_reason(reason)
+                    item_status = "hard_stopped" if hard_stop else "failed"
+                    checkpoint["rows"][row_id]["status"] = item_status
                     checkpoint["rows"][row_id]["reason"] = reason
+                    if tab_id is None:
+                        checkpoint["rows"][row_id].pop("chrome_tab_id", None)
                     write_private_json_atomic(checkpoint_path, checkpoint)
-                    blocked.append({
+                    entry = {
                         "account_id": row_id,
                         "id": row_id,
                         "email": row["email"],
                         "workspace_id": row["workspace_id"],
                         "chrome_tab_id": tab_id,
-                        "status": "hard_stopped",
+                        "status": item_status,
                         "reason": reason,
-                    })
+                    }
+                    if hard_stop:
+                        hard_stopped.append(entry)
+                    else:
+                        failed.append(entry)
+                    blocked.append(entry)
 
         status = "completed" if not blocked else ("partial" if renewed else "blocked")
         checkpoint["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2138,10 +2227,12 @@ def run_relogin(
             "no_activate": bool(no_activate),
             "total": len(logged_out),
             "recovered_count": len(renewed),
-            "hard_stopped_count": len(blocked),
+            "hard_stopped_count": len(hard_stopped),
+            "failed_count": len(failed),
             "backup_path": bkp["path"],
             "recovered": renewed,
-            "hard_stopped": blocked,
+            "hard_stopped": hard_stopped,
+            "failed": failed,
             "renewed": renewed,
             "blocked": blocked,
         }
@@ -2189,6 +2280,7 @@ def main():
     run_cmd.add_argument("--model", default=DEFAULT_HELPER_MODEL, help="GPT model when --driver cua is selected")
     run_cmd.add_argument("--delay", type=float, default=DEFAULT_INTER_ACCOUNT_DELAY_SECONDS, help="Seconds to pause between seats (default: 12)")
     run_cmd.add_argument("--lock-timeout", type=float, default=DEFAULT_LOCK_TIMEOUT_SECONDS, help="Seconds to wait for cross-process relogin.lock (0 = fail fast)")
+    run_cmd.add_argument("--lock-held", action="store_true", help=argparse.SUPPRESS)
     run_cmd.add_argument("--dry-run", action="store_true")
 
     run_all_cmd = sub.add_parser("run-all", help="Batch relogin all refresh_failed/reauth_needed Codex OAuth seats sequentially with --no-activate")
@@ -2196,6 +2288,7 @@ def main():
     run_all_cmd.add_argument("--model", default=DEFAULT_HELPER_MODEL, help="GPT model when --driver cua is selected")
     run_all_cmd.add_argument("--delay", type=float, default=DEFAULT_INTER_ACCOUNT_DELAY_SECONDS, help="Seconds to pause between seats (default: 12)")
     run_all_cmd.add_argument("--lock-timeout", type=float, default=DEFAULT_LOCK_TIMEOUT_SECONDS, help="Seconds to wait for cross-process relogin.lock (0 = fail fast)")
+    run_all_cmd.add_argument("--lock-held", action="store_true", help=argparse.SUPPRESS)
     run_all_cmd.add_argument("--activate-active", action="store_true", help="Allow rewriting live ~/.codex/auth.json if the active seat is relogged")
     run_all_cmd.add_argument("--dry-run", action="store_true")
 
@@ -2238,6 +2331,7 @@ def main():
                 no_activate=not args.activate_active,
                 all_invalid=True,
                 lock_timeout=args.lock_timeout,
+                lock_held=args.lock_held,
             )
         else:
             result = run_relogin(
@@ -2249,6 +2343,7 @@ def main():
                 no_activate=args.no_activate or args.all_invalid,
                 all_invalid=args.all_invalid,
                 lock_timeout=args.lock_timeout,
+                lock_held=args.lock_held,
             )
         print(json.dumps(result))
         return 0 if result.get("status") != "blocked" else 1

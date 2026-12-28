@@ -112,9 +112,33 @@ class WorkflowTests(unittest.TestCase):
 
     def test_cua_uses_fmu_binary(self):
         result = subprocess.CompletedProcess([], 0, "ok", "")
-        with patch.dict(os.environ, {}, clear=True), patch("relogin.subprocess.run", return_value=result) as run:
-            self.assertEqual(relogin.cua_stdin({"code": "1+1"}), "ok")
-        self.assertEqual(run.call_args.args[0], [relogin.DEFAULT_FMU])
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {}, clear=True), \
+                 patch("relogin.shutil.which", return_value=None), \
+                 patch("relogin.Path.home", return_value=Path(tmp)), \
+                 patch("relogin.subprocess.run", return_value=result) as run:
+                self.assertEqual(relogin.cua_stdin({"code": "1+1"}), "ok")
+            self.assertEqual(run.call_args.args[0], [relogin.DEFAULT_FMU])
+
+    def test_resolve_fmu_bin_under_minimal_launchagent_path_and_cua_error_wrapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            local_fmu = fake_home / ".local" / "bin" / "fmu"
+            local_fmu.parent.mkdir(parents=True)
+            local_fmu.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            local_fmu.chmod(0o700)
+            with patch.dict(os.environ, {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}, clear=True), \
+                 patch("relogin.shutil.which", return_value=None), \
+                 patch("relogin.Path.home", return_value=fake_home):
+                self.assertEqual(relogin.resolve_fmu_bin(), str(local_fmu))
+
+            with patch.dict(os.environ, {"FMU_BIN": "/nonexistent/fmu"}, clear=True):
+                with patch("relogin.subprocess.run", side_effect=FileNotFoundError("no fmu")):
+                    with self.assertRaisesRegex(relogin.WorkflowError, "^fmu_unavailable$"):
+                        relogin.cua_stdin({"code": "1+1"})
+                with patch("relogin.subprocess.run", side_effect=subprocess.TimeoutExpired(["fmu"], 5)):
+                    with self.assertRaisesRegex(relogin.WorkflowError, "^cua_timeout$"):
+                        relogin.cua_stdin({"code": "1+1"})
 
     def test_rpc_errors_do_not_leak_provider_body(self):
         for result in [subprocess.CompletedProcess([], 1, "synthetic-secret", "synthetic-secret"),
@@ -825,6 +849,7 @@ class WorkflowTests(unittest.TestCase):
             {"state": "email_screen", "url": "https://auth.openai.com/log-in", "has_google_btn": True},
             {"state": "password_screen", "url": "https://auth.openai.com/log-in/password", "has_otp_switch": True},
             {"state": "otp_screen", "url": "https://auth.openai.com/email-verification"},
+            {"state": "otp_screen", "url": "https://auth.openai.com/email-verification"},
             {"state": "workspace_screen", "url": "https://auth.openai.com/workspace", "has_matching_workspace": True, "workspace_count": 2, "has_continue_btn": True},
             {"state": "callback_complete", "url": "http://localhost:1455/auth/callback?code=abc"},
         ])
@@ -1045,6 +1070,159 @@ class WorkflowTests(unittest.TestCase):
             updated = json.loads(accounts_path.read_text(encoding="utf-8"))
             self.assertEqual(updated["active_account_id"], "seat-active")
             self.assertEqual(live_auth_path.read_text(encoding="utf-8"), live_auth_original)
+
+    def test_direct_fmu_driver_post_otp_grace_waits_for_navigation_without_resend(self):
+        clock = [datetime(2026, 12, 27, 21, 0, 5, tzinfo=timezone.utc)]
+        mono = [100.0]
+        otp_state = relogin.OtpStateStore(None)
+
+        def fake_sleep(sec):
+            clock[0] = clock[0] + timedelta(seconds=sec)
+            mono[0] += float(sec)
+
+        class FakeStaged:
+            def __init__(self):
+                self.done = False
+            def is_alive(self):
+                return not self.done
+            def completed(self):
+                return self.done
+
+        staged = FakeStaged()
+        # Page remains on otp_screen for two 1.5s inspections while navigating after OTP submit,
+        # then transitions to callback_complete. Driver must NOT re-poll OTP or click resend.
+        page_states = iter([
+            {"state": "otp_screen", "url": "https://auth.openai.com/email-verification"},
+            {"state": "otp_screen", "url": "https://auth.openai.com/email-verification"},
+            {"state": "otp_screen", "url": "https://auth.openai.com/email-verification"},
+            {"state": "callback_complete", "url": "http://localhost:1455/auth/callback?code=ok"},
+        ])
+
+        fill_calls = []
+        resend_calls = []
+
+        def fake_rpc(method, params):
+            if method == "match_email_sources":
+                return [{}]
+            fill_calls.append("otp_rpc")
+            return {"code": "654321", "provenance": {"received_at": "2026-12-27T21:00:02Z", "message_id": "msg-once"}}
+
+        def fake_cua(payload, *, log=False, timeout=35):
+            code = payload["code"]
+            if "PAGE_STATE=" in code:
+                snap = next(page_states)
+                if snap["state"] == "callback_complete":
+                    staged.done = True
+                return "PAGE_STATE=" + json.dumps(snap)
+            if "RESEND_RESULT=" in code:
+                resend_calls.append("resend")
+                return 'RESEND_RESULT={"clicked": true, "status": 200, "retry_after": null}'
+            fill_calls.append("submit")
+            return "submitted"
+
+        row = {"id": "seat-1", "email": "seat@example.test", "workspace_id": "ws-target", "provider": "auth0"}
+        res = relogin.drive_oauth_login_fmu(
+            row,
+            88,
+            staged,
+            otp_state,
+            "2026-12-27T21:00:00Z",
+            call=fake_rpc,
+            cua_call=fake_cua,
+            step_interval=1.5,
+            otp_post_submit_grace=15.0,
+            now_fn=lambda: clock[0],
+            monotonic_fn=lambda: mono[0],
+            sleep_fn=fake_sleep,
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(fill_calls, ["otp_rpc", "submit"])
+        self.assertEqual(resend_calls, [])
+
+    def test_run_relogin_transient_vs_hard_stop_tab_cleanup_and_lock_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config_home = home / "qs"
+            codex_dir = config_home / "codex"
+            codex_home = home / ".codex"
+            codex_dir.mkdir(parents=True)
+            codex_home.mkdir(parents=True)
+
+            accounts_path = codex_dir / "accounts.json"
+            accounts_path.write_text(json.dumps({
+                "version": 1,
+                "active_account_id": "",
+                "accounts": [
+                    {"id": "s-transient", "name": "TransientSeat", "email": "t@example.test", "auth_mode": "chat_g_p_t",
+                     "auth_data": {"type": "chat_g_p_t", "access_token": "a1", "refresh_token": "r1", "account_id": "ws-1"}},
+                    {"id": "s-mismatch", "name": "MismatchSeat", "email": "m@example.test", "auth_mode": "chat_g_p_t",
+                     "auth_data": {"type": "chat_g_p_t", "access_token": "a2", "refresh_token": "r2", "account_id": "ws-2"}},
+                    {"id": "s-captcha", "name": "CaptchaSeat", "email": "c@example.test", "auth_mode": "chat_g_p_t",
+                     "auth_data": {"type": "chat_g_p_t", "access_token": "a3", "refresh_token": "r3", "account_id": "ws-3"}},
+                ],
+            }), encoding="utf-8")
+            (codex_dir / "auth_status.json").write_text(json.dumps({
+                "version": 1,
+                "accounts": {
+                    "s-transient": {"status": "invalid", "reason": "token_revoked", "token_hash": relogin.refresh_token_fingerprint("r1")},
+                    "s-mismatch": {"status": "invalid", "reason": "token_revoked", "token_hash": relogin.refresh_token_fingerprint("r2")},
+                    "s-captcha": {"status": "invalid", "reason": "token_revoked", "token_hash": relogin.refresh_token_fingerprint("r3")},
+                },
+            }), encoding="utf-8")
+
+            next_tab = [200]
+            closed_tabs = []
+
+            def fake_open(_url):
+                next_tab[0] += 1
+                return next_tab[0]
+
+            class FakeStaged:
+                def __init__(self, stage_dir, _name):
+                    self.auth_url = "https://auth.openai.com/oauth/authorize"
+                    self.staged_accounts = Path(stage_dir) / "accounts.json"
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+                def is_alive(self):
+                    return False
+                def completed(self):
+                    return False
+
+            def fake_drive(row, *_args, **_kwargs):
+                if row["id"] == "s-transient":
+                    raise relogin.WorkflowError("broker_timeout")
+                if row["id"] == "s-mismatch":
+                    raise relogin.WorkflowError("identity_mismatch_email")
+                raise relogin.WorkflowError("human_verification_required")
+
+            # Parent holds relogin.lock; lock_held=True must run without deadlocking.
+            with relogin.lock_relogin(config_home, timeout=1.0):
+                with patch.dict(os.environ, {"QUOTASWITCH_HOME": str(config_home), "CODEX_HOME": str(codex_home)}, clear=True), \
+                     patch.object(relogin, "fetch_usage_rows", return_value=[]), \
+                     patch.object(relogin, "match", return_value={"status": "mailbox_matched", "matches": 1}), \
+                     patch.object(relogin, "start_staged_codex_login", side_effect=FakeStaged), \
+                     patch.object(relogin, "open_relogin_tab", side_effect=fake_open), \
+                     patch.object(relogin, "close_relogin_tab", side_effect=closed_tabs.append), \
+                     patch.object(relogin, "drive_oauth_login_fmu", side_effect=fake_drive):
+                    summary = relogin.run_relogin(
+                        all_invalid=True,
+                        no_activate=True,
+                        inter_account_delay=0.0,
+                        lock_held=True,
+                        sleep_fn=lambda *_: None,
+                    )
+
+            self.assertEqual(summary["failed_count"], 1)
+            self.assertEqual([x["account_id"] for x in summary["failed"]], ["s-transient"])
+            self.assertEqual(summary["failed"][0]["chrome_tab_id"], None)
+            self.assertEqual(summary["hard_stopped_count"], 2)
+            # Sorted by email: c@ (tab 201, captcha kept open), m@ (tab 202, closed), t@ (tab 203, closed).
+            self.assertEqual([x["account_id"] for x in summary["hard_stopped"]], ["s-captcha", "s-mismatch"])
+            self.assertEqual(closed_tabs, [202, 203])
+            captcha_entry = [x for x in summary["hard_stopped"] if x["account_id"] == "s-captcha"][0]
+            self.assertEqual(captcha_entry["chrome_tab_id"], 201)
 
 
 @unittest.skipIf(Broker is None, "Run with installed Agent Autofill Python for broker integration")
