@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
@@ -95,6 +97,22 @@ func (a *App) requireCodexStore() (*codex.Store, int) {
 	return a.CodexStore, 0
 }
 
+func codexTokenExpiry(acct codex.StoredAccount) *time.Time {
+	if claims := codex.ParseIDTokenClaims(acct.AuthData.AccessToken); claims.ExpiresAt != nil {
+		t := *claims.ExpiresAt
+		return &t
+	}
+	if claims := codex.ParseIDTokenClaims(acct.AuthData.IDToken); claims.ExpiresAt != nil {
+		t := *claims.ExpiresAt
+		return &t
+	}
+	if acct.AuthMode == codex.AuthModeAPIKey && acct.SubscriptionExpiresAt != nil {
+		t := *acct.SubscriptionExpiresAt
+		return &t
+	}
+	return nil
+}
+
 func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStore, now time.Time, fetchUsage bool) []accountRow {
 	activeID := ""
 	if data.ActiveAccountID != nil {
@@ -121,18 +139,8 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 		} else if emailCounts[strings.ToLower(email)] > 1 {
 			alias = acct.WorkspaceLabel()
 		}
-		claims := codex.ParseIDTokenClaims(acct.AuthData.IDToken)
-		var expiresAt *time.Time
-		expired := false
-		if claims.ExpiresAt != nil {
-			t := *claims.ExpiresAt
-			expiresAt = &t
-			expired = !t.After(now)
-		} else if acct.AuthMode == codex.AuthModeAPIKey && acct.SubscriptionExpiresAt != nil {
-			t := *acct.SubscriptionExpiresAt
-			expiresAt = &t
-			expired = !t.After(now)
-		}
+		expiresAt := codexTokenExpiry(acct)
+		expired := expiresAt != nil && !expiresAt.After(now)
 		authStatus, authReason, authCheckedAt, authRetryAt := codex.BaselineAuthStatus(acct, now)
 		created := acct.CreatedAt
 		rows[i] = accountRow{
@@ -217,10 +225,9 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 					if persisted == nil {
 						continue
 					}
-					if claims := codex.ParseIDTokenClaims(persisted.AuthData.IDToken); claims.ExpiresAt != nil {
-						t := *claims.ExpiresAt
-						rows[i].ExpiresAt = &t
-						rows[i].Expired = !t.After(checkNow)
+					if exp := codexTokenExpiry(*persisted); exp != nil {
+						rows[i].ExpiresAt = exp
+						rows[i].Expired = !exp.After(checkNow)
 					}
 					if persisted.AuthStatusMatchesCurrentToken() {
 						rows[i].AuthStatus = persisted.AuthStatus
@@ -687,6 +694,9 @@ func (a *App) cmdCodexRotate(args []string) int {
 		return a.rotateCodexOnce(*relaunch, *closeDesktop, *force, *noAutoContinue)
 	}
 	if *watch {
+		watchCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		a.ensureWatchAutoRelogin(watchCtx)
 		var lastIgnite time.Time
 		ignEvery := *igniteInterval
 		if ignEvery < 10*time.Second {
@@ -804,6 +814,56 @@ func (a *App) rotateCodexOnce(relaunch, closeDesktop, force, noAutoContinue bool
 	return a.rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContinue, false).ExitCode
 }
 
+func (a *App) autoReloginStateDir() string {
+	if a.Store != nil && strings.TrimSpace(a.Store.Dir) != "" {
+		return a.Store.Dir
+	}
+	if a.CodexStore != nil {
+		return a.CodexStore.SwitcherDir
+	}
+	return ""
+}
+
+func (a *App) ensureWatchAutoRelogin(ctx context.Context) {
+	if a.CodexStore == nil {
+		return
+	}
+	if a.CodexAutoRelogin == nil {
+		a.CodexAutoRelogin = codex.NewAutoReloginer(a.CodexStore, a.autoReloginStateDir(), func(format string, args ...any) {
+			fmt.Fprintf(a.Err, format+"\n", args...)
+		})
+	}
+	a.CodexAutoRelogin.Start(ctx)
+}
+
+func (a *App) triggerCodexAutoRelogin(acct codex.StoredAccount, err error, source string) {
+	if a.CodexAutoRelogin == nil || acct.AuthMode != codex.AuthModeChatGPT || acct.ID == "" {
+		return
+	}
+	reason := strings.TrimSpace(acct.AuthStatusReason)
+	if err != nil {
+		status, errReason, _ := codex.AuthStatusForErrorAt(err, a.now())
+		if status != codex.AuthStatusInvalid && !acct.IsAuthInvalid() {
+			return
+		}
+		if errReason != "" {
+			reason = errReason
+		}
+	} else if !acct.IsAuthInvalid() {
+		return
+	}
+	if reason == "" {
+		reason = "relogin required"
+	}
+	a.CodexAutoRelogin.Trigger(codex.AutoReloginRequest{
+		AccountID: acct.ID,
+		Seat:      acct.DisplayName(),
+		Email:     acct.EmailString(),
+		Reason:    reason,
+		Source:    source,
+	})
+}
+
 func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore, relaunch, closeDesktop, noAutoContinue bool) codexRotateOutcome {
 	live, err := store.ReadLiveAuth()
 	if err != nil && !errors.Is(err, codex.ErrNoLiveAuth) {
@@ -815,16 +875,23 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 		liveRefresh = live.Tokens.RefreshToken
 	}
 	type check struct {
-		snap  codex.QuotaSnapshot
-		reset *codex.ConsumeResetResult
-		err   error
+		snap    codex.QuotaSnapshot
+		reset   *codex.ConsumeResetResult
+		err     error
+		skipped bool
 	}
+	now := a.now()
 	results := make([]check, len(data.Accounts))
 	workers := make(chan struct{}, codexUsageWorkers)
 	var wg sync.WaitGroup
 	checked := 0
 	for i, acct := range data.Accounts {
 		if acct.AuthMode != codex.AuthModeChatGPT {
+			continue
+		}
+		if acct.ShouldSkipInvalidPoll(now) {
+			results[i].skipped = true
+			a.triggerCodexAutoRelogin(acct, nil, "autoswitch_pool")
 			continue
 		}
 		checked++
@@ -853,6 +920,7 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 			}
 		}
 		if result.err != nil {
+			a.triggerCodexAutoRelogin(acct, result.err, "autoswitch_pool")
 			status := usage.ShortError(result.err)
 			failures = append(failures, map[string]string{"account_id": acct.ID, "error": status})
 			if !a.JSON {
@@ -874,10 +942,10 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 			}
 		}
 	}
-	if activeIdx >= 0 && results[activeIdx].err == nil && codexSigninQuotaLow(results[activeIdx].snap) {
+	if activeIdx >= 0 && !results[activeIdx].skipped && results[activeIdx].err == nil && codexSigninQuotaLow(results[activeIdx].snap) {
 		bestIdx := -1
 		for i, acct := range data.Accounts {
-			if i == activeIdx || acct.AuthMode != codex.AuthModeChatGPT || results[i].err != nil || !results[i].snap.CandidateAvailable() {
+			if i == activeIdx || acct.AuthMode != codex.AuthModeChatGPT || results[i].skipped || results[i].err != nil || !results[i].snap.CandidateAvailable() {
 				continue
 			}
 			if bestIdx < 0 || codexOAuthCandidateBetter(results[i].snap, results[bestIdx].snap, a.now()) {
@@ -976,6 +1044,9 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	if activeIdx >= 0 && (!force || preferResetActive) {
 		activeAcct := data.Accounts[activeIdx]
 		snap, resetRes, uErr := a.CodexUsage.FetchUsageWithAutoReset(ctx, store, activeAcct, codexRunning)
+		if uErr != nil {
+			a.triggerCodexAutoRelogin(activeAcct, uErr, "autoswitch_rotate")
+		}
 		if errors.Is(uErr, codex.ErrResetPending) || errors.Is(uErr, codex.ErrActiveChanged) || errors.Is(uErr, codex.ErrNotFound) {
 			return codexRotateOutcome{ExitCode: a.failCode("quota_error", "", "%v", uErr), ResetRedeemed: resetRes.Redeemed()}
 		}
@@ -1149,8 +1220,13 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		if cand.AuthMode == codex.AuthModeAPIKey {
 			continue
 		}
+		if cand.IsAuthInvalid() {
+			a.triggerCodexAutoRelogin(*cand, nil, "autoswitch_rotate")
+			continue
+		}
 		snap, uErr := a.CodexUsage.FetchUsageWithResets(ctx, store, *cand, false)
 		if uErr != nil {
+			a.triggerCodexAutoRelogin(*cand, uErr, "autoswitch_rotate")
 			continue
 		}
 		if snap.WeeklyResetDue() && snap.ResetCredits.HasAvailable(now) {
@@ -1613,8 +1689,13 @@ func (a *App) cmdCodexStatus(args []string) int {
 		}
 	}
 
+	var autoReloginState *codex.AutoReloginStateFile
+	if st, sErr := codex.LoadAutoReloginState(a.autoReloginStateDir()); sErr == nil && len(st.Seats) > 0 {
+		autoReloginState = st
+	}
+
 	if a.JSON {
-		return a.okJSON(map[string]any{
+		payload := map[string]any{
 			"provider":      "codex",
 			"accounts_path": store.AccountsPath(),
 			"live_auth":     store.LiveAuthPath(),
@@ -1626,7 +1707,11 @@ func (a *App) cmdCodexStatus(args []string) int {
 			"relays":        relayAccounts,
 			"active":        activeName,
 			"processes":     proc,
-		})
+		}
+		if autoReloginState != nil {
+			payload["auto_relogin"] = autoReloginState
+		}
+		return a.okJSON(payload)
 	}
 
 	fmt.Fprintf(a.Out, "Codex accounts store: %s (%d accounts: %d OAuth -> %d API-key -> %d relay)\n", store.AccountsPath(), len(data.Accounts), len(oauthSeats), len(officialAPIKeys), len(relayAccounts))
@@ -1636,7 +1721,28 @@ func (a *App) cmdCodexStatus(args []string) int {
 		fmt.Fprintf(a.Out, "Configured relays:    %s\n", strings.Join(relayAccounts, ", "))
 	}
 	fmt.Fprintf(a.Out, "Running processes:    Desktop=%d CLI=%d AppServer=%d\n", len(proc.DesktopPIDs), len(proc.CLIPIDs), len(proc.AppServerPIDs))
+	if autoReloginState != nil {
+		var parts []string
+		for _, id := range sortedAutoReloginIDs(autoReloginState.Seats) {
+			st := autoReloginState.Seats[id]
+			label := st.Seat
+			if label == "" {
+				label = id
+			}
+			parts = append(parts, fmt.Sprintf("%s=%s", label, st.LastOutcome))
+		}
+		fmt.Fprintf(a.Out, "Auto-relogin state:   %s\n", strings.Join(parts, ", "))
+	}
 	return 0
+}
+
+func sortedAutoReloginIDs(seats map[string]codex.AutoReloginSeatState) []string {
+	ids := make([]string, 0, len(seats))
+	for id := range seats {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 func (a *App) cmdListAllProviders(activeOnly, noSync, noUsage bool) int {

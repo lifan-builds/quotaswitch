@@ -137,7 +137,7 @@ func (s *Server) nativeQuota(ctx context.Context, cand CodexCandidate) (codex.Qu
 		} else if check.err == nil {
 			p.observeCodexQuota(cand.ID, owner, check.quota, true)
 		} else {
-			p.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, check.err, false)
+			p.observeCodexSeat(cand.Account, check.err, false, "gateway_quota")
 		}
 		return check.quota, check.err
 	}

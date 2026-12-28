@@ -36,6 +36,9 @@ type App struct {
 	CodexStore            *codex.Store
 	CodexUsage            *codex.UsageClient
 	CodexOps              *codex.ProcessOps
+	CodexAutoRelogin      *codex.AutoReloginer
+	CodexIgniteDelay      time.Duration
+	Sleep                 func(time.Duration)
 	OrcaExec              func(args []string) (stdout, stderr string, exitCode int, err error)
 	GHExec                func(args []string) (stdout, stderr string, exitCode int, err error)
 	CollectDiagnostics    func() (string, error)

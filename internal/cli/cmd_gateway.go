@@ -79,6 +79,11 @@ func (a *App) newGatewayServer(apiKey string) *gateway.Server {
 	srv.Logf = func(format string, args ...any) {
 		fmt.Fprintf(a.Err, "%s %s\n", a.now().Format(time.RFC3339), fmt.Sprintf(format, args...))
 	}
+	if a.CodexAutoRelogin != nil {
+		pool.AutoRelogin = a.CodexAutoRelogin
+	} else if a.CodexStore != nil {
+		pool.AutoRelogin = codex.NewAutoReloginer(a.CodexStore, a.autoReloginStateDir(), srv.Logf)
+	}
 	return srv
 }
 
@@ -107,6 +112,16 @@ func (a *App) cmdGatewayServe(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if srv.Pool.AutoRelogin != nil {
+		if srv.Pool.AutoRelogin.OnRecovered == nil {
+			srv.Pool.AutoRelogin.OnRecovered = func(codex.AutoReloginRequest) {
+				syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				srv.Pool.SyncSeatHeadroom(a.quotaContext(syncCtx, ""), srv.CodexUsage)
+			}
+		}
+		srv.Pool.AutoRelogin.Start(ctx)
+	}
 	srv.Pool.StartAuthAlerts(ctx)
 	go func() {
 		syncOnce := func() {

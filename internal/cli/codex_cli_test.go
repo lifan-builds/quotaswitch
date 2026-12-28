@@ -303,10 +303,10 @@ func TestCodexRotateSkipsInvalidRefreshAndPreservesSingleUseToken(t *testing.T) 
 	wsStale := "ws-stale"
 	wsGood := "ws-good"
 
-	// Candidate B: expired id_token + revoked refresh_token, even though access_token would return 100% usage.
+	// Candidate B: expired access_token + revoked refresh_token, even though /usage would return 100%.
 	_, _, err := codexStore.UpsertTokens(codex.TokenData{
 		IDToken:      makeCodexIDTokenAt(t, "stale@example.com", "sub-stale", wsStale, "team", testNow.Add(-time.Hour)),
-		AccessToken:  makeCodexIDTokenAt(t, "stale@example.com", "sub-stale", wsStale, "team", testNow.Add(24*time.Hour)),
+		AccessToken:  makeCodexIDTokenAt(t, "stale@example.com", "sub-stale", wsStale, "team", testNow.Add(-time.Hour)),
 		RefreshToken: "ref-revoked",
 		AccountID:    &wsStale,
 	}, "stale-acct", false, testNow)
@@ -314,10 +314,10 @@ func TestCodexRotateSkipsInvalidRefreshAndPreservesSingleUseToken(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Candidate C: expired id_token + single-use refresh_token ("ref-once-1" -> "ref-once-2").
+	// Candidate C: expired access_token + single-use refresh_token ("ref-once-1" -> "ref-once-2").
 	goodAcct, _, err := codexStore.UpsertTokens(codex.TokenData{
 		IDToken:      makeCodexIDTokenAt(t, "good@example.com", "sub-good", wsGood, "team", testNow.Add(-time.Hour)),
-		AccessToken:  makeCodexIDTokenAt(t, "good@example.com", "sub-good", wsGood, "team", testNow.Add(24*time.Hour)),
+		AccessToken:  makeCodexIDTokenAt(t, "good@example.com", "sub-good", wsGood, "team", testNow.Add(-time.Hour)),
 		RefreshToken: "ref-once-1",
 		AccountID:    &wsGood,
 	}, "good-acct", false, testNow)

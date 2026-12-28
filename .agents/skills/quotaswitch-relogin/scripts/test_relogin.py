@@ -803,6 +803,249 @@ class WorkflowTests(unittest.TestCase):
                 sleep_fn=slept.append,
             )
 
+    def test_direct_fmu_driver_auth0_email_otp_resend_workspace_and_callback(self):
+        clock = [datetime(2026, 12, 27, 21, 0, 0, tzinfo=timezone.utc)]
+        otp_state = relogin.OtpStateStore(None)
+        sleeps = []
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            clock[0] = clock[0] + timedelta(seconds=sec)
+
+        class FakeStaged:
+            def __init__(self):
+                self.done = False
+            def is_alive(self):
+                return not self.done
+            def completed(self):
+                return self.done
+
+        staged = FakeStaged()
+        page_states = iter([
+            {"state": "email_screen", "url": "https://auth.openai.com/log-in", "has_google_btn": True},
+            {"state": "password_screen", "url": "https://auth.openai.com/log-in/password", "has_otp_switch": True},
+            {"state": "otp_screen", "url": "https://auth.openai.com/email-verification"},
+            {"state": "workspace_screen", "url": "https://auth.openai.com/workspace", "has_matching_workspace": True, "workspace_count": 2, "has_continue_btn": True},
+            {"state": "callback_complete", "url": "http://localhost:1455/auth/callback?code=abc"},
+        ])
+
+        otp_attempts = [0]
+        def fake_rpc(method, params):
+            if method == "match_email_sources":
+                return [{}]
+            otp_attempts[0] += 1
+            # First OTP poll returns stale code before resend; after resend returns fresh code.
+            if otp_attempts[0] <= 10:
+                return {"code": "111111", "provenance": {"received_at": "2026-12-27T20:55:00Z", "message_id": "stale-1"}}
+            return {"code": "654321", "provenance": {"received_at": clock[0].strftime("%Y-%m-%dT%H:%M:%SZ"), "message_id": "fresh-2"}}
+
+        actions = []
+        def fake_cua(payload, *, log=False, timeout=35):
+            self.assertFalse(log)
+            code = payload["code"]
+            if "PAGE_STATE=" in code:
+                snap = next(page_states)
+                if snap["state"] == "callback_complete":
+                    staged.done = True
+                return "PAGE_STATE=" + json.dumps(snap)
+            if "RESEND_RESULT=" in code:
+                actions.append("resend")
+                return 'RESEND_RESULT={"clicked": true, "status": 200, "retry_after": null}'
+            if "ACTION_RESULT=" in code:
+                actions.append("action")
+                return 'ACTION_RESULT={"ok": true}'
+            actions.append("fill_otp")
+            return "submitted"
+
+        row = {"id": "seat-1", "email": "seat@example.test", "workspace_id": "ws-target", "provider": "auth0"}
+        res = relogin.drive_oauth_login_fmu(
+            row,
+            88,
+            staged,
+            otp_state,
+            "2026-12-27T21:00:00Z",
+            call=fake_rpc,
+            cua_call=fake_cua,
+            step_interval=1.0,
+            now_fn=lambda: clock[0],
+            sleep_fn=fake_sleep,
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertIn("resend", actions)
+        self.assertIn("fill_otp", actions)
+
+    def test_direct_fmu_driver_hard_stops_on_captcha_2fa_and_ambiguous_workspace(self):
+        class FakeStaged:
+            def is_alive(self):
+                return True
+            def completed(self):
+                return False
+
+        cases = [
+            ({"state": "captcha", "url": "https://auth.openai.com/challenge"}, "human_verification_required"),
+            ({"state": "google_2fa", "url": "https://accounts.google.com/signin/challenge"}, "google_2fa_required"),
+            (
+                {"state": "workspace_screen", "url": "https://auth.openai.com/workspace", "has_matching_workspace": False, "workspace_count": 3, "has_continue_btn": True},
+                "workspace_selection_ambiguous",
+            ),
+        ]
+        row = {"id": "seat-1", "email": "seat@example.test", "workspace_id": "ws-target", "provider": "auth0"}
+        for snap, expected in cases:
+            with self.subTest(expected=expected):
+                with self.assertRaisesRegex(relogin.WorkflowError, f"^{expected}$"):
+                    relogin.drive_oauth_login_fmu(
+                        row,
+                        88,
+                        FakeStaged(),
+                        relogin.OtpStateStore(None),
+                        "2026-12-27T21:00:00Z",
+                        cua_call=lambda payload, **_: "PAGE_STATE=" + json.dumps(snap),
+                        sleep_fn=lambda *_: None,
+                    )
+
+    def test_lock_relogin_rejects_concurrent_holder_and_run_all_invalid_preserves_active_and_paces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config_home = home / "qs"
+            codex_dir = config_home / "codex"
+            codex_home = home / ".codex"
+            codex_dir.mkdir(parents=True)
+            codex_home.mkdir(parents=True)
+
+            # Verify cross-process relogin.lock rejects concurrent runner immediately when lock_timeout=0.
+            with relogin.lock_relogin(config_home, timeout=1.0):
+                with self.assertRaisesRegex(relogin.WorkflowError, "^relogin_already_running$"):
+                    with relogin.lock_relogin(config_home, timeout=0.0):
+                        pass
+
+            # Seed 2 invalid seats (one active marked via auth_status.json, one inactive via health.json reauth_needed)
+            # and ZERO healthy seats — direct driver must still work without a helper GPT seat!
+            ref1 = "ref-old-1"
+            ref2 = "ref-old-2"
+            accounts_path = codex_dir / "accounts.json"
+            accounts_path.write_text(json.dumps({
+                "version": 1,
+                "active_account_id": "seat-active",
+                "accounts": [
+                    {
+                        "id": "seat-active",
+                        "name": "ActiveSeat",
+                        "email": "active@example.test",
+                        "auth_mode": "chat_g_p_t",
+                        "auth_data": {"type": "chat_g_p_t", "access_token": "old-a1", "refresh_token": ref1, "account_id": "ws-1"},
+                    },
+                    {
+                        "id": "seat-inactive",
+                        "name": "InactiveSeat",
+                        "email": "inactive@example.test",
+                        "auth_mode": "chat_g_p_t",
+                        "auth_data": {"type": "chat_g_p_t", "access_token": "old-a2", "refresh_token": ref2, "account_id": "ws-2"},
+                    },
+                ],
+            }), encoding="utf-8")
+            (codex_dir / "auth_status.json").write_text(json.dumps({
+                "version": 1,
+                "accounts": {
+                    "seat-active": {
+                        "status": "invalid",
+                        "reason": "relogin required: token_revoked",
+                        "token_hash": relogin.refresh_token_fingerprint(ref1),
+                    }
+                },
+            }), encoding="utf-8")
+            (config_home / "health.json").write_text(json.dumps({
+                "active": {
+                    "InactiveSeat/codex/refresh_failed": {
+                        "account_alias": "InactiveSeat",
+                        "bucket": "codex",
+                        "error_class": "refresh_failed",
+                        "state": "reauth_needed",
+                    }
+                },
+                "unread": [],
+            }), encoding="utf-8")
+            live_auth_path = codex_home / "auth.json"
+            live_auth_original = '{"tokens":{"refresh_token":"live-untouched"}}\n'
+            live_auth_path.write_text(live_auth_original, encoding="utf-8")
+
+            sleeps = []
+            order = []
+
+            class FakeStagedCtx:
+                def __init__(self, stage_dir, row_name):
+                    self.stage_dir = Path(stage_dir)
+                    self.row_name = row_name
+                    self.staged_accounts = self.stage_dir / "accounts.json"
+                    self.auth_url = "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"
+                    self.done = False
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+                def is_alive(self):
+                    return not self.done
+                def completed(self):
+                    return self.done and self.staged_accounts.is_file()
+                def wait(self, timeout=30):
+                    return 0
+                def close(self):
+                    pass
+
+            def fake_start_staged(stage_dir, alias_name, **kwargs):
+                return FakeStagedCtx(stage_dir, alias_name)
+
+            def fake_drive(row, tab_id, staged, otp_state, initial_since_ts, **kwargs):
+                order.append(row["id"])
+                if row["id"] == "seat-inactive":
+                    raise relogin.WorkflowError("human_verification_required")
+                staged.staged_accounts.write_text(json.dumps({
+                    "accounts": [{
+                        "email": row["email"],
+                        "plan_type": "team",
+                        "auth_data": {
+                            "id_token": "id-new",
+                            "access_token": "acc-new",
+                            "refresh_token": "ref-new",
+                            "account_id": row["workspace_id"],
+                        },
+                    }]
+                }), encoding="utf-8")
+                staged.done = True
+                return {"status": "completed", "summary": "ok"}
+
+            with patch.dict(os.environ, {"QUOTASWITCH_HOME": str(config_home), "CODEX_HOME": str(codex_home)}, clear=True), \
+                 patch.object(relogin, "fetch_usage_rows", return_value=[]), \
+                 patch.object(relogin, "match", return_value={"status": "mailbox_matched", "matches": 1}), \
+                 patch.object(relogin, "start_staged_codex_login", side_effect=fake_start_staged), \
+                 patch.object(relogin, "open_relogin_tab", return_value=101), \
+                 patch.object(relogin, "close_relogin_tab"), \
+                 patch.object(relogin, "drive_oauth_login_fmu", side_effect=fake_drive), \
+                 patch.object(relogin, "verify_renewed_row", return_value={"id": "seat-active", "email": "active@example.test", "alias": "ActiveSeat", "plan": "team", "remaining_percent": 100, "reset_credits": 0}):
+                summary = relogin.run_relogin(
+                    all_invalid=True,
+                    no_activate=True,
+                    inter_account_delay=12.0,
+                    sleep_fn=sleeps.append,
+                )
+
+            self.assertEqual(summary["status"], "partial")
+            self.assertEqual(summary["mode"], "all_invalid")
+            self.assertEqual(summary["driver"], "direct")
+            self.assertTrue(summary["no_activate"])
+            self.assertEqual(summary["total"], 2)
+            self.assertEqual(summary["recovered_count"], 1)
+            self.assertEqual(summary["hard_stopped_count"], 1)
+            # Inactive seat runs before active seat; 12s delay between seats.
+            self.assertEqual(order, ["seat-inactive", "seat-active"])
+            self.assertEqual(sleeps, [12.0])
+            self.assertEqual(summary["recovered"][0]["account_id"], "seat-active")
+            self.assertEqual(summary["hard_stopped"][0]["account_id"], "seat-inactive")
+            self.assertEqual(summary["hard_stopped"][0]["reason"], "human_verification_required")
+            # Active account ID and live ~/.codex/auth.json are preserved under --no-activate.
+            updated = json.loads(accounts_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["active_account_id"], "seat-active")
+            self.assertEqual(live_auth_path.read_text(encoding="utf-8"), live_auth_original)
+
 
 @unittest.skipIf(Broker is None, "Run with installed Agent Autofill Python for broker integration")
 class InstalledBrokerTests(unittest.TestCase):

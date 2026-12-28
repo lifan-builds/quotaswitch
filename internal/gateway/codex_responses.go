@@ -155,7 +155,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
 			}
 			if cand.AuthMode == codex.AuthModeChatGPT && healthClass(doErr) == "refresh_failed" {
-				s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, doErr, false)
+				s.Pool.observeCodexSeat(cand.Account, doErr, false, "gateway_responses")
 				lastStatus, lastErr = status, errors.New("OAuth seat refresh failed")
 				return false, false, 0, nil
 			}
@@ -227,7 +227,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				lastErr = outcome.err
 				s.Pool.alertCodex(cand, lastStatus, outcome.err)
 				if cand.AuthMode == codex.AuthModeChatGPT && healthClass(outcome.err) == "refresh_failed" {
-					s.Pool.observeSeat(registry.SafeAlias(cand.Account.Name, cand.ID), BackendCodex, outcome.err, false)
+					s.Pool.observeCodexSeat(cand.Account, outcome.err, false, "gateway_responses")
 				}
 				if !cfg.native && !outcome.committed && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexQuotaLimitError(lastStatus, outcome.err.Error()) {
 					resetAttempted = true

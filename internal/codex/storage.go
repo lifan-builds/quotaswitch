@@ -942,7 +942,7 @@ func (s *Store) UpdateAuthStatus(accountID, status, reason string, checkedAt tim
 		rec.Status = AuthStatusInvalid
 		rec.RetryAt = nil
 		if trimmedStatus == AuthStatusInvalid {
-			rec.Failures = max(prev.Failures, acct.AuthStatusFailures, 2)
+			rec.Failures = max(prev.Failures, acct.AuthStatusFailures, 1) + 1
 		} else {
 			rec.Failures = max(prev.Failures, acct.AuthStatusFailures)
 		}

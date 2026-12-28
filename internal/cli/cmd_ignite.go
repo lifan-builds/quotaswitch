@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	defaultIgniteInterval = 1 * time.Minute
-	igniteCooldown        = 3 * time.Minute
-	igniteTimeout         = 60 * time.Second
+	defaultIgniteInterval    = 1 * time.Minute
+	igniteCooldown           = 3 * time.Minute
+	igniteTimeout            = 60 * time.Second
+	defaultCodexIgniteDelay  = 12 * time.Second
+	watchCodexIgniteMaxSeats = 2
 )
 
 type igniteItem struct {
@@ -105,8 +107,39 @@ func (a *App) cmdIgnite(args []string) int {
 	return exit
 }
 
+func (a *App) codexIgniteDelay() time.Duration {
+	if a.CodexIgniteDelay < 0 {
+		return 0
+	}
+	if a.CodexIgniteDelay > 0 {
+		return a.CodexIgniteDelay
+	}
+	return defaultCodexIgniteDelay
+}
+
+func (a *App) sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	if a.Sleep != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		a.Sleep(d)
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (a *App) runWatchIgnite(prov string) {
-	report := a.ignitePools(prov, "", false, false)
+	report := a.ignitePoolsWithLimit(prov, "", false, false, watchCodexIgniteMaxSeats)
 	for _, item := range report.Ignited {
 		if item.Model != "" {
 			fmt.Fprintf(a.Out, "Auto-ignited %s %s [%s, %s] via %s.\n", item.Provider, item.Account, item.Group, item.Window, item.Model)
@@ -120,6 +153,10 @@ func (a *App) runWatchIgnite(prov string) {
 }
 
 func (a *App) ignitePools(prov, query string, force, dryRun bool) igniteReport {
+	return a.ignitePoolsWithLimit(prov, query, force, dryRun, 0)
+}
+
+func (a *App) ignitePoolsWithLimit(prov, query string, force, dryRun bool, maxCodexPerCycle int) igniteReport {
 	report := igniteReport{
 		Provider:      prov,
 		DryRun:        dryRun,
@@ -138,7 +175,22 @@ func (a *App) ignitePools(prov, query string, force, dryRun bool) igniteReport {
 	state := loadIgniteState(storeDir)
 	dirty := false
 
-	ctx, cancel := context.WithTimeout(context.Background(), igniteTimeout)
+	timeout := igniteTimeout
+	if (prov == "codex" || prov == "all") && !dryRun && maxCodexPerCycle == 0 && a.CodexStore != nil {
+		if delay := a.codexIgniteDelay(); delay > 0 {
+			if data, err := a.CodexStore.Load(); err == nil && len(data.Accounts) > 1 {
+				scaled := time.Duration(len(data.Accounts))*delay + igniteTimeout
+				if scaled > 5*time.Minute {
+					scaled = 5 * time.Minute
+				}
+				if scaled > timeout {
+					timeout = scaled
+				}
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	if prov == "agy" || prov == "all" {
@@ -147,7 +199,7 @@ func (a *App) ignitePools(prov, query string, force, dryRun bool) igniteReport {
 		}
 	}
 	if prov == "codex" || prov == "all" {
-		if a.igniteCodexPool(ctx, query, force, dryRun, now, state, &report) {
+		if a.igniteCodexPool(ctx, query, force, dryRun, maxCodexPerCycle, now, state, &report) {
 			dirty = true
 		}
 	}
@@ -325,7 +377,7 @@ func (a *App) igniteAgyPool(ctx context.Context, query string, force, dryRun boo
 	return dirty
 }
 
-func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun bool, now time.Time, state map[string]time.Time, report *igniteReport) bool {
+func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun bool, maxPerCycle int, now time.Time, state map[string]time.Time, report *igniteReport) bool {
 	if a.CodexStore == nil || !a.CodexStore.Exists() || a.CodexUsage == nil {
 		return false
 	}
@@ -369,11 +421,24 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 	}
 	jobs := make([]codexJob, 0, len(targets))
 	for _, acct := range targets {
+		if !force && acct.ShouldSkipInvalidPoll(now) {
+			a.triggerCodexAutoRelogin(acct, nil, "autoswitch_ignite")
+			report.Skipped = append(report.Skipped, igniteItem{
+				Provider: "codex",
+				Account:  acct.DisplayName(),
+				Group:    "Codex",
+				Status:   "auth_invalid_backoff",
+			})
+			continue
+		}
 		if !force && now.Before(state[igniteStateKey("codex", acct.ID, "codex")]) {
 			report.Skipped = append(report.Skipped, igniteItem{Provider: "codex", Account: acct.DisplayName(), Group: "Codex", Status: "cooldown"})
 			continue
 		}
 		jobs = append(jobs, codexJob{acct: acct})
+	}
+	if len(jobs) == 0 {
+		return false
 	}
 
 	workers := codexUsageWorkers
@@ -409,6 +474,8 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 	}
 
 	dirty := false
+	stagger := a.codexIgniteDelay()
+	warmedThisCycle := 0
 	for _, job := range jobs {
 		acct := job.acct
 		if fresh, ok := freshByID[acct.ID]; ok {
@@ -417,6 +484,7 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 		label := acct.DisplayName()
 		key := igniteStateKey("codex", acct.ID, "codex")
 		if job.err != nil {
+			a.triggerCodexAutoRelogin(acct, job.err, "autoswitch_ignite")
 			report.Errors = append(report.Errors, igniteItem{
 				Provider: "codex",
 				Account:  label,
@@ -450,7 +518,30 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 			})
 			continue
 		}
+		if maxPerCycle > 0 && warmedThisCycle >= maxPerCycle {
+			report.Skipped = append(report.Skipped, igniteItem{
+				Provider: "codex",
+				Account:  label,
+				Group:    "Codex",
+				Window:   win,
+				Status:   "deferred",
+			})
+			continue
+		}
+		if warmedThisCycle > 0 && stagger > 0 {
+			if err := a.sleepWithContext(ctx, stagger); err != nil {
+				report.Skipped = append(report.Skipped, igniteItem{
+					Provider: "codex",
+					Account:  label,
+					Group:    "Codex",
+					Window:   win,
+					Status:   "deferred",
+				})
+				continue
+			}
+		}
 		if wErr := a.CodexUsage.WarmupAccount(ctx, a.CodexStore, acct, acct.ID == activeID && codexRunning); wErr != nil {
+			a.triggerCodexAutoRelogin(acct, wErr, "autoswitch_ignite")
 			report.Errors = append(report.Errors, igniteItem{
 				Provider: "codex",
 				Account:  label,
@@ -461,6 +552,7 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 			})
 			continue
 		}
+		warmedThisCycle++
 		state[key] = now.Add(igniteCooldown)
 		dirty = true
 		report.Ignited = append(report.Ignited, igniteItem{

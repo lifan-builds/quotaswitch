@@ -295,16 +295,18 @@ func TestCodexIgniteFailureNeverRecordsCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
+	statusCode := atomic.Int32{}
+	statusCode.Store(http.StatusForbidden)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		http.Error(w, "forbidden", http.StatusForbidden)
+		http.Error(w, "err", int(statusCode.Load()))
 	}))
 	defer srv.Close()
 	run := func(at time.Time) string {
 		app, _, stderr := env.app("")
 		app.CodexStore = store
 		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
-		app.CodexUsage = &codex.UsageClient{UsageURL: srv.URL, HTTPClient: srv.Client()}
+		app.CodexUsage = &codex.UsageClient{UsageURL: srv.URL, HTTPClient: srv.Client(), Now: func() time.Time { return at }}
 		app.Now = func() time.Time { return at }
 		app.runWatchIgnite("codex")
 		return stderr.String()
@@ -315,9 +317,185 @@ func TestCodexIgniteFailureNeverRecordsCooldown(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(env.storeDir, "ignite_state.json")); !os.IsNotExist(err) {
 		t.Fatalf("expected no ignite_state.json written on failure, stat err=%v", err)
 	}
-	if log := run(testNow.Add(time.Minute)); strings.Count(log, "forbidden") != 1 || calls.Load() != 2 {
-		t.Fatalf("expected retry without failure cooldown: log=%q calls=%d", log, calls.Load())
+	// Auth-invalid seat backs off for 5m instead of hammering OpenAI every minute.
+	if log := run(testNow.Add(time.Minute)); log != "" || calls.Load() != 1 {
+		t.Fatalf("expected invalid-poll backoff at +1m: log=%q calls=%d", log, calls.Load())
 	}
+	// Once 5m invalid-poll backoff expires, it probes again (still never recording ignite cooldown).
+	if log := run(testNow.Add(5 * time.Minute)); strings.Count(log, "forbidden") != 1 || calls.Load() != 2 {
+		t.Fatalf("expected retry after invalid-poll backoff: log=%q calls=%d", log, calls.Load())
+	}
+}
+
+func TestCodexIgniteStaggersAndCapsWatchBurst(t *testing.T) {
+	now := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+	env := newTestEnv(t, false)
+	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-store"), filepath.Join(env.dir, "codex-home"))
+	var accounts []codex.StoredAccount
+	for i := 1; i <= 4; i++ {
+		ws := "ws-burst-" + string(rune('0'+i))
+		email := "burst" + string(rune('0'+i)) + "@codex.test"
+		accounts = append(accounts, codex.StoredAccount{
+			ID:       "c" + string(rune('0'+i)),
+			Name:     "seat-" + string(rune('0'+i)),
+			Email:    &email,
+			AuthMode: codex.AuthModeChatGPT,
+			AuthData: codex.AuthData{AccessToken: "tok", AccountID: &ws},
+		})
+	}
+	if err := codexStore.Save(&codex.AccountsStore{Version: 1, Accounts: accounts}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var warmed []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/usage":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "team",
+				"rate_limit": map[string]any{
+					"primary_window":   map[string]any{"used_percent": 0, "limit_window_seconds": 18000, "reset_at": now.Add(5 * time.Hour).Unix()},
+					"secondary_window": map[string]any{"used_percent": 0, "limit_window_seconds": 604800, "reset_at": now.Add(7 * 24 * time.Hour).Unix()},
+				},
+			})
+		case "/warmup":
+			mu.Lock()
+			warmed = append(warmed, r.Header.Get("chatgpt-account-id"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\"}\n\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var sleeps []time.Duration
+	makeApp := func(at time.Time) *App {
+		app, _, _ := env.app("")
+		app.Now = func() time.Time { return at }
+		app.CodexStore = codexStore
+		app.CodexIgniteDelay = 12 * time.Second
+		app.Sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.CodexUsage = &codex.UsageClient{
+			UsageURL:   srv.URL + "/usage",
+			WarmupURL:  srv.URL + "/warmup",
+			HTTPClient: srv.Client(),
+			Now:        func() time.Time { return at },
+		}
+		return app
+	}
+
+	// Watch cycle 1 caps ignition at 2 seats with a 12s stagger between them.
+	makeApp(now).runWatchIgnite("codex")
+	if len(warmed) != 2 {
+		t.Fatalf("watch cycle 1 warmed %d seats (%v), want cap of 2", len(warmed), warmed)
+	}
+	if len(sleeps) != 1 || sleeps[0] != 12*time.Second {
+		t.Fatalf("watch cycle 1 sleeps = %v, want [12s]", sleeps)
+	}
+
+	// Watch cycle 2 (1m later) ignites the remaining 2 deferred seats with 12s stagger.
+	makeApp(now.Add(time.Minute)).runWatchIgnite("codex")
+	if len(warmed) != 4 {
+		t.Fatalf("watch cycle 2 warmed total %d seats (%v), want 4", len(warmed), warmed)
+	}
+	if len(sleeps) != 2 || sleeps[1] != 12*time.Second {
+		t.Fatalf("watch cycle 2 sleeps = %v, want [12s 12s]", sleeps)
+	}
+}
+
+func TestMaintainPooledCodexBackoffAndTriggersAutoRelogin(t *testing.T) {
+	now := time.Date(2026, 12, 27, 19, 0, 0, 0, time.UTC)
+	env := newTestEnv(t, false)
+	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-store"), filepath.Join(env.dir, "codex-home"))
+	ws := "ws-pool-invalid"
+	acct, _, err := codexStore.UpsertTokens(codex.TokenData{
+		IDToken:      makeCodexIDTokenAt(t, "pool@example.com", "sub-pool", ws, "team", now.Add(time.Hour)),
+		AccessToken:  makeCodexIDTokenAt(t, "pool@example.com", "sub-pool", ws, "team", now.Add(24*time.Hour)),
+		RefreshToken: "ref-pool-revoked",
+		AccountID:    &ws,
+	}, "pool-seat", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var usageHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"token_revoked","message":"revoked"}}`))
+			return
+		}
+		usageHits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	var autoRuns atomic.Int32
+	relog := &codex.AutoReloginer{
+		Store:          codexStore,
+		StateDir:       env.storeDir,
+		Enabled:        true,
+		InterSeatDelay: -1,
+		Cooldown:       15 * time.Minute,
+		Now:            func() time.Time { return now },
+		Run: func(_ context.Context, req codex.AutoReloginRequest) codex.AutoReloginResult {
+			autoRuns.Add(1)
+			return codex.AutoReloginResult{Outcome: "failed", Reason: "simulated_failure"}
+		},
+	}
+	relog.Start(t.Context())
+
+	runMaintain := func(at time.Time) {
+		app, _, _ := env.app("")
+		app.Now = func() time.Time { return at }
+		app.CodexStore = codexStore
+		app.CodexAutoRelogin = relog
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
+		app.CodexUsage = &codex.UsageClient{
+			UsageURL:   srv.URL + "/usage",
+			OAuth:      codex.OAuthConfig{Issuer: srv.URL, HTTPClient: srv.Client()},
+			HTTPClient: srv.Client(),
+			Now:        func() time.Time { return at },
+		}
+		data, lErr := codexStore.Load()
+		if lErr != nil {
+			t.Fatal(lErr)
+		}
+		app.maintainPooledCodex(codexStore, data, false, false, true)
+	}
+
+	// Cycle 1: detects token_revoked -> marks invalid -> triggers AutoRelogin immediately.
+	runMaintain(now)
+	wctx, wcancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer wcancel()
+	if err := relog.WaitIdle(wctx); err != nil {
+		t.Fatal(err)
+	}
+	if usageHits.Load() != 1 {
+		t.Fatalf("cycle 1 usage hits = %d, want 1", usageHits.Load())
+	}
+	if autoRuns.Load() != 1 {
+		t.Fatalf("cycle 1 auto-relogin runs = %d, want 1", autoRuns.Load())
+	}
+
+	// Cycle 2 (+1m): seat is skipped by 5m invalid-poll backoff (0 new HTTP hits) and cooldown prevents relogin loop.
+	now = now.Add(time.Minute)
+	runMaintain(now)
+	if err := relog.WaitIdle(wctx); err != nil {
+		t.Fatal(err)
+	}
+	if usageHits.Load() != 1 {
+		t.Fatalf("cycle 2 must back off invalid seat, got usageHits=%d", usageHits.Load())
+	}
+	if autoRuns.Load() != 1 {
+		t.Fatalf("cycle 2 must respect auto-relogin cooldown, got autoRuns=%d", autoRuns.Load())
+	}
+	_ = acct
 }
 
 func TestIgniteScheduledAndSuddenResetCoverageAcrossPools(t *testing.T) {

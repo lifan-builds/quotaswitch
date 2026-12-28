@@ -220,8 +220,8 @@ func NeedsRefresh(idToken, accessToken string, now time.Time) bool {
 	if strings.TrimSpace(accessToken) == "" {
 		return true
 	}
-	if TokenExpiresWithin(accessToken, now, 60*time.Second) {
-		return true
+	if accessClaims := ParseIDTokenClaims(accessToken); accessClaims.ExpiresAt != nil {
+		return !accessClaims.ExpiresAt.After(now.Add(60 * time.Second))
 	}
 	if strings.TrimSpace(idToken) != "" && TokenExpiresWithin(idToken, now, 60*time.Second) {
 		return true

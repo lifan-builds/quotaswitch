@@ -5,12 +5,16 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/agy"
@@ -104,6 +108,11 @@ func (a *App) cmdRotate(args []string) int {
 	}
 
 	if *watch {
+		watchCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if prov == "codex" || prov == "all" {
+			a.ensureWatchAutoRelogin(watchCtx)
+		}
 		var lastIgnite time.Time
 		ignEvery := *igniteInterval
 		if ignEvery < 10*time.Second {

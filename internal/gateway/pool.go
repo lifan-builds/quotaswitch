@@ -63,6 +63,7 @@ type Pool struct {
 	activeLowHeadroom map[string]lowHeadroomAlert
 	CodexStore        *codex.Store
 	CodexOAuth        codex.OAuthConfig
+	AutoRelogin       *codex.AutoReloginer
 	AgyStore          *registry.Store
 	AgyStorage        *agy.Storage
 	AgyUsage          *usage.Client
@@ -806,7 +807,7 @@ func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force
 	}
 	defer func() {
 		if result != nil {
-			p.observeSeat(alias, BackendCodex, result, false)
+			p.observeCodexSeat(cand.Account, result, false, "gateway_token")
 		}
 	}()
 	now := p.now()

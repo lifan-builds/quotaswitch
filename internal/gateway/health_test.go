@@ -5,6 +5,8 @@ package gateway
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -20,6 +22,23 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/registry"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
+
+func makeGatewaySeatJWT(t *testing.T, email, sub, ws string, exp time.Time) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"email": email,
+		"sub":   sub,
+		"exp":   exp.Unix(),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": ws,
+			"chatgpt_plan_type":  "team",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
+}
 
 func drain(t *testing.T, dir string) []HealthEvent {
 	t.Helper()
@@ -146,11 +165,114 @@ func TestHealthRefreshIsolationRetryAndRecovery(t *testing.T) {
 	if len(got) != 2 || got[0].State != "failed" || got[1].State != "reauth_needed" || refreshes.Load() != 2 {
 		t.Fatalf("wanted one retry and escalation, got %d calls and %d events", refreshes.Load(), len(got))
 	}
+	// Within 5m invalid-poll backoff, recovery on the server without changing
+	// credentials on disk waits until the backoff window elapses.
 	recovered.Store(true)
+	syncOnce()
+	if got := drain(t, dir); len(got) != 0 {
+		t.Fatalf("expected invalid-poll backoff at +2m, got %+v", got)
+	}
+	now = now.Add(5 * time.Minute)
 	syncOnce()
 	got = drain(t, dir)
 	if cand, _ := p.CodexCandidatesWithMode("", "oauth"); len(cand) != 1 || len(got) != 1 || got[0].State != "recovered" {
 		t.Fatal("seat did not recover")
+	}
+}
+
+func TestHealthInvalidPollBackoffAndImmediateAutoRelogin(t *testing.T) {
+	var usageCalls atomic.Int32
+	var tokenRevoked atomic.Bool
+	tokenRevoked.Store(true)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"token_revoked","message":"revoked"}}`))
+			return
+		}
+		usageCalls.Add(1)
+		if tokenRevoked.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprint(w, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000}}}`)
+	}))
+	defer up.Close()
+
+	now := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := codex.NewStore(filepath.Join(dir, "codex"), t.TempDir())
+	ws := "ws-revoked"
+	makeSeatJWT := func(exp time.Time) string {
+		return makeGatewaySeatJWT(t, "revoked@example.com", "sub-revoked", ws, exp)
+	}
+	acct, _, err := store.UpsertTokens(codex.TokenData{
+		IDToken:      makeSeatJWT(now.Add(time.Hour)),
+		AccessToken:  makeSeatJWT(now.Add(24 * time.Hour)),
+		RefreshToken: "ref-revoked",
+		AccountID:    &ws,
+	}, "revoked-seat", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewPool(store, nil, nil, nil)
+	p.Now = func() time.Time { return now }
+	if err := p.EnableHealth(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	var triggered atomic.Int32
+	relog := &codex.AutoReloginer{
+		Store:          store,
+		StateDir:       dir,
+		Enabled:        true,
+		InterSeatDelay: -1,
+		Now:            p.Now,
+		Run: func(_ context.Context, req codex.AutoReloginRequest) codex.AutoReloginResult {
+			triggered.Add(1)
+			tokenRevoked.Store(false)
+			_, _, _ = store.UpsertTokens(codex.TokenData{
+				IDToken:      makeSeatJWT(now.Add(time.Hour)),
+				AccessToken:  makeSeatJWT(now.Add(24 * time.Hour)),
+				RefreshToken: "ref-renewed",
+				AccountID:    &ws,
+			}, "revoked-seat", false, now)
+			return codex.AutoReloginResult{Outcome: "recovered", Reason: "relogin_succeeded"}
+		},
+	}
+	relog.Start(t.Context())
+	p.AutoRelogin = relog
+
+	c := codex.NewUsageClient()
+	c.OAuth.Issuer = up.URL
+	c.UsageURL = up.URL + "/usage"
+	c.Now = p.Now
+
+	// First sync hits 401 -> token_revoked -> escalates directly to reauth_needed
+	// and immediately triggers AutoRelogin.
+	p.SyncSeatHeadroom(t.Context(), c)
+	waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := relog.WaitIdle(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	if triggered.Load() != 1 {
+		t.Fatalf("AutoRelogin trigger count = %d, want 1", triggered.Load())
+	}
+	events := drain(t, dir)
+	if len(events) != 1 || events[0].State != "reauth_needed" {
+		t.Fatalf("expected immediate reauth_needed on permanent token_revoked, got %+v", events)
+	}
+
+	// Next sync after minute cooldown sees renewed token on disk, bypasses invalid backoff, and recovers.
+	now = now.Add(time.Minute)
+	p.SyncSeatHeadroom(t.Context(), c)
+	if cands, err := p.CodexCandidatesWithMode("", "oauth"); err != nil || len(cands) != 1 || cands[0].ID != acct.ID {
+		t.Fatalf("expected recovered seat in pool, cands=%+v err=%v", cands, err)
+	}
+	if usageCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 /usage calls (initial + post-recovery), got %d", usageCalls.Load())
 	}
 }
 

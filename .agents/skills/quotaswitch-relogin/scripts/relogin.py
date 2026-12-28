@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Private Quotaswitch backup, recipient-scoped OpenAI OTP handoff, and GPT-delegated relogin runner."""
+"""Private Quotaswitch backup, recipient-scoped OpenAI OTP handoff, and direct/batch FMU relogin runner."""
 import argparse
 import base64
 import binascii
@@ -44,18 +44,22 @@ POLLABLE_OTP_REASONS = {"otp_not_found", "otp_stale", "otp_consumed"}
 TRANSIENT_OTP_REASONS = {"broker_timeout", "broker_transient_error"}
 LOGGED_OUT_ERRORS = {"refresh_failed", "auth", "missing_auth"}
 DEFAULT_HELPER_MODEL = "gpt-6.2-astra"
+DEFAULT_DRIVER = "direct"
 DEFAULT_AGENT_AUTOFILL = "/opt/homebrew/bin/agent-autofill"
 DEFAULT_FMU = "fmu"
 DEFAULT_GPT_DELEGATE = "/Users/lfan/Project/agent/scripts/gpt-delegate"
 DEFAULT_CALLBACK_PORT = 1455
 DEFAULT_WORKER_TIMEOUT_SECONDS = 360
+DEFAULT_DRIVER_TIMEOUT_SECONDS = 240
+DEFAULT_DRIVER_STEP_INTERVAL_SECONDS = 1.5
 DEFAULT_LOGIN_TIMEOUT_SECONDS = 600
 DEFAULT_POST_WORKER_CALLBACK_WAIT_SECONDS = 30
+DEFAULT_LOCK_TIMEOUT_SECONDS = 30.0
 RESEND_COOLDOWN_SECONDS = 60
 RESEND_WINDOW_SECONDS = 600
 MAX_RESENDS_PER_WINDOW = 2
 DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 120
-DEFAULT_INTER_ACCOUNT_DELAY_SECONDS = 3.0
+DEFAULT_INTER_ACCOUNT_DELAY_SECONDS = 12.0
 CONSUMED_OTP_RETENTION_SECONDS = 3600
 UNHEALTHY_AUTH_STATUSES = frozenset({"invalid", "expired", "transient"})
 LEGACY_AUTH_STATUS_KEYS = (
@@ -450,13 +454,84 @@ def lock_accounts_file(accounts_path):
         os.close(fd)
 
 
+@contextmanager
+def lock_relogin(config_home, timeout=DEFAULT_LOCK_TIMEOUT_SECONDS, poll_interval=0.2, sleep_fn=time.sleep):
+    """Cross-process exclusive lock preventing concurrent Chrome/localhost:1455 collisions."""
+    lock_path = Path(config_home) / "relogin.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise WorkflowError("relogin_already_running") from None
+                sleep_fn(min(poll_interval, max(0.01, deadline - time.monotonic())))
+        yield lock_path
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def refresh_token_fingerprint(refresh_token):
+    trimmed = str(refresh_token or "").strip()
+    if not trimmed:
+        return ""
+    return hashlib.sha256(trimmed.encode("utf-8")).hexdigest()[:32]
+
+
+def safe_health_alias(name, account_id):
+    raw = str(name or "").strip()
+    if not raw or "@" in raw:
+        return str(account_id or "").strip()
+    return raw
+
+
+def load_local_invalid_state(accounts_path, config_home):
+    auth_status_doc = {}
+    auth_status_path = Path(accounts_path).parent / "auth_status.json"
+    if auth_status_path.is_file():
+        try:
+            parsed = json.loads(auth_status_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                auth_status_doc = parsed
+        except ValueError:
+            pass
+
+    health_doc = {}
+    health_path = Path(config_home) / "health.json"
+    if health_path.is_file():
+        try:
+            parsed = json.loads(health_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                health_doc = parsed
+        except ValueError:
+            pass
+
+    return auth_status_doc, health_doc
+
+
 def quotaswitch_bin():
     return os.environ.get("QUOTASWITCH_BIN") or shutil.which("quotaswitch") or "/opt/homebrew/bin/quotaswitch"
 
 
-def fetch_usage_rows(qs_bin=None, env=None):
+def fetch_usage_rows(qs_bin=None, env=None, account_query=""):
     exe = qs_bin or quotaswitch_bin()
-    res = subprocess.run([exe, "--json", "codex", "usage", "--all"], capture_output=True, text=True, timeout=60, check=False, env=env)
+    cmd = [exe, "--json", "codex", "usage"]
+    if str(account_query or "").strip():
+        cmd.append(str(account_query).strip())
+    else:
+        cmd.append("--all")
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False, env=env)
     try:
         doc = json.loads(res.stdout)
         return (doc.get("data") or {}).get("accounts") or []
@@ -488,9 +563,15 @@ def min_remaining_percent(usage_obj):
     return min(vals) if vals else 0
 
 
-def build_relogin_plan(accounts_doc, usage_rows, account_query=""):
+def build_relogin_plan(accounts_doc, usage_rows, account_query="", auth_status_doc=None, health_doc=None):
     active_id = str(accounts_doc.get("active_account_id") or "")
-    usage_by_id = {str(r.get("id") or ""): r for r in usage_rows if isinstance(r, dict)}
+    usage_by_id = {str(r.get("id") or ""): r for r in (usage_rows or []) if isinstance(r, dict)}
+    auth_status_by_id = {}
+    if isinstance(auth_status_doc, dict) and isinstance(auth_status_doc.get("accounts"), dict):
+        auth_status_by_id = auth_status_doc["accounts"]
+    active_health = {}
+    if isinstance(health_doc, dict) and isinstance(health_doc.get("active"), dict):
+        active_health = health_doc["active"]
 
     healthy_candidates = []
     raw_logged_out = []
@@ -512,6 +593,29 @@ def build_relogin_plan(accounts_doc, usage_rows, account_query=""):
         usage_error = str(u.get("usage_error") or "").strip()
         auth_status = str(u.get("auth_status") or acct.get("auth_status") or "").strip().lower()
         auth_reason = str(u.get("auth_reason") or acct.get("auth_reason") or "").strip()
+
+        # Merge persisted auth_status.json when matching current refresh token hash.
+        rec = auth_status_by_id.get(row_id)
+        if isinstance(rec, dict) and not u.get("auth_status"):
+            rec_hash = str(rec.get("token_hash") or "").strip()
+            cur_hash = refresh_token_fingerprint(auth_data.get("refresh_token"))
+            if not rec_hash or (cur_hash and rec_hash == cur_hash):
+                rec_status = str(rec.get("status") or "").strip().lower()
+                if rec_status:
+                    auth_status = rec_status
+                    if not auth_reason:
+                        auth_reason = str(rec.get("reason") or "").strip()
+
+        # Merge gateway health.json reauth_needed / refresh_failed isolation.
+        health_state = ""
+        for candidate_alias in {safe_health_alias(name, row_id), name, row_id}:
+            if not candidate_alias:
+                continue
+            ev = active_health.get(f"{candidate_alias}/codex/refresh_failed")
+            if isinstance(ev, dict) and ev.get("state") in ("reauth_needed", "failed"):
+                health_state = str(ev.get("state") or "")
+                break
+
         rem = min_remaining_percent(u.get("usage"))
         resets = int(((u.get("reset_credits") or {}).get("available_count")) or 0)
         is_active = row_id == active_id or bool(u.get("active"))
@@ -527,15 +631,18 @@ def build_relogin_plan(accounts_doc, usage_rows, account_query=""):
             "plan": str(u.get("plan") or acct.get("plan_type") or ""),
             "usage_error": usage_error,
             "auth_status": auth_status,
-            "auth_reason": auth_reason,
+            "auth_reason": auth_reason or (f"gateway:{health_state}" if health_state else ""),
+            "health_state": health_state,
             "remaining_percent": rem,
             "reset_credits": resets,
         }
+        explicitly_healthy = bool(u) and not usage_error and auth_status in ("valid", "quota_exhausted")
         needs_relogin = (
             auth_status == "invalid"
+            or (health_state == "reauth_needed" and not explicitly_healthy)
             or (auth_status not in ("valid", "quota_exhausted", "transient") and usage_error in LOGGED_OUT_ERRORS)
         )
-        if not usage_error and auth_status not in UNHEALTHY_AUTH_STATUSES and (rem >= 2 or resets > 0):
+        if not usage_error and auth_status not in UNHEALTHY_AUTH_STATUSES and health_state != "reauth_needed" and (rem >= 2 or resets > 0):
             healthy_candidates.append(meta)
         elif needs_relogin and match_account_query(meta, account_query):
             raw_logged_out.append(meta)
@@ -562,12 +669,19 @@ def build_relogin_plan(accounts_doc, usage_rows, account_query=""):
 
 
 def plan(account_query="", home=None):
-    _, _, accounts_path, _ = resolve_paths(home)
+    _, config_home, accounts_path, _ = resolve_paths(home)
     if not accounts_path.is_file():
         raise WorkflowError("codex_accounts_missing")
     accounts_doc = json.loads(accounts_path.read_text(encoding="utf-8"))
+    auth_status_doc, health_doc = load_local_invalid_state(accounts_path, config_home)
     usage_rows = fetch_usage_rows()
-    return build_relogin_plan(accounts_doc, usage_rows, account_query=account_query)
+    return build_relogin_plan(
+        accounts_doc,
+        usage_rows,
+        account_query=account_query,
+        auth_status_doc=auth_status_doc,
+        health_doc=health_doc,
+    )
 
 
 def decorate_authorize_url(auth_url, email, prompt_login):
@@ -1147,7 +1261,7 @@ def write_private_json_or_text(path, text):
         handle.write(text)
 
 
-def merge_staged_account(accounts_path, codex_home, row, staged_accounts_path):
+def merge_staged_account(accounts_path, codex_home, row, staged_accounts_path, *, no_activate=False):
     if not Path(staged_accounts_path).is_file():
         raise WorkflowError("staged_login_missing")
     staged_doc = json.loads(Path(staged_accounts_path).read_text(encoding="utf-8"))
@@ -1197,7 +1311,7 @@ def merge_staged_account(accounts_path, codex_home, row, staged_accounts_path):
             raise WorkflowError("target_row_missing")
         write_private_json_atomic(accounts_path, live_doc)
 
-        if row.get("active"):
+        if row.get("active") and not no_activate:
             live_auth_doc = {
                 "tokens": {
                     "id_token": fresh_auth.get("id_token") or "",
@@ -1354,6 +1468,463 @@ def pace_before_account(
             sleep_fn(retry_wait)
 
 
+def _inspect_relogin_page_js(target_email, workspace_id):
+    return """(() => {
+      const targetEmail = __EMAIL__.toLowerCase();
+      const targetWs = __WS__;
+      const href = String(window.location.href || '');
+      const host = String(window.location.hostname || '').toLowerCase();
+      const bodyText = String((document.body && document.body.innerText) || '');
+      const lowerText = bodyText.toLowerCase();
+      const vis = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      const buttons = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"]')).filter(vis);
+      const btnText = (el) => ((el.innerText || el.textContent || el.value || '').trim().toLowerCase());
+
+      if ((host === 'localhost' || host === '127.0.0.1') && href.includes('/auth/callback')) {
+        return JSON.stringify({ state: 'callback_complete', url: href });
+      }
+      if (lowerText.includes('codex sign-in complete') || lowerText.includes('you may close this window')) {
+        return JSON.stringify({ state: 'callback_complete', url: href });
+      }
+      const captchaFrame = Array.from(document.querySelectorAll('iframe')).find((f) => {
+        const src = String(f.src || '').toLowerCase();
+        return vis(f) && (src.includes('turnstile') || src.includes('arkose') || src.includes('hcaptcha') || src.includes('recaptcha') || src.includes('challenge'));
+      });
+      if (
+        captchaFrame ||
+        lowerText.includes('verify you are human') ||
+        lowerText.includes('just a moment') ||
+        lowerText.includes('complete the security check') ||
+        lowerText.includes('unusual activity')
+      ) {
+        return JSON.stringify({ state: 'captcha', url: href });
+      }
+      if (host.includes('accounts.google.com')) {
+        if (
+          lowerText.includes('2-step verification') ||
+          lowerText.includes('verify it') ||
+          lowerText.includes('tap yes on your phone') ||
+          lowerText.includes('use your passkey') ||
+          lowerText.includes('enter a verification code')
+        ) {
+          return JSON.stringify({ state: 'google_2fa', url: href });
+        }
+        const accounts = Array.from(document.querySelectorAll('[data-identifier], [data-email]')).filter(vis);
+        const hasMatch = accounts.some((el) => {
+          const id = String(el.getAttribute('data-identifier') || el.getAttribute('data-email') || '').trim().toLowerCase();
+          return id === targetEmail;
+        });
+        const hasUseAnother = buttons.some((b) => btnText(b).includes('use another account'));
+        if (accounts.length > 0 || lowerText.includes('choose an account')) {
+          return JSON.stringify({
+            state: 'google_chooser',
+            url: href,
+            has_matching_google_account: hasMatch,
+            has_use_another_google: hasUseAnother,
+          });
+        }
+      }
+
+      const splitOtp = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(vis);
+      const singleOtp = Array.from(document.querySelectorAll('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"]')).filter(vis);
+      if (splitOtp.length >= 6 || singleOtp.length > 0 || lowerText.includes('check your inbox') || lowerText.includes('enter the code')) {
+        return JSON.stringify({ state: 'otp_screen', url: href });
+      }
+
+      const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(vis);
+      if (pwInputs.length > 0) {
+        const hasOtpSwitch = buttons.some((b) => {
+          const t = btnText(b);
+          return t.includes('one-time code') || t.includes('email me a') || t.includes('continue with email');
+        });
+        return JSON.stringify({ state: 'password_screen', url: href, has_otp_switch: hasOtpSwitch });
+      }
+
+      const wsCandidates = Array.from(document.querySelectorAll(
+        'input[type="radio"], [role="radio"], [data-workspace-id], [data-account-id], button[value], button[name*="workspace"]'
+      )).filter(vis);
+      const wsMatches = targetWs && wsCandidates.some((el) => {
+        for (const attr of ['value', 'data-workspace-id', 'data-account-id', 'data-id', 'id', 'href']) {
+          const v = String(el.getAttribute(attr) || '');
+          if (v === targetWs || v.includes(targetWs)) return true;
+        }
+        return false;
+      });
+      const hasContinue = buttons.some((b) => {
+        const t = btnText(b);
+        return t === 'continue' || t === 'authorize' || t === 'allow' || t.startsWith('continue to ');
+      });
+      const looksLikeWorkspace = (
+        lowerText.includes('select a workspace') ||
+        lowerText.includes('choose a workspace') ||
+        lowerText.includes('workspace') && wsCandidates.length > 0 ||
+        lowerText.includes('sign in to codex') ||
+        lowerText.includes('authorize')
+      );
+      if (wsMatches || looksLikeWorkspace) {
+        const emailMatchesInPage = (lowerText.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}/g) || []);
+        const wrongEmail = targetEmail && emailMatchesInPage.length > 0 && !emailMatchesInPage.includes(targetEmail);
+        const hasSwitch = buttons.some((b) => {
+          const t = btnText(b);
+          return t.includes('switch account') || t.includes('log out') || t.includes('sign out') || t.includes('use another account');
+        });
+        if (wrongEmail && hasSwitch) {
+          return JSON.stringify({ state: 'wrong_email', url: href });
+        }
+        return JSON.stringify({
+          state: 'workspace_screen',
+          url: href,
+          has_matching_workspace: Boolean(wsMatches),
+          workspace_count: wsCandidates.length,
+          has_continue_btn: hasContinue,
+        });
+      }
+
+      const emailInputs = Array.from(document.querySelectorAll('input[type="email"], input[name="email"], input[name="username"]')).filter(vis);
+      if (emailInputs.length > 0) {
+        const hasGoogle = buttons.some((b) => btnText(b).includes('continue with google'));
+        return JSON.stringify({ state: 'email_screen', url: href, has_google_btn: hasGoogle });
+      }
+
+      const emailMatches = (lowerText.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}/g) || []);
+      const hasSwitch = buttons.some((b) => {
+        const t = btnText(b);
+        return t.includes('switch account') || t.includes('log out') || t.includes('sign out') || t.includes('use another account');
+      });
+      if (targetEmail && emailMatches.length > 0 && !emailMatches.includes(targetEmail) && hasSwitch) {
+        return JSON.stringify({ state: 'wrong_email', url: href });
+      }
+
+      return JSON.stringify({ state: 'loading', url: href, has_continue_btn: hasContinue });
+    })()""".replace("__EMAIL__", json.dumps(target_email or "")).replace("__WS__", json.dumps(workspace_id or ""))
+
+
+def _parse_fmu_json_marker(output, marker):
+    for line in reversed((output or "").splitlines()):
+        if marker not in line:
+            continue
+        raw = line.split(marker, 1)[1].strip()
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            raise WorkflowError("cua_page_inspect_failed") from None
+        if isinstance(doc, dict):
+            return doc
+    raise WorkflowError("cua_page_inspect_failed")
+
+
+def _run_tab_js_json(chrome_tab_id, js_expr, marker, *, cua_call=cua_stdin, timeout=35):
+    repl = (
+        "import json as _json; "
+        f"tab = cua.getTab({int(chrome_tab_id)}); "
+        "assert tab is not None, 'tab_missing'; "
+        f"raw = tab.eval({js_expr!r}); "
+        "val = _json.loads(raw) if isinstance(raw, str) else raw; "
+        "val = _json.loads(val) if isinstance(val, str) else val; "
+        f"print({marker!r} + _json.dumps(val))"
+    )
+    out = cua_call({"code": repl, "sessionLabel": "quotaswitch-relogin"}, log=False, timeout=timeout)
+    return _parse_fmu_json_marker(out, marker)
+
+
+def _submit_email_js(target_email):
+    return """(() => {
+      const email = __EMAIL__;
+      const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      const inp = Array.from(document.querySelectorAll('input[type="email"], input[name="email"], input[name="username"]')).find(vis);
+      if (!inp) return JSON.stringify({ ok: false, reason: 'email_input_missing' });
+      inp.focus();
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      if (desc && desc.set) desc.set.call(inp, email);
+      else inp.value = email;
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      const btns = Array.from(document.querySelectorAll('button[type="submit"], button, input[type="submit"]')).filter(vis);
+      const submit = btns.find((b) => {
+        const t = (b.innerText || b.textContent || b.value || '').trim().toLowerCase();
+        return t === 'continue' || t === 'next' || b.type === 'submit';
+      });
+      if (!submit) return JSON.stringify({ ok: false, reason: 'email_submit_missing' });
+      submit.click();
+      return JSON.stringify({ ok: true });
+    })()""".replace("__EMAIL__", json.dumps(target_email or ""))
+
+
+def _click_button_matching_js(phrases):
+    return """(() => {
+      const phrases = __PHRASES__;
+      const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.disabled;
+      };
+      const nodes = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"]')).filter(vis);
+      const match = nodes.find((el) => {
+        const t = (el.innerText || el.textContent || el.value || '').trim().toLowerCase();
+        return phrases.some((p) => t === p || t.includes(p));
+      });
+      if (!match) return JSON.stringify({ ok: false });
+      match.click();
+      return JSON.stringify({ ok: true });
+    })()""".replace("__PHRASES__", json.dumps(list(phrases)))
+
+
+def _click_google_account_js(target_email):
+    return """(() => {
+      const target = __EMAIL__.toLowerCase();
+      const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      const el = Array.from(document.querySelectorAll('[data-identifier], [data-email]')).filter(vis).find((node) => {
+        const id = String(node.getAttribute('data-identifier') || node.getAttribute('data-email') || '').trim().toLowerCase();
+        return id === target;
+      });
+      if (!el) return JSON.stringify({ ok: false });
+      el.click();
+      return JSON.stringify({ ok: true });
+    })()""".replace("__EMAIL__", json.dumps(target_email or ""))
+
+
+def _select_workspace_js(workspace_id):
+    return """(() => {
+      const targetWs = __WS__;
+      const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      const candidates = Array.from(document.querySelectorAll(
+        'input[type="radio"], [role="radio"], [data-workspace-id], [data-account-id], button[value], button[name*="workspace"]'
+      )).filter(vis);
+      const match = candidates.find((el) => {
+        for (const attr of ['value', 'data-workspace-id', 'data-account-id', 'data-id', 'id', 'href']) {
+          const v = String(el.getAttribute(attr) || '');
+          if (v === targetWs || v.includes(targetWs)) return true;
+        }
+        return false;
+      });
+      if (match) {
+        match.click();
+        if (match.tagName === 'INPUT' && match.type === 'radio') {
+          match.checked = true;
+          match.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      } else if (candidates.length > 1) {
+        return JSON.stringify({ ok: false, reason: 'workspace_selection_ambiguous' });
+      }
+      const btns = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]')).filter(vis);
+      const cont = btns.find((b) => {
+        const t = (b.innerText || b.textContent || b.value || '').trim().toLowerCase();
+        return t === 'continue' || t === 'authorize' || t === 'allow' || t.startsWith('continue to ');
+      });
+      if (cont) {
+        cont.click();
+        return JSON.stringify({ ok: true, clicked_continue: true });
+      }
+      return JSON.stringify({ ok: Boolean(match), clicked_continue: false });
+    })()""".replace("__WS__", json.dumps(workspace_id or ""))
+
+
+def drive_oauth_login_fmu(
+    row,
+    chrome_tab_id,
+    staged,
+    otp_state,
+    initial_since_ts,
+    *,
+    call=rpc,
+    cua_call=cua_stdin,
+    timeout=DEFAULT_DRIVER_TIMEOUT_SECONDS,
+    step_interval=DEFAULT_DRIVER_STEP_INTERVAL_SECONDS,
+    max_steps=30,
+    now_fn=None,
+    sleep_fn=time.sleep,
+):
+    """Deterministic in-process FMU driver for OpenAI OAuth + OTP relogin.
+
+    Eliminates sandboxed `gpt-delegate cua` (`codex exec -s read-only`) failures
+    where the worker could not run `fill-otp` / `resend-otp` or inspect sign-in
+    state and returned `worker_partial`.
+    """
+    get_now = now_fn or (lambda: datetime.now(timezone.utc))
+    email = row["email"]
+    ws_id = row["workspace_id"]
+    provider = row["provider"]
+    current_since_ts = initial_since_ts
+    resends_used = 0
+    email_submitted = False
+    google_clicked = False
+    deadline = time.monotonic() + float(timeout)
+
+    for _ in range(max_steps):
+        if staged.completed():
+            return {"status": "completed", "summary": "oauth callback completed"}
+        if not staged.is_alive():
+            raise WorkflowError("oauth_callback_listener_exited_early")
+        if time.monotonic() >= deadline:
+            raise WorkflowError("relogin_driver_timeout")
+
+        snap = _run_tab_js_json(
+            chrome_tab_id,
+            _inspect_relogin_page_js(email, ws_id),
+            "PAGE_STATE=",
+            cua_call=cua_call,
+        )
+        state = str(snap.get("state") or "loading")
+
+        if state == "callback_complete":
+            return {"status": "completed", "summary": "oauth callback rendered"}
+        if state == "captcha":
+            raise WorkflowError("human_verification_required")
+        if state == "google_2fa":
+            raise WorkflowError("google_2fa_required")
+
+        if state == "wrong_email":
+            _run_tab_js_json(
+                chrome_tab_id,
+                _click_button_matching_js(["switch account", "log out", "sign out", "use another account"]),
+                "ACTION_RESULT=",
+                cua_call=cua_call,
+            )
+            sleep_fn(step_interval)
+            continue
+
+        if state == "google_chooser":
+            if snap.get("has_matching_google_account"):
+                _run_tab_js_json(
+                    chrome_tab_id,
+                    _click_google_account_js(email),
+                    "ACTION_RESULT=",
+                    cua_call=cua_call,
+                )
+                sleep_fn(step_interval)
+                continue
+            if snap.get("has_use_another_google"):
+                _run_tab_js_json(
+                    chrome_tab_id,
+                    _click_button_matching_js(["use another account"]),
+                    "ACTION_RESULT=",
+                    cua_call=cua_call,
+                )
+                sleep_fn(step_interval)
+                continue
+            raise WorkflowError("google_account_not_in_chooser")
+
+        if state == "email_screen":
+            if provider == "google-oauth2" and snap.get("has_google_btn") and not google_clicked:
+                google_clicked = True
+                _run_tab_js_json(
+                    chrome_tab_id,
+                    _click_button_matching_js(["continue with google"]),
+                    "ACTION_RESULT=",
+                    cua_call=cua_call,
+                )
+                sleep_fn(step_interval)
+                continue
+            if not email_submitted:
+                req_now = get_now().astimezone(timezone.utc)
+                current_since_ts = req_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if provider == "auth0" and otp_state is not None:
+                    otp_state.record_request(email, req_now)
+                res = _run_tab_js_json(
+                    chrome_tab_id,
+                    _submit_email_js(email),
+                    "ACTION_RESULT=",
+                    cua_call=cua_call,
+                )
+                if not res.get("ok"):
+                    raise WorkflowError(str(res.get("reason") or "email_submit_failed"))
+                email_submitted = True
+            sleep_fn(step_interval)
+            continue
+
+        if state == "password_screen":
+            if snap.get("has_otp_switch"):
+                req_now = get_now().astimezone(timezone.utc)
+                current_since_ts = req_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if otp_state is not None:
+                    otp_state.record_request(email, req_now)
+                _run_tab_js_json(
+                    chrome_tab_id,
+                    _click_button_matching_js(["one-time code", "email me a", "continue with email"]),
+                    "ACTION_RESULT=",
+                    cua_call=cua_call,
+                )
+                sleep_fn(step_interval)
+                continue
+            raise WorkflowError("password_required")
+
+        if state == "otp_screen":
+            try:
+                fill_otp(
+                    email,
+                    current_since_ts,
+                    chrome_tab_id,
+                    call=call,
+                    cua_call=cua_call,
+                    state=otp_state,
+                    now_fn=now_fn,
+                    sleep_fn=sleep_fn,
+                )
+            except WorkflowError as exc:
+                if exc.reason in POLLABLE_OTP_REASONS and resends_used < 1:
+                    resends_used += 1
+                    resent = resend_otp(
+                        email,
+                        chrome_tab_id,
+                        cua_call=cua_call,
+                        state=otp_state,
+                        now_fn=now_fn,
+                        sleep_fn=sleep_fn,
+                    )
+                    current_since_ts = resent["since"]
+                    fill_otp(
+                        email,
+                        current_since_ts,
+                        chrome_tab_id,
+                        call=call,
+                        cua_call=cua_call,
+                        state=otp_state,
+                        now_fn=now_fn,
+                        sleep_fn=sleep_fn,
+                    )
+                else:
+                    raise
+            sleep_fn(step_interval)
+            continue
+
+        if state == "workspace_screen":
+            if not snap.get("has_matching_workspace") and int(snap.get("workspace_count") or 0) > 1:
+                raise WorkflowError("workspace_selection_ambiguous")
+            res = _run_tab_js_json(
+                chrome_tab_id,
+                _select_workspace_js(ws_id),
+                "ACTION_RESULT=",
+                cua_call=cua_call,
+            )
+            if not res.get("ok"):
+                raise WorkflowError(str(res.get("reason") or "workspace_selection_failed"))
+            sleep_fn(step_interval)
+            continue
+
+        sleep_fn(step_interval)
+
+    if staged.completed():
+        return {"status": "completed", "summary": "oauth callback completed"}
+    raise WorkflowError("relogin_driver_step_limit")
+
+
 def run_relogin(
     account_query="",
     model=DEFAULT_HELPER_MODEL,
@@ -1361,127 +1932,227 @@ def run_relogin(
     home=None,
     inter_account_delay=DEFAULT_INTER_ACCOUNT_DELAY_SECONDS,
     sleep_fn=time.sleep,
+    driver=DEFAULT_DRIVER,
+    no_activate=False,
+    all_invalid=False,
+    lock_timeout=DEFAULT_LOCK_TIMEOUT_SECONDS,
+    cua_call=cua_stdin,
+    rpc_call=rpc,
 ):
+    if driver not in ("direct", "cua"):
+        raise WorkflowError("invalid_driver")
+    if all_invalid and account_query:
+        raise WorkflowError("conflicting_account_and_all_invalid")
+
     _, config_home, accounts_path, codex_home = resolve_paths(home)
-    if not accounts_path.is_file():
-        raise WorkflowError("codex_accounts_missing")
-    accounts_doc = json.loads(accounts_path.read_text(encoding="utf-8"))
-    usage_rows = fetch_usage_rows()
-    plan_data = build_relogin_plan(accounts_doc, usage_rows, account_query=account_query)
-    if dry_run or not plan_data["logged_out"]:
-        return {
-            "status": "dry_run" if dry_run else "completed",
-            "helper_account": plan_data["helper_account"],
-            "logged_out": plan_data["logged_out"],
-            "renewed": [],
-            "blocked": [],
-        }
-    helper = plan_data["helper_account"]
-    if not helper:
-        raise WorkflowError("no_logged_in_gpt_account")
+    mode = "single" if account_query else "all_invalid"
 
-    bkp = backup(home)
-    otp_state = OtpStateStore(otp_state_path(home))
-    checkpoint_path = config_home / "relogin-checkpoint.json"
-    checkpoint = {
-        "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "backup_path": bkp["path"],
-        "helper_account_id": helper["id"],
-        "helper_email": helper["email"],
-        "helper_model": model,
-        "rows": {
-            r["id"]: {
-                "email": r["email"],
-                "workspace_id": r["workspace_id"],
-                "status": "pending",
-            }
-            for r in plan_data["logged_out"]
-        },
-    }
-    write_private_json_atomic(checkpoint_path, checkpoint)
+    with lock_relogin(config_home, timeout=lock_timeout, sleep_fn=sleep_fn):
+        if not accounts_path.is_file():
+            raise WorkflowError("codex_accounts_missing")
+        accounts_doc = json.loads(accounts_path.read_text(encoding="utf-8"))
+        auth_status_doc, health_doc = load_local_invalid_state(accounts_path, config_home)
 
-    renewed = []
-    blocked = []
-    script_path = Path(__file__).resolve()
-
-    with helper_codex_env(accounts_doc, helper, codex_home) as worker_env:
-        for idx, row in enumerate(plan_data["logged_out"]):
-            row_id = row["id"]
-            tab_id = None
-            try:
-                pace_before_account(
-                    idx,
-                    row,
-                    otp_state,
-                    inter_account_delay=inter_account_delay,
-                    sleep_fn=sleep_fn,
+        # In single-seat direct mode, avoid hammering all healthy seats when local
+        # auth_status.json or health.json already confirms this seat is invalid.
+        usage_rows = []
+        if account_query and driver == "direct":
+            local_plan = build_relogin_plan(
+                accounts_doc,
+                [],
+                account_query=account_query,
+                auth_status_doc=auth_status_doc,
+                health_doc=health_doc,
+            )
+            if local_plan["logged_out"]:
+                plan_data = local_plan
+            else:
+                usage_rows = fetch_usage_rows(account_query=account_query)
+                plan_data = build_relogin_plan(
+                    accounts_doc,
+                    usage_rows,
+                    account_query=account_query,
+                    auth_status_doc=auth_status_doc,
+                    health_doc=health_doc,
                 )
-                if row["provider"] == "auth0":
-                    match(row["email"])
-                with tempfile.TemporaryDirectory(prefix="qs-relogin-stage-") as stage_dir:
-                    os.chmod(stage_dir, 0o700)
-                    with start_staged_codex_login(stage_dir, row["name"]) as staged:
-                        decorated_url = decorate_authorize_url(staged.auth_url, row["email"], row["prompt_login"])
-                        opened_at = datetime.now(timezone.utc)
-                        initial_since_ts = opened_at.strftime("%Y-%m-%dT%H:%M:%SZ")
-                        if row["provider"] == "auth0":
-                            otp_state.record_request(row["email"], opened_at)
-                        tab_id = open_relogin_tab(decorated_url)
-                        checkpoint["rows"][row_id]["chrome_tab_id"] = tab_id
-                        checkpoint["rows"][row_id]["status"] = "in_progress"
+        else:
+            usage_rows = fetch_usage_rows()
+            plan_data = build_relogin_plan(
+                accounts_doc,
+                usage_rows,
+                account_query=account_query,
+                auth_status_doc=auth_status_doc,
+                health_doc=health_doc,
+            )
+
+        logged_out = plan_data["logged_out"]
+        if dry_run or not logged_out:
+            return {
+                "status": "dry_run" if dry_run else "completed",
+                "mode": mode,
+                "driver": driver,
+                "no_activate": bool(no_activate),
+                "total": len(logged_out),
+                "recovered_count": 0,
+                "hard_stopped_count": 0,
+                "helper_account": plan_data["helper_account"],
+                "logged_out": logged_out,
+                "recovered": [],
+                "hard_stopped": [],
+                "renewed": [],
+                "blocked": [],
+            }
+
+        helper = plan_data["helper_account"]
+        if driver == "cua" and not helper:
+            raise WorkflowError("no_logged_in_gpt_account")
+
+        bkp = backup(home)
+        otp_state = OtpStateStore(otp_state_path(home))
+        checkpoint_path = config_home / "relogin-checkpoint.json"
+        checkpoint = {
+            "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "backup_path": bkp["path"],
+            "mode": mode,
+            "driver": driver,
+            "no_activate": bool(no_activate),
+            "helper_account_id": helper["id"] if helper else "",
+            "helper_email": helper["email"] if helper else "",
+            "helper_model": model if driver == "cua" else "",
+            "rows": {
+                r["id"]: {
+                    "email": r["email"],
+                    "workspace_id": r["workspace_id"],
+                    "status": "pending",
+                }
+                for r in logged_out
+            },
+        }
+        write_private_json_atomic(checkpoint_path, checkpoint)
+
+        renewed = []
+        blocked = []
+        script_path = Path(__file__).resolve()
+
+        @contextmanager
+        def _driver_env():
+            if driver == "cua":
+                with helper_codex_env(accounts_doc, helper, codex_home) as env:
+                    yield env
+            else:
+                yield None
+
+        with _driver_env() as worker_env:
+            for idx, row in enumerate(logged_out):
+                row_id = row["id"]
+                tab_id = None
+                try:
+                    pace_before_account(
+                        idx,
+                        row,
+                        otp_state,
+                        inter_account_delay=inter_account_delay,
+                        sleep_fn=sleep_fn,
+                    )
+                    if row["provider"] == "auth0":
+                        match(row["email"], call=rpc_call)
+                    with tempfile.TemporaryDirectory(prefix="qs-relogin-stage-") as stage_dir:
+                        os.chmod(stage_dir, 0o700)
+                        with start_staged_codex_login(stage_dir, row["name"]) as staged:
+                            decorated_url = decorate_authorize_url(staged.auth_url, row["email"], row["prompt_login"])
+                            opened_at = datetime.now(timezone.utc)
+                            initial_since_ts = opened_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                            if row["provider"] == "auth0":
+                                otp_state.record_request(row["email"], opened_at)
+                            tab_id = open_relogin_tab(decorated_url)
+                            checkpoint["rows"][row_id]["chrome_tab_id"] = tab_id
+                            checkpoint["rows"][row_id]["status"] = "in_progress"
+                            write_private_json_atomic(checkpoint_path, checkpoint)
+
+                            if driver == "cua":
+                                goal = build_worker_goal(row, tab_id, script_path, initial_since_ts)
+                                worker_res = delegate_cua_login(goal, model, worker_env, staged=staged)
+                            else:
+                                worker_res = drive_oauth_login_fmu(
+                                    row,
+                                    tab_id,
+                                    staged,
+                                    otp_state,
+                                    initial_since_ts,
+                                    call=rpc_call,
+                                    cua_call=cua_call,
+                                    sleep_fn=sleep_fn,
+                                )
+
+                            # Wait briefly for callback server to finish exchanging the PKCE code.
+                            if staged.is_alive():
+                                try:
+                                    staged.wait(timeout=DEFAULT_POST_WORKER_CALLBACK_WAIT_SECONDS)
+                                except subprocess.TimeoutExpired:
+                                    staged.close()
+
+                            if not staged.completed():
+                                reason = worker_res.get("summary") or worker_res.get("data") or "login_callback_not_completed"
+                                raise WorkflowError(f"worker_{worker_res.get('status', 'blocked')}:{reason[:160]}")
+
+                            merge_staged_account(
+                                accounts_path,
+                                codex_home,
+                                row,
+                                staged.staged_accounts,
+                                no_activate=no_activate,
+                            )
+                        verified = verify_renewed_row(row_id)
+                        verified["account_id"] = row_id
+                        verified["workspace_id"] = row["workspace_id"]
+                        verified["status"] = "recovered"
+                        close_relogin_tab(tab_id)
+                        tab_id = None
+                        checkpoint["rows"][row_id]["status"] = "completed"
+                        checkpoint["rows"][row_id].pop("chrome_tab_id", None)
                         write_private_json_atomic(checkpoint_path, checkpoint)
-
-                        goal = build_worker_goal(row, tab_id, script_path, initial_since_ts)
-                        worker_res = delegate_cua_login(goal, model, worker_env, staged=staged)
-
-                        # Wait briefly for callback server to finish exchanging the PKCE code.
-                        if staged.is_alive():
-                            try:
-                                staged.wait(timeout=DEFAULT_POST_WORKER_CALLBACK_WAIT_SECONDS)
-                            except subprocess.TimeoutExpired:
-                                staged.close()
-
-                        if not staged.completed():
-                            reason = worker_res.get("summary") or worker_res.get("data") or "login_callback_not_completed"
-                            raise WorkflowError(f"worker_{worker_res.get('status', 'blocked')}:{reason[:160]}")
-
-                        merge_staged_account(accounts_path, codex_home, row, staged.staged_accounts)
-                    verified = verify_renewed_row(row_id)
-                    close_relogin_tab(tab_id)
-                    tab_id = None
-                    checkpoint["rows"][row_id]["status"] = "completed"
-                    checkpoint["rows"][row_id].pop("chrome_tab_id", None)
+                        renewed.append(verified)
+                except WorkflowError as exc:
+                    reason = exc.reason
+                    checkpoint["rows"][row_id]["status"] = "blocked"
+                    checkpoint["rows"][row_id]["reason"] = reason
                     write_private_json_atomic(checkpoint_path, checkpoint)
-                    renewed.append(verified)
-            except WorkflowError as exc:
-                reason = exc.reason
-                checkpoint["rows"][row_id]["status"] = "blocked"
-                checkpoint["rows"][row_id]["reason"] = reason
-                write_private_json_atomic(checkpoint_path, checkpoint)
-                blocked.append({
-                    "id": row_id,
-                    "email": row["email"],
-                    "workspace_id": row["workspace_id"],
-                    "chrome_tab_id": tab_id,
-                    "reason": reason,
-                })
+                    blocked.append({
+                        "account_id": row_id,
+                        "id": row_id,
+                        "email": row["email"],
+                        "workspace_id": row["workspace_id"],
+                        "chrome_tab_id": tab_id,
+                        "status": "hard_stopped",
+                        "reason": reason,
+                    })
 
-    status = "completed" if not blocked else ("partial" if renewed else "blocked")
-    checkpoint["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    checkpoint["status"] = status
-    write_private_json_atomic(checkpoint_path, checkpoint)
-    return {
-        "status": status,
-        "backup_path": bkp["path"],
-        "helper_account": {
-            "id": helper["id"],
-            "email": helper["email"],
-            "alias": helper["alias"],
-            "model": model,
-        },
-        "renewed": renewed,
-        "blocked": blocked,
-    }
+        status = "completed" if not blocked else ("partial" if renewed else "blocked")
+        checkpoint["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        checkpoint["status"] = status
+        write_private_json_atomic(checkpoint_path, checkpoint)
+        summary = {
+            "status": status,
+            "mode": mode,
+            "driver": driver,
+            "no_activate": bool(no_activate),
+            "total": len(logged_out),
+            "recovered_count": len(renewed),
+            "hard_stopped_count": len(blocked),
+            "backup_path": bkp["path"],
+            "recovered": renewed,
+            "hard_stopped": blocked,
+            "renewed": renewed,
+            "blocked": blocked,
+        }
+        if helper:
+            summary["helper_account"] = {
+                "id": helper["id"],
+                "email": helper["email"],
+                "alias": helper["alias"],
+                "model": model if driver == "cua" else "",
+            }
+        return summary
 
 
 def main():
@@ -1510,10 +2181,23 @@ def main():
     plan_cmd = sub.add_parser("plan", help="Inspect logged-out GPT accounts and the still-logged-in helper GPT account")
     plan_cmd.add_argument("--account", default="", help="Optional filter by account id, email, alias, or workspace id")
 
-    run_cmd = sub.add_parser("run", help="Re-login logged-out GPT accounts using the still-logged-in GPT account model")
-    run_cmd.add_argument("--account", default="", help="Optional filter by account id, email, alias, or workspace id")
-    run_cmd.add_argument("--model", default=DEFAULT_HELPER_MODEL, help="GPT model on the logged-in seat (default: gpt-6.2-astra)")
+    run_cmd = sub.add_parser("run", help="Re-login one or all invalid Codex OAuth accounts sequentially")
+    run_cmd.add_argument("--account", default="", help="Filter by account id, email, alias, or workspace id")
+    run_cmd.add_argument("--all-invalid", action="store_true", help="Discover and relog all invalid/reauth_needed Codex OAuth seats sequentially")
+    run_cmd.add_argument("--no-activate", action="store_true", help="Preserve the active account and live ~/.codex/auth.json")
+    run_cmd.add_argument("--driver", choices=("direct", "cua"), default=DEFAULT_DRIVER, help="Browser automation driver (default: direct in-process FMU)")
+    run_cmd.add_argument("--model", default=DEFAULT_HELPER_MODEL, help="GPT model when --driver cua is selected")
+    run_cmd.add_argument("--delay", type=float, default=DEFAULT_INTER_ACCOUNT_DELAY_SECONDS, help="Seconds to pause between seats (default: 12)")
+    run_cmd.add_argument("--lock-timeout", type=float, default=DEFAULT_LOCK_TIMEOUT_SECONDS, help="Seconds to wait for cross-process relogin.lock (0 = fail fast)")
     run_cmd.add_argument("--dry-run", action="store_true")
+
+    run_all_cmd = sub.add_parser("run-all", help="Batch relogin all refresh_failed/reauth_needed Codex OAuth seats sequentially with --no-activate")
+    run_all_cmd.add_argument("--driver", choices=("direct", "cua"), default=DEFAULT_DRIVER, help="Browser automation driver (default: direct in-process FMU)")
+    run_all_cmd.add_argument("--model", default=DEFAULT_HELPER_MODEL, help="GPT model when --driver cua is selected")
+    run_all_cmd.add_argument("--delay", type=float, default=DEFAULT_INTER_ACCOUNT_DELAY_SECONDS, help="Seconds to pause between seats (default: 12)")
+    run_all_cmd.add_argument("--lock-timeout", type=float, default=DEFAULT_LOCK_TIMEOUT_SECONDS, help="Seconds to wait for cross-process relogin.lock (0 = fail fast)")
+    run_all_cmd.add_argument("--activate-active", action="store_true", help="Allow rewriting live ~/.codex/auth.json if the active seat is relogged")
+    run_all_cmd.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args()
     try:
@@ -1544,8 +2228,28 @@ def main():
             )
         elif args.command == "plan":
             result = plan(account_query=args.account)
+        elif args.command == "run-all":
+            result = run_relogin(
+                account_query="",
+                model=args.model,
+                dry_run=args.dry_run,
+                inter_account_delay=args.delay,
+                driver=args.driver,
+                no_activate=not args.activate_active,
+                all_invalid=True,
+                lock_timeout=args.lock_timeout,
+            )
         else:
-            result = run_relogin(account_query=args.account, model=args.model, dry_run=args.dry_run)
+            result = run_relogin(
+                account_query=args.account,
+                model=args.model,
+                dry_run=args.dry_run,
+                inter_account_delay=args.delay,
+                driver=args.driver,
+                no_activate=args.no_activate or args.all_invalid,
+                all_invalid=args.all_invalid,
+                lock_timeout=args.lock_timeout,
+            )
         print(json.dumps(result))
         return 0 if result.get("status") != "blocked" else 1
     except WorkflowError as error:

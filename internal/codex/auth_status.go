@@ -24,9 +24,11 @@ const (
 	AuthStatusTransient      = "transient"
 	AuthStatusQuotaExhausted = "quota_exhausted"
 
-	defaultRateLimitBackoff = 30 * time.Second
-	defaultTransientBackoff = 15 * time.Second
-	maxTransientBackoff     = 5 * time.Minute
+	defaultRateLimitBackoff   = 30 * time.Second
+	defaultTransientBackoff   = 15 * time.Second
+	maxTransientBackoff       = 5 * time.Minute
+	defaultInvalidPollBackoff = 5 * time.Minute
+	maxInvalidPollBackoff     = 30 * time.Minute
 )
 
 var ErrIdentityMismatch = errors.New("Codex OAuth account or workspace identity mismatch")
@@ -53,6 +55,57 @@ func transientBackoffDuration(failures int) time.Duration {
 		return maxTransientBackoff
 	}
 	return d
+}
+
+// InvalidPollBackoff returns the exponential poll backoff for a seat already
+// marked AuthStatusInvalid so background loops do not hammer revoked tokens.
+func InvalidPollBackoff(failures int) time.Duration {
+	if failures <= 2 {
+		return defaultInvalidPollBackoff
+	}
+	shift := failures - 2
+	if shift > 4 {
+		shift = 4
+	}
+	d := defaultInvalidPollBackoff << shift
+	if d > maxInvalidPollBackoff {
+		return maxInvalidPollBackoff
+	}
+	return d
+}
+
+// InvalidPollRetryAt returns when background pollers may next re-check a seat
+// whose current credentials are durably marked AuthStatusInvalid.
+func (a StoredAccount) InvalidPollRetryAt() *time.Time {
+	if !a.IsAuthInvalid() || a.AuthStatusCheckedAt == nil {
+		return nil
+	}
+	next := a.AuthStatusCheckedAt.Add(InvalidPollBackoff(a.AuthStatusFailures)).UTC()
+	return &next
+}
+
+// ShouldSkipInvalidPoll reports whether background polling should back off for
+// this seat because its current token is already marked invalid. Replacing the
+// refresh token on disk clears IsAuthInvalid and bypasses backoff immediately.
+func (a StoredAccount) ShouldSkipInvalidPoll(now time.Time) bool {
+	next := a.InvalidPollRetryAt()
+	return next != nil && now.Before(*next)
+}
+
+// IsPermanentAuthError reports whether err proves the seat's OAuth credentials
+// are permanently rejected and require interactive re-authentication.
+func IsPermanentAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMissingTokens) || errors.Is(err, ErrIdentityMismatch) {
+		return true
+	}
+	var refreshErr *RefreshError
+	if errors.As(err, &refreshErr) && refreshErr.Permanent() {
+		return true
+	}
+	return false
 }
 
 // AuthStatusForError maps a completed provider check error to a persistent

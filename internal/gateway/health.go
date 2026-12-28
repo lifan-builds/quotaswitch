@@ -192,10 +192,47 @@ func (p *Pool) observeSeat(alias, bucket string, err error, retry bool) {
 			p.health.transition(e)
 		}
 	} else if e.Class != "" {
-		if retry && e.Class == "refresh_failed" {
+		if e.Class == "refresh_failed" && (retry || codex.IsPermanentAuthError(err)) {
 			e.State = "reauth_needed"
 		}
 		p.health.transition(e)
+	}
+}
+
+func (p *Pool) triggerCodexAutoRelogin(acct codex.StoredAccount, err error, source string) {
+	if p == nil || p.AutoRelogin == nil || acct.AuthMode != codex.AuthModeChatGPT || acct.ID == "" {
+		return
+	}
+	reason := strings.TrimSpace(acct.AuthStatusReason)
+	if err != nil {
+		if _, errReason, _ := codex.AuthStatusForErrorAt(err, p.now()); errReason != "" {
+			reason = errReason
+		} else {
+			reason = strings.TrimSpace(err.Error())
+		}
+	}
+	if reason == "" {
+		reason = "reauth_needed"
+	}
+	p.AutoRelogin.Trigger(codex.AutoReloginRequest{
+		AccountID: acct.ID,
+		Seat:      registry.SafeAlias(acct.Name, acct.ID),
+		Email:     acct.EmailString(),
+		Reason:    reason,
+		Source:    source,
+	})
+}
+
+func (p *Pool) observeCodexSeat(acct codex.StoredAccount, err error, retry bool, source string) {
+	alias := registry.SafeAlias(acct.Name, acct.ID)
+	p.observeSeat(alias, BackendCodex, err, retry)
+	if err == nil || acct.AuthMode != codex.AuthModeChatGPT {
+		return
+	}
+	if healthClass(err) == "refresh_failed" || codex.IsPermanentAuthError(err) {
+		if retry || codex.IsPermanentAuthError(err) || acct.IsAuthInvalid() {
+			p.triggerCodexAutoRelogin(acct, err, source)
+		}
 	}
 }
 
@@ -205,6 +242,12 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 	alias := registry.SafeAlias(acct.Name, acct.ID)
 	failure := p.health.auth(alias, BackendCodex)
 	isolated := failure.State != ""
+	if acct.IsAuthInvalid() {
+		p.triggerCodexAutoRelogin(acct, nil, "gateway_sampler")
+	}
+	if (failure.State == "reauth_needed" || (!isolated && acct.IsAuthInvalid())) && acct.ShouldSkipInvalidPoll(p.now()) {
+		return
+	}
 	if e, ok := p.codexHeadroom(acct); !isolated && ok && !e.retryAt.IsZero() {
 		return
 	}
@@ -240,14 +283,14 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 			},
 		})
 		if err != nil {
-			p.observeSeat(alias, BackendCodex, err, true)
+			p.observeCodexSeat(acct, err, true, "gateway_sampler")
 			return
 		}
 		acct = refreshed
 		if verifiedOK {
 			authStatus, authReason := codex.AuthStatusForUsage(verifiedSnap)
 			_ = p.CodexStore.UpdateAuthStatus(acct.ID, authStatus, authReason, p.now(), nil)
-			p.observeSeat(alias, BackendCodex, nil, true)
+			p.observeCodexSeat(acct, nil, true, "gateway_sampler")
 			p.observeCodexQuota(acct.ID, acct.SeatDigest(), verifiedSnap, false)
 			return
 		}
@@ -260,7 +303,7 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 		_ = p.CodexStore.UpdateAuthStatus(acct.ID, codex.AuthStatusInvalid, "relogin required: provider returned 401 after refresh", p.now(), nil)
 		err = usage.ErrRefresh
 	}
-	p.observeSeat(alias, BackendCodex, err, isolated)
+	p.observeCodexSeat(acct, err, isolated, "gateway_sampler")
 	if err == nil {
 		p.observeCodexQuota(acct.ID, acct.SeatDigest(), snap, false)
 	}

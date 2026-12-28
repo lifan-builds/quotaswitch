@@ -112,6 +112,7 @@ func (e *testEnv) app(input string) (*App, *bytes.Buffer, *bytes.Buffer) {
 		// Never read the developer's ~/.antigravity/settings.json: it can
 		// point dash/status at a live gateway on this machine.
 		GatewaySettingsPath: filepath.Join(e.dir, "settings.json"),
+		CodexIgniteDelay:    -1,
 		Now:                 func() time.Time { return testNow },
 		TTY:                 false,
 		OutTTY:              false,
