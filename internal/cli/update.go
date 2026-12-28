@@ -474,16 +474,6 @@ func (a *App) cmdUpdate(args []string) int {
 	return 0
 }
 
-func (a *App) skipUpdate(latest string) {
-	cache, _ := a.readUpdateCache()
-	if cache.CheckedAt.IsZero() {
-		cache.CheckedAt = a.now()
-	}
-	cache.Latest = latest
-	cache.Skipped = latest
-	a.writeUpdateCache(cache)
-}
-
 func (a *App) executablePath() (string, error) {
 	if a.ExecutablePath != nil {
 		return a.ExecutablePath()

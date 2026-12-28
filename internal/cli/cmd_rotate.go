@@ -271,14 +271,6 @@ func normalizeRotateGroup(raw string) (string, bool) {
 	}
 }
 
-func (a *App) rotateOnce(tgt string, relaunch, noRelaunch, closeDesktop, force, noAutoContinue bool) int {
-	return a.rotateOnceWithGroup(tgt, "auto", relaunch, noRelaunch, closeDesktop, force, noAutoContinue)
-}
-
-func (a *App) rotateOnceWithGroup(tgt, groupPolicy string, relaunch, noRelaunch, closeDesktop, force, noAutoContinue bool) int {
-	return a.rotateOnceWithGroupAndRecovery(tgt, groupPolicy, relaunch, noRelaunch, closeDesktop, force, noAutoContinue, false)
-}
-
 func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, noRelaunch, closeDesktop, force, noAutoContinue, recoverIdleAgy bool) int {
 	storeDir := ""
 	if a.Store != nil {

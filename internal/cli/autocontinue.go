@@ -132,10 +132,6 @@ func preferredClaudeModelSpec(storeDir, desktopConfigDir string) hubModelSpec {
 	return defaultClaudeModelSpec()
 }
 
-func targetModelForAccountRow(row *accountRow, storeDir, desktopConfigDir string) hubModelSpec {
-	return targetModelForAccountRowWithCurrent(row, storeDir, desktopConfigDir, "")
-}
-
 func targetModelForAccountRowWithCurrent(row *accountRow, storeDir, desktopConfigDir, agyDataDir string) hubModelSpec {
 	if row == nil {
 		return hubModelSpec{}

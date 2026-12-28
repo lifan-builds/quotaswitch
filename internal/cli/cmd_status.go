@@ -242,35 +242,6 @@ type accountView struct {
 	Name string
 }
 
-func mirrorState(keyringRaw, fileRaw []byte, keyringErr, fileErr error) string {
-	keyringToken, keyringOK := parseStoredToken(keyringRaw, keyringErr)
-	fileToken, fileOK := parseStoredToken(fileRaw, fileErr)
-	switch {
-	case keyringOK && fileOK:
-		if keyringToken.Fingerprint() == fileToken.Fingerprint() {
-			return "in sync"
-		}
-		return "keyring and file contain different credentials (run switch again)"
-	case keyringOK:
-		return "keyring only (file mirror missing)"
-	case fileOK:
-		return "file only (keyring unavailable or empty)"
-	default:
-		return "no credentials"
-	}
-}
-
-func parseStoredToken(raw []byte, err error) (*agy.TokenFile, bool) {
-	if err != nil || len(raw) == 0 {
-		return nil, false
-	}
-	token, parseErr := agy.ParseTokenFile(raw)
-	if parseErr != nil {
-		return nil, false
-	}
-	return token, true
-}
-
 func yesNo(value bool) string {
 	if value {
 		return "yes"
