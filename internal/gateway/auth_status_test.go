@@ -359,3 +359,121 @@ func TestPoolKeepsInvalidSeatExcludedWhenVerifyFailsTransiently(t *testing.T) {
 		t.Fatalf("seat did not regain eligibility after verified provider 200: cands=%+v err=%v", cands, err)
 	}
 }
+
+func TestFetchUsageTransientErrorPreservesInvalidStatusAndPoolExclusion(t *testing.T) {
+	now := time.Date(2026, 12, 27, 19, 40, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := codex.NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "live"))
+
+	ws := "ws-fetch-503"
+	expiredTok := makeSeatJWT(t, "f503@example.com", "sub-f503", ws, "team", now.Add(-time.Hour))
+	freshTok := makeSeatJWT(t, "f503@example.com", "sub-f503", ws, "team", now.Add(2*time.Hour))
+
+	acct, _, err := store.UpsertTokens(codex.TokenData{
+		IDToken: expiredTok, AccessToken: expiredTok, RefreshToken: "ref-f1", AccountID: &ws,
+	}, "SeatFetch503", true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var oauthCalls atomic.Int32
+	var usageMode atomic.Int32 // 0 = 503, 1 = 200
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			if oauthCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"id_token":      freshTok,
+				"access_token":  freshTok,
+				"refresh_token": "ref-f2",
+			})
+		case "/usage":
+			if usageMode.Load() == 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, `{"plan_type":"team","rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000},"secondary_window":{"used_percent":20,"limit_window_seconds":604800}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := codex.DefaultOAuthConfig()
+	cfg.Issuer = srv.URL
+
+	usageClient := codex.NewUsageClient()
+	usageClient.UsageURL = srv.URL + "/usage"
+	usageClient.OAuth = cfg
+	usageClient.Now = func() time.Time { return now.Add(time.Minute) }
+
+	// 1. Initial 400 marks seat invalid, then RetryRejected refresh rotates to freshTok/ref-f2
+	// while Verify fails with HTTP 503, leaving seat invalid with a still-usable access token.
+	if _, err := store.RefreshAccount(t.Context(), codex.RefreshAccountOptions{
+		AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, Now: now,
+	}); err == nil {
+		t.Fatal("expected initial 400 refresh failure")
+	}
+	if _, err := store.RefreshAccount(t.Context(), codex.RefreshAccountOptions{
+		AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, RetryRejected: true, Now: now.Add(time.Minute),
+		Verify: func(vctx context.Context, candidate codex.StoredAccount) error {
+			_, vErr := usageClient.FetchUsage(vctx, nil, candidate, true)
+			return vErr
+		},
+	}); err == nil {
+		t.Fatal("expected transient 503 during Verify")
+	}
+
+	// 2. Next health/sample FetchUsage (with store wired!) hits HTTP 503 using freshTok.
+	// FetchUsage calls UpdateAuthStatus; it MUST NOT downgrade AuthStatusInvalid to transient.
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted := loaded.ByID(acct.ID)
+	if persisted.AuthData.RefreshToken != "ref-f2" || !persisted.IsAuthInvalid() {
+		t.Fatalf("unexpected state before subsequent FetchUsage: ref=%q status=%q", persisted.AuthData.RefreshToken, persisted.AuthStatus)
+	}
+	usageClient.Now = func() time.Time { return now.Add(2 * time.Minute) }
+	if _, err := usageClient.FetchUsage(t.Context(), store, *persisted, true); err == nil {
+		t.Fatal("expected HTTP 503 from subsequent FetchUsage")
+	}
+	if _, err := usageClient.FetchUsage(t.Context(), store, *persisted, false); err == nil {
+		t.Fatal("expected HTTP 503 from subsequent FetchUsage (skipRefresh=false)")
+	}
+
+	after503, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := after503.ByID(acct.ID)
+	if got.AuthStatus != codex.AuthStatusInvalid || !got.IsAuthInvalid() {
+		t.Fatalf("subsequent 503 FetchUsage downgraded invalid seat: status=%q isInvalid=%v", got.AuthStatus, got.IsAuthInvalid())
+	}
+
+	pool := NewPool(store, nil, nil, nil)
+	pool.Now = func() time.Time { return now.Add(3 * time.Minute) }
+	pool.CodexOAuth = cfg
+	cands, err := pool.CodexCandidatesForRequest("", "oauth", TierPrimary, "")
+	if err == nil && len(cands) != 0 {
+		t.Fatalf("invalid seat became routable after subsequent 503 FetchUsage: %+v", cands)
+	}
+	cand := buildCodexCandidate(*got, true)
+	if err := pool.EnsureCodexToken(t.Context(), &cand, false); err == nil {
+		t.Fatal("EnsureCodexToken accepted invalid seat after subsequent 503 FetchUsage")
+	}
+
+	// 3. Only a fresh successful provider 200 clears AuthStatusInvalid and restores routing.
+	usageMode.Store(1)
+	usageClient.Now = pool.Now
+	if _, err := usageClient.FetchUsage(t.Context(), store, *got, true); err != nil {
+		t.Fatalf("fresh provider 200 FetchUsage failed: %v", err)
+	}
+	cands, err = pool.CodexCandidatesForRequest("", "oauth", TierPrimary, "")
+	if err != nil || len(cands) != 1 || cands[0].ID != acct.ID {
+		t.Fatalf("seat did not recover after fresh provider 200: cands=%+v err=%v", cands, err)
+	}
+}

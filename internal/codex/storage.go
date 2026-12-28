@@ -866,6 +866,18 @@ func (s *Store) recordAuthStatusError(accountID, tokenHash string, recordErr err
 		rec.Failures = 0
 		rec.Code = ""
 		rec.RetryAt = nil
+	} else if prev.Status == AuthStatusInvalid && (prev.TokenHash == "" || prev.TokenHash == tokenHash) && status != AuthStatusInvalid {
+		// Once a seat is invalid for its current refresh token, transient/other
+		// failed checks must never downgrade invalid to transient/expired.
+		rec.Status = AuthStatusInvalid
+		rec.RetryAt = nil
+		rec.Failures = prev.Failures
+		if strings.TrimSpace(prev.Code) != "" {
+			rec.Code = prev.Code
+		}
+		if strings.TrimSpace(prev.Reason) != "" {
+			rec.Reason = prev.Reason
+		}
 	} else if rec.Status == AuthStatusTransient {
 		rec.Failures = prevFailures + 1
 	} else if rec.Status == AuthStatusInvalid {
@@ -902,8 +914,10 @@ func (s *Store) UpdateAuthStatus(accountID, status, reason string, checkedAt tim
 	}
 	trimmedStatus := strings.TrimSpace(status)
 	prev := file.Accounts[accountID]
+	prevMatchesToken := prev.TokenHash == "" || prev.TokenHash == tokenHash
+	currentlyInvalid := acct.IsAuthInvalid() || (prev.Status == AuthStatusInvalid && prevMatchesToken)
 	prevFailures := 0
-	if (prev.TokenHash == "" || prev.TokenHash == tokenHash) && prev.Status == trimmedStatus {
+	if prevMatchesToken && prev.Status == trimmedStatus {
 		prevFailures = prev.Failures
 	}
 	ts := checkedAt.UTC()
@@ -921,6 +935,32 @@ func (s *Store) UpdateAuthStatus(accountID, status, reason string, checkedAt tim
 		rec.Failures = 0
 		rec.Code = ""
 		rec.RetryAt = nil
+	} else if currentlyInvalid {
+		// Preserve durable AuthStatusInvalid bound to the current refresh-token
+		// hash on any failed provider check; only a verified success or new
+		// credentials may clear invalid.
+		rec.Status = AuthStatusInvalid
+		rec.RetryAt = nil
+		if trimmedStatus == AuthStatusInvalid {
+			rec.Failures = max(prev.Failures, acct.AuthStatusFailures, 2)
+		} else {
+			rec.Failures = max(prev.Failures, acct.AuthStatusFailures)
+		}
+		if prevMatchesToken && strings.TrimSpace(prev.Code) != "" {
+			rec.Code = prev.Code
+		} else if acct.AuthStatusMatchesCurrentToken() {
+			rec.Code = acct.AuthStatusCode
+		}
+		if trimmedStatus != AuthStatusInvalid || rec.Reason == "" {
+			switch {
+			case prevMatchesToken && strings.TrimSpace(prev.Reason) != "":
+				rec.Reason = prev.Reason
+			case acct.AuthStatusMatchesCurrentToken() && strings.TrimSpace(acct.AuthStatusReason) != "":
+				rec.Reason = acct.AuthStatusReason
+			default:
+				rec.Reason = "relogin required: provider verification failed"
+			}
+		}
 	} else if rec.Status == AuthStatusTransient {
 		rec.Failures = prevFailures + 1
 	} else if rec.Status == AuthStatusInvalid {
