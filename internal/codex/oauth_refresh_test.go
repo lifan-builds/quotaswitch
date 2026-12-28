@@ -475,6 +475,8 @@ func TestStartPKCELoginIgnoresStrayCallbacksUntilValidState(t *testing.T) {
 	for _, rawQuery := range []string{
 		"state=stale-state&code=old-code",
 		"state=stale-state&error=access_denied",
+		"error=access_denied",
+		"state=&error=access_denied",
 		"state=" + url.QueryEscape(state),
 	} {
 		resp, err := client.Get(session.RedirectURI + "?" + rawQuery)

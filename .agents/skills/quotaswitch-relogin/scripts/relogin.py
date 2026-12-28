@@ -737,6 +737,86 @@ def parse_resend_result(output):
     raise WorkflowError("otp_resend_failed")
 
 
+def _build_resend_js(target=""):
+    return """(async () => {
+      const explicitTarget = __TARGET__;
+      const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.disabled;
+      };
+      let btn = explicitTarget ? document.querySelector(explicitTarget) : null;
+      if (!btn || !vis(btn)) {
+        const nodes = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(vis);
+        btn = nodes.find((el) => /resend/i.test((el.innerText || el.textContent || '').trim()));
+      }
+      if (!btn) return JSON.stringify({ clicked: false, status: null, retry_after: null });
+
+      let observed = null;
+      const origFetch = window.fetch;
+      const xhrProto = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+      const origXhrOpen = xhrProto && xhrProto.open;
+      const origXhrSend = xhrProto && xhrProto.send;
+      let done;
+      const settled = new Promise((resolve) => { done = resolve; });
+      const record = (status, retryAfter) => {
+        if (observed !== null) return;
+        observed = { status, retry_after: retryAfter || null };
+        done();
+      };
+      if (typeof origFetch === 'function') {
+        window.fetch = async function(...args) {
+          const req = args[0];
+          const url = typeof req === 'string' ? req : (req && typeof req.url === 'string' ? req.url : String(req || ''));
+          const resp = await origFetch.apply(this, args);
+          const respUrl = (resp && resp.url) || '';
+          if (url.includes('/api/accounts/email-otp/resend') || respUrl.includes('/api/accounts/email-otp/resend')) {
+            record(
+              resp.status,
+              resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('retry-after') : null,
+            );
+          }
+          return resp;
+        };
+      }
+      if (xhrProto && typeof origXhrOpen === 'function' && typeof origXhrSend === 'function') {
+        xhrProto.open = function(method, url, ...rest) {
+          this.__qsResendUrl = typeof url === 'string' ? url : String(url || '');
+          return origXhrOpen.apply(this, [method, url, ...rest]);
+        };
+        xhrProto.send = function(...args) {
+          this.addEventListener('loadend', () => {
+            const reqUrl = this.__qsResendUrl || this.responseURL || '';
+            if (reqUrl.includes('/api/accounts/email-otp/resend') && this.status) {
+              record(
+                this.status,
+                typeof this.getResponseHeader === 'function' ? this.getResponseHeader('retry-after') : null,
+              );
+            }
+          }, { once: true });
+          return origXhrSend.apply(this, args);
+        };
+      }
+      let timer;
+      try {
+        btn.click();
+        await Promise.race([settled, new Promise((resolve) => { timer = setTimeout(resolve, 8000); })]);
+      } finally {
+        clearTimeout(timer);
+        if (typeof origFetch === 'function') window.fetch = origFetch;
+        if (xhrProto && typeof origXhrOpen === 'function' && typeof origXhrSend === 'function') {
+          xhrProto.open = origXhrOpen;
+          xhrProto.send = origXhrSend;
+        }
+      }
+      return JSON.stringify({
+        clicked: true,
+        status: observed ? observed.status : null,
+        retry_after: observed ? observed.retry_after : null,
+      });
+    })()""".replace("__TARGET__", json.dumps(target or ""))
+
+
 def resend_otp(
     recipient,
     chrome_tab_id,
@@ -786,47 +866,7 @@ def resend_otp(
 
     since_dt = now.astimezone(timezone.utc)
     since = since_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    js_resend = """(async () => {
-      const explicitTarget = __TARGET__;
-      const vis = (el) => {
-        const r = el.getBoundingClientRect();
-        const s = getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.disabled;
-      };
-      let btn = explicitTarget ? document.querySelector(explicitTarget) : null;
-      if (!btn || !vis(btn)) {
-        const nodes = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(vis);
-        btn = nodes.find((el) => /resend/i.test((el.innerText || el.textContent || '').trim()));
-      }
-      if (!btn) return JSON.stringify({ clicked: false, status: null, retry_after: null });
-
-      let observed = null;
-      const origFetch = window.fetch;
-      let done;
-      const settled = new Promise((resolve) => { done = resolve; });
-      window.fetch = async function(...args) {
-        const req = args[0];
-        const url = typeof req === 'string' ? req : (req && req.url) || '';
-        const resp = await origFetch.apply(this, args);
-        if (url.includes('/api/accounts/email-otp/resend')) {
-          observed = { status: resp.status, retry_after: resp.headers.get('retry-after') };
-          done();
-        }
-        return resp;
-      };
-      try {
-        btn.click();
-        await Promise.race([settled, new Promise((resolve) => setTimeout(resolve, 5000))]);
-      } finally {
-        window.fetch = origFetch;
-      }
-      return JSON.stringify({
-        clicked: true,
-        status: observed ? observed.status : null,
-        retry_after: observed ? observed.retry_after : null,
-      });
-    })()""".replace("__TARGET__", json.dumps(target or ""))
+    js_resend = _build_resend_js(target)
 
     repl = (
         "import json as _json; "
@@ -914,13 +954,21 @@ class StagedCodexLogin:
         return False
 
 
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
 def _validate_callback_redirect_uri(auth_url, expected_port=DEFAULT_CALLBACK_PORT):
     params = dict(parse_qsl(urlparse(auth_url).query, keep_blank_values=True))
     redirect_uri = params.get("redirect_uri") or ""
     parsed = urlparse(redirect_uri)
-    if parsed.path != "/auth/callback":
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise WorkflowError("oauth_authorize_url_unavailable") from error
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in LOOPBACK_HOSTS or parsed.path != "/auth/callback":
         raise WorkflowError("oauth_authorize_url_unavailable")
-    if expected_port is not None and parsed.port != expected_port:
+    if expected_port is not None and port != expected_port:
         raise WorkflowError("oauth_callback_port_busy")
     return redirect_uri
 
@@ -956,36 +1004,34 @@ def start_staged_codex_login(
     if alias_name:
         cmd.extend(["--alias", alias_name])
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+    try:
+        auth_url = ""
+        url_ready = threading.Event()
 
-    auth_url = ""
-    url_ready = threading.Event()
-
-    def _read_until_url():
-        nonlocal auth_url
-        if proc.stdout is None:
-            url_ready.set()
-            return
-        for line in proc.stdout:
-            m = re.search(r"(https?://[^\s]+/oauth/authorize\?[^\s]+)", line)
-            if m:
-                auth_url = m.group(1).strip()
+        def _read_until_url():
+            nonlocal auth_url
+            if proc.stdout is None:
                 url_ready.set()
                 return
-        url_ready.set()
+            for line in proc.stdout:
+                m = re.search(r"(https?://[^\s]+/oauth/authorize\?[^\s]+)", line)
+                if m:
+                    auth_url = m.group(1).strip()
+                    url_ready.set()
+                    return
+            url_ready.set()
 
-    reader = threading.Thread(target=_read_until_url, daemon=True)
-    reader.start()
-    url_ready.wait(timeout=startup_timeout)
+        reader = threading.Thread(target=_read_until_url, daemon=True)
+        reader.start()
+        url_ready.wait(timeout=startup_timeout)
 
-    if not auth_url:
-        _terminate_process(proc)
-        raise WorkflowError("oauth_authorize_url_unavailable")
-    try:
+        if not auth_url:
+            raise WorkflowError("oauth_authorize_url_unavailable")
         redirect_uri = _validate_callback_redirect_uri(auth_url, expected_port=expected_port)
-    except WorkflowError:
+        return StagedCodexLogin(proc, qs_home / "codex" / "accounts.json", auth_url, redirect_uri)
+    except BaseException:
         _terminate_process(proc)
         raise
-    return StagedCodexLogin(proc, qs_home / "codex" / "accounts.json", auth_url, redirect_uri)
 
 
 def _terminate_process(proc):
@@ -1447,9 +1493,6 @@ def main():
         payload = {"status": "blocked", "reason": error.reason}
         payload.update(error.details)
         print(json.dumps(payload))
-        return 1
-    except Exception:
-        print(json.dumps({"status": "blocked", "reason": "local_operation_failed"}))
         return 1
 
 

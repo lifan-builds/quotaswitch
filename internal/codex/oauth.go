@@ -241,21 +241,16 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth/callback", func(w http.ResponseWriter, r *http.Request) {
-		reqState := r.URL.Query().Get("state")
+		if r.URL.Query().Get("state") != state {
+			http.Error(w, "Invalid OAuth state", http.StatusBadRequest)
+			return
+		}
 		if errParam := r.URL.Query().Get("error"); errParam != "" {
-			if reqState != "" && reqState != state {
-				http.Error(w, "Invalid OAuth state", http.StatusBadRequest)
-				return
-			}
 			http.Error(w, "OAuth authorization failed: "+errParam, http.StatusBadRequest)
 			select {
 			case resCh <- callbackResult{err: fmt.Errorf("OAuth error: %s", errParam)}:
 			default:
 			}
-			return
-		}
-		if reqState != state {
-			http.Error(w, "Invalid OAuth state", http.StatusBadRequest)
 			return
 		}
 		code := strings.TrimSpace(r.URL.Query().Get("code"))

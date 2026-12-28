@@ -1,6 +1,9 @@
+import io
 import json
+import math
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -9,6 +12,7 @@ import textwrap
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 
 import relogin
@@ -381,6 +385,169 @@ class WorkflowTests(unittest.TestCase):
                     self.assertIn("--timeout", recorded)
                     self.assertIn("600s", recorded)
                 self.assertFalse(staged.is_alive())
+
+    def test_validate_callback_redirect_uri_enforces_http_loopback_and_port(self):
+        for good in (
+            "http://localhost:1455/auth/callback",
+            "http://127.0.0.1:1455/auth/callback",
+            "http://[::1]:1455/auth/callback",
+        ):
+            auth_url = f"https://auth.openai.com/oauth/authorize?redirect_uri={quote(good, safe='')}&state=abc"
+            self.assertEqual(relogin._validate_callback_redirect_uri(auth_url, expected_port=1455), good)
+
+        for bad in (
+            "http://evil.example:1455/auth/callback",
+            "https://localhost:1455/auth/callback",
+            "http://localhost:notaport/auth/callback",
+            "http://localhost:99999/auth/callback",
+            "http://localhost:1455/other",
+        ):
+            auth_url = f"https://auth.openai.com/oauth/authorize?redirect_uri={quote(bad, safe='')}&state=abc"
+            with self.assertRaisesRegex(relogin.WorkflowError, "^oauth_authorize_url_unavailable$"):
+                relogin._validate_callback_redirect_uri(auth_url, expected_port=1455)
+
+    def test_start_staged_codex_login_cleans_up_child_on_malformed_port_or_non_local_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pid_file = root / "child.pid"
+            fake_qs = root / "fake-quotaswitch"
+            fake_qs.write_text(textwrap.dedent(f"""\
+                #!{sys.executable}
+                import os, sys, time
+                from pathlib import Path
+                from urllib.parse import quote
+                Path({str(pid_file)!r}).write_text(str(os.getpid()))
+                redirect = sys.argv[sys.argv.index("--alias") + 1]
+                print(f"Open this URL:\\n  https://auth.openai.com/oauth/authorize?redirect_uri={{quote(redirect, safe='')}}&state=abc", flush=True)
+                time.sleep(30)
+            """), encoding="utf-8")
+            fake_qs.chmod(fake_qs.stat().st_mode | stat.S_IXUSR)
+
+            with patch.dict(os.environ, {"QUOTASWITCH_BIN": str(fake_qs)}):
+                for idx, bad_redirect in enumerate((
+                    "http://localhost:notaport/auth/callback",
+                    "http://evil.example:1455/auth/callback",
+                    "https://localhost:1455/auth/callback",
+                )):
+                    pid_file.unlink(missing_ok=True)
+                    with self.assertRaisesRegex(relogin.WorkflowError, "^oauth_authorize_url_unavailable$"):
+                        relogin.start_staged_codex_login(root / f"stage-{idx}", bad_redirect, login_timeout=600)
+                    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(child_pid, 0)
+
+    def test_resend_js_intercepts_xhr_and_fetch_429_without_recording_success(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required to execute resend interceptor JS")
+        js_expr = relogin._build_resend_js("")
+        harness = textwrap.dedent(f"""\
+            const mode = process.argv[1];
+            const resendBtn = {{
+              innerText: 'Resend email',
+              disabled: false,
+              getBoundingClientRect: () => ({{ width: 100, height: 30 }}),
+              click() {{
+                if (mode === 'xhr429') {{
+                  const xhr = new window.XMLHttpRequest();
+                  xhr.open('POST', 'https://auth.openai.com/api/accounts/email-otp/resend');
+                  xhr.send('{{}}');
+                }} else if (mode === 'fetch429') {{
+                  window.fetch('/api/accounts/email-otp/resend', {{ method: 'POST' }});
+                }}
+              }},
+            }};
+            global.document = {{
+              querySelector: () => null,
+              querySelectorAll: () => [resendBtn],
+            }};
+            global.getComputedStyle = () => ({{ visibility: 'visible', display: 'inline-block' }});
+            function FakeXHR() {{
+              this._listeners = {{}};
+              this.status = 0;
+              this.responseURL = '';
+            }}
+            FakeXHR.prototype.addEventListener = function(ev, fn) {{
+              (this._listeners[ev] = this._listeners[ev] || []).push(fn);
+            }};
+            FakeXHR.prototype.open = function(method, url) {{
+              this._url = url;
+            }};
+            FakeXHR.prototype.send = function() {{
+              setTimeout(() => {{
+                this.status = 429;
+                this.responseURL = this._url;
+                for (const fn of (this._listeners.loadend || [])) fn();
+              }}, 10);
+            }};
+            FakeXHR.prototype.getResponseHeader = function(name) {{
+              return name.toLowerCase() === 'retry-after' ? '75' : null;
+            }};
+            const origXhrOpen = FakeXHR.prototype.open;
+            const origXhrSend = FakeXHR.prototype.send;
+            const origFetch = async (url) => ({{
+              status: 429,
+              url: typeof url === 'string' ? url : '',
+              headers: {{ get: (k) => (k.toLowerCase() === 'retry-after' ? '45' : null) }},
+            }});
+            global.window = {{ fetch: origFetch, XMLHttpRequest: FakeXHR }};
+            (async () => {{
+              const raw = await {js_expr};
+              if (window.fetch !== origFetch) throw new Error('fetch not restored');
+              if (FakeXHR.prototype.open !== origXhrOpen) throw new Error('xhr.open not restored');
+              if (FakeXHR.prototype.send !== origXhrSend) throw new Error('xhr.send not restored');
+              console.log('RESEND_RESULT=' + raw);
+            }})().catch((err) => {{
+              console.error(err);
+              process.exit(1);
+            }});
+        """)
+
+        xhr_proc = subprocess.run([node, "-e", harness, "xhr429"], capture_output=True, text=True, check=True)
+        self.assertEqual(
+            relogin.parse_resend_result(xhr_proc.stdout),
+            {"clicked": True, "status": 429, "retry_after": "75"},
+        )
+
+        fetch_proc = subprocess.run([node, "-e", harness, "fetch429"], capture_output=True, text=True, check=True)
+        self.assertEqual(
+            relogin.parse_resend_result(fetch_proc.stdout),
+            {"clicked": True, "status": 429, "retry_after": "45"},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "otp-state.json"
+            state = relogin.OtpStateStore(state_path)
+            now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+            with self.assertRaises(relogin.WorkflowError) as err:
+                relogin.resend_otp(
+                    "user@example.test",
+                    77,
+                    cua_call=lambda *_, **__: xhr_proc.stdout,
+                    state=state,
+                    wait=False,
+                    now_fn=lambda: now,
+                )
+            self.assertEqual(err.exception.reason, "otp_resend_rate_limited")
+            self.assertEqual(err.exception.details["retry_after_seconds"], 75)
+            reloaded = relogin.OtpStateStore(state_path)
+            retry_wait, _, resend_count = reloaded.resend_status("user@example.test", now)
+            self.assertEqual(math.ceil(retry_wait), 75)
+            self.assertEqual(resend_count, 0)
+
+    def test_main_propagates_unexpected_internal_errors_and_formats_workflow_errors(self):
+        with patch.object(sys, "argv", ["relogin.py", "plan"]), patch.object(
+            relogin, "plan", side_effect=RuntimeError("corrupt_internal_state")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "corrupt_internal_state"):
+                relogin.main()
+
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", ["relogin.py", "plan"]), patch.object(
+            relogin, "plan", side_effect=relogin.WorkflowError("codex_accounts_missing")
+        ), patch.object(sys, "stdout", stdout):
+            code = relogin.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(stdout.getvalue()), {"status": "blocked", "reason": "codex_accounts_missing"})
 
     def test_delegate_cua_login_aborts_immediately_if_callback_listener_exits_early(self):
         with tempfile.TemporaryDirectory() as tmp:
