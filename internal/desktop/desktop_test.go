@@ -23,6 +23,13 @@ func TestDefaultConfigDir(t *testing.T) {
 	}
 }
 
+func TestDefaultBinaryPath(t *testing.T) {
+	t.Setenv("AGY_DESKTOP_BIN", "/custom/bin/antigravity")
+	if got := DefaultBinaryPath(); got != "/custom/bin/antigravity" {
+		t.Fatalf("expected /custom/bin/antigravity, got %s", got)
+	}
+}
+
 func TestHasProfile(t *testing.T) {
 	tmp := t.TempDir()
 	if HasProfile(tmp) {
