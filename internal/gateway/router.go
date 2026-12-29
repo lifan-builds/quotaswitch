@@ -507,18 +507,21 @@ func (r CodexRelayTarget) SupportsModel(model string) bool {
 }
 
 type RoutingSummary struct {
-	CodexCredit           *CodexCreditTarget `json:"codex_credit"`
-	CodexRelay            *CodexRelayTarget  `json:"codex_relay,omitempty"`
-	CodexRelays           []CodexRelayTarget `json:"codex_relays,omitempty"`
-	OAuthCandidates       int                `json:"oauth_candidates"`
-	HealthWriteFailed     bool               `json:"health_write_failed"`
-	AutopilotState        string             `json:"autopilot_state"`
-	Primary               RoutingTierTarget  `json:"primary"`
-	Background            RoutingTierTarget  `json:"background"`
-	PrimaryRequests       int64              `json:"primary_requests"`
-	BackgroundRequests    int64              `json:"background_requests"`
-	PromoCreditRequests   int64              `json:"promo_credit_requests"`
-	PromoFallbackRequests int64              `json:"promo_fallback_requests"`
+	CodexOAuthStatus        string             `json:"codex_oauth_status"`
+	CodexOAuthDisabled      bool               `json:"codex_oauth_disabled"`
+	CodexOAuthCooldownUntil *time.Time         `json:"codex_oauth_cooldown_until,omitempty"`
+	CodexCredit             *CodexCreditTarget `json:"codex_credit"`
+	CodexRelay              *CodexRelayTarget  `json:"codex_relay,omitempty"`
+	CodexRelays             []CodexRelayTarget `json:"codex_relays,omitempty"`
+	OAuthCandidates         int                `json:"oauth_candidates"`
+	HealthWriteFailed       bool               `json:"health_write_failed"`
+	AutopilotState          string             `json:"autopilot_state"`
+	Primary                 RoutingTierTarget  `json:"primary"`
+	Background              RoutingTierTarget  `json:"background"`
+	PrimaryRequests         int64              `json:"primary_requests"`
+	BackgroundRequests      int64              `json:"background_requests"`
+	PromoCreditRequests     int64              `json:"promo_credit_requests"`
+	PromoFallbackRequests   int64              `json:"promo_fallback_requests"`
 }
 
 func (p *Pool) preferAgyPrimary(acctFilter, authPref string) bool {
@@ -556,6 +559,13 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 	}
 	if p == nil {
 		return out, nil, nil
+	}
+	gate, gateStatus := p.CodexOAuthGate()
+	out.CodexOAuthStatus = gateStatus
+	out.CodexOAuthDisabled = gateStatus == codex.OAuthPoolStatusDisabled
+	if gate != nil && gate.CooldownUntil != nil {
+		cu := *gate.CooldownUntil
+		out.CodexOAuthCooldownUntil = &cu
 	}
 
 	primaryCodex, fastCodex := primaryAndFastCodex(LoadCodexModelEntries(codexHome))

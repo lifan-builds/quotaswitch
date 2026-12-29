@@ -171,8 +171,19 @@ func TestNativeResponsesPreservesCodexWireRequest(t *testing.T) {
 				case "Chatgpt-Account-Id", "X-Api-Key", "Cookie", "X-Quotaswitch-Auth":
 					want = ""
 				}
+				if calls > 1 {
+					switch name {
+					case "Session-Id", "Thread-Id", "X-Client-Request-Id":
+						if got := up.Header.Get(name); got == "" || got == want {
+							t.Fatalf("failover candidate %d did not rotate %s: got %q (orig %q)", calls, name, got, want)
+						}
+						continue
+					case "X-Codex-Turn-State", "X-Codex-Window-Id":
+						want = ""
+					}
+				}
 				if up.Header.Get(name) != want {
-					t.Fatalf("unexpected upstream header %s on candidate %d", name, calls)
+					t.Fatalf("unexpected upstream header %s on candidate %d: got %q want %q", name, calls, up.Header.Get(name), want)
 				}
 			}
 			return &http.Response{StatusCode: http.StatusTooManyRequests, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"usage_limit_reached"}}`))}, nil

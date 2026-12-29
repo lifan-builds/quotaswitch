@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds and contributors. QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
+
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/registry"
+)
+
+func TestCodexGateCLIAndZeroPollingWhenDisabled(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 19, 30, 0, 0, time.FixedZone("PST", -8*3600))
+	cooldownEnd := time.Date(2026, 12, 31, 19, 0, 0, 0, time.FixedZone("PST", -8*3600))
+
+	store := codex.NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	ws := "ws-cli-gate"
+	activeID := "seat-1"
+	acct := codex.StoredAccount{
+		ID:       activeID,
+		Name:     "seat-1",
+		AuthMode: codex.AuthModeChatGPT,
+		AuthData: codex.AuthData{AccessToken: "tok-1", RefreshToken: "ref-1", AccountID: &ws},
+	}
+	if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: []codex.StoredAccount{acct}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteLiveAuth(acct, now); err != nil {
+		t.Fatal(err)
+	}
+
+	var openAICalls atomic.Int32
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		openAICalls.Add(1)
+		http.Error(w, "must not poll OpenAI while Codex OAuth pool disabled", http.StatusTeapot)
+	}))
+	defer mockOpenAI.Close()
+
+	codexUsage := codex.NewUsageClient()
+	codexUsage.UsageURL = mockOpenAI.URL + "/wham/usage"
+	codexUsage.ResetCreditsURL = mockOpenAI.URL + "/wham/credits"
+	codexUsage.OAuth.Issuer = mockOpenAI.URL
+
+	runCLI := func(args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		app := &App{
+			Store:      registry.NewStore(filepath.Join(dir, "agy")),
+			CodexStore: store,
+			CodexUsage: codexUsage,
+			Out:        &out,
+			Err:        &errOut,
+			Now:        func() time.Time { return now },
+		}
+		code := app.Run(args)
+		return code, out.String(), errOut.String()
+	}
+
+	// Disable via CLI until 2026-12-31T19:00:00-08:00.
+	code, out, errOut := runCLI("--json", "codex", "gate", "disable", "--until", cooldownEnd.Format(time.RFC3339), "--reason", "Item 633 P0", "--item", "633")
+	if code != 0 {
+		t.Fatalf("gate disable failed (%d): %s %s", code, out, errOut)
+	}
+	var env struct {
+		Command string `json:"command"`
+		Data    struct {
+			EffectiveStatus string `json:"effective_status"`
+			Disabled        bool   `json:"disabled"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || env.Command != "codex.gate.disable" || env.Data.EffectiveStatus != "disabled" || !env.Data.Disabled {
+		t.Fatalf("unexpected disable output: %s", out)
+	}
+
+	// Verify list, summary, rotate, and ignite make ZERO OpenAI calls while disabled.
+	for _, cmd := range [][]string{
+		{"--json", "codex", "list"},
+		{"--json", "codex", "summary"},
+		{"--json", "codex", "rotate"},
+		{"--json", "ignite", "--provider=codex"},
+	} {
+		code, out, errOut = runCLI(cmd...)
+		if code != 0 {
+			t.Fatalf("cmd %v failed (%d): out=%s err=%s", cmd, code, out, errOut)
+		}
+	}
+	if openAICalls.Load() != 0 {
+		t.Fatalf("OpenAI calls while disabled = %d, want 0", openAICalls.Load())
+	}
+
+	// Canary blocked before T+72h cooldown ends.
+	if code, _, _ := runCLI("codex", "gate", "canary", "seat-1"); code == 0 {
+		t.Fatal("canary succeeded before cooldown ended")
+	}
+
+	// Advance to T+72h -> enable 1 canary seat with 20m confirm window.
+	now = cooldownEnd
+	if code, out, errOut := runCLI("--json", "codex", "gate", "canary", "seat-1", "--confirm-delay", "20m"); code != 0 {
+		t.Fatalf("gate canary failed (%d): %s %s", code, out, errOut)
+	}
+
+	// Confirm blocked at T+72h+10m (before 20m delay).
+	now = cooldownEnd.Add(10 * time.Minute)
+	if code, _, _ := runCLI("codex", "gate", "confirm", "--healthy"); code == 0 {
+		t.Fatal("gate confirm succeeded before 20m confirmation window")
+	}
+
+	// Confirm succeeds at T+72h+20m with --healthy.
+	now = cooldownEnd.Add(20 * time.Minute)
+	code, out, errOut = runCLI("--json", "codex", "gate", "confirm", "--healthy")
+	if code != 0 {
+		t.Fatalf("gate confirm failed (%d): %s %s", code, out, errOut)
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || env.Data.EffectiveStatus != "full" || env.Data.Disabled {
+		t.Fatalf("expected full status after confirm, got: %s", out)
+	}
+}

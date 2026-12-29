@@ -105,10 +105,11 @@ func TestNativeQuotaRetryAfter(t *testing.T) {
 	for _, kind := range []string{"seconds", "date", "json", "event", "nested", "invalid"} {
 		t.Run(kind, func(t *testing.T) {
 			now := time.Now().UTC().Truncate(time.Second)
-			retry := now.Add(39 * time.Second)
+			retry := now.Add(7 * time.Hour)
 			if kind == "invalid" {
-				retry = now.Add(5 * time.Minute)
+				retry = now.Add(minCodexCapacityBench)
 			}
+			retrySecs := int(retry.Sub(now) / time.Second)
 			var checks, attempts, healthy atomic.Int32
 			s := nativeResetTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") == "Bearer test-token-1" {
@@ -123,7 +124,7 @@ func TestNativeQuotaRetryAfter(t *testing.T) {
 					if attempts.Add(1) == 1 {
 						switch kind {
 						case "seconds":
-							w.Header().Set("Retry-After", "39")
+							w.Header().Set("Retry-After", fmt.Sprintf("%d", retrySecs))
 						case "date":
 							w.Header().Set("Retry-After", retry.Format(http.TimeFormat))
 						case "json":
@@ -131,10 +132,10 @@ func TestNativeQuotaRetryAfter(t *testing.T) {
 							fmt.Fprintf(w, `{"error":{"type":"usage_limit_reached","resets_at":%d}}`, retry.Unix())
 							return
 						case "event":
-							fmt.Fprint(w, "data: {\"type\":\"error\",\"code\":\"usage_limit_reached\",\"resets_in_seconds\":39}\n\n")
+							fmt.Fprintf(w, "data: {\"type\":\"error\",\"code\":\"usage_limit_reached\",\"resets_in_seconds\":%d}\n\n", retrySecs)
 							return
 						case "nested":
-							fmt.Fprint(w, `data: {"type":"response.failed","response":{"error":{"type":"usage_limit_reached","resets_in_seconds":39}}}`+"\n\n")
+							fmt.Fprintf(w, `data: {"type":"response.failed","response":{"error":{"type":"usage_limit_reached","resets_in_seconds":%d}}}`+"\n\n", retrySecs)
 							return
 						case "invalid":
 							w.Header().Set("Retry-After", "99999999999999999")

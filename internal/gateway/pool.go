@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,7 +27,11 @@ const (
 	defaultCooldown              = 2 * time.Minute
 	seatHeadroomTTL              = 10 * time.Minute
 	seatZeroHeadroomTTL          = 5 * time.Minute
-	singleSeatDefaultConcurrency = 4
+	defaultCodexMaxConcurrency   = 2
+	maxCodexMaxConcurrency       = 3
+	minCodexCapacityBench        = 6 * time.Hour
+	envCodexMaxConcurrency       = "QUOTASWITCH_CODEX_MAX_CONCURRENCY"
+	singleSeatDefaultConcurrency = defaultCodexMaxConcurrency
 	minPacedConcurrency          = 1
 	maxTransient429Retries       = 4
 	maxTransient429TotalWait     = 65 * time.Second
@@ -88,14 +93,22 @@ type Pool struct {
 	// CodexRunning reports whether Codex is running; the active account's single-use
 	// refresh token must not be rotated while Codex holds it.
 	CodexRunning func() bool
+	// CodexMaxConcurrencyPerSeat sets the hard in-flight concurrency cap per
+	// Codex OAuth seat (default 2, clamped to [1, 3]).
+	CodexMaxConcurrencyPerSeat int
+	// SessionAffinityTTL sets the sticky session-to-account TTL (default 36h,
+	// clamped to [24h, 48h]).
+	SessionAffinityTTL time.Duration
 
 	mu                sync.Mutex
 	preferredCodex    string
 	preferredAgy      string
 	cooldownUntil     map[string]time.Time
+	benchedUntil      map[string]time.Time
 	rateLimitUntil    map[string]time.Time
 	seatPacers        map[string]*codexSeatPacer
 	seatHeadroom      map[string]seatHeadroomEntry
+	sessionAffinity   map[string]sessionAffinityBinding
 	quotaChecks       map[string]*nativeQuotaCheck
 	projectCache      map[string]string
 	creditMu          sync.Mutex
@@ -109,18 +122,20 @@ func NewPool(codexStore *codex.Store, agyStore *registry.Store, agyStorage *agy.
 		agyUsage = usage.NewClient("gateway")
 	}
 	return &Pool{
-		CodexStore:     codexStore,
-		CodexOAuth:     codex.DefaultOAuthConfig(),
-		AgyStore:       agyStore,
-		AgyStorage:     agyStorage,
-		AgyUsage:       agyUsage,
-		Now:            time.Now,
-		cooldownUntil:  make(map[string]time.Time),
-		rateLimitUntil: make(map[string]time.Time),
-		seatPacers:     make(map[string]*codexSeatPacer),
-		seatHeadroom:   make(map[string]seatHeadroomEntry),
-		projectCache:   make(map[string]string),
-		inFlightCredit: make(map[string]float64),
+		CodexStore:      codexStore,
+		CodexOAuth:      codex.DefaultOAuthConfig(),
+		AgyStore:        agyStore,
+		AgyStorage:      agyStorage,
+		AgyUsage:        agyUsage,
+		Now:             time.Now,
+		cooldownUntil:   make(map[string]time.Time),
+		benchedUntil:    make(map[string]time.Time),
+		rateLimitUntil:  make(map[string]time.Time),
+		seatPacers:      make(map[string]*codexSeatPacer),
+		seatHeadroom:    make(map[string]seatHeadroomEntry),
+		sessionAffinity: make(map[string]sessionAffinityBinding),
+		projectCache:    make(map[string]string),
+		inFlightCredit:  make(map[string]float64),
 	}
 }
 
@@ -133,6 +148,102 @@ func (p *Pool) now() time.Time {
 
 func (p *Pool) cooldownKey(provider, id string) string {
 	return provider + ":" + id
+}
+
+// CodexOAuthGate returns the persisted Codex OAuth pool gate and effective status.
+func (p *Pool) CodexOAuthGate() (*codex.OAuthPoolGate, string) {
+	now := p.now()
+	if p == nil || p.CodexStore == nil {
+		return (*codex.Store)(nil).OAuthGate(now)
+	}
+	return p.CodexStore.OAuthGate(now)
+}
+
+// CodexOAuthDisabled reports whether the Codex OAuth pool is disabled (zero seats,
+// zero OpenAI usage/health/token-refresh polling).
+func (p *Pool) CodexOAuthDisabled() bool {
+	_, status := p.CodexOAuthGate()
+	return status == codex.OAuthPoolStatusDisabled
+}
+
+func (p *Pool) codexSeatConcurrencyLimit() int {
+	limit := defaultCodexMaxConcurrency
+	if p != nil && p.CodexMaxConcurrencyPerSeat > 0 {
+		limit = p.CodexMaxConcurrencyPerSeat
+	} else if raw := strings.TrimSpace(os.Getenv(envCodexMaxConcurrency)); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit < minPacedConcurrency {
+		return minPacedConcurrency
+	}
+	if limit > maxCodexMaxConcurrency {
+		return maxCodexMaxConcurrency
+	}
+	return limit
+}
+
+// MarkCodexBenched hard-benches a Codex OAuth seat for at least 6h so no
+// further requests or retries hit that seat until the bench expires.
+func (p *Pool) MarkCodexBenched(id string, d time.Duration) {
+	if p == nil || id == "" {
+		return
+	}
+	if d < minCodexCapacityBench {
+		d = minCodexCapacityBench
+	}
+	until := p.now().Add(d)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.benchedUntil == nil {
+		p.benchedUntil = make(map[string]time.Time)
+	}
+	if until.After(p.benchedUntil[id]) {
+		p.benchedUntil[id] = until
+	}
+	if p.cooldownUntil == nil {
+		p.cooldownUntil = make(map[string]time.Time)
+	}
+	key := p.cooldownKey(BackendCodex, id)
+	if until.After(p.cooldownUntil[key]) {
+		p.cooldownUntil[key] = until
+	}
+	if p.preferredCodex == id {
+		p.preferredCodex = ""
+	}
+}
+
+func (p *Pool) CodexBenchedUntil(id string) (time.Time, bool) {
+	if p == nil || id == "" {
+		return time.Time{}, false
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	until, ok := p.benchedUntil[id]
+	if !ok || !until.After(now) {
+		delete(p.benchedUntil, id)
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+func (p *Pool) isCodexBenched(id string, now time.Time) bool {
+	if p == nil || id == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	until, ok := p.benchedUntil[id]
+	if !ok {
+		return false
+	}
+	if !until.After(now) {
+		delete(p.benchedUntil, id)
+		return false
+	}
+	return true
 }
 
 func (p *Pool) MarkCooldown(provider, id string, d time.Duration) {
@@ -162,7 +273,10 @@ func (p *Pool) markHealthy(provider, id string, updatePreferred bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := p.cooldownKey(provider, id)
-	// A stream started before a quota denial can finish well after it.
+	// A stream started before a quota denial or bench can finish well after it.
+	if provider == BackendCodex && p.benchedUntil[id].After(now) {
+		return
+	}
 	if e, ok := p.seatHeadroom[key]; provider == BackendCodex && ok && e.remainingPct == 0 {
 		return
 	}
@@ -186,6 +300,9 @@ func (p *Pool) isCoolingDown(provider, id string, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := p.cooldownKey(provider, id)
+	if provider == BackendCodex && p.benchedUntil[id].After(now) {
+		return true
+	}
 	if p.seatHeadroom[key].retryAt.After(now) {
 		return true
 	}
@@ -213,6 +330,9 @@ func (p *Pool) isCodexTransientRateLimited(id string, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := p.cooldownKey(BackendCodex, id)
+	if p.benchedUntil[id].After(now) {
+		return false
+	}
 	if p.seatHeadroom[key].retryAt.After(now) {
 		return false
 	}
@@ -353,12 +473,9 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 			}
 			continue
 		}
-		effLimit := 0
-		if pacer != nil && pacer.limit > 0 {
+		effLimit := p.codexSeatConcurrencyLimit()
+		if pacer != nil && pacer.limit > 0 && pacer.limit < effLimit {
 			effLimit = pacer.limit
-		}
-		if scarce && (effLimit == 0 || effLimit > singleSeatDefaultConcurrency) {
-			effLimit = singleSeatDefaultConcurrency
 		}
 		if effLimit > 0 && pacer != nil && pacer.inFlight >= effLimit {
 			if pacer.notify == nil {
@@ -600,13 +717,18 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 	if p == nil {
 		return
 	}
-	if p.CodexStore != nil && codexUsage != nil {
+	now := p.now()
+	gate, gateStatus := p.CodexOAuthGate()
+	if gateStatus != codex.OAuthPoolStatusDisabled && p.CodexStore != nil && codexUsage != nil {
 		data := new(codex.AccountsStore)
-		if _, err := p.CodexStore.SyncActiveFromLiveAuth(data, p.now()); err == nil {
+		if _, err := p.CodexStore.SyncActiveFromLiveAuth(data, now); err == nil {
 			seats := map[string]string{}
 			codexRunning := p.CodexRunning != nil && p.CodexRunning()
 			for _, acct := range data.Accounts {
 				if acct.AuthMode != codex.AuthModeChatGPT {
+					continue
+				}
+				if !gate.AllowsSeat(acct, now) || p.isCodexBenched(acct.ID, now) {
 					continue
 				}
 				seats[acct.ID] = registry.SafeAlias(acct.Name, acct.ID)
@@ -729,6 +851,7 @@ func sortAPIKeyAccountsByExpiry(accts []codex.StoredAccount) {
 var (
 	ErrAPIKeyCreditsExhausted = errors.New("all configured OpenAI API key accounts have exhausted their credits")
 	ErrModelNotAllowed        = errors.New("no configured relay supports the requested model")
+	ErrCodexSeatsBenched      = errors.New("all matching Codex OAuth seats are benched after capacity/rate-limit errors")
 )
 
 func (p *Pool) CodexCandidatesWithMode(accountFilter, authPref string) ([]CodexCandidate, error) {
@@ -779,6 +902,14 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 		return nil, errors.New("Codex account store is not configured")
 	}
 	now := p.now()
+	gate, gateStatus := p.CodexOAuthGate()
+	oauthDisabled := gateStatus == codex.OAuthPoolStatusDisabled
+	if oauthDisabled {
+		if normAuth == "oauth" {
+			return nil, codex.ErrCodexOAuthDisabled
+		}
+		useOAuth = false
+	}
 	data, err := p.CodexStore.LoadSynced(now)
 	if err != nil {
 		return nil, err
@@ -803,6 +934,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 	exhaustedAPICount := 0
 	disallowedRelayModel := false
 	isolatedOAuth := false
+	benchedOAuth := false
 	needLedger := strings.TrimSpace(accountFilter) == ""
 	reqDecision := RouteDecision{Tier: tier, RequestedModel: strings.TrimPrefix(strings.TrimSpace(requestedModel), "models/")}
 	if d, err := ClassifyRequest(requestedModel, "", ""); err == nil {
@@ -877,6 +1009,13 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 			}
 			officialAPIAccts = append(officialAPIAccts, acct)
 		} else if useOAuth && acct.AuthMode == codex.AuthModeChatGPT {
+			if !gate.AllowsSeat(acct, now) {
+				continue
+			}
+			if p.isCodexBenched(acct.ID, now) {
+				benchedOAuth = true
+				continue
+			}
 			if p.health.auth(registry.SafeAlias(acct.Name, acct.ID), BackendCodex).State != "" || acct.IsAuthInvalid() {
 				isolatedOAuth = true
 				continue
@@ -1001,8 +1140,14 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 		out = append(out, coolingRelay...)
 	}
 	if len(out) == 0 {
+		if oauthDisabled && !disallowedRelayModel && exhaustedAPICount == 0 {
+			return nil, codex.ErrCodexOAuthDisabled
+		}
 		if disallowedRelayModel {
 			return nil, fmt.Errorf("%w: %s", ErrModelNotAllowed, strings.TrimSpace(requestedModel))
+		}
+		if benchedOAuth {
+			return nil, ErrCodexSeatsBenched
 		}
 		if exhaustedOAuth {
 			return nil, errNoIncludedQuota
@@ -1032,6 +1177,9 @@ func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force
 			return codex.ErrMissingTokens
 		}
 		return nil
+	}
+	if gate, gateStatus := p.CodexOAuthGate(); gateStatus == codex.OAuthPoolStatusDisabled || !gate.AllowsSeat(cand.Account, p.now()) {
+		return codex.ErrCodexOAuthDisabled
 	}
 	lock, _ := p.codexRefreshLocks.LoadOrStore(cand.ID, new(sync.Mutex))
 	mu := lock.(*sync.Mutex)

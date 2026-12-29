@@ -18,6 +18,9 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
 
+// BuildCommit is injected at build time via -ldflags for live daemon verification.
+var BuildCommit = "dev"
+
 type Server struct {
 	Pool       *Pool
 	CodexUsage *codex.UsageClient
@@ -193,9 +196,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"native_codex": true,
 	}
 	if s.isAuthorized(r) {
+		resp["commit"] = BuildCommit
 		codexCount, agyCount := 0, 0
 		if s.Pool != nil {
 			codexCount, agyCount = s.Pool.Summary()
+			gate, gateStatus := s.Pool.CodexOAuthGate()
+			resp["codex_oauth_pool_status"] = gateStatus
+			resp["codex_oauth_disabled"] = gateStatus == codex.OAuthPoolStatusDisabled
+			if gate != nil && gate.CooldownUntil != nil {
+				resp["codex_oauth_cooldown_until"] = gate.CooldownUntil.Format(time.RFC3339)
+			}
+			if gate != nil && gateStatus == codex.OAuthPoolStatusCanary && gate.CanarySeatName != "" {
+				resp["codex_oauth_canary_seat"] = gate.CanarySeatName
+			}
 		}
 		routing, credits, _ := s.Pool.RoutingSummary(s.CodexHome, &s.Stats)
 		resp["codex_accounts"] = codexCount
@@ -278,6 +291,10 @@ func readRequestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byt
 }
 
 func writeCodexPoolError(w http.ResponseWriter, status int, err error) {
+	if errors.Is(err, codex.ErrCodexOAuthDisabled) {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "codex_oauth_disabled", err.Error())
+		return
+	}
 	if errors.Is(err, ErrModelNotAllowed) {
 		writeOpenAIError(w, http.StatusBadRequest, "model_not_found", err.Error())
 		return

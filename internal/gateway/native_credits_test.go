@@ -169,8 +169,15 @@ func TestNativeCreditRequests(t *testing.T) {
 					if bytes.Contains(fields["input"], []byte("configuration_update")) != (tc.wantModel == "gpt-6.3-astra") {
 						t.Fatalf("incorrect configuration for %s: %s", tc.wantModel, fields["input"])
 					}
-				} else if r.URL.String() != DefaultCodexResponsesURL || !bytes.Equal(body, wire) || r.Header.Get("Content-Encoding") != "zstd" || r.Header.Get("X-Codex-Turn-State") != "private" {
-					t.Error("OAuth request changed")
+				} else {
+					wantTurnState := "private"
+					if len(got) > 1 {
+						// Cross-seat failover strips Seat A's turn state so it never leaks to Seat B.
+						wantTurnState = ""
+					}
+					if r.URL.String() != DefaultCodexResponsesURL || !bytes.Equal(body, wire) || r.Header.Get("Content-Encoding") != "zstd" || r.Header.Get("X-Codex-Turn-State") != wantTurnState {
+						t.Errorf("OAuth request changed on attempt %d: turn_state=%q want %q", len(got), r.Header.Get("X-Codex-Turn-State"), wantTurnState)
+					}
 				}
 				if len(got) < len(tc.want) {
 					msg := "unavailable"

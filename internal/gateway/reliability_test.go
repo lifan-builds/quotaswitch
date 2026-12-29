@@ -188,15 +188,29 @@ func TestChatPromptCacheKeyAndSessionHeadersOnWire(t *testing.T) {
 				}
 				rawVal, hasKey := got.body["prompt_cache_key"]
 				if tc.wantKey {
-					if !hasKey || rawVal != tc.cacheKey {
-						t.Errorf("attempt %d prompt_cache_key = %#v (present=%t), want %q", i+1, rawVal, hasKey, tc.cacheKey)
+					if i == 0 {
+						if !hasKey || rawVal != tc.cacheKey {
+							t.Errorf("attempt %d prompt_cache_key = %#v (present=%t), want %q", i+1, rawVal, hasKey, tc.cacheKey)
+						}
+					} else {
+						// Failover to Seat B MUST rotate to a fresh per-account prompt_cache_key.
+						if !hasKey || rawVal == "" || rawVal == tc.cacheKey {
+							t.Errorf("failover attempt %d reused or dropped prompt_cache_key = %#v (orig %q)", i+1, rawVal, tc.cacheKey)
+						}
 					}
 				} else if hasKey {
 					t.Errorf("attempt %d unexpectedly emitted prompt_cache_key = %#v", i+1, rawVal)
 				}
 				if tc.wantHeaders {
-					if got.sessionID != tc.sessionID || got.conversationID != tc.conversationID {
-						t.Errorf("attempt %d session headers = (%q, %q), want (%q, %q)", i+1, got.sessionID, got.conversationID, tc.sessionID, tc.conversationID)
+					if i == 0 {
+						if got.sessionID != tc.sessionID || got.conversationID != tc.conversationID {
+							t.Errorf("attempt %d session headers = (%q, %q), want (%q, %q)", i+1, got.sessionID, got.conversationID, tc.sessionID, tc.conversationID)
+						}
+					} else {
+						// Failover to Seat B MUST rotate session_id / conversation_id.
+						if got.sessionID == "" || got.sessionID == tc.sessionID || got.conversationID == "" || got.conversationID == tc.conversationID {
+							t.Errorf("failover attempt %d leaked Seat A session headers = (%q, %q), orig (%q, %q)", i+1, got.sessionID, got.conversationID, tc.sessionID, tc.conversationID)
+						}
 					}
 				} else if got.sessionID != "" || got.conversationID != "" {
 					t.Errorf("attempt %d unexpectedly forwarded session headers (%q, %q)", i+1, got.sessionID, got.conversationID)
@@ -414,7 +428,7 @@ func TestConcurrentChat401sAcrossPoolsShareForcedRefresh(t *testing.T) {
 	}))
 	defer oauth.Close()
 
-	const workers = 8
+	const workers = 4 // 2 per pool matches defaultCodexMaxConcurrency=2 per seat
 	var oldAttempts, newAttempts atomic.Int32
 	allOldArrived := make(chan struct{})
 	releaseOld := make(chan struct{})

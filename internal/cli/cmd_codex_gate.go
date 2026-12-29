@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds and contributors. QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
+
+package cli
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
+)
+
+func (a *App) cmdCodexGate(args []string) int {
+	if len(args) == 0 {
+		return a.cmdCodexGateStatus(nil)
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+	switch sub {
+	case "status":
+		a.Command = "codex.gate.status"
+		return a.cmdCodexGateStatus(rest)
+	case "disable":
+		a.Command = "codex.gate.disable"
+		return a.cmdCodexGateDisable(rest)
+	case "canary":
+		a.Command = "codex.gate.canary"
+		return a.cmdCodexGateCanary(rest)
+	case "confirm":
+		a.Command = "codex.gate.confirm"
+		return a.cmdCodexGateConfirm(rest)
+	default:
+		return a.usageFor("codex", "unknown gate subcommand %q (expected status, disable, canary, or confirm)", sub)
+	}
+}
+
+func (a *App) emitCodexGate(store *codex.Store, gate *codex.OAuthPoolGate, now time.Time) int {
+	effective := gate.EffectiveStatus(now)
+	payload := map[string]any{
+		"gate_path":        store.OAuthGatePath(),
+		"effective_status": effective,
+		"disabled":         effective == codex.OAuthPoolStatusDisabled,
+		"gate":             gate,
+	}
+	if a.JSON {
+		return a.okJSON(payload)
+	}
+	fmt.Fprintf(a.Out, "Codex OAuth gate: %s\n", effective)
+	if gate != nil {
+		if gate.CooldownUntil != nil {
+			fmt.Fprintf(a.Out, "  cooldown_until: %s\n", gate.CooldownUntil.Format(time.RFC3339))
+		}
+		if gate.CanarySeatID != "" {
+			fmt.Fprintf(a.Out, "  canary_seat:    %s (%s)\n", gate.CanarySeatName, gate.CanarySeatID)
+		}
+		if gate.ConfirmAfter != nil {
+			fmt.Fprintf(a.Out, "  confirm_after:  %s\n", gate.ConfirmAfter.Format(time.RFC3339))
+		}
+		if gate.Reason != "" {
+			fmt.Fprintf(a.Out, "  reason:         %s\n", gate.Reason)
+		}
+	}
+	fmt.Fprintf(a.Out, "  path:           %s\n", store.OAuthGatePath())
+	return 0
+}
+
+func (a *App) cmdCodexGateStatus(args []string) int {
+	fs := a.newFlagSet("codex")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	store, code := a.requireCodexStore()
+	if code != 0 {
+		return code
+	}
+	gate, err := store.LoadOAuthPoolGate()
+	if err != nil {
+		return a.failCode("codex_gate_error", "", "could not read Codex OAuth gate: %v", err)
+	}
+	return a.emitCodexGate(store, gate, a.now())
+}
+
+func (a *App) cmdCodexGateDisable(args []string) int {
+	fs := a.newFlagSet("codex")
+	untilRaw := fs.String("until", "", "RFC3339 cooldown deadline (default: now + 72h)")
+	reason := fs.String("reason", "Item 633 72h zero-traffic cooldown", "reason for disabling Codex OAuth pool")
+	itemRef := fs.String("item", "633", "tracking item reference")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	store, code := a.requireCodexStore()
+	if code != 0 {
+		return code
+	}
+	now := a.now()
+	cooldownUntil := now.Add(codex.DefaultCooldownDuration)
+	if trimmed := strings.TrimSpace(*untilRaw); trimmed != "" {
+		parsed, err := time.Parse(time.RFC3339, trimmed)
+		if err != nil {
+			return a.usageFor("codex", "invalid --until timestamp %q (expected RFC3339): %v", trimmed, err)
+		}
+		cooldownUntil = parsed
+	}
+	gate := &codex.OAuthPoolGate{}
+	gate.Disable(now, cooldownUntil, *reason, *itemRef)
+	if err := store.SaveOAuthPoolGate(gate); err != nil {
+		return a.failCode("codex_gate_error", "", "could not save Codex OAuth gate: %v", err)
+	}
+	return a.emitCodexGate(store, gate, now)
+}
+
+func (a *App) cmdCodexGateCanary(args []string) int {
+	fs := a.newFlagSet("codex")
+	confirmDelay := fs.Duration("confirm-delay", codex.DefaultCanaryConfirmDelay, "confirmation wait before full promotion (15m-30m)")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 1 {
+		return a.usageFor("codex", "codex gate canary requires exactly 1 seat query")
+	}
+	store, code := a.requireCodexStore()
+	if code != 0 {
+		return code
+	}
+	data, err := store.Load()
+	if err != nil {
+		return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
+	}
+	acct, err := codex.Resolve(data, fs.Arg(0))
+	if err != nil {
+		return a.failCode("account_not_found", "", "could not resolve canary seat %q: %v", fs.Arg(0), err)
+	}
+	if acct.AuthMode != codex.AuthModeChatGPT {
+		return a.usageFor("codex", "canary seat %q is not a ChatGPT OAuth seat", acct.DisplayName())
+	}
+	gate, err := store.LoadOAuthPoolGate()
+	if err != nil {
+		return a.failCode("codex_gate_error", "", "could not read Codex OAuth gate: %v", err)
+	}
+	if gate == nil {
+		gate = &codex.OAuthPoolGate{Version: 1}
+	}
+	now := a.now()
+	if err := gate.StartCanary(now, acct.ID, acct.DisplayName(), *confirmDelay); err != nil {
+		return a.failCode("codex_gate_blocked", "", "%v", err)
+	}
+	if err := store.SaveOAuthPoolGate(gate); err != nil {
+		return a.failCode("codex_gate_error", "", "could not save Codex OAuth gate: %v", err)
+	}
+	return a.emitCodexGate(store, gate, now)
+}
+
+func (a *App) cmdCodexGateConfirm(args []string) int {
+	fs := a.newFlagSet("codex")
+	healthy := fs.Bool("healthy", false, "confirm the second health check passed for the canary seat")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	store, code := a.requireCodexStore()
+	if code != 0 {
+		return code
+	}
+	gate, err := store.LoadOAuthPoolGate()
+	if err != nil {
+		return a.failCode("codex_gate_error", "", "could not read Codex OAuth gate: %v", err)
+	}
+	if gate == nil {
+		return a.failCode("codex_gate_blocked", "", "no Codex OAuth gate state exists; run canary first")
+	}
+	now := a.now()
+	if err := gate.ConfirmFull(now, *healthy); err != nil {
+		return a.failCode("codex_gate_blocked", "", "%v", err)
+	}
+	if err := store.SaveOAuthPoolGate(gate); err != nil {
+		return a.failCode("codex_gate_error", "", "could not save Codex OAuth gate: %v", err)
+	}
+	return a.emitCodexGate(store, gate, now)
+}

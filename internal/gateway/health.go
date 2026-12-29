@@ -240,7 +240,7 @@ func (p *Pool) observeSeat(alias, bucket string, err error, retry bool) {
 }
 
 func (p *Pool) triggerCodexAutoRelogin(acct codex.StoredAccount, err error, source string) {
-	if p == nil || p.AutoRelogin == nil || acct.AuthMode != codex.AuthModeChatGPT || acct.ID == "" {
+	if p == nil || p.AutoRelogin == nil || p.CodexOAuthDisabled() || acct.AuthMode != codex.AuthModeChatGPT || acct.ID == "" {
 		return
 	}
 	reason := strings.TrimSpace(acct.AuthStatusReason)

@@ -116,6 +116,10 @@ func nativeAPIRequest(body []byte, encoding string) (payload []byte, requested, 
 }
 
 func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request, activeToken string, activeAccountID *string) {
+	if s.Pool != nil && s.Pool.CodexOAuthDisabled() {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "codex_oauth_disabled", codex.ErrCodexOAuthDisabled.Error())
+		return
+	}
 	base := strings.TrimSpace(s.CodexResponsesURL)
 	if base == "" {
 		base = DefaultCodexResponsesURL

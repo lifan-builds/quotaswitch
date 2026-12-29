@@ -111,7 +111,7 @@ func (a *App) cmdRotate(args []string) int {
 	if *watch {
 		watchCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if prov == "codex" || prov == "all" {
+		if (prov == "codex" || prov == "all") && (a.CodexStore == nil || !a.CodexStore.OAuthGateDisabled(a.now())) {
 			a.ensureWatchAutoRelogin(watchCtx)
 		}
 		var lastIgnite time.Time

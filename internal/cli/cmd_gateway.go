@@ -112,9 +112,12 @@ func (a *App) cmdGatewayServe(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if srv.Pool.AutoRelogin != nil {
+	if srv.Pool.AutoRelogin != nil && !srv.Pool.CodexOAuthDisabled() {
 		if srv.Pool.AutoRelogin.OnRecovered == nil {
 			srv.Pool.AutoRelogin.OnRecovered = func(codex.AutoReloginRequest) {
+				if srv.Pool.CodexOAuthDisabled() {
+					return
+				}
 				syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 				defer cancel()
 				srv.Pool.SyncSeatHeadroom(a.quotaContext(syncCtx, ""), srv.CodexUsage)
@@ -691,11 +694,14 @@ func (a *App) findHealthyCodexAccount() (string, int, bool) {
 	if a.CodexStore == nil || !a.CodexStore.Exists() {
 		return "", 0, false
 	}
+	now := a.now()
+	if a.CodexStore.OAuthGateDisabled(now) {
+		return "", 0, false
+	}
 	data, err := a.CodexStore.Load()
 	if err != nil || len(data.Accounts) == 0 {
 		return "", 0, false
 	}
-	now := a.now()
 	_, _ = a.CodexStore.SyncActiveFromLiveAuth(data, now)
 	if a.CodexUsage == nil {
 		return data.Accounts[0].DisplayName(), 100, true

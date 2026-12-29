@@ -1,7 +1,8 @@
 .PHONY: build test vet fmt install release clean verify verify-full verify-ci doctor hooks
 
 VERSION ?= $(shell node -p "require('./package.json').version" 2>/dev/null || echo 0.1.0)
-LDFLAGS := -s -w -X github.com/lifan-builds/quotaswitch/internal/cli.Version=$(VERSION)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X github.com/lifan-builds/quotaswitch/internal/cli.Version=$(VERSION) -X github.com/lifan-builds/quotaswitch/internal/cli.Commit=$(COMMIT) -X github.com/lifan-builds/quotaswitch/internal/gateway.BuildCommit=$(COMMIT)
 PREFIX ?= $(shell [ -d /opt/homebrew/bin ] && echo /opt/homebrew || echo $(HOME)/.local)
 BINARY := bin/quotaswitch
 HARNESS := go run ./cmd/harness

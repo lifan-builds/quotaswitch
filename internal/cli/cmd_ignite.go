@@ -381,6 +381,10 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 	if a.CodexStore == nil || !a.CodexStore.Exists() || a.CodexUsage == nil {
 		return false
 	}
+	gate, gateStatus := a.CodexStore.OAuthGate(now)
+	if !force && gateStatus == codex.OAuthPoolStatusDisabled {
+		return false
+	}
 	data, err := a.CodexStore.Load()
 	if err != nil || len(data.Accounts) == 0 {
 		return false
@@ -399,12 +403,15 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 		if rErr != nil {
 			return false
 		}
-		if resolved.AuthMode != codex.AuthModeAPIKey {
+		if resolved.AuthMode != codex.AuthModeAPIKey && (force || gate.AllowsSeat(*resolved, now)) {
 			targets = []codex.StoredAccount{*resolved}
 		}
 	} else {
 		for _, acct := range data.Accounts {
 			if acct.AuthMode == codex.AuthModeAPIKey {
+				continue
+			}
+			if !force && !gate.AllowsSeat(acct, now) {
 				continue
 			}
 			targets = append(targets, acct)

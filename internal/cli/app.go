@@ -23,6 +23,7 @@ import (
 )
 
 var Version = "0.5.7"
+var Commit = "dev"
 
 const Attribution = "Based on QuotaSwitch by lifan-builds (https://github.com/lifan-builds/quotaswitch)"
 
@@ -349,9 +350,13 @@ func (a *App) cmdVersion(args []string) int {
 		return 0
 	}
 	if a.JSON {
-		return a.okJSON(map[string]string{"version": Version, "attribution": Attribution, "license": "AGPL-3.0-only"})
+		return a.okJSON(map[string]string{"version": Version, "commit": Commit, "attribution": Attribution, "license": "AGPL-3.0-only"})
 	}
-	fmt.Fprintf(a.Out, "quotaswitch %s\n%s\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)\n", Version, Attribution)
+	if Commit != "" && Commit != "dev" {
+		fmt.Fprintf(a.Out, "quotaswitch %s (%s)\n%s\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)\n", Version, Commit, Attribution)
+	} else {
+		fmt.Fprintf(a.Out, "quotaswitch %s\n%s\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)\n", Version, Attribution)
+	}
 	a.maybeNotifyUpdate()
 	return 0
 }

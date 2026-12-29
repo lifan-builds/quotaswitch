@@ -62,6 +62,10 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	var skippedAPIForCredit bool
 	var skippedRelayForModel bool
 	capture, _ := w.(*statusCaptureWriter)
+	sessionInfo := extractRequestSessionInfo(r, cfg.oauthBody, r.Header.Get("Content-Encoding"))
+	var boundSession sessionAffinityBinding
+	cfg.candidates, boundSession = s.Pool.applyCodexSessionAffinity(cfg.candidates, sessionInfo)
+	attemptedSeats := make(map[string]bool, len(cfg.candidates))
 	initial := len(cfg.candidates)
 	hasOtherReadyOAuth := func(cur int) bool {
 		now := s.Pool.now()
@@ -82,9 +86,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			return true, 0, ctx.Err()
 		}
 		cand := cfg.candidates[i]
-		// Selection is a snapshot. Another request can exhaust a seat or grant
+		// Selection is a snapshot. Another request can exhaust or bench a seat
 		// while this request is trying an earlier candidate.
-		if cand.AuthMode == codex.AuthModeChatGPT && s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
+		if cand.AuthMode == codex.AuthModeChatGPT && (s.Pool.isCodexBenched(cand.ID, s.Pool.now()) || s.Pool.codexQuotaBlocked(cand.Account, cfg.native)) {
 			continue
 		}
 		rawBody := cfg.oauthBody
@@ -153,7 +157,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			transientRetries := 0
 			var transientWait time.Duration
 			for {
-				if cand.AuthMode == codex.AuthModeChatGPT && (s.Pool.codexQuotaBlocked(cand.Account, cfg.native) || (hasOtherReadyOAuth(i) && s.Pool.isCoolingDown(BackendCodex, cand.ID, s.Pool.now()))) {
+				if cand.AuthMode == codex.AuthModeChatGPT && (s.Pool.isCodexBenched(cand.ID, s.Pool.now()) || s.Pool.codexQuotaBlocked(cand.Account, cfg.native) || (hasOtherReadyOAuth(i) && s.Pool.isCoolingDown(BackendCodex, cand.ID, s.Pool.now()))) {
 					return false, false, 0, nil
 				}
 				scarceOAuth := cand.AuthMode == codex.AuthModeChatGPT && !hasOtherReadyOAuth(i)
@@ -164,7 +168,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					if slotErr != nil {
 						return true, true, 0, slotErr
 					}
-					if s.Pool.codexQuotaBlocked(cand.Account, cfg.native) || (hasOtherReadyOAuth(i) && s.Pool.isCoolingDown(BackendCodex, cand.ID, s.Pool.now())) {
+					if s.Pool.isCodexBenched(cand.ID, s.Pool.now()) || s.Pool.codexQuotaBlocked(cand.Account, cfg.native) || (hasOtherReadyOAuth(i) && s.Pool.isCoolingDown(BackendCodex, cand.ID, s.Pool.now())) {
 						releaseSlot()
 						return false, false, 0, nil
 					}
@@ -173,16 +177,18 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				if cfg.native && capture != nil {
 					capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
 				}
+				sessionOv, seatBody := s.Pool.prepareCodexSeatSession(cand, sessionInfo, boundSession, attemptedSeats, rawBody, r.Header.Get("Content-Encoding"))
+				attemptedSeats[cand.ID] = true
 				var resp *http.Response
 				var status int
 				var doErr error
 				if useRelayChat {
 					resp, status, doErr = cfg.relayChatRequest(r, cand, candModel)
 				} else {
-					resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
+					resp, status, doErr = s.doCodexResponsesRequestWithSession(r, cand, seatBody, sessionOv)
 				}
 				if cfg.logAttempt {
-					s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(rawBody))
+					s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(seatBody))
 				}
 				if cand.AuthMode == codex.AuthModeChatGPT && healthClass(doErr) == "refresh_failed" {
 					releaseSlot()
@@ -198,7 +204,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					}
 					if refreshErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
 						attemptStart = s.Pool.now()
-						resp, status, doErr = s.doCodexResponsesRequest(r, cand, rawBody)
+						resp, status, doErr = s.doCodexResponsesRequestWithSession(r, cand, seatBody, sessionOv)
 					}
 				}
 				if doErr != nil {
@@ -407,17 +413,21 @@ func (s *Server) coolCodexCandidateAt(cand CodexCandidate, status int, err error
 		}
 	}
 	if cand.AuthMode != codex.AuthModeAPIKey {
-		if explicitWait, transient := s.isTransientCodexRateLimit(cand, status, err); transient {
+		if isCodexCapacityOrRateLimitError(status, err.Error()) {
 			now := s.Pool.now()
-			wait := s.Pool.markCodexRateLimited(cand.ID, codexRetryAt(now, err), explicitWait, attemptStartedAt)
-			return wait, true
-		}
-		if isCodexQuotaLimitError(status, err.Error()) {
-			entry := seatHeadroomEntry{retryAt: codexRetryAt(s.Pool.now(), err)}
-			if cand.Account.ID != "" {
-				entry.owner = cand.Account.SeatDigest()
+			benchDur := minCodexCapacityBench
+			if explicitWait, ok := codexExplicitRetryWait(now, err); ok && explicitWait > benchDur {
+				benchDur = explicitWait
 			}
-			s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, entry)
+			s.Pool.MarkCodexBenched(cand.ID, benchDur)
+			if isCodexQuotaLimitError(status, err.Error()) {
+				entry := seatHeadroomEntry{retryAt: now.Add(benchDur)}
+				if cand.Account.ID != "" {
+					entry.owner = cand.Account.SeatDigest()
+				}
+				s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, entry)
+			}
+			// Never retry on the benched seat.
 			return 0, false
 		}
 	}
@@ -426,14 +436,8 @@ func (s *Server) coolCodexCandidateAt(cand CodexCandidate, status int, err error
 }
 
 func (s *Server) canRetryTransientCodexSeat(cand CodexCandidate, retries int, totalWait, nextWait time.Duration) bool {
-	if cand.AuthMode != codex.AuthModeChatGPT || retries >= maxTransient429Retries || nextWait <= 0 {
-		return false
-	}
-	if totalWait+nextWait > maxTransient429TotalWait {
-		return false
-	}
-	e, known := s.Pool.codexHeadroom(cand.Account)
-	return known && e.remainingPct > CodexSessionReservePct
+	// Item 633 anti-clustering: never run a retry loop on a rate-limited/capacity-errored seat.
+	return false
 }
 
 func (s *Server) completeAPIKeyTokenUsage(res *creditReservation, acct codex.StoredAccount, model string, usage *ChatCompletionUsage) {
@@ -717,6 +721,8 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 				s.Pool.MarkAPIKeyExhausted(cand.Account)
 			} else if isCodexQuotaLimitError(status, failure.Error()) {
 				s.coolCodexCandidate(cand, http.StatusTooManyRequests, failure)
+			} else if isCodexCapacityOrRateLimitError(status, failure.Error()) {
+				s.coolCodexCandidate(cand, nonZeroStatus(status, http.StatusServiceUnavailable), failure)
 			}
 		}
 		if readErr != nil {
@@ -855,6 +861,10 @@ func applyRelayHeaders(req *http.Request, incoming *http.Request, cand CodexCand
 }
 
 func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandidate, rawBody []byte) (*http.Response, int, error) {
+	return s.doCodexResponsesRequestWithSession(incoming, cand, rawBody, codexSessionOverrides{})
+}
+
+func (s *Server) doCodexResponsesRequestWithSession(incoming *http.Request, cand CodexCandidate, rawBody []byte, sessionOv codexSessionOverrides) (*http.Response, int, error) {
 	endpoint := strings.TrimSpace(s.CodexResponsesURL)
 	if cand.Account.IsRelay() {
 		endpoint = cand.Account.RelayEndpoint("/responses")
@@ -896,10 +906,14 @@ func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandi
 					req.Header.Set(name, value)
 				}
 			}
+			applyCodexSessionHeaderOverrides(req, sessionOv)
 		}
 		if cand.AccountID != "" && cand.AuthMode != codex.AuthModeAPIKey {
 			req.Header.Set("ChatGPT-Account-Id", cand.AccountID)
 		}
+	}
+	if cand.Account.IsRelay() {
+		applyCodexSessionHeaderOverrides(req, sessionOv)
 	}
 
 	client := s.HTTPClient
@@ -976,8 +990,45 @@ func isCodexQuotaLimitError(status int, errMsg string) bool {
 	return false
 }
 
+func isCodexCapacityOrRateLimitError(status int, errMsg string) bool {
+	if status == http.StatusTooManyRequests || status == 529 {
+		return true
+	}
+	lower := strings.ToLower(errMsg)
+	if status == http.StatusServiceUnavailable {
+		for _, tok := range []string{"overloaded", "capacity", "busy", "rate_limit", "too_many", "too many", "unavailable"} {
+			if strings.Contains(lower, tok) {
+				return true
+			}
+		}
+	}
+	for _, tok := range []string{
+		"rate_limit",
+		"too_many_requests",
+		"too many requests",
+		"too many concurrent",
+		"overloaded",
+		"server_overloaded",
+		"at capacity",
+		"capacity_exceeded",
+		"insufficient_capacity",
+		"usage_limit",
+		"usage limit",
+		"quota_exhausted",
+		"quota_exceeded",
+		"out of quota",
+		"out of credits",
+		"resource_exhausted",
+	} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) tryRedeemCodexReset(ctx context.Context, cand *CodexCandidate) bool {
-	if s == nil || s.CodexUsage == nil || cand == nil || cand.AuthMode == codex.AuthModeAPIKey {
+	if s == nil || s.CodexUsage == nil || cand == nil || cand.AuthMode == codex.AuthModeAPIKey || (s.Pool != nil && s.Pool.CodexOAuthDisabled()) {
 		return false
 	}
 	if ctx.Err() != nil {

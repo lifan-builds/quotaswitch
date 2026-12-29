@@ -19,7 +19,7 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
 
-func TestSingleWeeklySeatConcurrent429BurstRecoversWithoutSeatEmptyStorm(t *testing.T) {
+func TestSingleWeeklySeatFirst429BenchesImmediatelyWithoutRetryLoop(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		retryAfter string
@@ -44,179 +44,75 @@ func TestSingleWeeklySeatConcurrent429BurstRecoversWithoutSeatEmptyStorm(t *test
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := t.TempDir()
 			store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
-			var clockMu sync.Mutex
 			now := time.Date(2026, 12, 28, 18, 40, 14, 0, time.UTC)
-			getNow := func() time.Time {
-				clockMu.Lock()
-				defer clockMu.Unlock()
-				return now
-			}
-			advanceNow := func(d time.Duration) {
-				clockMu.Lock()
-				now = now.Add(d)
-				clockMu.Unlock()
-			}
 
-			ws1, ws2, ws3, wsProlite := "ws-team-1", "ws-team-2", "ws-team-3", "ws-prolite"
-			relayKey := "oh-relay-key"
-			relayBase := "https://llm-proxy.app.all-hands.dev/v1"
+			wsProlite := "ws-prolite"
 			activeID := "seat-936af51e43d2"
-			accounts := []codex.StoredAccount{
-				{ID: "team-1", Name: "team-1", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-team-1", AccountID: &ws1}},
-				{ID: "team-2", Name: "team-2", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-team-2", AccountID: &ws2}},
-				{ID: "team-3", Name: "team-3", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-team-3", AccountID: &ws3}},
-				{
-					ID:       activeID,
-					Name:     "xinyiw9596@gmail.com",
-					AuthMode: codex.AuthModeChatGPT,
-					AuthData: codex.AuthData{AccessToken: "tok-prolite", RefreshToken: "ref-prolite", AccountID: &wsProlite},
-				},
-				{
-					ID:       "openhands",
-					Name:     "openhands",
-					AuthMode: codex.AuthModeAPIKey,
-					AuthData: codex.AuthData{
-						Key:     &relayKey,
-						BaseURL: relayBase,
-						WireAPI: codex.WireAPIChatCompletions,
-						Models:  []string{"gpt-6.3-astra"},
-					},
-				},
+			acct := codex.StoredAccount{
+				ID:       activeID,
+				Name:     "xinyiw9596@gmail.com",
+				AuthMode: codex.AuthModeChatGPT,
+				AuthData: codex.AuthData{AccessToken: "tok-prolite", RefreshToken: "ref-prolite", AccountID: &wsProlite},
 			}
-			if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: accounts}); err != nil {
+			if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: []codex.StoredAccount{acct}}); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.WriteLiveAuth(accounts[3], getNow()); err != nil {
+			if err := store.WriteLiveAuth(acct, now); err != nil {
 				t.Fatal(err)
 			}
 
-			reset5h := getNow().Add(2 * time.Hour).Unix()
-			resetWeekly := getNow().Add(6 * 24 * time.Hour).Unix()
-			wham := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") == "Bearer tok-prolite" {
-					fmt.Fprintf(w, `{"plan_type":"self_serve_business_prolite","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":11,"limit_window_seconds":604800,"reset_at":%d}}}`, resetWeekly)
-					return
-				}
-				fmt.Fprintf(w, `{"plan_type":"team","rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_at":%d},"secondary_window":{"used_percent":31,"limit_window_seconds":604800,"reset_at":%d}}}`, reset5h, resetWeekly)
-			}))
-			defer wham.Close()
-
-			var inFlight, peakInFlight, totalUpstream, injected429 atomic.Int32
+			var totalUpstream atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") != "Bearer tok-prolite" {
-					t.Errorf("unexpected authorization: %s", r.Header.Get("Authorization"))
+				totalUpstream.Add(1)
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
 				}
-				cur := inFlight.Add(1)
-				for {
-					prev := peakInFlight.Load()
-					if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
-						break
-					}
-				}
-				defer inFlight.Add(-1)
-
-				n := totalUpstream.Add(1)
-				if n <= 2 {
-					injected429.Add(1)
-					if tc.retryAfter != "" {
-						w.Header().Set("Retry-After", tc.retryAfter)
-					}
-					w.WriteHeader(http.StatusTooManyRequests)
-					_, _ = io.WriteString(w, tc.body)
-					return
-				}
-				time.Sleep(5 * time.Millisecond)
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, completedCodexTestStream)
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer upstream.Close()
 
 			pool := NewPool(store, nil, nil, nil)
-			pool.Now = getNow
+			pool.Now = func() time.Time { return now }
+			pool.UpdateCodexSeatHeadroom(activeID, 89, false)
+
 			srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-key")
 			srv.CodexResponsesURL = upstream.URL
-			srv.CodexUsage = codex.NewUsageClient()
-			srv.CodexUsage.UsageURL = wham.URL + "/usage"
-			srv.CodexUsage.ResetCreditsURL = wham.URL + "/credits"
-			srv.CodexUsage.Now = getNow
-			srv.Sleep = func(ctx context.Context, d time.Duration) error {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				advanceNow(d)
-				return nil
+			srv.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer tok-prolite": availableWeeklyQuota})
+
+			req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
+			req.RemoteAddr = "127.0.0.1:5000"
+			req.Header.Set("Authorization", "Bearer tok-prolite")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("status = %d, want 429, body = %s", rec.Code, rec.Body.String())
 			}
-			var logMu sync.Mutex
-			var logs []string
-			srv.Logf = func(format string, args ...any) {
-				logMu.Lock()
-				logs = append(logs, fmt.Sprintf(format, args...))
-				logMu.Unlock()
+			if calls := totalUpstream.Load(); calls != 1 {
+				t.Fatalf("upstream calls = %d, want 1 (zero retry loop on first 429)", calls)
+			}
+			until, benched := pool.CodexBenchedUntil(activeID)
+			if !benched || until.Sub(now) < 6*time.Hour {
+				t.Fatalf("bench = (%v, %t), want >= 6h from %v", until, benched, now)
 			}
 
-			// Seed initial headroom like the live gateway sampler does.
-			pool.SyncSeatHeadroom(t.Context(), srv.CodexUsage)
-
-			const workers = 10
-			var wg sync.WaitGroup
-			results := make([]*httptest.ResponseRecorder, workers)
-			start := make(chan struct{})
-			for i := range workers {
-				wg.Add(1)
-				go func(idx int) {
-					defer wg.Done()
-					<-start
-					req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
-					req.RemoteAddr = "127.0.0.1:5000"
-					req.Header.Set("Authorization", "Bearer tok-prolite")
-					rec := httptest.NewRecorder()
-					srv.ServeHTTP(rec, req)
-					results[idx] = rec
-				}(i)
-			}
-			close(start)
-			wg.Wait()
-
-			for i, rec := range results {
-				if rec.Code != http.StatusOK {
-					t.Fatalf("worker %d got status=%d body=%s", i, rec.Code, rec.Body.String())
-				}
-			}
-			if injected429.Load() != 2 {
-				t.Fatalf("injected 429s = %d, want 2", injected429.Load())
-			}
-			if peak := peakInFlight.Load(); peak > singleSeatDefaultConcurrency {
-				t.Fatalf("peak concurrent upstream requests on sole seat = %d, want <= %d", peak, singleSeatDefaultConcurrency)
+			// A follow-up request during the 6h bench must not hit upstream at all.
+			req2 := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
+			req2.RemoteAddr = "127.0.0.1:5000"
+			req2.Header.Set("Authorization", "Bearer tok-prolite")
+			rec2 := httptest.NewRecorder()
+			srv.ServeHTTP(rec2, req2)
+			if rec2.Code != http.StatusTooManyRequests || totalUpstream.Load() != 1 {
+				t.Fatalf("benched follow-up status=%d calls=%d, want 429 and 1 total call", rec2.Code, totalUpstream.Load())
 			}
 
-			// Verify no seat=- 429 storm occurred in gateway logs.
-			for _, line := range logs {
-				if strings.Contains(line, "status=429 seat=-") {
-					t.Fatalf("unexpected seat=- 429 storm log: %s", line)
-				}
-			}
-
-			// Verify seat headroom was never falsely poisoned to 0% and routing never says OAuth exhausted.
-			rem, ok := pool.SeatHeadroom(BackendCodex, activeID)
-			if !ok || rem != 89 {
-				t.Fatalf("prolite seat headroom = (%d, %t), want (89, true)", rem, ok)
-			}
 			routing, _, err := pool.RoutingSummary(srv.CodexHome, &srv.Stats)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if routing.OAuthCandidates != 1 {
-				t.Fatalf("OAuthCandidates = %d, want 1", routing.OAuthCandidates)
-			}
-
-			// Even while transiently rate-limited, RoutingSummary must still report OAuthCandidates == 1.
-			pool.markCodexRateLimited(activeID, getNow().Add(45*time.Second), 45*time.Second, getNow())
-			routingDuringHold, _, err := pool.RoutingSummary(srv.CodexHome, &srv.Stats)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if routingDuringHold.OAuthCandidates != 1 {
-				t.Fatalf("during transient rate limit OAuthCandidates = %d, want 1 (must not report OAuth exhausted)", routingDuringHold.OAuthCandidates)
+			if routing.OAuthCandidates != 0 {
+				t.Fatalf("while benched OAuthCandidates = %d, want 0", routing.OAuthCandidates)
 			}
 		})
 	}
@@ -275,7 +171,7 @@ func TestSingleSeatHardQuotaExhaustionStillStopsImmediately(t *testing.T) {
 	}
 }
 
-func TestSingleSeatTransient429SSEBeforeOutputRetries(t *testing.T) {
+func TestSingleSeatSSE429BenchesImmediatelyWithoutRetry(t *testing.T) {
 	tmp := t.TempDir()
 	store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
 	now := time.Date(2026, 12, 28, 18, 45, 0, 0, time.UTC)
@@ -296,13 +192,10 @@ func TestSingleSeatTransient429SSEBeforeOutputRetries(t *testing.T) {
 
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
-		if calls.Add(1) == 1 {
-			_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\"}\n\n")
-			_, _ = io.WriteString(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests\"}}}\n\n")
-			return
-		}
-		_, _ = io.WriteString(w, completedCodexTestStream)
+		_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\"}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests\"}}}\n\n")
 	}))
 	defer upstream.Close()
 
@@ -311,10 +204,6 @@ func TestSingleSeatTransient429SSEBeforeOutputRetries(t *testing.T) {
 	srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-key")
 	srv.CodexResponsesURL = upstream.URL
 	srv.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer tok-sse": availableWeeklyQuota})
-	srv.Sleep = func(ctx context.Context, d time.Duration) error {
-		now = now.Add(d)
-		return ctx.Err()
-	}
 
 	req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
 	req.RemoteAddr = "127.0.0.1:5000"
@@ -322,8 +211,80 @@ func TestSingleSeatTransient429SSEBeforeOutputRetries(t *testing.T) {
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK || calls.Load() != 2 || !strings.Contains(rec.Body.String(), "healthy reply") {
-		t.Fatalf("status=%d calls=%d body=%s", rec.Code, calls.Load(), rec.Body.String())
+	if calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1 (zero retry loop on SSE 429)", calls.Load())
+	}
+	until, benched := pool.CodexBenchedUntil(activeID)
+	if !benched || until.Sub(now) < 6*time.Hour {
+		t.Fatalf("bench = (%v, %t), want >= 6h", until, benched)
+	}
+}
+
+func TestSingleSeatHealthyConcurrencyCappedAtDefaultTwo(t *testing.T) {
+	tmp := t.TempDir()
+	store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+	now := time.Date(2026, 12, 28, 18, 50, 0, 0, time.UTC)
+	ws := "ws-cap"
+	activeID := "cap-seat"
+	acct := codex.StoredAccount{
+		ID:       activeID,
+		Name:     "cap-seat",
+		AuthMode: codex.AuthModeChatGPT,
+		AuthData: codex.AuthData{AccessToken: "tok-cap", RefreshToken: "ref-cap", AccountID: &ws},
+	}
+	if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: []codex.StoredAccount{acct}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteLiveAuth(acct, now); err != nil {
+		t.Fatal(err)
+	}
+
+	var inFlight, peakInFlight atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := peakInFlight.Load()
+			if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		time.Sleep(15 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, completedCodexTestStream)
+	}))
+	defer upstream.Close()
+
+	pool := NewPool(store, nil, nil, nil)
+	pool.Now = func() time.Time { return now }
+	srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-key")
+	srv.CodexResponsesURL = upstream.URL
+	srv.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer tok-cap": availableWeeklyQuota})
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
+			req.RemoteAddr = "127.0.0.1:5000"
+			req.Header.Set("Authorization", "Bearer tok-cap")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				errs <- fmt.Errorf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if peak := peakInFlight.Load(); peak > 2 {
+		t.Fatalf("peak in-flight = %d, want <= 2", peak)
 	}
 }
 

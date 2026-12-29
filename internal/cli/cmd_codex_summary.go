@@ -100,7 +100,7 @@ func (a *App) cmdCodexSummary(args []string) int {
 	}
 
 	summary := summarizeCodex(a.buildCodexAccountRows(store, data, now, !*noUsage), credits, now)
-	summary.UsageFetched = !*noUsage
+	summary.UsageFetched = !*noUsage && !store.OAuthGateDisabled(now)
 	if a.JSON {
 		return a.okJSON(summary)
 	}

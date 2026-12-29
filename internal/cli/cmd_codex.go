@@ -85,8 +85,11 @@ func (a *App) cmdCodex(args []string) int {
 	case "status":
 		a.Command = "codex.status"
 		return a.cmdCodexStatus(rest)
+	case "gate":
+		a.Command = "codex.gate"
+		return a.cmdCodexGate(rest)
 	default:
-		return a.usageFor("codex", "unknown codex subcommand %q (expected list, usage, credits, billing, summary, exec, switch, rotate, reset, add, add-relay, relay-test, login, warmup, or status)", sub)
+		return a.usageFor("codex", "unknown codex subcommand %q (expected list, usage, credits, billing, summary, exec, switch, rotate, reset, add, add-relay, relay-test, login, warmup, status, or gate)", sub)
 	}
 }
 
@@ -166,6 +169,10 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 		}
 	}
 
+	gate, gateStatus := store.OAuthGate(now)
+	if gateStatus == codex.OAuthPoolStatusDisabled {
+		fetchUsage = false
+	}
 	if fetchUsage && a.CodexUsage != nil && len(data.Accounts) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), codexUsageTimeout)
 		defer cancel()
@@ -181,6 +188,9 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 				defer wg.Done()
 				for idx := range jobs {
 					acct := data.Accounts[idx]
+					if acct.AuthMode == codex.AuthModeChatGPT && !gate.AllowsSeat(acct, now) {
+						continue
+					}
 					snap, err := a.CodexUsage.FetchUsageWithResets(ctx, store, acct, rows[idx].Active && codexRunning)
 					if err != nil {
 						rows[idx].UsageError = usage.ShortError(err)
@@ -882,12 +892,26 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 		skipped bool
 	}
 	now := a.now()
+	gate, gateStatus := store.OAuthGate(now)
+	if gateStatus == codex.OAuthPoolStatusDisabled {
+		if a.JSON {
+			return codexRotateOutcome{ExitCode: a.okJSON(map[string]any{
+				"provider": "codex", "rotated": false, "reason": "oauth_pool_disabled", "checked": 0,
+			})}
+		}
+		fmt.Fprintln(a.Out, "Codex OAuth pool is disabled; skipping Codex polling.")
+		return codexRotateOutcome{}
+	}
 	results := make([]check, len(data.Accounts))
 	workers := make(chan struct{}, codexUsageWorkers)
 	var wg sync.WaitGroup
 	checked := 0
 	for i, acct := range data.Accounts {
 		if acct.AuthMode != codex.AuthModeChatGPT {
+			continue
+		}
+		if !gate.AllowsSeat(acct, now) {
+			results[i].skipped = true
 			continue
 		}
 		if acct.ShouldSkipInvalidPoll(now) {
@@ -1003,11 +1027,20 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	rotationStore := *store
 	rotationStore.ActiveCodexInUse = func() bool { return a.codexOps().Inspect().Running() }
 	store = &rotationStore
+	now := a.now()
+	if !force && store.OAuthGateDisabled(now) {
+		if a.JSON {
+			return codexRotateOutcome{ExitCode: a.okJSON(map[string]any{
+				"provider": "codex", "rotated": false, "reason": "oauth_pool_disabled", "checked": 0,
+			})}
+		}
+		fmt.Fprintln(a.Out, "Codex OAuth pool is disabled; skipping Codex polling.")
+		return codexRotateOutcome{}
+	}
 	data, err := store.Load()
 	if err != nil {
 		return codexRotateOutcome{ExitCode: a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)}
 	}
-	now := a.now()
 	_, syncErr := store.SyncActiveFromLiveAuth(data, now)
 	if !force && codex.CodexPoolEnabled(store.CodexHome) {
 		if syncErr != nil {

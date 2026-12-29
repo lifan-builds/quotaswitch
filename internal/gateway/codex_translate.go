@@ -120,8 +120,10 @@ func codexEventFailure(ev map[string]any, evType string) error {
 	switch {
 	case historyError:
 		status = http.StatusBadRequest
-	case isQuotaHardExhausted(message), strings.Contains(lower, "quota"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "usage_limit"), strings.Contains(lower, "usage_unavailable"):
+	case isQuotaHardExhausted(message), strings.Contains(lower, "quota"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "usage_limit"), strings.Contains(lower, "usage_unavailable"), strings.Contains(lower, "too_many_requests"):
 		status = http.StatusTooManyRequests
+	case strings.Contains(lower, "overloaded"), strings.Contains(lower, "capacity"), strings.Contains(lowerMessage, "overloaded"), strings.Contains(lowerMessage, "at capacity"):
+		status = http.StatusServiceUnavailable
 	case strings.Contains(lower, "unauthorized"), strings.Contains(lower, "authentication"), strings.Contains(lower, "invalid_api_key"):
 		status = http.StatusUnauthorized
 	case strings.Contains(lower, "forbidden"), strings.Contains(lower, "permission"):
