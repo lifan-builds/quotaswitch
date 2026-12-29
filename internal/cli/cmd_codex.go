@@ -820,7 +820,7 @@ func (a *App) autoReloginStateDir() string {
 		return a.Store.Dir
 	}
 	if a.CodexStore != nil {
-		return a.CodexStore.SwitcherDir
+		return codex.DefaultAutoReloginStateDir(a.CodexStore.SwitcherDir)
 	}
 	return ""
 }

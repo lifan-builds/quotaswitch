@@ -970,3 +970,120 @@ func TestRefreshAccountInvalidSeatRecoveryRejectsMissingIdentityEvidence(t *test
 		}
 	})
 }
+
+func TestMissingRefreshTokenInvalidClearsAfterExternalRelogin(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "live"))
+	ws := "ws-noref"
+	idTok := makeTestIDToken(t, "noref@example.com", "sub-noref", ws, "team", now.Add(time.Hour))
+
+	acct := StoredAccount{
+		ID:       "seat-noref",
+		Name:     "SeatNoRef",
+		AuthMode: AuthModeChatGPT,
+		AuthData: AuthData{
+			Type:        AuthModeChatGPT,
+			IDToken:     idTok,
+			AccessToken: idTok,
+			AccountID:   &ws,
+		},
+	}
+	if err := store.Save(&AccountsStore{Version: 1, Accounts: []StoredAccount{acct}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAuthStatus(acct.ID, AuthStatusInvalid, "relogin required: missing refresh token", now, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.ByID(acct.ID).IsAuthInvalid() {
+		t.Fatalf("expected missing-refresh-token seat to be invalid, got %+v", loaded.ByID(acct.ID))
+	}
+
+	// Simulate an external relogin writing a brand-new refresh token to accounts.json
+	// without touching auth_status.json.
+	for i := range loaded.Accounts {
+		if loaded.Accounts[i].ID == acct.ID {
+			loaded.Accounts[i].AuthData.RefreshToken = "ref-fresh-external"
+			loaded.Accounts[i].clearAuthStatus()
+		}
+	}
+	if err := store.Save(loaded); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ByID(acct.ID).IsAuthInvalid() {
+		t.Fatalf("stale invalid state persisted onto new refresh token: %+v", reloaded.ByID(acct.ID))
+	}
+
+	// A transient provider error on the fresh token must NOT resurrect the old invalid state.
+	retryAt := now.Add(30 * time.Second)
+	if err := store.UpdateAuthStatus(acct.ID, AuthStatusTransient, "provider HTTP 503", now.Add(time.Minute), &retryAt); err != nil {
+		t.Fatal(err)
+	}
+	afterTransient, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterTransient.ByID(acct.ID).AuthStatus != AuthStatusTransient {
+		t.Fatalf("expected transient status after fresh token error, got %q (%q)", afterTransient.ByID(acct.ID).AuthStatus, afterTransient.ByID(acct.ID).AuthStatusReason)
+	}
+}
+
+func TestRefreshAccountTransientBackoffPreservesNon429Status(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 30, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "live"))
+	ws := "ws-503"
+	expiredID := makeTestIDToken(t, "503@example.com", "sub-503", ws, "team", now.Add(-time.Hour))
+
+	acct, _, err := store.UpsertTokens(TokenData{
+		IDToken: expiredID, AccessToken: expiredID, RefreshToken: "ref-503", AccountID: &ws,
+	}, "Seat503", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer oauthSrv.Close()
+
+	cfg := DefaultOAuthConfig()
+	cfg.Issuer = oauthSrv.URL
+
+	if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{
+		AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, Now: now,
+	}); !errors.Is(err, ErrRefreshUnavailable) {
+		t.Fatalf("first refresh err = %v, want ErrRefreshUnavailable", err)
+	}
+
+	// Second call during backoff must short-circuit without calling OAuth and must NOT report HTTP 429.
+	_, err = store.RefreshAccount(t.Context(), RefreshAccountOptions{
+		AccountID: acct.ID, ExpectedSeat: acct, OAuth: cfg, Force: true, Now: now.Add(5 * time.Second),
+	})
+	if !errors.Is(err, ErrRefreshUnavailable) {
+		t.Fatalf("backoff refresh err = %v, want ErrRefreshUnavailable", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 upstream call, got %d", calls.Load())
+	}
+	var refreshErr *RefreshError
+	if !errors.As(err, &refreshErr) || refreshErr.Status == http.StatusTooManyRequests {
+		t.Fatalf("503 backoff misclassified as 429: %+v", refreshErr)
+	}
+	status, reason, _ := AuthStatusForErrorAt(err, now.Add(5*time.Second))
+	if status != AuthStatusTransient || strings.Contains(reason, "429") {
+		t.Fatalf("AuthStatusForErrorAt(%v) = (%q, %q), must not report 429", err, status, reason)
+	}
+}

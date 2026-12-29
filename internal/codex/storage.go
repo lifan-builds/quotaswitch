@@ -840,7 +840,13 @@ func (s *Store) recordAuthStatusError(accountID, tokenHash string, recordErr err
 			}
 			t := now.UTC().Add(nextBackoff)
 			retryAt = &t
-			reason = fmt.Sprintf("refresh temporarily unavailable (HTTP %d); retry after %s", rErr.Status, t.Format(time.RFC3339))
+			if rErr.Status == http.StatusTooManyRequests {
+				reason = fmt.Sprintf("rate limited (HTTP 429); retry after %s", t.Format(time.RFC3339))
+			} else if rErr.Status > 0 {
+				reason = fmt.Sprintf("refresh temporarily unavailable (HTTP %d); retry after %s", rErr.Status, t.Format(time.RFC3339))
+			} else {
+				reason = fmt.Sprintf("refresh temporarily unavailable; retry after %s", t.Format(time.RFC3339))
+			}
 		}
 	} else if status == AuthStatusTransient {
 		var httpErr *usage.HTTPError
@@ -1142,10 +1148,14 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 		return acct, nil
 	}
 	if acct.AuthStatusMatchesCurrentToken() && acct.AuthStatus == AuthStatusTransient && acct.AuthStatusRetryAt != nil && now.Before(*acct.AuthStatusRetryAt) {
+		status := 0
+		if strings.Contains(acct.AuthStatusReason, "429") || strings.Contains(strings.ToLower(acct.AuthStatusCode), "rate_limit") {
+			status = http.StatusTooManyRequests
+		}
 		return StoredAccount{}, &RefreshError{
 			Code:        acct.AuthStatusCode,
 			Description: acct.AuthStatusReason,
-			Status:      http.StatusTooManyRequests,
+			Status:      status,
 			RetryAfter:  acct.AuthStatusRetryAt.Sub(now),
 			Cause:       ErrRefreshUnavailable,
 		}

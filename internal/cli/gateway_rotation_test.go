@@ -143,3 +143,35 @@ func TestCodexGatewayRollsBackFailedInstall(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayWatchListenAddr(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		wantBase string
+		wantAddr string
+		wantOK   bool
+	}{
+		{"http://127.0.0.1:8317", "http://127.0.0.1:8317", "127.0.0.1:8317", true},
+		{"http://localhost:8317/", "http://localhost:8317", "localhost:8317", true},
+		{"http://[::1]:8317", "http://[::1]:8317", "[::1]:8317", true},
+		{"https://127.0.0.1:8317", "", "", false},
+		{"http://127.0.0.1:8317/v1", "", "", false},
+		{"http://example.com:8317", "", "", false},
+		{"", "", "", false},
+	} {
+		base, listen, ok := gatewayWatchListenAddr(tc.raw)
+		if ok != tc.wantOK || base != tc.wantBase || listen != tc.wantAddr {
+			t.Errorf("gatewayWatchListenAddr(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.raw, base, listen, ok, tc.wantBase, tc.wantAddr, tc.wantOK)
+		}
+	}
+}
+
+func TestAutoReloginStateDirUsesParentOfCodexDir(t *testing.T) {
+	dir := t.TempDir()
+	app := &App{
+		CodexStore: codex.NewStore(filepath.Join(dir, "codex"), filepath.Join(dir, ".codex")),
+	}
+	if got := app.autoReloginStateDir(); got != dir {
+		t.Fatalf("autoReloginStateDir() = %q, want %q", got, dir)
+	}
+}

@@ -152,7 +152,7 @@ func (m *messagesResponse) finish(reason string, u *ChatCompletionUsage) error {
 	}
 	usage := map[string]int{"input_tokens": 0, "output_tokens": 0}
 	if u != nil {
-		usage["input_tokens"] = u.PromptTokens - u.CachedTokens
+		usage["input_tokens"] = max(0, u.PromptTokens-u.CachedTokens)
 		usage["output_tokens"] = u.CompletionTokens
 		if u.CachedTokens > 0 {
 			usage["cache_read_input_tokens"] = u.CachedTokens

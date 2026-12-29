@@ -443,3 +443,29 @@ func TestNativeQuotaSignInExpiredReportsExhaustion(t *testing.T) {
 		t.Errorf("sent %d inference requests", posts.Load())
 	}
 }
+
+func TestWriteCodexQuotaErrorClampsNonPositiveRetryAfter(t *testing.T) {
+	base := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	reset := base.Add(2 * time.Second)
+	s := nativeResetTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, availableWeeklyQuota)
+	})
+	var calls atomic.Int32
+	// Call 1 (updateSeatHeadroom): base; Call 2 (codexExhaustedSeats): base;
+	// Call 3 (writeCodexQuotaError): reset + 5s (clock crossed reset boundary).
+	s.Pool.Now = func() time.Time {
+		if calls.Add(1) <= 2 {
+			return base
+		}
+		return reset.Add(5 * time.Second)
+	}
+	s.Pool.updateSeatHeadroom(BackendCodex, "acc-1", seatHeadroomEntry{remainingPct: 0, retryAt: reset})
+
+	rec := httptest.NewRecorder()
+	if !s.writeCodexQuotaError(rec, http.StatusTooManyRequests, errNoIncludedQuota) {
+		t.Fatal("expected writeCodexQuotaError to handle errNoIncludedQuota")
+	}
+	if got := rec.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After = %q, want 1", got)
+	}
+}

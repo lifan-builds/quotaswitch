@@ -1173,7 +1173,7 @@ class WorkflowTests(unittest.TestCase):
             next_tab = [200]
             closed_tabs = []
 
-            def fake_open(_url):
+            def fake_open(_url, **_kwargs):
                 next_tab[0] += 1
                 return next_tab[0]
 
@@ -1204,7 +1204,7 @@ class WorkflowTests(unittest.TestCase):
                      patch.object(relogin, "match", return_value={"status": "mailbox_matched", "matches": 1}), \
                      patch.object(relogin, "start_staged_codex_login", side_effect=FakeStaged), \
                      patch.object(relogin, "open_relogin_tab", side_effect=fake_open), \
-                     patch.object(relogin, "close_relogin_tab", side_effect=closed_tabs.append), \
+                     patch.object(relogin, "close_relogin_tab", side_effect=lambda tab_id, **_: closed_tabs.append(tab_id)), \
                      patch.object(relogin, "drive_oauth_login_fmu", side_effect=fake_drive):
                     summary = relogin.run_relogin(
                         all_invalid=True,
@@ -1223,6 +1223,118 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(closed_tabs, [202, 203])
             captcha_entry = [x for x in summary["hard_stopped"] if x["account_id"] == "s-captcha"][0]
             self.assertEqual(captcha_entry["chrome_tab_id"], 201)
+
+    def test_audit_fixes_reason_missing_token_clear_and_cua_call_passthrough(self):
+        # 1. build_relogin_plan reads auth_status_reason from accounts.json and matches missing-token fingerprint.
+        accounts_doc = {
+            "active_account_id": "",
+            "accounts": [{
+                "id": "seat-missing",
+                "name": "MissingSeat",
+                "email": "missing@example.test",
+                "auth_mode": "chat_g_p_t",
+                "auth_status": "invalid",
+                "auth_status_reason": "relogin required: missing refresh token",
+                "auth_data": {"type": "chat_g_p_t", "access_token": "old-a", "refresh_token": "", "account_id": "ws-m"},
+            }],
+        }
+        auth_status_doc = {
+            "version": 1,
+            "accounts": {
+                "seat-missing": {
+                    "status": "invalid",
+                    "reason": "relogin required: missing refresh token",
+                    "token_hash": relogin.refresh_token_fingerprint(""),
+                }
+            },
+        }
+        self.assertEqual(relogin.refresh_token_fingerprint(""), "missing")
+        plan_doc = relogin.build_relogin_plan(accounts_doc, [], auth_status_doc=auth_status_doc)
+        self.assertEqual(len(plan_doc["logged_out"]), 1)
+        self.assertEqual(plan_doc["logged_out"][0]["auth_reason"], "relogin required: missing refresh token")
+
+        # After an external relogin writes a new refresh token, the old "missing" hash no longer matches.
+        accounts_doc_renewed = {
+            "active_account_id": "",
+            "accounts": [{
+                "id": "seat-missing",
+                "name": "MissingSeat",
+                "email": "missing@example.test",
+                "auth_mode": "chat_g_p_t",
+                "auth_data": {"type": "chat_g_p_t", "access_token": "new-a", "refresh_token": "ref-new", "account_id": "ws-m"},
+            }],
+        }
+        plan_renewed = relogin.build_relogin_plan(accounts_doc_renewed, [], auth_status_doc=auth_status_doc)
+        self.assertEqual(plan_renewed["logged_out"], [])
+
+        # 2. merge_staged_account removes the renewed seat from auth_status.json,
+        # and run_relogin passes cua_call through to open_relogin_tab / close_relogin_tab.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config_home = home / "qs"
+            codex_dir = config_home / "codex"
+            codex_home = home / ".codex"
+            codex_dir.mkdir(parents=True)
+            codex_home.mkdir(parents=True)
+            (codex_dir / "accounts.json").write_text(json.dumps(accounts_doc), encoding="utf-8")
+            (codex_dir / "auth_status.json").write_text(json.dumps(auth_status_doc), encoding="utf-8")
+
+            cua_codes = []
+
+            def fake_cua(payload, **_kwargs):
+                cua_codes.append(payload["code"])
+                if "createBrowserTab" in payload["code"]:
+                    return "CHROME_TAB_ID=321"
+                return "ok"
+
+            class FakeStaged:
+                def __init__(self, stage_dir, _name):
+                    self.auth_url = "https://auth.openai.com/oauth/authorize"
+                    self.staged_accounts = Path(stage_dir) / "accounts.json"
+                    self.done = False
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+                def is_alive(self):
+                    return False
+                def completed(self):
+                    return self.done
+
+            def fake_drive(row, _tab_id, staged, *_args, **_kwargs):
+                staged.staged_accounts.write_text(json.dumps({
+                    "accounts": [{
+                        "email": row["email"],
+                        "plan_type": "team",
+                        "auth_data": {
+                            "id_token": "id-new",
+                            "access_token": "acc-new",
+                            "refresh_token": "ref-new",
+                            "account_id": row["workspace_id"],
+                        },
+                    }]
+                }), encoding="utf-8")
+                staged.done = True
+                return {"status": "completed", "summary": "ok"}
+
+            with patch.dict(os.environ, {"QUOTASWITCH_HOME": str(config_home), "CODEX_HOME": str(codex_home)}, clear=True), \
+                 patch.object(relogin, "fetch_usage_rows", return_value=[]), \
+                 patch.object(relogin, "match", return_value={"status": "mailbox_matched", "matches": 1}), \
+                 patch.object(relogin, "start_staged_codex_login", side_effect=FakeStaged), \
+                 patch.object(relogin, "drive_oauth_login_fmu", side_effect=fake_drive), \
+                 patch.object(relogin, "verify_renewed_row", return_value={"id": "seat-missing", "email": "missing@example.test", "alias": "MissingSeat", "plan": "team", "remaining_percent": 100, "reset_credits": 0}):
+                summary = relogin.run_relogin(
+                    account_query="seat-missing",
+                    no_activate=True,
+                    cua_call=fake_cua,
+                    sleep_fn=lambda *_: None,
+                )
+
+            self.assertEqual(summary["status"], "completed")
+            self.assertTrue(any("createBrowserTab" in c for c in cua_codes))
+            self.assertTrue(any("getTab(321)" in c for c in cua_codes))
+            remaining_status = json.loads((codex_dir / "auth_status.json").read_text(encoding="utf-8"))
+            self.assertNotIn("seat-missing", remaining_status.get("accounts", {}))
 
 
 @unittest.skipIf(Broker is None, "Run with installed Agent Autofill Python for broker integration")

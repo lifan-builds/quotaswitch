@@ -341,3 +341,24 @@ func TestSingleSeatPacerRespectsContextCancellation(t *testing.T) {
 		t.Fatal("expected canceled context error while waiting on pace gate")
 	}
 }
+
+func TestSingleSeatFirst429TightensToTwoRegardlessOfInFlight(t *testing.T) {
+	for _, inFlight := range []int{0, 1, 2, 3, 4} {
+		pool := NewPool(nil, nil, nil, nil)
+		now := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+		pool.Now = func() time.Time { return now }
+		pool.seatPacers["seat-1"] = &codexSeatPacer{inFlight: inFlight}
+
+		pool.markCodexRateLimited("seat-1", now.Add(5*time.Second), 0, now)
+		if got := pool.seatPacers["seat-1"].limit; got != 2 {
+			t.Fatalf("inFlight=%d first 429 limit = %d, want 2", inFlight, got)
+		}
+
+		// Second distinct 429 burst tightens further to 1.
+		now = now.Add(2 * time.Second)
+		pool.markCodexRateLimited("seat-1", now.Add(5*time.Second), 0, now)
+		if got := pool.seatPacers["seat-1"].limit; got != minPacedConcurrency {
+			t.Fatalf("inFlight=%d second 429 limit = %d, want %d", inFlight, got, minPacedConcurrency)
+		}
+	}
+}

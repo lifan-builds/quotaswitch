@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -143,15 +144,37 @@ func (a *App) cmdRotate(args []string) int {
 	return runCycle()
 }
 
+func gatewayWatchListenAddr(rawURL string) (baseURL, listen string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme != "http" || u.Host == "" {
+		return "", "", false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return "", "", false
+	}
+	return u.Scheme + "://" + u.Host, u.Host, true
+}
+
 // ensureGatewayWatchHealthy keeps the shared gateway alive while autoswitch is
 // running. launchd reports a job as loaded even when its listener has died, so
 // probe the actual health endpoint on every cycle and recover the LaunchAgent.
 func (a *App) ensureGatewayWatchHealthy() {
-	cfg, err := gateway.LoadAntigravitySettings(a.gatewaySettingsPath(""))
-	if err != nil || cfg.Gateway == nil || !cfg.Gateway.Enabled || strings.TrimSpace(cfg.Gateway.URL) == "" {
+	if runtime.GOOS != "darwin" {
 		return
 	}
-	if nativeCodexGatewayReady(strings.TrimRight(cfg.Gateway.URL, "/"), 0) {
+	cfg, err := gateway.LoadAntigravitySettings(a.gatewaySettingsPath(""))
+	if err != nil || cfg.Gateway == nil || !cfg.Gateway.Enabled {
+		return
+	}
+	baseURL, listen, ok := gatewayWatchListenAddr(cfg.Gateway.URL)
+	if !ok {
+		return
+	}
+	if nativeCodexGatewayReady(baseURL, 0) {
 		return
 	}
 	domain := launchctlDomain()
@@ -161,11 +184,10 @@ func (a *App) ensureGatewayWatchHealthy() {
 		if _, _, _, restartErr := restartLaunchAgent(domain, gatewayLaunchAgentLabel, info); restartErr != nil {
 			a.warn("gateway health recovery failed: %v", restartErr)
 		}
-		if nativeCodexGatewayReady(strings.TrimRight(cfg.Gateway.URL, "/"), 5*time.Second) {
+		if nativeCodexGatewayReady(baseURL, 5*time.Second) {
 			return
 		}
 	}
-	listen := strings.TrimPrefix(strings.TrimRight(cfg.Gateway.URL, "/"), "http://")
 	apiKey := cfg.Gateway.APIKey
 	if apiKey == "" {
 		apiKey = gateway.DefaultAPIKey

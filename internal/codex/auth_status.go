@@ -29,6 +29,8 @@ const (
 	maxTransientBackoff       = 5 * time.Minute
 	defaultInvalidPollBackoff = 5 * time.Minute
 	maxInvalidPollBackoff     = 30 * time.Minute
+
+	missingRefreshTokenFingerprint = "missing"
 )
 
 var ErrIdentityMismatch = errors.New("Codex OAuth account or workspace identity mismatch")
@@ -36,7 +38,7 @@ var ErrIdentityMismatch = errors.New("Codex OAuth account or workspace identity 
 func authTokenFingerprint(refreshToken string) string {
 	trimmed := strings.TrimSpace(refreshToken)
 	if trimmed == "" {
-		return ""
+		return missingRefreshTokenFingerprint
 	}
 	sum := sha256.Sum256([]byte(trimmed))
 	return hex.EncodeToString(sum[:16])
@@ -250,9 +252,6 @@ func BaselineAuthStatus(acct StoredAccount, now time.Time) (status, reason strin
 	}
 
 	if !hasRefresh {
-		if strings.TrimSpace(acct.AuthData.AccessToken) == "" || TokenExpiresWithin(acct.AuthData.AccessToken, now, 0) {
-			return AuthStatusInvalid, "relogin required: missing refresh token", nil, nil
-		}
 		return AuthStatusInvalid, "relogin required: missing refresh token", nil, nil
 	}
 	if needsRefresh {

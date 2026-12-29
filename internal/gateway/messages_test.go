@@ -259,3 +259,24 @@ data: {"type":"response.completed","response":{"usage":{"input_tokens":200000,"i
 		t.Fatalf("%+v %v", report, err)
 	}
 }
+
+func TestMessagesFinishClampsNegativeInputTokens(t *testing.T) {
+	rec := httptest.NewRecorder()
+	m := &messagesResponse{w: rec, model: "claude-opus-4-6"}
+	if err := m.finish("stop", &ChatCompletionUsage{PromptTokens: 10, CachedTokens: 25, CompletionTokens: 7}); err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Usage struct {
+			InputTokens          int `json:"input_tokens"`
+			OutputTokens         int `json:"output_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal response: %v (body=%s)", err, rec.Body.String())
+	}
+	if payload.Usage.InputTokens != 0 || payload.Usage.OutputTokens != 7 || payload.Usage.CacheReadInputTokens != 25 {
+		t.Fatalf("unexpected usage: %+v", payload.Usage)
+	}
+}

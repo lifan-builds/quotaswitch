@@ -99,7 +99,7 @@ type AutoReloginer struct {
 // Set QUOTASWITCH_AUTO_RELOGIN=0 to disable automatic background relogin.
 func NewAutoReloginer(store *Store, stateDir string, logf func(string, ...any)) *AutoReloginer {
 	if strings.TrimSpace(stateDir) == "" && store != nil {
-		stateDir = defaultAutoReloginStateDir(store.SwitcherDir)
+		stateDir = DefaultAutoReloginStateDir(store.SwitcherDir)
 	}
 	scriptPath := resolveReloginScriptPath()
 	enabled := !envDisabled(os.Getenv("QUOTASWITCH_AUTO_RELOGIN")) && scriptPath != ""
@@ -219,7 +219,10 @@ func (a *AutoReloginer) attemptTimeout() time.Duration {
 	return defaultAutoReloginTimeout
 }
 
-func defaultAutoReloginStateDir(switcherDir string) string {
+// DefaultAutoReloginStateDir maps a Codex switcher dir (<home>/codex) back to
+// the shared QuotaSwitch state dir (<home>) so CLI, daemons, and relogin.py
+// share relogin.lock and auto_relogin_state.json.
+func DefaultAutoReloginStateDir(switcherDir string) string {
 	dir := strings.TrimSpace(switcherDir)
 	if dir == "" {
 		return ""
@@ -235,7 +238,7 @@ func (a *AutoReloginer) stateDir() string {
 		return a.StateDir
 	}
 	if a.Store != nil {
-		return defaultAutoReloginStateDir(a.Store.SwitcherDir)
+		return DefaultAutoReloginStateDir(a.Store.SwitcherDir)
 	}
 	return ""
 }

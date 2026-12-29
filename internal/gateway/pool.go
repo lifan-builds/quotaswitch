@@ -261,9 +261,6 @@ func (p *Pool) markCodexRateLimited(id string, holdoffUntil time.Time, explicitW
 		// transient 429 burst, and to 1 if 429s persist under contention.
 		if pacer.consecutive429 == 1 {
 			nextLimit := 2
-			if pacer.inFlight > 1 && pacer.inFlight-1 < nextLimit {
-				nextLimit = pacer.inFlight - 1
-			}
 			if pacer.limit == 0 || nextLimit < pacer.limit {
 				pacer.limit = max(minPacedConcurrency, nextLimit)
 			}

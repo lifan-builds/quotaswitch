@@ -224,6 +224,9 @@ func (s *Server) writeCodexQuotaError(w http.ResponseWriter, status int, err err
 			noun = "seat is"
 		}
 		wait := nextReset.Sub(s.Pool.now())
+		if wait < time.Second {
+			wait = time.Second
+		}
 		if status == http.StatusTooManyRequests {
 			w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
 		}

@@ -505,10 +505,13 @@ def lock_relogin(config_home, timeout=DEFAULT_LOCK_TIMEOUT_SECONDS, poll_interva
         os.close(fd)
 
 
+MISSING_REFRESH_TOKEN_FINGERPRINT = "missing"
+
+
 def refresh_token_fingerprint(refresh_token):
     trimmed = str(refresh_token or "").strip()
     if not trimmed:
-        return ""
+        return MISSING_REFRESH_TOKEN_FINGERPRINT
     return hashlib.sha256(trimmed.encode("utf-8")).hexdigest()[:32]
 
 
@@ -615,14 +618,14 @@ def build_relogin_plan(accounts_doc, usage_rows, account_query="", auth_status_d
         alias = str(u.get("alias") or name).strip()
         usage_error = str(u.get("usage_error") or "").strip()
         auth_status = str(u.get("auth_status") or acct.get("auth_status") or "").strip().lower()
-        auth_reason = str(u.get("auth_reason") or acct.get("auth_reason") or "").strip()
+        auth_reason = str(u.get("auth_reason") or acct.get("auth_status_reason") or acct.get("auth_reason") or "").strip()
 
         # Merge persisted auth_status.json when matching current refresh token hash.
         rec = auth_status_by_id.get(row_id)
         if isinstance(rec, dict) and not u.get("auth_status"):
             rec_hash = str(rec.get("token_hash") or "").strip()
             cur_hash = refresh_token_fingerprint(auth_data.get("refresh_token"))
-            if not rec_hash or (cur_hash and rec_hash == cur_hash):
+            if not rec_hash or rec_hash == cur_hash:
                 rec_status = str(rec.get("status") or "").strip().lower()
                 if rec_status:
                     auth_status = rec_status
@@ -754,23 +757,23 @@ def cua_stdin(payload, *, log=False, timeout=45):
     return res.stdout
 
 
-def open_relogin_tab(auth_url):
+def open_relogin_tab(auth_url, cua_call=cua_stdin):
     code = (
         f"tab = cua.createBrowserTab('chrome', {auth_url!r}, "
         "{'sessionName': 'quotaswitch-relogin', 'reuseExisting': False}); "
         "f'CHROME_TAB_ID={tab.id}'"
     )
-    out = cua_stdin({"code": code, "sessionLabel": "quotaswitch-relogin"}, log=False, timeout=45)
+    out = cua_call({"code": code, "sessionLabel": "quotaswitch-relogin"}, log=False, timeout=45)
     m = re.search(r"CHROME_TAB_ID=(\d+)", out)
     if m:
         return int(m.group(1))
     raise WorkflowError("browser_tab_open_failed")
 
 
-def close_relogin_tab(chrome_tab_id):
+def close_relogin_tab(chrome_tab_id, cua_call=cua_stdin):
     code = f"tab = cua.getTab({int(chrome_tab_id)}); tab.close() if tab else None"
     try:
-        cua_stdin({"code": code, "sessionLabel": "quotaswitch-relogin"}, log=False, timeout=20)
+        cua_call({"code": code, "sessionLabel": "quotaswitch-relogin"}, log=False, timeout=20)
     except (WorkflowError, subprocess.TimeoutExpired):
         pass
 
@@ -1363,6 +1366,31 @@ def merge_staged_account(accounts_path, codex_home, row, staged_accounts_path, *
                 "last_refresh": now_iso,
             }
             write_private_json_atomic(Path(codex_home) / "auth.json", live_auth_doc)
+
+    clear_persisted_auth_status(accounts_path, row["id"])
+
+
+def clear_persisted_auth_status(accounts_path, account_id):
+    auth_status_path = Path(accounts_path).parent / "auth_status.json"
+    if not auth_status_path.is_file():
+        return
+    lock_path = Path(accounts_path).parent / "auth_status.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not auth_status_path.is_file():
+            return
+        try:
+            doc = json.loads(auth_status_path.read_text(encoding="utf-8"))
+        except ValueError:
+            return
+        accounts = doc.get("accounts") if isinstance(doc, dict) else None
+        if isinstance(accounts, dict) and account_id in accounts:
+            accounts.pop(account_id, None)
+            write_private_json_atomic(auth_status_path, doc)
+    finally:
+        os.close(fd)
 
 
 def _parse_worker_output(raw, returncode):
@@ -2141,7 +2169,7 @@ def run_relogin(
                             initial_since_ts = opened_at.strftime("%Y-%m-%dT%H:%M:%SZ")
                             if row["provider"] == "auth0":
                                 otp_state.record_request(row["email"], opened_at)
-                            tab_id = open_relogin_tab(decorated_url)
+                            tab_id = open_relogin_tab(decorated_url, cua_call=cua_call)
                             checkpoint["rows"][row_id]["chrome_tab_id"] = tab_id
                             checkpoint["rows"][row_id]["status"] = "in_progress"
                             write_private_json_atomic(checkpoint_path, checkpoint)
@@ -2183,7 +2211,7 @@ def run_relogin(
                         verified["account_id"] = row_id
                         verified["workspace_id"] = row["workspace_id"]
                         verified["status"] = "recovered"
-                        close_relogin_tab(tab_id)
+                        close_relogin_tab(tab_id, cua_call=cua_call)
                         tab_id = None
                         checkpoint["rows"][row_id]["status"] = "completed"
                         checkpoint["rows"][row_id].pop("chrome_tab_id", None)
@@ -2192,7 +2220,7 @@ def run_relogin(
                 except WorkflowError as exc:
                     reason = exc.reason
                     if tab_id is not None and reason not in KEEP_TAB_OPEN_REASONS:
-                        close_relogin_tab(tab_id)
+                        close_relogin_tab(tab_id, cua_call=cua_call)
                         tab_id = None
                     hard_stop = is_hard_stop_reason(reason)
                     item_status = "hard_stopped" if hard_stop else "failed"
