@@ -196,6 +196,9 @@ type Store struct {
 	RotationSource   *AccountsStore
 	SwitcherDir      string
 	CodexHome        string
+	// RequireOAuthGate enforces fail-closed behavior if codex_oauth_gate.json
+	// is missing when evaluated.
+	RequireOAuthGate bool
 }
 
 func DefaultStore() (*Store, error) {

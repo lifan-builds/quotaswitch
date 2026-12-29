@@ -99,8 +99,16 @@ type Pool struct {
 	// SessionAffinityTTL sets the sticky session-to-account TTL (default 36h,
 	// clamped to [24h, 48h]).
 	SessionAffinityTTL time.Duration
+	// CodexPoolStatePath optionally overrides the atomic persistence path for
+	// sessionAffinity and benchedUntil state (defaults to codex_pool_state.json
+	// inside CodexStore.SwitcherDir).
+	CodexPoolStatePath string
+	// CircuitBreaker tracks Codex OAuth 429 storms and 401 ban waves and trips
+	// codex_oauth_gate.json back to disabled automatically.
+	CircuitBreaker *codex.OAuthCircuitBreaker
 
 	mu                sync.Mutex
+	persistMu         sync.Mutex
 	preferredCodex    string
 	preferredAgy      string
 	cooldownUntil     map[string]time.Time
@@ -121,13 +129,14 @@ func NewPool(codexStore *codex.Store, agyStore *registry.Store, agyStorage *agy.
 	if agyUsage == nil {
 		agyUsage = usage.NewClient("gateway")
 	}
-	return &Pool{
+	p := &Pool{
 		CodexStore:      codexStore,
 		CodexOAuth:      codex.DefaultOAuthConfig(),
 		AgyStore:        agyStore,
 		AgyStorage:      agyStorage,
 		AgyUsage:        agyUsage,
 		Now:             time.Now,
+		CircuitBreaker:  codex.NewOAuthCircuitBreaker(codex.DefaultOAuthCircuitBreakerConfig()),
 		cooldownUntil:   make(map[string]time.Time),
 		benchedUntil:    make(map[string]time.Time),
 		rateLimitUntil:  make(map[string]time.Time),
@@ -137,6 +146,8 @@ func NewPool(codexStore *codex.Store, agyStore *registry.Store, agyStorage *agy.
 		projectCache:    make(map[string]string),
 		inFlightCredit:  make(map[string]float64),
 	}
+	_ = p.LoadCodexPoolState()
+	return p
 }
 
 func (p *Pool) now() time.Time {
@@ -164,6 +175,33 @@ func (p *Pool) CodexOAuthGate() (*codex.OAuthPoolGate, string) {
 func (p *Pool) CodexOAuthDisabled() bool {
 	_, status := p.CodexOAuthGate()
 	return status == codex.OAuthPoolStatusDisabled
+}
+
+func (p *Pool) recordCodexCanarySuccess(seatID string) {
+	if p == nil || p.CodexStore == nil || strings.TrimSpace(seatID) == "" {
+		return
+	}
+	now := p.now()
+	gate, status := p.CodexOAuthGate()
+	if status != codex.OAuthPoolStatusCanary || gate == nil || gate.CanarySeatID != seatID {
+		return
+	}
+	_ = p.CodexStore.RecordCanarySuccess(now, seatID)
+}
+
+func (p *Pool) recordCodexOAuthCircuitEvent(eventType, seatID string, status int, detail string) (bool, string) {
+	if p == nil || p.CodexStore == nil || strings.TrimSpace(seatID) == "" {
+		return false, ""
+	}
+	p.mu.Lock()
+	cb := p.CircuitBreaker
+	if cb == nil {
+		cb = codex.NewOAuthCircuitBreaker(codex.DefaultOAuthCircuitBreakerConfig())
+		p.CircuitBreaker = cb
+	}
+	p.mu.Unlock()
+	tripped, reason, _ := cb.Record(p.CodexStore, p.now(), eventType, seatID, status, detail)
+	return tripped, reason
 }
 
 func (p *Pool) codexSeatConcurrencyLimit() int {
@@ -194,13 +232,14 @@ func (p *Pool) MarkCodexBenched(id string, d time.Duration) {
 		d = minCodexCapacityBench
 	}
 	until := p.now().Add(d)
+	changed := false
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.benchedUntil == nil {
 		p.benchedUntil = make(map[string]time.Time)
 	}
 	if until.After(p.benchedUntil[id]) {
 		p.benchedUntil[id] = until
+		changed = true
 	}
 	if p.cooldownUntil == nil {
 		p.cooldownUntil = make(map[string]time.Time)
@@ -212,6 +251,10 @@ func (p *Pool) MarkCodexBenched(id string, d time.Duration) {
 	if p.preferredCodex == id {
 		p.preferredCodex = ""
 	}
+	p.mu.Unlock()
+	if changed {
+		_ = p.persistCodexPoolState()
+	}
 }
 
 func (p *Pool) CodexBenchedUntil(id string) (time.Time, bool) {
@@ -219,13 +262,21 @@ func (p *Pool) CodexBenchedUntil(id string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	now := p.now()
+	pruned := false
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	until, ok := p.benchedUntil[id]
 	if !ok || !until.After(now) {
-		delete(p.benchedUntil, id)
+		if ok {
+			delete(p.benchedUntil, id)
+			pruned = true
+		}
+		p.mu.Unlock()
+		if pruned {
+			_ = p.persistCodexPoolState()
+		}
 		return time.Time{}, false
 	}
+	p.mu.Unlock()
 	return until, true
 }
 
@@ -233,16 +284,23 @@ func (p *Pool) isCodexBenched(id string, now time.Time) bool {
 	if p == nil || id == "" {
 		return false
 	}
+	pruned := false
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	until, ok := p.benchedUntil[id]
 	if !ok {
+		p.mu.Unlock()
 		return false
 	}
 	if !until.After(now) {
 		delete(p.benchedUntil, id)
+		pruned = true
+		p.mu.Unlock()
+		if pruned {
+			_ = p.persistCodexPoolState()
+		}
 		return false
 	}
+	p.mu.Unlock()
 	return true
 }
 
@@ -596,6 +654,9 @@ func (p *Pool) pinPreferredCodex(id string) {
 
 func (p *Pool) codexStickyTierLocked(id string, now time.Time) int {
 	if id == "" {
+		return 0
+	}
+	if p.benchedUntil[id].After(now) {
 		return 0
 	}
 	key := p.cooldownKey(BackendCodex, id)

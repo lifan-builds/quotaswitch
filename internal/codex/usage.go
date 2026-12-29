@@ -388,10 +388,22 @@ func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account *Sto
 		if store != nil {
 			authStatus, authReason := AuthStatusForUsage(snap)
 			_ = store.UpdateAuthStatus(account.ID, authStatus, authReason, now, nil)
+			if gate, gateStatus := store.OAuthGate(now); gateStatus == OAuthPoolStatusCanary && gate != nil && gate.CanarySeatID == account.ID {
+				_ = store.RecordCanarySuccess(now, account.ID)
+			}
 		}
 		return snap, nil
 	}
 	if store != nil {
+		if gate, gateStatus := store.OAuthGate(now); gateStatus == OAuthPoolStatusCanary && gate != nil && gate.CanarySeatID == account.ID {
+			if status == http.StatusTooManyRequests || status == http.StatusUnauthorized || IsPermanentAuthError(err) {
+				failStatus := status
+				if failStatus == 0 && IsPermanentAuthError(err) {
+					failStatus = http.StatusUnauthorized
+				}
+				_ = store.RecordCanaryFailure(now, account.ID, failStatus, err.Error())
+			}
+		}
 		switch {
 		case status == http.StatusUnauthorized && refreshedThisCall:
 			_ = store.UpdateAuthStatus(account.ID, AuthStatusInvalid, "relogin required: provider returned 401 after refresh", now, nil)

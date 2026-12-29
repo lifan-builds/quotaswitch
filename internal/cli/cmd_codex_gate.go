@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -57,6 +58,17 @@ func (a *App) emitCodexGate(store *codex.Store, gate *codex.OAuthPoolGate, now t
 		if gate.ConfirmAfter != nil {
 			fmt.Fprintf(a.Out, "  confirm_after:  %s\n", gate.ConfirmAfter.Format(time.RFC3339))
 		}
+		if tel := gate.CanaryTelemetry; tel != nil {
+			lastOK := "none"
+			if tel.LastSuccessAt != nil {
+				lastOK = tel.LastSuccessAt.Format(time.RFC3339)
+			}
+			fmt.Fprintf(a.Out, "  canary_health:  successes=%d 429=%d 401=%d other=%d last_success=%s\n",
+				tel.SuccessCount, tel.Error429Count, tel.Error401Count, tel.OtherErrorCount, lastOK)
+		}
+		if gate.TripCount > 0 {
+			fmt.Fprintf(a.Out, "  circuit_trips:  %d\n", gate.TripCount)
+		}
 		if gate.Reason != "" {
 			fmt.Fprintf(a.Out, "  reason:         %s\n", gate.Reason)
 		}
@@ -76,7 +88,7 @@ func (a *App) cmdCodexGateStatus(args []string) int {
 	}
 	gate, err := store.LoadOAuthPoolGate()
 	if err != nil {
-		return a.failCode("codex_gate_error", "", "could not read Codex OAuth gate: %v", err)
+		return a.failCode("codex_gate_error", "", "could not read Codex OAuth gate (failing closed as disabled): %v", err)
 	}
 	return a.emitCodexGate(store, gate, a.now())
 }
@@ -135,7 +147,7 @@ func (a *App) cmdCodexGateCanary(args []string) int {
 		return a.usageFor("codex", "canary seat %q is not a ChatGPT OAuth seat", acct.DisplayName())
 	}
 	gate, err := store.LoadOAuthPoolGate()
-	if err != nil {
+	if err != nil && !errors.Is(err, codex.ErrOAuthGateMissing) {
 		return a.failCode("codex_gate_error", "", "could not read Codex OAuth gate: %v", err)
 	}
 	if gate == nil {

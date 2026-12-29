@@ -91,7 +91,21 @@ func TestOAuthPoolGateLifecycle72hCooldownCanaryConfirm(t *testing.T) {
 		t.Fatal("unhealthy canary must not flip to full")
 	}
 
-	// After 20m with healthy second check, flip to full.
+	// Cannot confirm to full on bare true flag without recorded healthy canary telemetry.
+	if err := loaded.ConfirmFull(cooldownEnd.Add(20*time.Minute), true); !errors.Is(err, ErrCanaryTelemetryUnhealthy) {
+		t.Fatalf("ConfirmFull without recorded telemetry err = %v, want ErrCanaryTelemetryUnhealthy", err)
+	}
+
+	// Record verified healthy canary telemetry during the confirmation window.
+	if err := store.RecordCanarySuccess(cooldownEnd.Add(15*time.Minute), seatA.ID); err != nil {
+		t.Fatalf("RecordCanarySuccess failed: %v", err)
+	}
+	loaded, status = store.OAuthGate(cooldownEnd.Add(20 * time.Minute))
+	if status != OAuthPoolStatusCanary || loaded.CanaryTelemetry == nil || loaded.CanaryTelemetry.SuccessCount != 1 {
+		t.Fatalf("expected persisted canary telemetry, got status=%q tel=%+v", status, loaded.CanaryTelemetry)
+	}
+
+	// After 20m with recorded healthy canary telemetry, flip to full.
 	if err := loaded.ConfirmFull(cooldownEnd.Add(20*time.Minute), true); err != nil {
 		t.Fatalf("ConfirmFull after 20m failed: %v", err)
 	}
@@ -276,4 +290,254 @@ func TestOAuthGateBlocksCoreClientsAndAutoRelogin(t *testing.T) {
 	if seatACalls.Load() == 0 {
 		t.Fatal("canary seat-a expected to reach OpenAI")
 	}
+}
+
+func TestOAuthPoolGateFailClosedOnCorruptionUnreadableAndConfiguredMissing(t *testing.T) {
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	seatA := StoredAccount{ID: "seat-a", Name: "seat-a", AuthMode: AuthModeChatGPT}
+	apiSeat := StoredAccount{ID: "api-1", Name: "api-1", AuthMode: AuthModeAPIKey}
+
+	corruptCases := []struct {
+		name    string
+		content string
+	}{
+		{"invalid_json", "{not valid json"},
+		{"empty_file", ""},
+		{"json_null", "null"},
+		{"empty_object", "{}"},
+		{"unknown_status", `{"version":1,"status":"mystery"}`},
+		{"canary_missing_seat", `{"version":1,"status":"canary"}`},
+	}
+	for _, tc := range corruptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+			if err := os.MkdirAll(store.SwitcherDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(store.OAuthGatePath(), []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.LoadOAuthPoolGate(); !errors.Is(err, ErrOAuthGateCorrupt) {
+				t.Fatalf("LoadOAuthPoolGate(%s) err = %v, want ErrOAuthGateCorrupt", tc.name, err)
+			}
+			gate, status := store.OAuthGate(now)
+			if status != OAuthPoolStatusDisabled || gate == nil || !gate.IsDisabled(now) {
+				t.Fatalf("OAuthGate(%s) = (%+v, %q), want non-nil disabled gate", tc.name, gate, status)
+			}
+			if gate.AllowsSeat(seatA, now) {
+				t.Fatalf("corrupted gate (%s) must never allow ChatGPT OAuth seat via AllowsSeat", tc.name)
+			}
+			if !gate.AllowsSeat(apiSeat, now) {
+				t.Fatalf("corrupted OAuth gate (%s) should not block API key seat", tc.name)
+			}
+		})
+	}
+
+	t.Run("unreadable_directory_at_gate_path", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		if err := os.MkdirAll(store.OAuthGatePath(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.LoadOAuthPoolGate(); err == nil {
+			t.Fatal("expected read error when gate path is a directory")
+		}
+		gate, status := store.OAuthGate(now)
+		if status != OAuthPoolStatusDisabled || gate == nil || gate.AllowsSeat(seatA, now) {
+			t.Fatalf("unreadable gate = (%+v, %q), want fail-closed disabled", gate, status)
+		}
+	})
+
+	t.Run("configured_gate_path_missing_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv(envCodexOAuthGatePath, filepath.Join(dir, "missing_gate.json"))
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		if _, err := store.LoadOAuthPoolGate(); !errors.Is(err, ErrOAuthGateMissing) {
+			t.Fatalf("missing configured gate err = %v, want ErrOAuthGateMissing", err)
+		}
+		gate, status := store.OAuthGate(now)
+		if status != OAuthPoolStatusDisabled || gate == nil || gate.AllowsSeat(seatA, now) {
+			t.Fatalf("missing configured gate = (%+v, %q), want fail-closed disabled", gate, status)
+		}
+	})
+
+	t.Run("required_env_missing_fails_closed", func(t *testing.T) {
+		t.Setenv(envCodexOAuthGateRequired, "1")
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		gate, status := store.OAuthGate(now)
+		if status != OAuthPoolStatusDisabled || gate == nil || gate.AllowsSeat(seatA, now) {
+			t.Fatalf("required missing gate = (%+v, %q), want fail-closed disabled", gate, status)
+		}
+	})
+
+	t.Run("deleted_after_observed_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		g := &OAuthPoolGate{}
+		g.Disable(now, now.Add(72*time.Hour), "lock", "642")
+		if err := store.SaveOAuthPoolGate(g); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(store.OAuthGatePath()); err != nil {
+			t.Fatal(err)
+		}
+		gate, status := store.OAuthGate(now)
+		if status != OAuthPoolStatusDisabled || gate == nil || gate.AllowsSeat(seatA, now) {
+			t.Fatalf("deleted observed gate = (%+v, %q), want fail-closed disabled", gate, status)
+		}
+	})
+}
+
+func TestOAuthPoolGateConfirmFullVerifiesCanaryTelemetry(t *testing.T) {
+	t0 := time.Date(2026, 12, 31, 19, 0, 0, 0, time.UTC)
+
+	newCanary := func() *OAuthPoolGate {
+		g := &OAuthPoolGate{}
+		if err := g.StartCanary(t0, "seat-a", "seat-a", 20*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+
+	// 1. Bare flag without telemetry fails.
+	g := newCanary()
+	if err := g.ConfirmFull(t0.Add(20*time.Minute), true); !errors.Is(err, ErrCanaryTelemetryUnhealthy) {
+		t.Fatalf("no telemetry err = %v, want ErrCanaryTelemetryUnhealthy", err)
+	}
+
+	// 2. Wrong-seat success does not count.
+	if g.RecordCanarySuccess(t0.Add(15*time.Minute), "seat-other") {
+		t.Fatal("wrong seat must not record canary success")
+	}
+	if err := g.ConfirmFull(t0.Add(20*time.Minute), true); !errors.Is(err, ErrCanaryTelemetryUnhealthy) {
+		t.Fatalf("wrong-seat telemetry err = %v, want ErrCanaryTelemetryUnhealthy", err)
+	}
+
+	// 3. Telemetry containing a 429 or 401 error fails ConfirmFull even after a later success.
+	for _, failStatus := range []int{http.StatusTooManyRequests, http.StatusUnauthorized} {
+		gErr := newCanary()
+		gErr.RecordCanaryFailure(t0.Add(5*time.Minute), "seat-a", failStatus, "upstream error")
+		gErr.RecordCanarySuccess(t0.Add(18*time.Minute), "seat-a")
+		if err := gErr.ConfirmFull(t0.Add(20*time.Minute), true); !errors.Is(err, ErrCanaryTelemetryUnhealthy) {
+			t.Fatalf("telemetry with status %d err = %v, want ErrCanaryTelemetryUnhealthy", failStatus, err)
+		}
+	}
+
+	// 4. Stale telemetry (> MaxCanaryTelemetryAge) fails ConfirmFull.
+	gStale := newCanary()
+	gStale.RecordCanarySuccess(t0.Add(1*time.Minute), "seat-a")
+	if err := gStale.ConfirmFull(t0.Add(45*time.Minute), true); !errors.Is(err, ErrCanaryTelemetryUnhealthy) {
+		t.Fatalf("stale telemetry err = %v, want ErrCanaryTelemetryUnhealthy", err)
+	}
+
+	// 5. Telemetry predating CanaryStartedAt fails ConfirmFull.
+	gPre := newCanary()
+	pre := t0.Add(-time.Minute)
+	gPre.CanaryTelemetry = &CanaryTelemetry{
+		SuccessCount:     1,
+		FirstSuccessAt:   &pre,
+		LastSuccessAt:    &pre,
+		LastProbeAt:      &pre,
+		LastProbeHealthy: true,
+	}
+	if err := gPre.ConfirmFull(t0.Add(20*time.Minute), true); !errors.Is(err, ErrCanaryTelemetryUnhealthy) {
+		t.Fatalf("predated telemetry err = %v, want ErrCanaryTelemetryUnhealthy", err)
+	}
+
+	// 6. Fresh, clean telemetry succeeds.
+	gOK := newCanary()
+	gOK.RecordCanarySuccess(t0.Add(18*time.Minute), "seat-a")
+	if err := gOK.ConfirmFull(t0.Add(20*time.Minute), true); err != nil {
+		t.Fatalf("fresh clean telemetry ConfirmFull failed: %v", err)
+	}
+	if gOK.Status != OAuthPoolStatusFull || gOK.ConfirmedAt == nil {
+		t.Fatalf("expected full confirmed gate, got %+v", gOK)
+	}
+}
+
+func TestOAuthCircuitBreakerTripsOn429StormAnd401BanWave(t *testing.T) {
+	now := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
+
+	t.Run("429_storm_distinct_seats_trips_disabled", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
+
+		for i, seat := range []string{"seat-1", "seat-2"} {
+			tripped, _, err := cb.Record(store, now.Add(time.Duration(i)*time.Second), OAuthCircuitEvent429, seat, 429, "rate_limit_exceeded")
+			if err != nil || tripped {
+				t.Fatalf("seat %s tripped=%t err=%v, want false/nil", seat, tripped, err)
+			}
+		}
+		tripped, reason, err := cb.Record(store, now.Add(20*time.Second), OAuthCircuitEvent429, "seat-3", 429, "rate_limit_exceeded")
+		if err != nil || !tripped || !strings.Contains(reason, "429 storm") {
+			t.Fatalf("3rd distinct seat 429 = (tripped=%t, reason=%q, err=%v), want tripped 429 storm", tripped, reason, err)
+		}
+		gate, status := store.OAuthGate(now.Add(30 * time.Second))
+		if status != OAuthPoolStatusDisabled || gate == nil || gate.TripCount != 1 || gate.CooldownUntil == nil {
+			t.Fatalf("persisted tripped gate = (%+v, %q), want disabled trip_count=1", gate, status)
+		}
+	})
+
+	t.Run("401_ban_wave_distinct_seats_trips_disabled", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
+
+		// 1 seat failing 401 does not trip full pool.
+		tripped, _, err := cb.Record(store, now, OAuthCircuitEvent401, "seat-1", 401, "token_revoked")
+		if err != nil || tripped {
+			t.Fatalf("1st seat 401 tripped=%t err=%v, want false/nil", tripped, err)
+		}
+		// 2nd distinct seat failing 401 within 10m trips ban wave breaker.
+		tripped, reason, err := cb.Record(store, now.Add(time.Minute), OAuthCircuitEvent401, "seat-2", 401, "token_revoked")
+		if err != nil || !tripped || !strings.Contains(reason, "401 ban wave") {
+			t.Fatalf("2nd distinct seat 401 = (tripped=%t, reason=%q, err=%v), want tripped 401 ban wave", tripped, reason, err)
+		}
+		gate, status := store.OAuthGate(now.Add(2 * time.Minute))
+		if status != OAuthPoolStatusDisabled || gate == nil || gate.TripCount != 1 {
+			t.Fatalf("persisted tripped gate = (%+v, %q), want disabled trip_count=1", gate, status)
+		}
+	})
+
+	t.Run("canary_single_401_trips_back_to_disabled", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		g := &OAuthPoolGate{}
+		if err := g.StartCanary(now, "seat-canary", "seat-canary", 20*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveOAuthPoolGate(g); err != nil {
+			t.Fatal(err)
+		}
+		cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
+		tripped, _, err := cb.Record(store, now.Add(time.Minute), OAuthCircuitEvent401, "seat-canary", 401, "token_revoked")
+		if err != nil || !tripped {
+			t.Fatalf("canary 401 tripped=%t err=%v, want true/nil", tripped, err)
+		}
+		gate, status := store.OAuthGate(now.Add(2 * time.Minute))
+		if status != OAuthPoolStatusDisabled || gate.CanarySeatID != "" {
+			t.Fatalf("canary after 401 = (%+v, %q), want disabled with cleared canary", gate, status)
+		}
+	})
+
+	t.Run("existing_longer_lock_never_shortened", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		longLock := now.Add(100 * time.Hour)
+		g := &OAuthPoolGate{}
+		g.Disable(now, longLock, "existing 100h lock", "642")
+		if err := store.SaveOAuthPoolGate(g); err != nil {
+			t.Fatal(err)
+		}
+		loaded, tripped, err := store.TripOAuthGate(now.Add(time.Hour), 72*time.Hour, "should not shorten")
+		if err != nil || tripped {
+			t.Fatalf("TripOAuthGate on already-disabled gate = (tripped=%t, err=%v), want false/nil", tripped, err)
+		}
+		if loaded == nil || loaded.CooldownUntil == nil || !loaded.CooldownUntil.Equal(longLock) {
+			t.Fatalf("existing lock altered: %+v", loaded)
+		}
+	})
 }

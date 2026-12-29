@@ -4,15 +4,19 @@
 package codex
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
+	"github.com/lifan-builds/quotaswitch/internal/filelock"
 )
 
 const (
@@ -24,35 +28,72 @@ const (
 	DefaultCanaryConfirmDelay = 20 * time.Minute
 	MinCanaryConfirmDelay     = 15 * time.Minute
 	MaxCanaryConfirmDelay     = 30 * time.Minute
+	MaxCanaryTelemetryAge     = 30 * time.Minute
 
-	envCodexOAuthDisabled = "QUOTASWITCH_CODEX_OAUTH_DISABLED"
-	envCodexOAuthGatePath = "QUOTASWITCH_CODEX_OAUTH_GATE_PATH"
+	DefaultCircuit429Window        = 5 * time.Minute
+	DefaultCircuit429Threshold     = 4
+	DefaultCircuit429DistinctSeats = 3
+	DefaultCircuit401Window        = 10 * time.Minute
+	DefaultCircuit401Threshold     = 5
+	DefaultCircuit401DistinctSeats = 2
+	DefaultCanary429Threshold      = 2
+	DefaultCanary401Threshold      = 1
+
+	OAuthCircuitEvent429 = "429"
+	OAuthCircuitEvent401 = "401"
+
+	envCodexOAuthDisabled     = "QUOTASWITCH_CODEX_OAUTH_DISABLED"
+	envCodexOAuthGatePath     = "QUOTASWITCH_CODEX_OAUTH_GATE_PATH"
+	envCodexOAuthGateRequired = "QUOTASWITCH_CODEX_OAUTH_GATE_REQUIRED"
 )
 
 var (
-	ErrCodexOAuthDisabled = errors.New("Codex OAuth pool is disabled")
-	ErrCooldownActive     = errors.New("Codex OAuth cooldown window has not elapsed")
-	ErrCanaryNotReady     = errors.New("Codex OAuth canary confirmation window has not elapsed")
+	ErrCodexOAuthDisabled       = errors.New("Codex OAuth pool is disabled")
+	ErrCooldownActive           = errors.New("Codex OAuth cooldown window has not elapsed")
+	ErrCanaryNotReady           = errors.New("Codex OAuth canary confirmation window has not elapsed")
+	ErrCanaryTelemetryUnhealthy = errors.New("Codex OAuth canary seat lacks recorded healthy telemetry")
+	ErrOAuthGateMissing         = errors.New("configured Codex OAuth gate file is missing")
+	ErrOAuthGateCorrupt         = errors.New("Codex OAuth gate file is corrupted or invalid")
 )
+
+// CanaryTelemetry persists observed health evidence for the designated canary
+// seat during the canary window so ConfirmFull verifies real telemetry instead
+// of blindly trusting a bare CLI flag.
+type CanaryTelemetry struct {
+	SuccessCount     int        `json:"success_count"`
+	Error429Count    int        `json:"error_429_count,omitempty"`
+	Error401Count    int        `json:"error_401_count,omitempty"`
+	OtherErrorCount  int        `json:"other_error_count,omitempty"`
+	FirstSuccessAt   *time.Time `json:"first_success_at,omitempty"`
+	LastSuccessAt    *time.Time `json:"last_success_at,omitempty"`
+	LastErrorAt      *time.Time `json:"last_error_at,omitempty"`
+	LastErrorReason  string     `json:"last_error_reason,omitempty"`
+	LastProbeAt      *time.Time `json:"last_probe_at,omitempty"`
+	LastProbeHealthy bool       `json:"last_probe_healthy,omitempty"`
+}
 
 // OAuthPoolGate persists the Codex OAuth pool lifecycle:
 // disabled (zero seats, zero OpenAI polling) -> canary (strictly 1 seat after
-// 72h cooldown) -> full (only after a second confirmation check 15-30m later).
+// 72h cooldown) -> full (only after a second confirmation check 15-30m later
+// backed by recorded healthy canary telemetry).
 type OAuthPoolGate struct {
-	Version          int        `json:"version"`
-	Status           string     `json:"status"`
-	Reason           string     `json:"reason,omitempty"`
-	ItemRef          string     `json:"item_ref,omitempty"`
-	DisabledAt       *time.Time `json:"disabled_at,omitempty"`
-	CooldownUntil    *time.Time `json:"cooldown_until,omitempty"`
-	CanarySeatID     string     `json:"canary_seat_id,omitempty"`
-	CanarySeatName   string     `json:"canary_seat_name,omitempty"`
-	CanaryStartedAt  *time.Time `json:"canary_started_at,omitempty"`
-	ConfirmAfter     *time.Time `json:"confirm_after,omitempty"`
-	ConfirmDelayMins int        `json:"confirm_delay_minutes,omitempty"`
-	ConfirmedAt      *time.Time `json:"confirmed_at,omitempty"`
-	MaxSeats         int        `json:"max_seats,omitempty"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	Version          int              `json:"version"`
+	Status           string           `json:"status"`
+	Reason           string           `json:"reason,omitempty"`
+	ItemRef          string           `json:"item_ref,omitempty"`
+	DisabledAt       *time.Time       `json:"disabled_at,omitempty"`
+	CooldownUntil    *time.Time       `json:"cooldown_until,omitempty"`
+	CanarySeatID     string           `json:"canary_seat_id,omitempty"`
+	CanarySeatName   string           `json:"canary_seat_name,omitempty"`
+	CanaryStartedAt  *time.Time       `json:"canary_started_at,omitempty"`
+	ConfirmAfter     *time.Time       `json:"confirm_after,omitempty"`
+	ConfirmDelayMins int              `json:"confirm_delay_minutes,omitempty"`
+	ConfirmedAt      *time.Time       `json:"confirmed_at,omitempty"`
+	MaxSeats         int              `json:"max_seats,omitempty"`
+	CanaryTelemetry  *CanaryTelemetry `json:"canary_telemetry,omitempty"`
+	TripCount        int              `json:"trip_count,omitempty"`
+	LastTrippedAt    *time.Time       `json:"last_tripped_at,omitempty"`
+	UpdatedAt        time.Time        `json:"updated_at"`
 }
 
 func envTruthy(key string) bool {
@@ -61,6 +102,14 @@ func envTruthy(key string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func failClosedGate(reason string) *OAuthPoolGate {
+	return &OAuthPoolGate{
+		Version: 1,
+		Status:  OAuthPoolStatusDisabled,
+		Reason:  strings.TrimSpace(reason),
 	}
 }
 
@@ -75,29 +124,85 @@ func (s *Store) OAuthGatePath() string {
 	return filepath.Join(s.SwitcherDir, "codex_oauth_gate.json")
 }
 
-// LoadOAuthPoolGate loads the persisted gate state. Absent file returns nil, nil
-// (defaulting to full mode unless QUOTASWITCH_CODEX_OAUTH_DISABLED is set).
+type oauthGateRuntime struct {
+	mu       sync.Mutex
+	observed atomic.Bool
+}
+
+var oauthGateRuntimes sync.Map
+
+func gateRuntimeFor(path string) *oauthGateRuntime {
+	key := filepath.Clean(path)
+	if v, ok := oauthGateRuntimes.Load(key); ok {
+		return v.(*oauthGateRuntime)
+	}
+	rt := &oauthGateRuntime{}
+	actual, _ := oauthGateRuntimes.LoadOrStore(key, rt)
+	return actual.(*oauthGateRuntime)
+}
+
+func (s *Store) oauthGateRequired(path string) bool {
+	if strings.TrimSpace(os.Getenv(envCodexOAuthGatePath)) != "" {
+		return true
+	}
+	if envTruthy(envCodexOAuthGateRequired) {
+		return true
+	}
+	if s != nil && s.RequireOAuthGate {
+		return true
+	}
+	if path != "" {
+		if v, ok := oauthGateRuntimes.Load(filepath.Clean(path)); ok && v.(*oauthGateRuntime).observed.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadOAuthPoolGate loads and validates the persisted gate state.
+// If the gate file is absent and no gate is configured/expected, it returns
+// nil, nil. If a gate is configured/expected or the file is unreadable or
+// corrupted, it returns a non-nil error so callers fail closed.
 func (s *Store) LoadOAuthPoolGate() (*OAuthPoolGate, error) {
 	path := s.OAuthGatePath()
 	if path == "" {
+		if s.oauthGateRequired("") {
+			return nil, ErrOAuthGateMissing
+		}
 		return nil, nil
 	}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		if s.oauthGateRequired(path) {
+			return nil, fmt.Errorf("%w: %s", ErrOAuthGateMissing, path)
+		}
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read codex_oauth_gate.json: %w", err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("%w: expected JSON object", ErrOAuthGateCorrupt)
 	}
 	var gate OAuthPoolGate
-	if err := json.Unmarshal(raw, &gate); err != nil {
-		return nil, fmt.Errorf("parse codex_oauth_gate.json: %w", err)
+	if err := json.Unmarshal(trimmed, &gate); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOAuthGateCorrupt, err)
 	}
+	switch strings.ToLower(strings.TrimSpace(gate.Status)) {
+	case OAuthPoolStatusDisabled, OAuthPoolStatusFull:
+	case OAuthPoolStatusCanary:
+		if strings.TrimSpace(gate.CanarySeatID) == "" {
+			return nil, fmt.Errorf("%w: canary status missing canary_seat_id", ErrOAuthGateCorrupt)
+		}
+	default:
+		return nil, fmt.Errorf("%w: invalid or missing status %q", ErrOAuthGateCorrupt, gate.Status)
+	}
+	gateRuntimeFor(path).observed.Store(true)
 	return &gate, nil
 }
 
-// SaveOAuthPoolGate atomically persists the gate state with 0600 permissions.
-func (s *Store) SaveOAuthPoolGate(gate *OAuthPoolGate) error {
+func (s *Store) saveOAuthPoolGateLocked(gate *OAuthPoolGate) error {
 	path := s.OAuthGatePath()
 	if path == "" {
 		return errors.New("Codex switcher directory is not configured")
@@ -113,10 +218,35 @@ func (s *Store) SaveOAuthPoolGate(gate *OAuthPoolGate) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	return backup.WriteFileAtomic(path, raw, 0o600)
+	if err := backup.WriteFileAtomic(path, raw, 0o600); err != nil {
+		return err
+	}
+	gateRuntimeFor(path).observed.Store(true)
+	return nil
+}
+
+// SaveOAuthPoolGate atomically persists the gate state with 0600 permissions.
+func (s *Store) SaveOAuthPoolGate(gate *OAuthPoolGate) error {
+	path := s.OAuthGatePath()
+	if path == "" {
+		return errors.New("Codex switcher directory is not configured")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	rt := gateRuntimeFor(path)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.saveOAuthPoolGateLocked(gate)
 }
 
 // EffectiveStatus returns the active operational status at time now.
+// Non-nil gates with empty or unknown status fail closed as disabled.
 func (g *OAuthPoolGate) EffectiveStatus(now time.Time) string {
 	if envTruthy(envCodexOAuthDisabled) {
 		return OAuthPoolStatusDisabled
@@ -135,13 +265,13 @@ func (g *OAuthPoolGate) EffectiveStatus(now time.Time) string {
 			return OAuthPoolStatusDisabled
 		}
 		return OAuthPoolStatusCanary
-	case "", OAuthPoolStatusFull:
+	case OAuthPoolStatusFull:
 		if g.CooldownUntil != nil && now.Before(*g.CooldownUntil) {
 			return OAuthPoolStatusDisabled
 		}
 		return OAuthPoolStatusFull
 	default:
-		// Unknown gate state fails closed.
+		// Missing or unknown gate state fails closed.
 		return OAuthPoolStatusDisabled
 	}
 }
@@ -186,7 +316,26 @@ func (g *OAuthPoolGate) Disable(now, cooldownUntil time.Time, reason, itemRef st
 	g.ConfirmDelayMins = 0
 	g.ConfirmedAt = nil
 	g.MaxSeats = 0
+	g.CanaryTelemetry = nil
 	g.UpdatedAt = nowUTC
+}
+
+// Trip disables the gate due to an automatic circuit-breaker event without
+// shortening any longer active cooldown window.
+func (g *OAuthPoolGate) Trip(now time.Time, cooldown time.Duration, reason string) {
+	if cooldown <= 0 {
+		cooldown = DefaultCooldownDuration
+	}
+	deadline := now.Add(cooldown)
+	if g.CooldownUntil != nil && g.CooldownUntil.After(deadline) {
+		deadline = *g.CooldownUntil
+	}
+	prevTrips := g.TripCount
+	itemRef := g.ItemRef
+	g.Disable(now, deadline, reason, itemRef)
+	nowUTC := now.UTC()
+	g.TripCount = prevTrips + 1
+	g.LastTrippedAt = &nowUTC
 }
 
 // StartCanary enables strictly 1 canary OAuth seat once the 72h cooldown ends.
@@ -215,14 +364,76 @@ func (g *OAuthPoolGate) StartCanary(now time.Time, seatID, seatName string, conf
 	g.ConfirmDelayMins = int(confirmDelay / time.Minute)
 	g.ConfirmedAt = nil
 	g.MaxSeats = 1
+	g.CanaryTelemetry = &CanaryTelemetry{}
 	g.UpdatedAt = nowUTC
 	return nil
 }
 
+// RecordCanarySuccess records a verified healthy request or probe on the active
+// canary seat so ConfirmFull can validate recorded telemetry.
+func (g *OAuthPoolGate) RecordCanarySuccess(now time.Time, seatID string) bool {
+	if g == nil || strings.ToLower(strings.TrimSpace(g.Status)) != OAuthPoolStatusCanary {
+		return false
+	}
+	seatID = strings.TrimSpace(seatID)
+	if seatID == "" || seatID != g.CanarySeatID {
+		return false
+	}
+	if g.CanaryTelemetry == nil {
+		g.CanaryTelemetry = &CanaryTelemetry{}
+	}
+	nowUTC := now.UTC()
+	g.CanaryTelemetry.SuccessCount++
+	if g.CanaryTelemetry.FirstSuccessAt == nil {
+		first := nowUTC
+		g.CanaryTelemetry.FirstSuccessAt = &first
+	}
+	last := nowUTC
+	probe := nowUTC
+	g.CanaryTelemetry.LastSuccessAt = &last
+	g.CanaryTelemetry.LastProbeAt = &probe
+	g.CanaryTelemetry.LastProbeHealthy = true
+	g.UpdatedAt = nowUTC
+	return true
+}
+
+// RecordCanaryFailure records an unhealthy response or auth failure on the
+// active canary seat.
+func (g *OAuthPoolGate) RecordCanaryFailure(now time.Time, seatID string, status int, reason string) bool {
+	if g == nil || strings.ToLower(strings.TrimSpace(g.Status)) != OAuthPoolStatusCanary {
+		return false
+	}
+	seatID = strings.TrimSpace(seatID)
+	if seatID == "" || seatID != g.CanarySeatID {
+		return false
+	}
+	if g.CanaryTelemetry == nil {
+		g.CanaryTelemetry = &CanaryTelemetry{}
+	}
+	nowUTC := now.UTC()
+	switch status {
+	case 429:
+		g.CanaryTelemetry.Error429Count++
+	case 401:
+		g.CanaryTelemetry.Error401Count++
+	default:
+		g.CanaryTelemetry.OtherErrorCount++
+	}
+	errAt := nowUTC
+	probe := nowUTC
+	g.CanaryTelemetry.LastErrorAt = &errAt
+	g.CanaryTelemetry.LastErrorReason = strings.TrimSpace(reason)
+	g.CanaryTelemetry.LastProbeAt = &probe
+	g.CanaryTelemetry.LastProbeHealthy = false
+	g.UpdatedAt = nowUTC
+	return true
+}
+
 // ConfirmFull promotes a healthy canary to full pool status only after the
-// second confirmation window (15-30m, default 20m) has elapsed.
+// second confirmation window (15-30m, default 20m) has elapsed AND recorded
+// canary telemetry confirms clean, fresh health with zero 429/401/other errors.
 func (g *OAuthPoolGate) ConfirmFull(now time.Time, canaryHealthy bool) error {
-	if strings.ToLower(strings.TrimSpace(g.Status)) != OAuthPoolStatusCanary {
+	if g == nil || strings.ToLower(strings.TrimSpace(g.Status)) != OAuthPoolStatusCanary || strings.TrimSpace(g.CanarySeatID) == "" {
 		return errors.New("gate must be in canary status before promoting to full")
 	}
 	if g.CooldownUntil != nil && now.Before(*g.CooldownUntil) {
@@ -238,6 +449,30 @@ func (g *OAuthPoolGate) ConfirmFull(now time.Time, canaryHealthy bool) error {
 	if !canaryHealthy {
 		return errors.New("canary seat must pass the second confirmation health check before enabling full pool")
 	}
+	tel := g.CanaryTelemetry
+	if tel == nil || tel.SuccessCount <= 0 || tel.LastSuccessAt == nil {
+		return fmt.Errorf("%w: no healthy canary requests or probes recorded for seat %s", ErrCanaryTelemetryUnhealthy, g.CanarySeatID)
+	}
+	if g.CanaryStartedAt != nil && tel.LastSuccessAt.Before(*g.CanaryStartedAt) {
+		return fmt.Errorf("%w: recorded canary success predates canary start", ErrCanaryTelemetryUnhealthy)
+	}
+	if tel.Error429Count > 0 || tel.Error401Count > 0 || tel.OtherErrorCount > 0 {
+		return fmt.Errorf("%w: canary recorded errors (429=%d, 401=%d, other=%d, last=%q)",
+			ErrCanaryTelemetryUnhealthy, tel.Error429Count, tel.Error401Count, tel.OtherErrorCount, tel.LastErrorReason)
+	}
+	if !tel.LastProbeHealthy {
+		return fmt.Errorf("%w: latest canary probe was not healthy", ErrCanaryTelemetryUnhealthy)
+	}
+	maxAge := MaxCanaryTelemetryAge
+	if g.ConfirmDelayMins > 0 {
+		if d := time.Duration(g.ConfirmDelayMins) * time.Minute; d > maxAge {
+			maxAge = d
+		}
+	}
+	if now.Sub(*tel.LastSuccessAt) > maxAge {
+		return fmt.Errorf("%w: last healthy canary telemetry at %s is stale (> %s old)",
+			ErrCanaryTelemetryUnhealthy, tel.LastSuccessAt.Format(time.RFC3339), maxAge)
+	}
 	nowUTC := now.UTC()
 	g.Status = OAuthPoolStatusFull
 	g.ConfirmedAt = &nowUTC
@@ -247,15 +482,20 @@ func (g *OAuthPoolGate) ConfirmFull(now time.Time, canaryHealthy bool) error {
 }
 
 // OAuthGate loads the gate state and computes its effective status at now.
-// On parse/read error (other than ErrNotExist), it fails closed as disabled.
+// On any read/parse error, env disable, or missing required gate, it fails
+// closed with a non-nil disabled *OAuthPoolGate so callers checking either
+// status or gate.AllowsSeat() are unconditionally blocked.
 func (s *Store) OAuthGate(now time.Time) (*OAuthPoolGate, string) {
 	if envTruthy(envCodexOAuthDisabled) {
 		gate, _ := s.LoadOAuthPoolGate()
+		if gate == nil {
+			gate = failClosedGate("QUOTASWITCH_CODEX_OAUTH_DISABLED is set")
+		}
 		return gate, OAuthPoolStatusDisabled
 	}
 	gate, err := s.LoadOAuthPoolGate()
 	if err != nil {
-		return nil, OAuthPoolStatusDisabled
+		return failClosedGate("fail-closed: " + err.Error()), OAuthPoolStatusDisabled
 	}
 	return gate, gate.EffectiveStatus(now)
 }
@@ -264,4 +504,252 @@ func (s *Store) OAuthGate(now time.Time) (*OAuthPoolGate, string) {
 func (s *Store) OAuthGateDisabled(now time.Time) bool {
 	_, status := s.OAuthGate(now)
 	return status == OAuthPoolStatusDisabled
+}
+
+// RecordCanarySuccess atomically records a healthy telemetry reading when the
+// persisted gate is currently in canary mode for seatID.
+func (s *Store) RecordCanarySuccess(now time.Time, seatID string) error {
+	if s == nil || strings.TrimSpace(seatID) == "" {
+		return nil
+	}
+	path := s.OAuthGatePath()
+	if path == "" {
+		return nil
+	}
+	rt := gateRuntimeFor(path)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	gate, err := s.LoadOAuthPoolGate()
+	if err != nil || gate == nil {
+		return err
+	}
+	if !gate.RecordCanarySuccess(now, seatID) {
+		return nil
+	}
+	return s.saveOAuthPoolGateLocked(gate)
+}
+
+// RecordCanaryFailure atomically records an unhealthy telemetry reading when
+// the persisted gate is currently in canary mode for seatID.
+func (s *Store) RecordCanaryFailure(now time.Time, seatID string, status int, reason string) error {
+	if s == nil || strings.TrimSpace(seatID) == "" {
+		return nil
+	}
+	path := s.OAuthGatePath()
+	if path == "" {
+		return nil
+	}
+	rt := gateRuntimeFor(path)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	gate, err := s.LoadOAuthPoolGate()
+	if err != nil || gate == nil {
+		return err
+	}
+	if !gate.RecordCanaryFailure(now, seatID, status, reason) {
+		return nil
+	}
+	return s.saveOAuthPoolGateLocked(gate)
+}
+
+// TripOAuthGate atomically transitions codex_oauth_gate.json back to disabled
+// on an automatic circuit-breaker trip. If the gate is already disabled or
+// unreadable (already failing closed), it leaves the existing file intact.
+func (s *Store) TripOAuthGate(now time.Time, cooldown time.Duration, reason string) (*OAuthPoolGate, bool, error) {
+	if s == nil {
+		return nil, false, nil
+	}
+	path := s.OAuthGatePath()
+	if path == "" {
+		return nil, false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, false, err
+	}
+	rt := gateRuntimeFor(path)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
+
+	gate, err := s.LoadOAuthPoolGate()
+	if err != nil {
+		if errors.Is(err, ErrOAuthGateMissing) {
+			gate = &OAuthPoolGate{Version: 1}
+		} else {
+			// Already failing closed due to unreadable/corrupted file; do not clobber.
+			return failClosedGate("fail-closed: " + err.Error()), false, nil
+		}
+	}
+	if gate != nil && gate.EffectiveStatus(now) == OAuthPoolStatusDisabled {
+		return gate, false, nil
+	}
+	if gate == nil {
+		gate = &OAuthPoolGate{Version: 1}
+	}
+	gate.Trip(now, cooldown, reason)
+	if err := s.saveOAuthPoolGateLocked(gate); err != nil {
+		return nil, false, err
+	}
+	return gate, true, nil
+}
+
+// OAuthCircuitBreakerConfig configures the sliding windows and trip thresholds
+// that automatically disable codex_oauth_gate.json on 429 storms and 401 ban waves.
+type OAuthCircuitBreakerConfig struct {
+	Window429        time.Duration
+	Threshold429     int
+	DistinctSeats429 int
+	Canary429        int
+	Window401        time.Duration
+	Threshold401     int
+	DistinctSeats401 int
+	Canary401        int
+	Cooldown         time.Duration
+}
+
+func DefaultOAuthCircuitBreakerConfig() OAuthCircuitBreakerConfig {
+	return OAuthCircuitBreakerConfig{
+		Window429:        DefaultCircuit429Window,
+		Threshold429:     DefaultCircuit429Threshold,
+		DistinctSeats429: DefaultCircuit429DistinctSeats,
+		Canary429:        DefaultCanary429Threshold,
+		Window401:        DefaultCircuit401Window,
+		Threshold401:     DefaultCircuit401Threshold,
+		DistinctSeats401: DefaultCircuit401DistinctSeats,
+		Canary401:        DefaultCanary401Threshold,
+		Cooldown:         DefaultCooldownDuration,
+	}
+}
+
+type circuitEvent struct {
+	at     time.Time
+	seatID string
+}
+
+// OAuthCircuitBreaker tracks ChatGPT OAuth 429 and unrecovered 401 events over
+// sliding windows and atomically trips codex_oauth_gate.json back to disabled
+// on 429 storms or 401 ban waves.
+type OAuthCircuitBreaker struct {
+	mu        sync.Mutex
+	cfg       OAuthCircuitBreakerConfig
+	events429 []circuitEvent
+	events401 []circuitEvent
+}
+
+func NewOAuthCircuitBreaker(cfg OAuthCircuitBreakerConfig) *OAuthCircuitBreaker {
+	def := DefaultOAuthCircuitBreakerConfig()
+	if cfg.Window429 <= 0 {
+		cfg.Window429 = def.Window429
+	}
+	if cfg.Threshold429 <= 0 {
+		cfg.Threshold429 = def.Threshold429
+	}
+	if cfg.DistinctSeats429 <= 0 {
+		cfg.DistinctSeats429 = def.DistinctSeats429
+	}
+	if cfg.Canary429 <= 0 {
+		cfg.Canary429 = def.Canary429
+	}
+	if cfg.Window401 <= 0 {
+		cfg.Window401 = def.Window401
+	}
+	if cfg.Threshold401 <= 0 {
+		cfg.Threshold401 = def.Threshold401
+	}
+	if cfg.DistinctSeats401 <= 0 {
+		cfg.DistinctSeats401 = def.DistinctSeats401
+	}
+	if cfg.Canary401 <= 0 {
+		cfg.Canary401 = def.Canary401
+	}
+	if cfg.Cooldown <= 0 {
+		cfg.Cooldown = def.Cooldown
+	}
+	return &OAuthCircuitBreaker{cfg: cfg}
+}
+
+func pruneCircuitEvents(events []circuitEvent, now time.Time, window time.Duration) ([]circuitEvent, int) {
+	kept := events[:0]
+	seats := make(map[string]struct{}, len(events))
+	for _, ev := range events {
+		if now.Sub(ev.at) <= window && !ev.at.After(now.Add(time.Minute)) {
+			kept = append(kept, ev)
+			if ev.seatID != "" {
+				seats[ev.seatID] = struct{}{}
+			}
+		}
+	}
+	return kept, len(seats)
+}
+
+// Record records a ChatGPT OAuth 429 or unrecovered 401/revocation event and
+// trips the persisted OAuthPoolGate back to disabled if storm/ban-wave
+// thresholds are reached.
+func (cb *OAuthCircuitBreaker) Record(store *Store, now time.Time, eventType, seatID string, status int, detail string) (bool, string, error) {
+	if cb == nil || store == nil {
+		return false, "", nil
+	}
+	gate, gateStatus := store.OAuthGate(now)
+	if gateStatus == OAuthPoolStatusDisabled {
+		return false, "", nil
+	}
+	inCanary := gateStatus == OAuthPoolStatusCanary
+	if inCanary && gate != nil && seatID == gate.CanarySeatID {
+		_ = store.RecordCanaryFailure(now, seatID, status, detail)
+	}
+
+	var shouldTrip bool
+	var reason string
+
+	cb.mu.Lock()
+	switch eventType {
+	case OAuthCircuitEvent429:
+		cb.events429 = append(cb.events429, circuitEvent{at: now, seatID: strings.TrimSpace(seatID)})
+		var distinct int
+		cb.events429, distinct = pruneCircuitEvents(cb.events429, now, cb.cfg.Window429)
+		total := len(cb.events429)
+		if (inCanary && total >= cb.cfg.Canary429) || (!inCanary && (total >= cb.cfg.Threshold429 || distinct >= cb.cfg.DistinctSeats429)) {
+			shouldTrip = true
+			reason = fmt.Sprintf("circuit breaker tripped: 429 storm (%d events across %d seats in %s)", total, distinct, cb.cfg.Window429)
+			cb.events429 = nil
+		}
+	case OAuthCircuitEvent401:
+		cb.events401 = append(cb.events401, circuitEvent{at: now, seatID: strings.TrimSpace(seatID)})
+		var distinct int
+		cb.events401, distinct = pruneCircuitEvents(cb.events401, now, cb.cfg.Window401)
+		total := len(cb.events401)
+		if (inCanary && total >= cb.cfg.Canary401) || (!inCanary && (total >= cb.cfg.Threshold401 || distinct >= cb.cfg.DistinctSeats401)) {
+			shouldTrip = true
+			reason = fmt.Sprintf("circuit breaker tripped: 401 ban wave (%d events across %d seats in %s)", total, distinct, cb.cfg.Window401)
+			cb.events401 = nil
+		}
+	}
+	cooldown := cb.cfg.Cooldown
+	cb.mu.Unlock()
+
+	if !shouldTrip {
+		return false, "", nil
+	}
+	_, tripped, err := store.TripOAuthGate(now, cooldown, reason)
+	return tripped, reason, err
 }

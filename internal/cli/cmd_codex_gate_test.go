@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -124,14 +125,100 @@ func TestCodexGateCLIAndZeroPollingWhenDisabled(t *testing.T) {
 		t.Fatal("gate confirm succeeded before 20m confirmation window")
 	}
 
-	// Confirm succeeds at T+72h+20m with --healthy.
+	// Confirm blocked at T+72h+20m if --healthy is passed without recorded canary telemetry.
 	now = cooldownEnd.Add(20 * time.Minute)
+	if code, _, _ := runCLI("codex", "gate", "confirm", "--healthy"); code == 0 {
+		t.Fatal("gate confirm succeeded on bare --healthy flag without recorded canary telemetry")
+	}
+
+	// Record verified healthy canary telemetry and confirm succeeds at T+72h+20m.
+	if err := store.RecordCanarySuccess(cooldownEnd.Add(18*time.Minute), "seat-1"); err != nil {
+		t.Fatalf("RecordCanarySuccess failed: %v", err)
+	}
 	code, out, errOut = runCLI("--json", "codex", "gate", "confirm", "--healthy")
 	if code != 0 {
 		t.Fatalf("gate confirm failed (%d): %s %s", code, out, errOut)
 	}
 	if err := json.Unmarshal([]byte(out), &env); err != nil || env.Data.EffectiveStatus != "full" || env.Data.Disabled {
 		t.Fatalf("expected full status after confirm, got: %s", out)
+	}
+}
+
+func TestCodexGateCLIFailsClosedOnCorruptedGateFile(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+
+	store := codex.NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	ws := "ws-corrupt"
+	activeID := "seat-1"
+	acct := codex.StoredAccount{
+		ID:       activeID,
+		Name:     "seat-1",
+		AuthMode: codex.AuthModeChatGPT,
+		AuthData: codex.AuthData{AccessToken: "tok-1", RefreshToken: "ref-1", AccountID: &ws},
+	}
+	if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: []codex.StoredAccount{acct}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteLiveAuth(acct, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveOAuthPoolGate(&codex.OAuthPoolGate{Version: 1, Status: codex.OAuthPoolStatusFull}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.OAuthGatePath(), []byte("{corrupted-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var openAICalls atomic.Int32
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		openAICalls.Add(1)
+		http.Error(w, "must not call OpenAI when gate file is corrupted", http.StatusTeapot)
+	}))
+	defer mockOpenAI.Close()
+
+	codexUsage := codex.NewUsageClient()
+	codexUsage.UsageURL = mockOpenAI.URL + "/wham/usage"
+	codexUsage.ResetCreditsURL = mockOpenAI.URL + "/wham/credits"
+	codexUsage.OAuth.Issuer = mockOpenAI.URL
+
+	runCLI := func(args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		app := &App{
+			Store:      registry.NewStore(filepath.Join(dir, "agy")),
+			CodexStore: store,
+			CodexUsage: codexUsage,
+			Out:        &out,
+			Err:        &errOut,
+			Now:        func() time.Time { return now },
+		}
+		code := app.Run(args)
+		return code, out.String(), errOut.String()
+	}
+
+	if code, _, _ := runCLI("--json", "codex", "gate", "status"); code == 0 {
+		t.Fatal("gate status succeeded on corrupted gate file, want non-zero")
+	}
+	for _, cmd := range [][]string{
+		{"--json", "codex", "list"},
+		{"--json", "codex", "summary"},
+		{"--json", "codex", "rotate"},
+	} {
+		if code, out, errOut := runCLI(cmd...); code != 0 {
+			t.Fatalf("cmd %v failed (%d): out=%s err=%s", cmd, code, out, errOut)
+		}
+	}
+	for _, cmd := range [][]string{
+		{"--json", "codex", "billing"},
+		{"--json", "codex", "warmup", "--all"},
+		{"--json", "codex", "reset"},
+	} {
+		if code, _, _ := runCLI(cmd...); code == 0 {
+			t.Fatalf("cmd %v succeeded on corrupted gate file, want fail-closed non-zero", cmd)
+		}
+	}
+	if openAICalls.Load() != 0 {
+		t.Fatalf("OpenAI calls on corrupted gate file = %d, want 0", openAICalls.Load())
 	}
 }
 

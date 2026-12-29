@@ -96,6 +96,9 @@ func (a *App) cmdGatewayServe(args []string) int {
 	}
 	a.rotateServiceLogs("gateway")
 	srv := a.newGatewayServer(*apiKey)
+	if err := srv.Pool.LoadCodexPoolState(); err != nil {
+		a.warn("could not load codex pool state: %v", err)
+	}
 	if err := srv.Pool.EnableHealth(a.Store.Dir); err != nil {
 		return a.failCode("health_state", "", "could not load gateway health state")
 	}

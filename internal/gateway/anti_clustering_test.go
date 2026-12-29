@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -767,4 +768,288 @@ func TestNativeModelsCanaryModeNeverUsesNonCanaryActiveToken(t *testing.T) {
 	if len(seenAuths) != 1 || seenAuths[0] != "Bearer tok-b" {
 		t.Fatalf("canary /models upstream auths = %v, want strictly [Bearer tok-b]", seenAuths)
 	}
+}
+
+func TestPoolStateAtomicPersistenceAndReloadAcrossRestart(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	type wireRecord struct {
+		auth           string
+		sessionID      string
+		promptCacheKey string
+	}
+	var mu sync.Mutex
+	var records []wireRecord
+	var failSeatA atomic.Bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		pck, _ := doc["prompt_cache_key"].(string)
+		mu.Lock()
+		records = append(records, wireRecord{
+			auth:           r.Header.Get("Authorization"),
+			sessionID:      r.Header.Get("session_id"),
+			promptCacheKey: pck,
+		})
+		mu.Unlock()
+		if r.Header.Get("Authorization") == "Bearer tok-a" && failSeatA.Load() {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, completedCodexTestStream)
+	}))
+	defer upstream.Close()
+
+	tmp := t.TempDir()
+	store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+	wsA, wsB := "ws-persist-a", "ws-persist-b"
+	activeID := "seat-a"
+	accounts := []codex.StoredAccount{
+		{
+			ID:       "seat-a",
+			Name:     "seat-a",
+			AuthMode: codex.AuthModeChatGPT,
+			AuthData: codex.AuthData{AccessToken: "tok-a", RefreshToken: "ref-a", AccountID: &wsA},
+		},
+		{
+			ID:       "seat-b",
+			Name:     "seat-b",
+			AuthMode: codex.AuthModeChatGPT,
+			AuthData: codex.AuthData{AccessToken: "tok-b", RefreshToken: "ref-b", AccountID: &wsB},
+		},
+	}
+	if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: accounts}); err != nil {
+		t.Fatal(err)
+	}
+
+	makeServer := func() (*Server, *Pool) {
+		p := NewPool(store, nil, nil, nil)
+		p.Now = func() time.Time { return now }
+		p.SessionAffinityTTL = 36 * time.Hour
+		s := NewServer(p, filepath.Join(tmp, "codex"), "gw-secret")
+		s.CodexResponsesURL = upstream.URL
+		return s, p
+	}
+
+	sendTurn := func(srv *Server, sid, pck string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"model":            "gpt-6.2-astra",
+			"stream":           true,
+			"prompt_cache_key": pck,
+			"input":            "turn",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(HeaderAuth, "oauth")
+		req.Header.Set("session_id", sid)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Process 1: bind session to seat-a, then fail over on 429 (benches seat-a >= 6h, rotates & binds to seat-b).
+	srv1, pool1 := makeServer()
+	pool1.UpdateCodexSeatHeadroom("seat-a", 90, true)
+	pool1.UpdateCodexSeatHeadroom("seat-b", 70, true)
+	if rec := sendTurn(srv1, "sess-restart-1", "pck-restart-1"); rec.Code != http.StatusOK {
+		t.Fatalf("turn 1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	failSeatA.Store(true)
+	if rec := sendTurn(srv1, "sess-restart-1", "pck-restart-1"); rec.Code != http.StatusOK {
+		t.Fatalf("turn 2 failover failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	statePath := pool1.CodexPoolStateFilePath()
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatalf("expected persisted pool state at %s: %v", statePath, err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("pool state file mode = %o, want 0600", mode)
+	}
+	entries, err := os.ReadDir(filepath.Dir(statePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".backup-") {
+			t.Fatalf("leftover atomic temp file %q in switcher dir", e.Name())
+		}
+	}
+
+	// Simulate gateway restart / launchd reload 2 hours later.
+	now = now.Add(2 * time.Hour)
+	failSeatA.Store(false)
+	_, pool2 := makeServer()
+	pool2.UpdateCodexSeatHeadroom("seat-a", 99, true)
+	pool2.UpdateCodexSeatHeadroom("seat-b", 30, true)
+
+	// Seat A MUST still be benched after restart.
+	until, benched := pool2.CodexBenchedUntil("seat-a")
+	if !benched || until.Sub(now) < 3*time.Hour {
+		t.Fatalf("after restart seat-a bench = (%v, %t), want active >= 3h remaining", until, benched)
+	}
+	cands, err := pool2.CodexCandidatesForTier("", "oauth", TierPrimary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cands {
+		if c.ID == "seat-a" {
+			t.Fatal("benched seat-a re-entered candidates after gateway restart")
+		}
+	}
+
+	// Even 5 hours later (7h total, after seat-a unbenches with higher headroom),
+	// persisted 36h session affinity MUST keep sess-restart-1 on seat-b with Seat B's rotated keys!
+	now = now.Add(5 * time.Hour)
+	srv3, pool3 := makeServer()
+	pool3.UpdateCodexSeatHeadroom("seat-a", 99, true)
+	pool3.UpdateCodexSeatHeadroom("seat-b", 30, true)
+	if _, stillBenched := pool3.CodexBenchedUntil("seat-a"); stillBenched {
+		t.Fatal("seat-a should have unbenched after 7h")
+	}
+	if rec := sendTurn(srv3, "sess-restart-1", "pck-restart-1"); rec.Code != http.StatusOK {
+		t.Fatalf("turn 3 after restart failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// [0]=turn1(A), [1]=turn2-attempt1(A,429), [2]=turn2-failover(B), [3]=turn3-after-restart(B)
+	if len(records) != 4 {
+		t.Fatalf("records = %d, want 4: %+v", len(records), records)
+	}
+	if records[3].auth != "Bearer tok-b" || records[3].sessionID != records[2].sessionID || records[3].promptCacheKey != records[2].promptCacheKey {
+		t.Fatalf("post-restart turn lost Seat B rotated affinity: failover=%+v postRestart=%+v", records[2], records[3])
+	}
+}
+
+func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T) {
+	setupThreeSeat := func(t *testing.T, nowFn func() time.Time, handler http.HandlerFunc) (*Server, *Pool, *codex.Store) {
+		t.Helper()
+		tmp := t.TempDir()
+		store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+		wsA, wsB, wsC := "ws-a", "ws-b", "ws-c"
+		activeID := "seat-a"
+		accounts := []codex.StoredAccount{
+			{ID: "seat-a", Name: "seat-a", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-a", RefreshToken: "ref-a", AccountID: &wsA}},
+			{ID: "seat-b", Name: "seat-b", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-b", RefreshToken: "ref-b", AccountID: &wsB}},
+			{ID: "seat-c", Name: "seat-c", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-c", RefreshToken: "ref-c", AccountID: &wsC}},
+		}
+		if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: accounts}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveOAuthPoolGate(&codex.OAuthPoolGate{Version: 1, Status: codex.OAuthPoolStatusFull, UpdatedAt: nowFn().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+		up := httptest.NewServer(handler)
+		t.Cleanup(up.Close)
+
+		pool := NewPool(store, nil, nil, nil)
+		pool.Now = nowFn
+		pool.CodexOAuth.Issuer = up.URL
+		srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+		srv.CodexResponsesURL = up.URL + "/responses"
+		return srv, pool, store
+	}
+
+	t.Run("429_storm_trips_gate_to_disabled", func(t *testing.T) {
+		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
+		var calls atomic.Int32
+		srv, _, store := setupThreeSeat(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}`)
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(HeaderAuth, "oauth")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		gate, status := store.OAuthGate(now)
+		if status != codex.OAuthPoolStatusDisabled || gate == nil || gate.TripCount != 1 {
+			t.Fatalf("after 429 storm gate = (%+v, %q), want disabled trip_count=1", gate, status)
+		}
+		beforeCalls := calls.Load()
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req2.Header.Set("Authorization", "Bearer gw-secret")
+		req2.Header.Set(HeaderAuth, "oauth")
+		rec2 := httptest.NewRecorder()
+		srv.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusServiceUnavailable || calls.Load() != beforeCalls {
+			t.Fatalf("after breaker trip status=%d calls=%d->%d, want 503 with zero new upstream calls", rec2.Code, beforeCalls, calls.Load())
+		}
+	})
+
+	t.Run("401_ban_wave_trips_gate_to_disabled", func(t *testing.T) {
+		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
+		var seatCCalls atomic.Int32
+		srv, _, store := setupThreeSeat(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/oauth/token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":{"code":"token_revoked","message":"token revoked"}}`)
+				return
+			}
+			if r.Header.Get("Authorization") == "Bearer tok-c" {
+				seatCCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":{"code":"token_revoked","message":"unauthorized"}}`)
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(HeaderAuth, "oauth")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		gate, status := store.OAuthGate(now)
+		if status != codex.OAuthPoolStatusDisabled || gate == nil || gate.TripCount != 1 {
+			t.Fatalf("after 401 ban wave gate = (%+v, %q), want disabled trip_count=1", gate, status)
+		}
+		// Seat C must be protected once seat-a and seat-b trip the 2-seat 401 ban wave.
+		if seatCCalls.Load() != 0 {
+			t.Fatalf("seat-c calls after 2-seat 401 ban wave = %d, want 0", seatCCalls.Load())
+		}
+	})
+
+	t.Run("gateway_canary_success_records_telemetry_for_confirm_full", func(t *testing.T) {
+		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
+		srv, _, store := setupThreeSeat(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, completedCodexTestStream)
+		})
+		g := &codex.OAuthPoolGate{}
+		if err := g.StartCanary(now, "seat-a", "seat-a", 20*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveOAuthPoolGate(g); err != nil {
+			t.Fatal(err)
+		}
+
+		now = now.Add(15 * time.Minute)
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(HeaderAuth, "oauth")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("canary request failed: %d %s", rec.Code, rec.Body.String())
+		}
+
+		loaded, err := store.LoadOAuthPoolGate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.CanaryTelemetry == nil || loaded.CanaryTelemetry.SuccessCount != 1 {
+			t.Fatalf("expected recorded canary success telemetry, got %+v", loaded.CanaryTelemetry)
+		}
+		if err := loaded.ConfirmFull(now.Add(5*time.Minute), true); err != nil {
+			t.Fatalf("ConfirmFull after gateway canary success failed: %v", err)
+		}
+	})
 }

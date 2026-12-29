@@ -268,12 +268,16 @@ func (p *Pool) observeCodexSeat(acct codex.StoredAccount, err error, retry bool,
 	p.observeSeat(alias, BackendCodex, err, retry)
 	if err == nil {
 		p.health.clearCodexTokenHash(alias)
+		if acct.AuthMode == codex.AuthModeChatGPT {
+			p.recordCodexCanarySuccess(acct.ID)
+		}
 		return
 	}
 	if acct.AuthMode != codex.AuthModeChatGPT {
 		return
 	}
-	if healthClass(err) == "refresh_failed" || codex.IsPermanentAuthError(err) {
+	if healthClass(err) == "refresh_failed" || codex.IsPermanentAuthError(err) || (retry && errors.Is(err, usage.ErrAuth)) {
+		p.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent401, acct.ID, http.StatusUnauthorized, err.Error())
 		p.health.setCodexTokenHash(alias, codexCredentialHash(acct))
 		if retry || codex.IsPermanentAuthError(err) || acct.IsAuthInvalid() {
 			p.triggerCodexAutoRelogin(acct, err, source)

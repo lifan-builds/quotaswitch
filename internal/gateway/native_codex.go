@@ -170,8 +170,15 @@ func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request,
 		resp, err = doFetch(cand.AccessToken, cand.AccountID)
 		if err == nil {
 			w.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
-			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				s.Pool.recordCodexCanarySuccess(cand.ID)
+			} else if resp.StatusCode == http.StatusTooManyRequests {
+				s.Pool.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent429, cand.ID, resp.StatusCode, "native /models 429")
+			} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 				s.Pool.alertCodex(cand, resp.StatusCode, nil)
+				if resp.StatusCode == http.StatusUnauthorized {
+					s.Pool.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent401, cand.ID, resp.StatusCode, "native /models 401")
+				}
 			}
 		}
 	} else {

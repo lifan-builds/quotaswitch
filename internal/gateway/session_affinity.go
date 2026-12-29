@@ -179,6 +179,7 @@ func (p *Pool) applyCodexSessionAffinity(candidates []CodexCandidate, info reque
 		return candidates, sessionAffinityBinding{}
 	}
 	now := p.now()
+	pruned := false
 	p.mu.Lock()
 	var bound sessionAffinityBinding
 	for _, key := range info.keys {
@@ -188,12 +189,16 @@ func (p *Pool) applyCodexSessionAffinity(candidates []CodexCandidate, info reque
 		}
 		if !entry.expiresAt.After(now) {
 			delete(p.sessionAffinity, key)
+			pruned = true
 			continue
 		}
 		bound = entry
 		break
 	}
 	p.mu.Unlock()
+	if pruned {
+		_ = p.persistCodexPoolState()
+	}
 	if bound.seatID == "" {
 		return candidates, sessionAffinityBinding{}
 	}
@@ -232,7 +237,6 @@ func (p *Pool) recordCodexSessionBinding(keys []string, binding sessionAffinityB
 	}
 	now := p.now()
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.sessionAffinity == nil {
 		p.sessionAffinity = make(map[string]sessionAffinityBinding)
 	}
@@ -252,6 +256,8 @@ func (p *Pool) recordCodexSessionBinding(keys []string, binding sessionAffinityB
 	if binding.upstreamPromptCacheKey != "" {
 		p.sessionAffinity["pck:"+binding.upstreamPromptCacheKey] = binding
 	}
+	p.mu.Unlock()
+	_ = p.persistCodexPoolState()
 }
 
 // prepareCodexSeatSession ensures a session_id or prompt_cache_key from Seat A
