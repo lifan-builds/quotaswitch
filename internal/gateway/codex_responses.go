@@ -392,10 +392,19 @@ func (s *Server) coolCodexCandidate(cand CodexCandidate, status int, err error) 
 }
 
 func (s *Server) coolCodexCandidateAt(cand CodexCandidate, status int, err error, attemptStartedAt time.Time) (time.Duration, bool) {
-	if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(err.Error()) {
-		s.Pool.MarkAPIKeyExhausted(cand.Account)
-		s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, err.Error()))
-		return 0, false
+	if cand.AuthMode == codex.AuthModeAPIKey {
+		if status == http.StatusForbidden && cand.Account.IsRelay() {
+			// Relay permission failures are account-level and remain forbidden
+			// across retries. Quarantine the relay for one sampler window so
+			// fallback requests do not create a 403 retry storm.
+			s.Pool.MarkCooldown(BackendCodex, cand.ID, 24*time.Hour)
+			return 0, false
+		}
+		if isQuotaHardExhausted(err.Error()) {
+			s.Pool.MarkAPIKeyExhausted(cand.Account)
+			s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, err.Error()))
+			return 0, false
+		}
 	}
 	if cand.AuthMode != codex.AuthModeAPIKey {
 		if explicitWait, transient := s.isTransientCodexRateLimit(cand, status, err); transient {

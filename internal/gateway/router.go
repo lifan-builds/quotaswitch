@@ -560,11 +560,10 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 
 	primaryCodex, fastCodex := primaryAndFastCodex(LoadCodexModelEntries(codexHome))
 	codexOAuth, _ := p.CodexCandidatesForTier("", "oauth", TierPrimary)
-	now := p.now()
 	for _, seat := range codexOAuth {
-		if p.isCoolingDown(BackendCodex, seat.ID, now) && !p.isCodexTransientRateLimited(seat.ID, now) {
-			continue
-		}
+		// Routing is capacity telemetry. A temporary request cooldown does not
+		// make a seat unhealthy or remove it from the pool. Hard quota state is
+		// still excluded by codexCandidatesForRequest and the headroom check.
 		if e, known := p.codexHeadroom(seat.Account); !known || e.remainingPct > CodexSessionReservePct {
 			out.OAuthCandidates++
 		}
