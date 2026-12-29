@@ -365,17 +365,23 @@ func (s *Server) tryCodexChatCompletions(
 			}
 			return codexResponseOutcome{committed: committed, complete: streamErr == nil, usage: usage, err: streamErr}
 		},
-		relayChatRequest: func(incoming *http.Request, cand CodexCandidate, candModel string) (*http.Response, int, error) {
+		relayChatRequest: func(incoming *http.Request, cand CodexCandidate, candModel string, sessionOv codexSessionOverrides) (*http.Response, int, error) {
+			var body []byte
 			if w.anthropic {
 				relayReq := req
 				relayReq.Model = candModel
-				body, err := json.Marshal(relayReq)
+				var err error
+				body, err = json.Marshal(relayReq)
 				if err != nil {
 					return nil, 0, err
 				}
-				return s.doRelayChatCompletionsRequest(incoming, cand, body)
+			} else {
+				body = replaceJSONModel(rawChatBody, candModel)
 			}
-			return s.doRelayChatCompletionsRequest(incoming, cand, replaceJSONModel(rawChatBody, candModel))
+			if sessionOv.rotated && sessionOv.promptCacheKey != "" {
+				body, _ = rewritePromptCacheKey(body, "", sessionOv.promptCacheKey)
+			}
+			return s.doRelayChatCompletionsRequest(incoming, cand, body, sessionOv)
 		},
 		handleRelayChatResponse: func(resp *http.Response, cand CodexCandidate, candModel string) codexResponseOutcome {
 			if w.anthropic {
@@ -388,13 +394,14 @@ func (s *Server) tryCodexChatCompletions(
 	})
 }
 
-func (s *Server) doRelayChatCompletionsRequest(incoming *http.Request, cand CodexCandidate, rawBody []byte) (*http.Response, int, error) {
+func (s *Server) doRelayChatCompletionsRequest(incoming *http.Request, cand CodexCandidate, rawBody []byte, sessionOv codexSessionOverrides) (*http.Response, int, error) {
 	endpoint := cand.Account.RelayEndpoint("/chat/completions")
 	req, err := http.NewRequestWithContext(incoming.Context(), http.MethodPost, endpoint, bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, 0, err
 	}
 	applyRelayHeaders(req, incoming, cand, "application/json, text/event-stream")
+	applyCodexSessionHeaderOverrides(req, sessionOv)
 	client := s.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Minute}

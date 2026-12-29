@@ -116,9 +116,13 @@ func nativeAPIRequest(body []byte, encoding string) (payload []byte, requested, 
 }
 
 func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request, activeToken string, activeAccountID *string) {
-	if s.Pool != nil && s.Pool.CodexOAuthDisabled() {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "codex_oauth_disabled", codex.ErrCodexOAuthDisabled.Error())
-		return
+	var gateStatus string
+	if s.Pool != nil {
+		_, gateStatus = s.Pool.CodexOAuthGate()
+		if gateStatus == codex.OAuthPoolStatusDisabled {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "codex_oauth_disabled", codex.ErrCodexOAuthDisabled.Error())
+			return
+		}
 	}
 	base := strings.TrimSpace(s.CodexResponsesURL)
 	if base == "" {
@@ -148,30 +152,54 @@ func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request,
 	if activeAccountID != nil {
 		acctID = strings.TrimSpace(*activeAccountID)
 	}
-	resp, err := doFetch(activeToken, acctID)
-	if err == nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-		s.Pool.alertAuth(BackendCodex, "active", resp.StatusCode, nil)
-		if cands, cErr := s.Pool.CodexCandidatesWithMode("", "oauth"); cErr == nil {
-			for i := range cands {
-				cand := cands[i]
-				if cand.AccessToken == activeToken {
-					continue
+	var (
+		resp *http.Response
+		err  error
+	)
+	if gateStatus == codex.OAuthPoolStatusCanary {
+		cands, cErr := s.Pool.CodexCandidatesWithMode("", "oauth")
+		if cErr != nil || len(cands) == 0 {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "codex_oauth_disabled", codex.ErrCodexOAuthDisabled.Error())
+			return
+		}
+		cand := cands[0]
+		if tErr := s.Pool.EnsureCodexToken(r.Context(), &cand, false); tErr != nil {
+			writeOpenAIError(w, http.StatusBadGateway, "models_unavailable", "could not refresh canary Codex token")
+			return
+		}
+		resp, err = doFetch(cand.AccessToken, cand.AccountID)
+		if err == nil {
+			w.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				s.Pool.alertCodex(cand, resp.StatusCode, nil)
+			}
+		}
+	} else {
+		resp, err = doFetch(activeToken, acctID)
+		if err == nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			s.Pool.alertAuth(BackendCodex, "active", resp.StatusCode, nil)
+			if cands, cErr := s.Pool.CodexCandidatesWithMode("", "oauth"); cErr == nil {
+				for i := range cands {
+					cand := cands[i]
+					if cand.AccessToken == activeToken {
+						continue
+					}
+					if s.Pool.EnsureCodexToken(r.Context(), &cand, false) != nil {
+						continue
+					}
+					nextResp, nextErr := doFetch(cand.AccessToken, cand.AccountID)
+					if nextErr != nil {
+						continue
+					}
+					if nextResp.StatusCode != http.StatusUnauthorized && nextResp.StatusCode != http.StatusForbidden {
+						_ = resp.Body.Close()
+						resp = nextResp
+						w.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
+						break
+					}
+					s.Pool.alertCodex(cand, nextResp.StatusCode, nil)
+					_ = nextResp.Body.Close()
 				}
-				if s.Pool.EnsureCodexToken(r.Context(), &cand, false) != nil {
-					continue
-				}
-				nextResp, nextErr := doFetch(cand.AccessToken, cand.AccountID)
-				if nextErr != nil {
-					continue
-				}
-				if nextResp.StatusCode != http.StatusUnauthorized && nextResp.StatusCode != http.StatusForbidden {
-					_ = resp.Body.Close()
-					resp = nextResp
-					w.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
-					break
-				}
-				s.Pool.alertCodex(cand, nextResp.StatusCode, nil)
-				_ = nextResp.Body.Close()
 			}
 		}
 	}

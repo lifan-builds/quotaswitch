@@ -92,6 +92,17 @@ func TestCodexGateCLIAndZeroPollingWhenDisabled(t *testing.T) {
 			t.Fatalf("cmd %v failed (%d): out=%s err=%s", cmd, code, out, errOut)
 		}
 	}
+	// Remote OAuth commands (billing, warmup, reset) must also fail closed with ZERO OpenAI calls.
+	for _, cmd := range [][]string{
+		{"--json", "codex", "billing"},
+		{"--json", "codex", "warmup", "--all"},
+		{"--json", "codex", "reset"},
+	} {
+		code, _, _ = runCLI(cmd...)
+		if code == 0 {
+			t.Fatalf("cmd %v succeeded while Codex OAuth pool disabled, want non-zero", cmd)
+		}
+	}
 	if openAICalls.Load() != 0 {
 		t.Fatalf("OpenAI calls while disabled = %d, want 0", openAICalls.Load())
 	}
@@ -121,5 +132,85 @@ func TestCodexGateCLIAndZeroPollingWhenDisabled(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(out), &env); err != nil || env.Data.EffectiveStatus != "full" || env.Data.Disabled {
 		t.Fatalf("expected full status after confirm, got: %s", out)
+	}
+}
+
+func TestCodexRotateCanaryModeSkipsNonCanarySeats(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 31, 19, 30, 0, 0, time.UTC)
+
+	store := codex.NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	ws1, ws2 := "ws-1", "ws-2"
+	activeID := "seat-1"
+	seat1 := codex.StoredAccount{
+		ID:       "seat-1",
+		Name:     "seat-1",
+		AuthMode: codex.AuthModeChatGPT,
+		AuthData: codex.AuthData{AccessToken: "tok-non-canary", RefreshToken: "ref-1", AccountID: &ws1},
+	}
+	seat2 := codex.StoredAccount{
+		ID:       "seat-2",
+		Name:     "seat-2",
+		AuthMode: codex.AuthModeChatGPT,
+		AuthData: codex.AuthData{AccessToken: "tok-canary", RefreshToken: "ref-2", AccountID: &ws2},
+	}
+	if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: []codex.StoredAccount{seat1, seat2}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteLiveAuth(seat1, now); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := &codex.OAuthPoolGate{}
+	if err := gate.StartCanary(now, seat2.ID, seat2.Name, 20*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveOAuthPoolGate(gate); err != nil {
+		t.Fatal(err)
+	}
+
+	var nonCanaryCalls, canaryCalls atomic.Int32
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-canary":
+			canaryCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plan_type":"team","rate_limit":{"allowed":true,"primary_window":{"used_percent":10,"limit_window_seconds":18000}}}`))
+		default:
+			nonCanaryCalls.Add(1)
+			http.Error(w, "non-canary seat must never be polled", http.StatusTeapot)
+		}
+	}))
+	defer mockOpenAI.Close()
+
+	codexUsage := codex.NewUsageClient()
+	codexUsage.UsageURL = mockOpenAI.URL + "/wham/usage"
+	codexUsage.OAuth.Issuer = mockOpenAI.URL
+	codexUsage.Now = func() time.Time { return now }
+
+	var out, errOut bytes.Buffer
+	app := &App{
+		Store:      registry.NewStore(filepath.Join(dir, "agy")),
+		CodexStore: store,
+		CodexUsage: codexUsage,
+		CodexOps: &codex.ProcessOps{
+			Inspect:           func() codex.ProcessSummary { return codex.ProcessSummary{} },
+			RestartAppServers: func([]int) int { return 0 },
+			CaptureRecovery:   func(string, []int, time.Time) []codex.RecoveryTarget { return nil },
+			ResumeRecovery:    func(string, []codex.RecoveryTarget) []string { return nil },
+		},
+		Out: &out,
+		Err: &errOut,
+		Now: func() time.Time { return now },
+	}
+	code := app.Run([]string{"--json", "codex", "rotate"})
+	if code != 0 {
+		t.Fatalf("canary codex rotate failed (%d): out=%s err=%s", code, out.String(), errOut.String())
+	}
+	if nonCanaryCalls.Load() != 0 {
+		t.Fatalf("non-canary seat-1 was polled %d times in canary mode, want 0", nonCanaryCalls.Load())
+	}
+	if canaryCalls.Load() == 0 {
+		t.Fatal("canary seat-2 was not polled during canary rotate")
 	}
 }

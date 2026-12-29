@@ -5,6 +5,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -48,6 +49,9 @@ func (a *App) cmdCodexBilling(args []string) int {
 	defer cancel()
 	report, err := a.CodexUsage.FetchBilling(ctx, store, data.Accounts, activeID, proc.Running())
 	if err != nil {
+		if errors.Is(err, codex.ErrCodexOAuthDisabled) {
+			return a.failCode("codex_oauth_disabled", "Check `quotaswitch codex gate status`.", "%v", err)
+		}
 		return a.failCode("codex_billing_error", "", "could not fetch ChatGPT billing: %v", err)
 	}
 

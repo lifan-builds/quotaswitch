@@ -202,6 +202,18 @@ func (p *Pool) applyCodexSessionAffinity(candidates []CodexCandidate, info reque
 			if i == 0 {
 				return candidates, bound
 			}
+			// Preserve explicit non-OAuth priority (e.g. credits_first), reserve-based
+			// rotation (<= CodexSessionReservePct), and cooldown/rate-limit demotion.
+			// Leaving candidates ordered routes to the next healthy seat while returning
+			// bound so prepareCodexSeatSession rotates session_id and prompt_cache_key.
+			if candidates[0].AuthMode != codex.AuthModeChatGPT ||
+				p.isCoolingDown(BackendCodex, cand.ID, now) ||
+				p.isCodexTransientRateLimited(cand.ID, now) {
+				return candidates, bound
+			}
+			if e, known := p.codexHeadroom(cand.Account); known && e.remainingPct <= CodexSessionReservePct {
+				return candidates, bound
+			}
 			ordered := make([]CodexCandidate, 0, len(candidates))
 			ordered = append(ordered, cand)
 			ordered = append(ordered, candidates[:i]...)

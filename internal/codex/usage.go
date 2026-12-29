@@ -320,6 +320,11 @@ func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account *Sto
 	if account.AuthMode == AuthModeAPIKey {
 		return c.fetchAPIKeyCreditSnapshot(ctx, store, *account, now), nil
 	}
+	if store != nil {
+		if gate, status := store.OAuthGate(now); status == OAuthPoolStatusDisabled || !gate.AllowsSeat(*account, now) {
+			return QuotaSnapshot{}, ErrCodexOAuthDisabled
+		}
+	}
 	hasRefresh := strings.TrimSpace(account.AuthData.RefreshToken) != ""
 	if strings.TrimSpace(account.AuthData.AccessToken) == "" && (!hasRefresh || activeRunning) {
 		if store != nil && !hasRefresh {
@@ -462,6 +467,11 @@ func (c *UsageClient) consumeResetCredit(ctx context.Context, store *Store, acco
 		return nil, errors.New("reset credit consume endpoint is not configured")
 	}
 	now := c.now()
+	if store != nil {
+		if gate, status := store.OAuthGate(now); status == OAuthPoolStatusDisabled || !gate.AllowsSeat(*account, now) {
+			return nil, ErrCodexOAuthDisabled
+		}
+	}
 	if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
 		refreshed, err := c.refreshAndPersist(ctx, store, *account, false)
 		if err != nil {
@@ -997,6 +1007,11 @@ func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account S
 			}
 		}
 	} else {
+		if store != nil {
+			if gate, status := store.OAuthGate(now); status == OAuthPoolStatusDisabled || !gate.AllowsSeat(account, now) {
+				return ErrCodexOAuthDisabled
+			}
+		}
 		if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
 			if refreshed, err := c.refreshAndPersist(ctx, store, account, false); err == nil {
 				account = *refreshed

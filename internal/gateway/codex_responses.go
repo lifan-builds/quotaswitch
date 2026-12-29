@@ -40,7 +40,7 @@ type codexCandidateLoopConfig struct {
 	hadAPIKeyConfigured     bool
 	logAttempt              bool
 	handleResponse          func(resp *http.Response, cand CodexCandidate, candModel string, hasNext bool) codexResponseOutcome
-	relayChatRequest        func(r *http.Request, cand CodexCandidate, candModel string) (*http.Response, int, error)
+	relayChatRequest        func(r *http.Request, cand CodexCandidate, candModel string, sessionOv codexSessionOverrides) (*http.Response, int, error)
 	handleRelayChatResponse func(resp *http.Response, cand CodexCandidate, candModel string) codexResponseOutcome
 }
 
@@ -62,7 +62,14 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	var skippedAPIForCredit bool
 	var skippedRelayForModel bool
 	capture, _ := w.(*statusCaptureWriter)
-	sessionInfo := extractRequestSessionInfo(r, cfg.oauthBody, r.Header.Get("Content-Encoding"))
+	infoBody := cfg.oauthBody
+	infoEnc := ""
+	if len(infoBody) > 0 && cfg.native {
+		infoEnc = r.Header.Get("Content-Encoding")
+	} else if len(infoBody) == 0 {
+		infoBody = cfg.apiBody
+	}
+	sessionInfo := extractRequestSessionInfo(r, infoBody, infoEnc)
 	var boundSession sessionAffinityBinding
 	cfg.candidates, boundSession = s.Pool.applyCodexSessionAffinity(cfg.candidates, sessionInfo)
 	attemptedSeats := make(map[string]bool, len(cfg.candidates))
@@ -177,13 +184,17 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				if cfg.native && capture != nil {
 					capture.seat = registry.SafeAlias(cand.Account.Name, cand.ID)
 				}
-				sessionOv, seatBody := s.Pool.prepareCodexSeatSession(cand, sessionInfo, boundSession, attemptedSeats, rawBody, r.Header.Get("Content-Encoding"))
+				bodyEncoding := ""
+				if cfg.native && cand.AuthMode == codex.AuthModeChatGPT {
+					bodyEncoding = r.Header.Get("Content-Encoding")
+				}
+				sessionOv, seatBody := s.Pool.prepareCodexSeatSession(cand, sessionInfo, boundSession, attemptedSeats, rawBody, bodyEncoding)
 				attemptedSeats[cand.ID] = true
 				var resp *http.Response
 				var status int
 				var doErr error
 				if useRelayChat {
-					resp, status, doErr = cfg.relayChatRequest(r, cand, candModel)
+					resp, status, doErr = cfg.relayChatRequest(r, cand, candModel, sessionOv)
 				} else {
 					resp, status, doErr = s.doCodexResponsesRequestWithSession(r, cand, seatBody, sessionOv)
 				}

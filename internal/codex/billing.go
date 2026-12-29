@@ -103,6 +103,22 @@ func (c *UsageClient) FetchBilling(ctx context.Context, store *Store, accounts [
 		UpdatedAt:  now,
 	}
 
+	if store != nil {
+		gate, status := store.OAuthGate(now)
+		if status == OAuthPoolStatusDisabled {
+			return report, ErrCodexOAuthDisabled
+		}
+		if status == OAuthPoolStatusCanary {
+			filtered := make([]StoredAccount, 0, len(accounts))
+			for _, acct := range accounts {
+				if gate.AllowsSeat(acct, now) {
+					filtered = append(filtered, acct)
+				}
+			}
+			accounts = filtered
+		}
+	}
+
 	unique := deduplicateChatGPTAccountsByEmail(accounts, activeID)
 	if len(unique) == 0 {
 		return report, nil

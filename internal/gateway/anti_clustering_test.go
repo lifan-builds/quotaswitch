@@ -527,3 +527,244 @@ func TestZeroOpenAITrafficAndPollingWhenCodexOAuthDisabled(t *testing.T) {
 		t.Fatalf("total OpenAI calls while Codex OAuth pool disabled = %d, want 0", openAICalls.Load())
 	}
 }
+
+func TestNativeZstdFailoverToRelayRotatesPromptCacheKeyAndStripsTurnState(t *testing.T) {
+	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+
+	type seenReq struct {
+		path      string
+		auth      string
+		sessionID string
+		turnState string
+		windowID  string
+		cacheKey  string
+	}
+	var mu sync.Mutex
+	var seen []seenReq
+
+	oauthUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		decoded, _ := decodeCodexRequestBody(raw, r.Header.Get("Content-Encoding"))
+		var doc map[string]any
+		_ = json.Unmarshal(decoded, &doc)
+		pck, _ := doc["prompt_cache_key"].(string)
+		mu.Lock()
+		seen = append(seen, seenReq{
+			path:      r.URL.Path,
+			auth:      r.Header.Get("Authorization"),
+			sessionID: r.Header.Get("session-id"),
+			turnState: r.Header.Get("x-codex-turn-state"),
+			windowID:  r.Header.Get("x-codex-window-id"),
+			cacheKey:  pck,
+		})
+		mu.Unlock()
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}`)
+	}))
+	defer oauthUp.Close()
+
+	relayUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Errorf("relay expected uncompressed JSON body: %v", err)
+		}
+		pck, _ := doc["prompt_cache_key"].(string)
+		mu.Lock()
+		seen = append(seen, seenReq{
+			path:      r.URL.Path,
+			auth:      r.Header.Get("Authorization"),
+			sessionID: r.Header.Get("session-id"),
+			turnState: r.Header.Get("x-codex-turn-state"),
+			windowID:  r.Header.Get("x-codex-window-id"),
+			cacheKey:  pck,
+		})
+		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, completedCodexTestStream)
+	}))
+	defer relayUp.Close()
+
+	wsA := "ws-a"
+	relayKey := "sk-relay-secret"
+	activeID := "seat-a"
+	accounts := []codex.StoredAccount{
+		{
+			ID:       "seat-a",
+			Name:     "seat-a",
+			AuthMode: codex.AuthModeChatGPT,
+			AuthData: codex.AuthData{AccessToken: "tok-a", RefreshToken: "ref-a", AccountID: &wsA},
+		},
+		{
+			ID:       "relay-resp",
+			Name:     "relay-resp",
+			AuthMode: codex.AuthModeAPIKey,
+			AuthData: codex.AuthData{Key: &relayKey, BaseURL: relayUp.URL + "/v1", WireAPI: codex.WireAPIResponses, Models: []string{"gpt-5.4"}},
+		},
+		{
+			ID:       "relay-chat",
+			Name:     "relay-chat",
+			AuthMode: codex.AuthModeAPIKey,
+			AuthData: codex.AuthData{Key: &relayKey, BaseURL: relayUp.URL + "/v1", WireAPI: codex.WireAPIChatCompletions, Models: []string{"gpt-5.4"}},
+		},
+	}
+	if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: accounts}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteLiveAuth(accounts[0], now); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := NewPool(store, nil, nil, nil)
+	pool.Now = func() time.Time { return now }
+	srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+	srv.CodexResponsesURL = oauthUp.URL + "/responses"
+	srv.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer tok-a": availableWeeklyQuota})
+
+	// 1. Native zstd request fails over from OAuth seat-a to relay-resp (uncompressed apiBody).
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := enc.EncodeAll([]byte(`{"model":"gpt-5.4","stream":true,"prompt_cache_key":"native-pck-seat-a"}`), nil)
+	enc.Close()
+
+	req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", bytes.NewReader(wire))
+	req.RemoteAddr = "127.0.0.1:5000"
+	req.Header.Set("Authorization", "Bearer tok-a")
+	req.Header.Set("Content-Encoding", "zstd")
+	req.Header.Set("session-id", "native-sess-a")
+	req.Header.Set("x-codex-turn-state", "turn-state-a")
+	req.Header.Set("x-codex-window-id", "window-a")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("native zstd failover to relay-resp failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Chat Completions failover to relay-chat strips turn headers and rotates session_id + prompt_cache_key.
+	pool.MarkCooldown(BackendCodex, "relay-resp", time.Hour)
+	chatReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","prompt_cache_key":"native-pck-seat-a","messages":[{"role":"user","content":"hi"}]}`))
+	chatReq.Header.Set("Authorization", "Bearer gw-secret")
+	chatReq.Header.Set("session-id", "native-sess-a")
+	chatReq.Header.Set("x-codex-turn-state", "turn-state-a")
+	chatReq.Header.Set("x-codex-window-id", "window-a")
+	chatRec := httptest.NewRecorder()
+	srv.ServeHTTP(chatRec, chatReq)
+	if chatRec.Code != http.StatusOK {
+		t.Fatalf("chat failover to relay-chat failed: status=%d body=%s", chatRec.Code, chatRec.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 3 {
+		t.Fatalf("expected 3 upstream requests (oauth, relay-resp, relay-chat), got %d: %+v", len(seen), seen)
+	}
+	for _, idx := range []int{1, 2} {
+		r := seen[idx]
+		if r.sessionID == "native-sess-a" || r.turnState != "" || r.windowID != "" || r.cacheKey == "native-pck-seat-a" || r.cacheKey == "" {
+			t.Fatalf("relay failover [%d] (%s) leaked Seat A session/cache state: %+v", idx, r.path, r)
+		}
+	}
+}
+
+func TestSessionAffinityYieldsWhenBoundSeatHitsReserve(t *testing.T) {
+	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+	type wireRecord struct {
+		auth           string
+		sessionID      string
+		promptCacheKey string
+	}
+	var mu sync.Mutex
+	var records []wireRecord
+
+	srv, pool, _ := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		pck, _ := doc["prompt_cache_key"].(string)
+		mu.Lock()
+		records = append(records, wireRecord{
+			auth:           r.Header.Get("Authorization"),
+			sessionID:      r.Header.Get("session_id"),
+			promptCacheKey: pck,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, completedCodexTestStream)
+	})
+	pool.UpdateCodexSeatHeadroom("seat-a", 80, true)
+	pool.UpdateCodexSeatHeadroom("seat-b", 70, true)
+
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"prompt_cache_key":"pck-reserve-1","input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(HeaderAuth, "oauth")
+		req.Header.Set("session_id", "sess-reserve-1")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Turn 1 binds to seat-a.
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("turn 1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	// Seat A drops to 1% reserve while Seat B has 80%: Turn 2 must rotate to Seat B
+	// with rotated session_id and prompt_cache_key instead of burning Seat A's reserve.
+	pool.UpdateCodexSeatHeadroom("seat-a", CodexSessionReservePct, true)
+	pool.UpdateCodexSeatHeadroom("seat-b", 80, true)
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("turn 2 failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(records) != 2 {
+		t.Fatalf("records=%d want 2: %+v", len(records), records)
+	}
+	if records[0].auth != "Bearer tok-a" || records[1].auth != "Bearer tok-b" {
+		t.Fatalf("expected seat-a then rotation off 1%% reserve to seat-b, got %+v", records)
+	}
+	if records[1].sessionID == "sess-reserve-1" || records[1].promptCacheKey == "pck-reserve-1" || records[1].promptCacheKey == "" {
+		t.Fatalf("rotation off reserve seat leaked Seat A session/cache keys: %+v", records[1])
+	}
+}
+
+func TestNativeModelsCanaryModeNeverUsesNonCanaryActiveToken(t *testing.T) {
+	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+	var seenAuths []string
+	srv, _, store := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6.2-sol"}]}`)
+	})
+	// Active live auth is seat-a (tok-a), but canary gate strictly allows ONLY seat-b.
+	gate := &codex.OAuthPoolGate{}
+	if err := gate.StartCanary(now, "seat-b", "seat-b", 20*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveOAuthPoolGate(gate); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, nativeCodexPath+"/models", nil)
+	req.RemoteAddr = "127.0.0.1:5000"
+	req.Header.Set("Authorization", "Bearer tok-a")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/models status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(seenAuths) != 1 || seenAuths[0] != "Bearer tok-b" {
+		t.Fatalf("canary /models upstream auths = %v, want strictly [Bearer tok-b]", seenAuths)
+	}
+}

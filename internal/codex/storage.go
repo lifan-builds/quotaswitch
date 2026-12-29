@@ -1123,6 +1123,11 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 	if err != nil {
 		return StoredAccount{}, err
 	}
+	if acct.AuthMode == AuthModeChatGPT {
+		if gate, gateStatus := s.OAuthGate(now); gateStatus == OAuthPoolStatusDisabled || !gate.AllowsSeat(acct, now) {
+			return StoredAccount{}, ErrCodexOAuthDisabled
+		}
+	}
 
 	curAccess := strings.TrimSpace(acct.AuthData.AccessToken)
 	curRefresh := strings.TrimSpace(acct.AuthData.RefreshToken)

@@ -4,8 +4,16 @@
 package codex
 
 import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -104,5 +112,168 @@ func TestOAuthPoolGateEnvOverrideForcesDisabled(t *testing.T) {
 	now := time.Now().UTC()
 	if !store.OAuthGateDisabled(now) {
 		t.Fatal("expected env override to force Codex OAuth pool disabled")
+	}
+}
+
+func makeGateTestJWT(t *testing.T, exp time.Time) string {
+	t.Helper()
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
+	body, err := json.Marshal(map[string]any{"exp": exp.Unix(), "email": "gate@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hdr + "." + base64.RawURLEncoding.EncodeToString(body) + ".sig"
+}
+
+func TestOAuthGateBlocksCoreClientsAndAutoRelogin(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 19, 30, 0, 0, time.UTC)
+	cooldownEnd := now.Add(72 * time.Hour)
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+
+	wsA, wsB := "ws-a", "ws-b"
+	expiredTokA := makeGateTestJWT(t, now.Add(-time.Hour))
+	validTokA := makeGateTestJWT(t, now.Add(time.Hour))
+	expiredTokB := makeGateTestJWT(t, now.Add(-time.Hour))
+	activeID := "seat-a"
+	seatA := StoredAccount{
+		ID:       "seat-a",
+		Name:     "seat-a",
+		AuthMode: AuthModeChatGPT,
+		AuthData: AuthData{AccessToken: expiredTokA, IDToken: expiredTokA, RefreshToken: "ref-a", AccountID: &wsA},
+	}
+	seatB := StoredAccount{
+		ID:       "seat-b",
+		Name:     "seat-b",
+		AuthMode: AuthModeChatGPT,
+		AuthData: AuthData{AccessToken: expiredTokB, IDToken: expiredTokB, RefreshToken: "ref-b", AccountID: &wsB},
+	}
+	if err := store.Save(&AccountsStore{ActiveAccountID: &activeID, Accounts: []StoredAccount{seatA, seatB}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAuthStatus(seatA.ID, AuthStatusInvalid, "refresh_token_reused", now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAuthStatus(seatB.ID, AuthStatusInvalid, "refresh_token_reused", now, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var seatACalls, seatBCalls, totalCalls atomic.Int32
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalCalls.Add(1)
+		auth := r.Header.Get("Authorization")
+		if strings.Contains(auth, validTokA) || strings.Contains(auth, expiredTokA) {
+			seatACalls.Add(1)
+		} else {
+			seatBCalls.Add(1)
+		}
+		if strings.HasSuffix(r.URL.Path, "/wham/usage") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plan_type":"team","rate_limit":{"allowed":true,"primary_window":{"used_percent":10,"limit_window_seconds":18000}}}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/accounts/check") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"accounts":{}}`))
+			return
+		}
+		http.Error(w, "unexpected endpoint", http.StatusTeapot)
+	}))
+	defer mockOpenAI.Close()
+
+	client := NewUsageClient()
+	client.UsageURL = mockOpenAI.URL + "/wham/usage"
+	client.ResetCreditsURL = mockOpenAI.URL + "/wham/credits"
+	client.ConsumeResetCreditURL = mockOpenAI.URL + "/wham/credits/consume"
+	client.AccountsCheckURL = mockOpenAI.URL + "/accounts/check"
+	client.SubscriptionsURL = mockOpenAI.URL + "/subscriptions"
+	client.WarmupURL = mockOpenAI.URL + "/codex/responses"
+	client.OAuth.Issuer = mockOpenAI.URL
+	client.Now = func() time.Time { return now }
+
+	gate := &OAuthPoolGate{}
+	gate.Disable(now, cooldownEnd, "Item 633 P0", "633")
+	if err := store.SaveOAuthPoolGate(gate); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Disabled gate blocks all core OpenAI OAuth operations with zero network calls.
+	if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{AccountID: seatA.ID, OAuth: client.OAuth, Now: now}); !errors.Is(err, ErrCodexOAuthDisabled) {
+		t.Fatalf("RefreshAccount while disabled err = %v, want ErrCodexOAuthDisabled", err)
+	}
+	if _, err := client.FetchUsage(t.Context(), store, seatA, false); !errors.Is(err, ErrCodexOAuthDisabled) {
+		t.Fatalf("FetchUsage while disabled err = %v, want ErrCodexOAuthDisabled", err)
+	}
+	if _, _, err := client.FetchUsageWithAutoReset(t.Context(), store, seatA, false); !errors.Is(err, ErrCodexOAuthDisabled) {
+		t.Fatalf("FetchUsageWithAutoReset while disabled err = %v, want ErrCodexOAuthDisabled", err)
+	}
+	if _, err := client.FetchBilling(t.Context(), store, []StoredAccount{seatA, seatB}, seatA.ID, false); !errors.Is(err, ErrCodexOAuthDisabled) {
+		t.Fatalf("FetchBilling while disabled err = %v, want ErrCodexOAuthDisabled", err)
+	}
+	if err := client.WarmupAccount(t.Context(), store, seatA, false); !errors.Is(err, ErrCodexOAuthDisabled) {
+		t.Fatalf("WarmupAccount while disabled err = %v, want ErrCodexOAuthDisabled", err)
+	}
+	if _, _, err := client.ConsumeResetCredit(t.Context(), store, seatA, "cred-1", nil, false); !errors.Is(err, ErrCodexOAuthDisabled) {
+		t.Fatalf("ConsumeResetCredit while disabled err = %v, want ErrCodexOAuthDisabled", err)
+	}
+	if _, err := os.Stat(store.weeklyResetPath(seatA)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ConsumeResetCredit created reset lock file while disabled: err=%v", err)
+	}
+
+	var runnerCalls atomic.Int32
+	relog := NewAutoReloginer(store, filepath.Join(dir, "state"), nil)
+	relog.Now = func() time.Time { return now }
+	relog.Run = func(_ context.Context, _ AutoReloginRequest) AutoReloginResult {
+		runnerCalls.Add(1)
+		return AutoReloginResult{Outcome: "succeeded"}
+	}
+	res := relog.processRequest(t.Context(), AutoReloginRequest{AccountID: seatA.ID, Force: true})
+	if res.Outcome != "skipped" || res.Reason != "oauth_pool_disabled" || runnerCalls.Load() != 0 {
+		t.Fatalf("AutoReloginer while disabled = %+v (runner=%d), want skipped oauth_pool_disabled", res, runnerCalls.Load())
+	}
+	if totalCalls.Load() != 0 {
+		t.Fatalf("total OpenAI calls while disabled = %d, want 0", totalCalls.Load())
+	}
+
+	// 2. Canary gate (seat-a only) permits seat-a and blocks seat-b with zero network/relogin calls.
+	now = cooldownEnd
+	validTokA = makeGateTestJWT(t, now.Add(time.Hour))
+	seatA.AuthData.AccessToken = validTokA
+	seatA.AuthData.IDToken = validTokA
+	seatA.AuthData.RefreshToken = "ref-a-fresh"
+	if err := store.Save(&AccountsStore{ActiveAccountID: &activeID, Accounts: []StoredAccount{seatA, seatB}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.StartCanary(now, seatA.ID, seatA.Name, 20*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveOAuthPoolGate(gate); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := client.FetchUsage(t.Context(), store, seatA, false); err != nil {
+		t.Fatalf("canary seat-a FetchUsage failed: %v", err)
+	}
+	if _, err := client.FetchUsage(t.Context(), store, seatB, false); !errors.Is(err, ErrCodexOAuthDisabled) {
+		t.Fatalf("non-canary seat-b FetchUsage err = %v, want ErrCodexOAuthDisabled", err)
+	}
+	if _, err := store.RefreshAccount(t.Context(), RefreshAccountOptions{AccountID: seatB.ID, OAuth: client.OAuth, Now: now}); !errors.Is(err, ErrCodexOAuthDisabled) {
+		t.Fatalf("non-canary seat-b RefreshAccount err = %v, want ErrCodexOAuthDisabled", err)
+	}
+	if err := client.WarmupAccount(t.Context(), store, seatB, false); !errors.Is(err, ErrCodexOAuthDisabled) {
+		t.Fatalf("non-canary seat-b WarmupAccount err = %v, want ErrCodexOAuthDisabled", err)
+	}
+	if _, err := client.FetchBilling(t.Context(), store, []StoredAccount{seatA, seatB}, seatA.ID, false); err != nil {
+		t.Fatalf("canary FetchBilling failed: %v", err)
+	}
+	resB := relog.processRequest(t.Context(), AutoReloginRequest{AccountID: seatB.ID, Force: true})
+	if resB.Outcome != "skipped" || resB.Reason != "oauth_pool_disabled" || runnerCalls.Load() != 0 {
+		t.Fatalf("non-canary AutoReloginer = %+v (runner=%d), want skipped oauth_pool_disabled", resB, runnerCalls.Load())
+	}
+	if seatBCalls.Load() != 0 {
+		t.Fatalf("non-canary seat-b OpenAI calls = %d, want 0", seatBCalls.Load())
+	}
+	if seatACalls.Load() == 0 {
+		t.Fatal("canary seat-a expected to reach OpenAI")
 	}
 }

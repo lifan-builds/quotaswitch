@@ -309,7 +309,7 @@ var commandSpecs = []CommandSpec{
 	{
 		Name:     "codex",
 		Group:    "Account management",
-		Synopsis: "codex <list|usage|credits|billing|summary|exec|switch|rotate|reset|add|add-relay|relay-test|login|warmup|status>",
+		Synopsis: "codex <list|usage|credits|billing|summary|exec|switch|rotate|reset|gate|add|add-relay|relay-test|login|warmup|status>",
 		Summary:  "Manage and auto-rotate OpenAI Codex accounts and custom relays",
 		Usage: []string{
 			"quotaswitch codex list [--active] [--no-sync] [--no-usage]",
@@ -322,6 +322,7 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch codex rotate [--relaunch] [--close-desktop] [--no-auto-continue] [--force] [--watch] [--interval <duration>]",
 			"quotaswitch codex reset [<query>] [--credit <id>] [--dry-run]",
 			"quotaswitch codex reset --clear [<query>]",
+			"quotaswitch codex gate <status|disable|canary|confirm>",
 			"quotaswitch codex add [--alias <name>]",
 			"quotaswitch codex add-relay <alias> --base-url <url> (--api-key-stdin | --api-key-env <VAR> | --api-key <key>) [--header Name:Value ...] [--wire-api responses|chat_completions] [--models m1,m2] [--grant <usd>] [--floor <usd>] [--expires <date>]",
 			"quotaswitch codex relay-test <alias> [--model <id>] [--timeout <duration>] [--json]",

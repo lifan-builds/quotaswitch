@@ -220,6 +220,12 @@ func (c *UsageClient) FetchUsageWithAutoReset(ctx context.Context, store *Store,
 // ConsumeResetCredit redeems a reset credit for an explicit manual reset,
 // serializing through the seat's lock file to prevent duplicate same-window spends.
 func (c *UsageClient) ConsumeResetCredit(ctx context.Context, store *Store, account StoredAccount, creditID string, windowEnd *time.Time, running bool) (QuotaSnapshot, *ConsumeResetResult, error) {
+	if store != nil && account.AuthMode == AuthModeChatGPT {
+		now := c.now()
+		if gate, status := store.OAuthGate(now); status == OAuthPoolStatusDisabled || !gate.AllowsSeat(account, now) {
+			return QuotaSnapshot{}, nil, ErrCodexOAuthDisabled
+		}
+	}
 	path := store.weeklyResetPath(account)
 	unlock, err := filelock.Acquire(path + ".lock")
 	if err != nil {

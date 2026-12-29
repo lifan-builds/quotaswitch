@@ -695,7 +695,8 @@ func (a *App) findHealthyCodexAccount() (string, int, bool) {
 		return "", 0, false
 	}
 	now := a.now()
-	if a.CodexStore.OAuthGateDisabled(now) {
+	gate, gateStatus := a.CodexStore.OAuthGate(now)
+	if gateStatus == codex.OAuthPoolStatusDisabled {
 		return "", 0, false
 	}
 	data, err := a.CodexStore.Load()
@@ -704,7 +705,12 @@ func (a *App) findHealthyCodexAccount() (string, int, bool) {
 	}
 	_, _ = a.CodexStore.SyncActiveFromLiveAuth(data, now)
 	if a.CodexUsage == nil {
-		return data.Accounts[0].DisplayName(), 100, true
+		for _, acct := range data.Accounts {
+			if gate.AllowsSeat(acct, now) {
+				return acct.DisplayName(), 100, true
+			}
+		}
+		return "", 0, false
 	}
 	codexRunning := a.codexOps().Inspect().Running()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -714,8 +720,10 @@ func (a *App) findHealthyCodexAccount() (string, int, bool) {
 	if data.ActiveAccountID != nil {
 		for _, acct := range data.Accounts {
 			if acct.ID == *data.ActiveAccountID {
-				if snap, uErr := a.CodexUsage.FetchUsage(ctx, a.CodexStore, acct, codexRunning); uErr == nil && snap.CandidateAvailable() {
-					return acct.DisplayName(), snap.MinRemainingPercent(), true
+				if gate.AllowsSeat(acct, now) {
+					if snap, uErr := a.CodexUsage.FetchUsage(ctx, a.CodexStore, acct, codexRunning); uErr == nil && snap.CandidateAvailable() {
+						return acct.DisplayName(), snap.MinRemainingPercent(), true
+					}
 				}
 				break
 			}
@@ -723,6 +731,9 @@ func (a *App) findHealthyCodexAccount() (string, int, bool) {
 	}
 	for _, acct := range data.Accounts {
 		if data.ActiveAccountID != nil && acct.ID == *data.ActiveAccountID {
+			continue
+		}
+		if !gate.AllowsSeat(acct, now) {
 			continue
 		}
 		if snap, uErr := a.CodexUsage.FetchUsage(ctx, a.CodexStore, acct, false); uErr == nil && snap.CandidateAvailable() {

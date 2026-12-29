@@ -515,6 +515,9 @@ func (a *AutoReloginer) processRequest(ctx context.Context, req AutoReloginReque
 		if acct.AuthMode != AuthModeChatGPT {
 			return AutoReloginResult{Outcome: "skipped", Reason: "non_oauth_account"}
 		}
+		if gate, status := a.Store.OAuthGate(now); status == OAuthPoolStatusDisabled || !gate.AllowsSeat(*acct, now) {
+			return AutoReloginResult{Outcome: "skipped", Reason: "oauth_pool_disabled"}
+		}
 		if seatLabel == "" {
 			seatLabel = acct.DisplayName()
 		}
