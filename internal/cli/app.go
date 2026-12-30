@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ type App struct {
 	Desktop               *desktop.Manager
 	CodexStore            *codex.Store
 	CodexUsage            *codex.UsageClient
+	ProbeHTTPClient       *http.Client
 	CodexOps              *codex.ProcessOps
 	CodexAutoRelogin      *codex.AutoReloginer
 	CodexIgniteDelay      time.Duration
@@ -189,6 +191,8 @@ func (a *App) Run(args []string) int {
 		return a.cmdCodex(rest)
 	case "health":
 		return a.cmdHealth(rest)
+	case "probe":
+		return a.cmdProbe(rest)
 	case "gateway":
 		return a.cmdGateway(rest)
 	case "service", "daemon":

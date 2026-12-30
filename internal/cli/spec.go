@@ -369,6 +369,51 @@ var commandSpecs = []CommandSpec{
 		Options:     []OptionSpec{{Flag: "--listen <addr>", Description: "Loopback gateway address for probe"}},
 	},
 	{
+		Name:     "probe",
+		Group:    "Account management",
+		Synopsis: "probe (--base-url <url> | --profile <alias>) --model <id> [--tokenizer] [--dry-run]",
+		Summary:  "Detect silent LLM downgrades via random-integer distribution and tokenizer fingerprinting",
+		Usage: []string{
+			"quotaswitch probe --base-url <url> --model <id> [--api-key-env <VAR> | --api-key-stdin | --api-key <key>] [--wire-api chat_completions|responses] [--rounds <n>] [--samples <n>] [--tokenizer] [--reference <path>] [--reference-save <path>] [--benchmark] [--dry-run] [--json]",
+			"quotaswitch probe --profile <alias> [--model <id>] [--rounds <n>] [--samples <n>] [--tokenizer] [--dry-run] [--force] [--json]",
+		},
+		Description: "Fingerprint an OpenAI-compatible model endpoint or stored QuotaSwitch relay to detect\n" +
+			"silent model downgrades and cross-family swaps (inspired by Ikaleio/dubias).\n" +
+			"Requests random integers in 1..355 (default 3 rounds x 300) and compares distribution\n" +
+			"habits (favorite integers, 16 range buckets, final digits, entropy, JS-divergence,\n" +
+			"Hellinger distance, and cosine distance) against the built-in 27-model reference bank.\n" +
+			"Pass --tokenizer to add a compact 12-call deterministic prompt-token usage probe.\n" +
+			"Respects the Codex OAuth cooldown/lock gate and skips locked seats with zero traffic\n" +
+			"unless --force is explicitly provided.",
+		Options: []OptionSpec{
+			{Flag: "--base-url <url>", Description: "OpenAI-compatible base URL (e.g. https://relay.example.com/v1)"},
+			{Flag: "--profile <alias>", Description: "Stored Codex relay or account alias/ID to probe"},
+			{Flag: "--model <id>", Description: "Claimed model ID to verify (defaults to first relay model when using --profile)"},
+			{Flag: "--api-key-env <VAR>", Description: "Read API key from the named environment variable"},
+			{Flag: "--api-key-stdin", Description: "Read API key from stdin"},
+			{Flag: "--api-key <key>", Description: "API key (prefer --api-key-env or --api-key-stdin)"},
+			{Flag: "--header <Name:Value>", Description: "Extra HTTP header (repeatable)"},
+			{Flag: "--wire-api <mode>", Description: "Wire API: chat_completions (default) or responses"},
+			{Flag: "--rounds <n>", Description: "Random-integer rounds (default 3)"},
+			{Flag: "--samples <n>", Description: "Integers requested per round in 1..355 (default 300)"},
+			{Flag: "--tokenizer", Description: "Run deterministic 12-call tokenizer usage probe"},
+			{Flag: "--tokenizer-probes <n>", Description: "Number of tokenizer probe texts (default 12)"},
+			{Flag: "--tokenizer-only", Description: "Run only the tokenizer usage probe"},
+			{Flag: "--reference <path>", Description: "Merge custom reference bank JSON over the built-in bank"},
+			{Flag: "--reference-only <path>", Description: "Use only this custom reference bank JSON"},
+			{Flag: "--reference-save <path>", Description: "Save the probed endpoint's 1..355 distribution to JSON"},
+			{Flag: "--benchmark", Description: "Include a Markdown benchmark table in output"},
+			{Flag: "--dry-run", Description: "Validate target, lock guards, and planned calls without network traffic"},
+			{Flag: "--force", Description: "Override locked/cooldown Codex OAuth account guard"},
+			{Flag: "--timeout <duration>", Description: "Per-request HTTP timeout (default 45s)"},
+		},
+		Examples: []string{
+			"quotaswitch probe --base-url https://relay.example.com/v1 --model gpt-5.4 --api-key-env RELAY_API_KEY --tokenizer --json",
+			"quotaswitch probe --profile keyruo --model gpt-5.4 --dry-run --json",
+			"quotaswitch probe --base-url http://127.0.0.1:18455/v1 --model gpt-6.3-astra --reference-save ./baseline.json --benchmark",
+		},
+	},
+	{
 		Name:     "gateway",
 		Group:    "Account management",
 		Synopsis: "gateway <serve|setup|enable|disable|status|restart|models>",
