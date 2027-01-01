@@ -417,6 +417,8 @@ type RoutingSummary struct {
 	CodexRelay              *CodexRelayTarget  `json:"codex_relay,omitempty"`
 	CodexRelays             []CodexRelayTarget `json:"codex_relays,omitempty"`
 	OAuthCandidates         int                `json:"oauth_candidates"`
+	OAuthActiveLoad         int                `json:"oauth_active_load,omitempty"`
+	OAuthSlotCapacity       int                `json:"oauth_slot_capacity,omitempty"`
 	HealthWriteFailed       bool               `json:"health_write_failed"`
 	AutopilotState          string             `json:"autopilot_state"`
 	Primary                 RoutingTierTarget  `json:"primary"`
@@ -459,6 +461,14 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 			out.OAuthCandidates++
 		}
 	}
+	out.OAuthSlotCapacity = out.OAuthCandidates * p.codexSeatConcurrencyLimit()
+	p.mu.Lock()
+	for _, pacer := range p.seatPacers {
+		if pacer != nil {
+			out.OAuthActiveLoad += pacer.inFlight + len(pacer.waiters)
+		}
+	}
+	p.mu.Unlock()
 	p.health.mu.Lock()
 	out.HealthWriteFailed = p.health.writeFailed
 	p.health.mu.Unlock()

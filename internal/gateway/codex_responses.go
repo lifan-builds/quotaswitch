@@ -432,7 +432,11 @@ func (s *Server) coolCodexCandidateWithAuth(cand CodexCandidate, status int, err
 	}
 	if cand.AuthMode != codex.AuthModeAPIKey {
 		if status == http.StatusTooManyRequests {
-			if tripped, reason := s.Pool.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent429, cand.ID, status, err.Error()); tripped {
+			var explicitReset time.Time
+			if wait, ok := codexExplicitRetryWait(s.Pool.now(), err); ok && wait > 0 {
+				explicitReset = s.Pool.now().Add(wait)
+			}
+			if tripped, reason := s.Pool.recordCodexOAuthCircuitEventWithReset(codex.OAuthCircuitEvent429, cand.ID, status, err.Error(), explicitReset); tripped {
 				s.logf("codex_oauth_circuit_breaker tripped=true reason=%q", reason)
 			}
 		} else if recordAuthCircuit && status == http.StatusUnauthorized {

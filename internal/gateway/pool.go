@@ -78,6 +78,7 @@ type seatHeadroomEntry struct {
 	owner            string
 	remainingPct     int
 	hasFiveHour      *bool
+	fiveHourResetAt  time.Time
 	updatedAt        time.Time
 	retryAt          time.Time
 	checkWeeklyReset bool
@@ -196,6 +197,10 @@ func (p *Pool) recordCodexCanarySuccess(seatID string) {
 }
 
 func (p *Pool) recordCodexOAuthCircuitEvent(eventType, seatID string, status int, detail string) (bool, string) {
+	return p.recordCodexOAuthCircuitEventWithReset(eventType, seatID, status, detail, time.Time{})
+}
+
+func (p *Pool) recordCodexOAuthCircuitEventWithReset(eventType, seatID string, status int, detail string, explicitReset time.Time) (bool, string) {
 	if p == nil || p.CodexStore == nil || strings.TrimSpace(seatID) == "" {
 		return false, ""
 	}
@@ -206,8 +211,41 @@ func (p *Pool) recordCodexOAuthCircuitEvent(eventType, seatID string, status int
 		p.CircuitBreaker = cb
 	}
 	p.mu.Unlock()
-	tripped, reason, _ := cb.Record(p.CodexStore, p.now(), eventType, seatID, status, detail)
+	now := p.now()
+	var nextReset time.Time
+	if eventType == codex.OAuthCircuitEvent429 {
+		nextReset = p.nextCodexFiveHourReset(now, explicitReset)
+	}
+	tripped, reason, _ := cb.RecordWithReset(p.CodexStore, now, eventType, seatID, status, detail, nextReset)
 	return tripped, reason
+}
+
+func (p *Pool) nextCodexFiveHourReset(now, explicitReset time.Time) time.Time {
+	var earliest time.Time
+	consider := func(t time.Time) {
+		if t.IsZero() || !t.After(now) {
+			return
+		}
+		if t.Sub(now) > codex.MaxCircuit429Cooldown {
+			return
+		}
+		if earliest.IsZero() || t.Before(earliest) {
+			earliest = t
+		}
+	}
+	consider(explicitReset)
+	p.mu.Lock()
+	for k, e := range p.seatHeadroom {
+		if !strings.HasPrefix(k, BackendCodex+":") {
+			continue
+		}
+		consider(e.fiveHourResetAt)
+		if e.remainingPct == 0 && e.hasFiveHour != nil && *e.hasFiveHour {
+			consider(e.retryAt)
+		}
+	}
+	p.mu.Unlock()
+	return earliest
 }
 
 func (p *Pool) codexSeatConcurrencyLimit() int {
@@ -832,6 +870,9 @@ func (p *Pool) updateSeatHeadroom(provider, id string, e seatHeadroomEntry) {
 	}
 	if e.hasFiveHour == nil {
 		e.hasFiveHour = prev.hasFiveHour
+	}
+	if e.fiveHourResetAt.IsZero() && prev.fiveHourResetAt.After(e.updatedAt) {
+		e.fiveHourResetAt = prev.fiveHourResetAt
 	}
 	p.seatHeadroom[key] = e
 	if p.alerts != nil && e.remainingPct < usage.LowHeadroomPercent {

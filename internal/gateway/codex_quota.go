@@ -54,6 +54,9 @@ func (e seatHeadroomEntry) quotaBlocked(canCheckReset bool) bool {
 func (p *Pool) observeCodexQuota(id, owner string, q codex.QuotaSnapshot, checkedReset bool) {
 	five := q.HasFiveHourWindow()
 	e := seatHeadroomEntry{owner: owner, remainingPct: q.MinRemainingPercent(), hasFiveHour: &five}
+	if q.FiveHour != nil && q.FiveHour.ResetsAt != nil {
+		e.fiveHourResetAt = *q.FiveHour.ResetsAt
+	}
 	if q.IncludedLimitReached || q.WeeklyResetPending {
 		e.remainingPct = 0
 	}

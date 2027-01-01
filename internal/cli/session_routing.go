@@ -47,6 +47,10 @@ func (d sessionDecision) lowHeadroom() bool {
 	return d.Five != nil && *d.Five < usage.LowHeadroomPercent || d.Weekly != nil && *d.Weekly < usage.LowHeadroomPercent
 }
 
+func (d sessionDecision) codexLowHeadroom() bool {
+	return d.Five != nil && *d.Five < codexAutoSpilloverHeadroomPct || d.Weekly != nil && *d.Weekly < codexAutoSpilloverHeadroomPct
+}
+
 type routingScore struct {
 	N     int
 	Score float64

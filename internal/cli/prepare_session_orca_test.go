@@ -895,3 +895,159 @@ func TestPrepareSessionLaunchLeadingOrcaExecutableToken(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareSessionAutoSpilloverOnLowHeadroomLoadAndRelay(t *testing.T) {
+	t.Run("low_headroom_below_20_spills_to_gemini_neon", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		for id, full := range provider.byID {
+			full.Groups = sessionGroups(85, 95)
+			provider.byID[id] = full
+		}
+		store, usage, addr := setupCodexPoolFixture(t, env, 15, 0)
+		app, out, stderr := env.app("")
+		app.UsageFull = provider
+		app.CodexStore, app.CodexUsage, app.GatewayListenAddr = store, usage, addr
+
+		var resp struct{ Data sessionDecision }
+		if code := app.Run([]string{"ops", "prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
+			t.Fatalf("low headroom spillover exit=%d out=%s stderr=%s", code, out, stderr)
+		}
+		d := resp.Data
+		if d.Decision != "fallback_gemini" || d.Agent != "antigravity" || d.Model != "gemini-4-neon" || d.Effort != "high" {
+			t.Fatalf("expected fallback_gemini to Gemini Neon, got %+v", d)
+		}
+		if len(d.Fallback) < 2 || d.Fallback[0].Pool != "codex_oauth" || d.Fallback[0].Reason != "low_headroom" {
+			t.Fatalf("expected codex_oauth low_headroom trace, got %+v", d.Fallback)
+		}
+	})
+
+	t.Run("low_headroom_codex_still_used_when_gemini_exhausted", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		for id, full := range provider.byID {
+			full.Groups = sessionGroups(0, 0)
+			provider.byID[id] = full
+		}
+		store, usage, addr := setupCodexPoolFixture(t, env, 15, 0)
+		app, out, stderr := env.app("")
+		app.UsageFull = provider
+		app.CodexStore, app.CodexUsage, app.GatewayListenAddr = store, usage, addr
+
+		var resp struct{ Data sessionDecision }
+		if code := app.Run([]string{"ops", "prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
+			t.Fatalf("last-resort codex exit=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if resp.Data.Decision != "fallback_codex" || resp.Data.Agent != "codex" {
+			t.Fatalf("expected last-resort fallback_codex when Gemini is exhausted, got %+v", resp.Data)
+		}
+	})
+
+	t.Run("exhausted_oauth_with_relay_prefers_healthy_gemini_in_auto", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		for id, full := range provider.byID {
+			full.Groups = sessionGroups(85, 95)
+			provider.byID[id] = full
+		}
+		store, usage, addr := setupCodexPoolFixture(t, env, 0, 0)
+		relayKey := "relay-auto-key"
+		if _, _, err := store.UpsertRelay(codex.RelayConfig{
+			Alias:   "openhands",
+			BaseURL: "https://llm-proxy.app.all-hands.dev/v1",
+			APIKey:  &relayKey,
+			Models:  []string{"gpt-6.3-astra"},
+		}, testNow); err != nil {
+			t.Fatal(err)
+		}
+
+		app, out, stderr := env.app("")
+		app.UsageFull = provider
+		app.CodexStore, app.CodexUsage, app.GatewayListenAddr = store, usage, addr
+		var resp struct{ Data sessionDecision }
+		if code := app.Run([]string{"ops", "prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
+			t.Fatalf("auto relay spillover exit=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if resp.Data.Decision != "fallback_gemini" || resp.Data.Agent != "antigravity" || resp.Data.Model != "gemini-4-neon" {
+			t.Fatalf("expected --auto to prefer healthy Gemini Neon over relay, got %+v", resp.Data)
+		}
+
+		// When Gemini is also exhausted, --auto falls back to the relay as last resort.
+		for id, full := range provider.byID {
+			full.Groups = sessionGroups(0, 0)
+			provider.byID[id] = full
+		}
+		app2, out2, stderr2 := env.app("")
+		app2.UsageFull = provider
+		app2.CodexStore, app2.CodexUsage, app2.GatewayListenAddr = store, usage, addr
+		var resp2 struct{ Data sessionDecision }
+		if code := app2.Run([]string{"ops", "prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || json.Unmarshal(out2.Bytes(), &resp2) != nil {
+			t.Fatalf("auto last-resort relay exit=%d out=%s stderr=%s", code, out2, stderr2)
+		}
+		if resp2.Data.Decision != "fallback_relay" || resp2.Data.Alias != "openhands" {
+			t.Fatalf("expected last-resort fallback_relay when Gemini is also exhausted, got %+v", resp2.Data)
+		}
+	})
+
+	t.Run("saturated_codex_load_spills_to_gemini_neon", func(t *testing.T) {
+		env, provider := sessionFixture(t)
+		for id, full := range provider.byID {
+			full.Groups = sessionGroups(85, 95)
+			provider.byID[id] = full
+		}
+		codexHome := filepath.Join(env.dir, "codex-home-sat")
+		t.Setenv("CODEX_HOME", codexHome)
+		store := codex.NewStore(filepath.Join(env.dir, "codex-switcher-sat"), codexHome)
+		ws := "ws-codex-sat"
+		idTok := makeCodexIDToken(t, "sat@example.com", "sub-sat", ws, "pro")
+		if _, _, err := store.UpsertTokens(codex.TokenData{
+			IDToken: idTok, AccessToken: "tok-sat", RefreshToken: "ref-sat", AccountID: &ws,
+		}, "codex_sat", true, testNow); err != nil {
+			t.Fatal(err)
+		}
+		wham := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":20,"reset_at":1792588800},"secondary_window":{"used_percent":20,"reset_at":1793107200}}}`))
+		}))
+		t.Cleanup(wham.Close)
+		usage := codex.NewUsageClient()
+		usage.UsageURL = wham.URL + "/usage"
+		usage.Now = func() time.Time { return testNow }
+
+		// Stub gateway reporting 1 ready Codex seat (capacity 2) with 2 active slots in use.
+		liveGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" {
+				w.Header().Set("X-Quotaswitch-Native-Codex", "1")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/health" {
+				_, _ = w.Write([]byte(`{"ok":true,"native_codex":true,"service":"quotaswitch-gateway"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(gateway.RoutingSummary{
+				CodexOAuthStatus:  codex.OAuthPoolStatusFull,
+				OAuthCandidates:   1,
+				OAuthActiveLoad:   2,
+				OAuthSlotCapacity: 2,
+			})
+		}))
+		t.Cleanup(liveGW.Close)
+		if err := codex.EnableCodexPool(codexHome, liveGW.URL); err != nil {
+			t.Fatal(err)
+		}
+		u, _ := url.Parse(liveGW.URL)
+
+		app, out, stderr := env.app("")
+		app.UsageFull = provider
+		app.CodexStore, app.CodexUsage, app.GatewayListenAddr = store, usage, u.Host
+		var resp struct{ Data sessionDecision }
+		if code := app.Run([]string{"ops", "prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
+			t.Fatalf("saturated spillover exit=%d out=%s stderr=%s", code, out, stderr)
+		}
+		if resp.Data.Decision != "fallback_gemini" || resp.Data.Agent != "antigravity" || resp.Data.Model != "gemini-4-neon" {
+			t.Fatalf("expected saturated Codex to spill to Gemini Neon, got %+v", resp.Data)
+		}
+		if len(resp.Data.Fallback) < 2 || resp.Data.Fallback[0].Reason != "codex_saturated" {
+			t.Fatalf("expected codex_saturated trace, got %+v", resp.Data.Fallback)
+		}
+	})
+}

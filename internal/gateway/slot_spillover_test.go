@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
 
 func TestCodexSeatSlotFIFOAndCancelHandoff(t *testing.T) {
@@ -335,5 +337,63 @@ func TestCodexBusySeatSpilloverSpreadsBoundSessionsWithoutLeakingKeys(t *testing
 	defer mu.Unlock()
 	if len(calls) != 1 || calls[0].auth != "Bearer tok-b" || calls[0].sessionID != spillRec.sessionID || calls[0].pck != spillRec.pck {
 		t.Fatalf("post-spillover turn did not stay sticky on seat-b: got=%+v want_sid=%q want_pck=%q", calls, spillRec.sessionID, spillRec.pck)
+	}
+}
+
+func TestGateway429StormUsesFiveHourResetAndReportsActiveLoad(t *testing.T) {
+	now := time.Date(2027, 1, 1, 23, 15, 0, 0, time.UTC)
+	_, pool, store := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {})
+	// Add a 3rd seat so 3 distinct seats form a majority for the 429 storm breaker.
+	data, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsC := "ws-seat-c"
+	data.Accounts = append(data.Accounts, codex.StoredAccount{
+		ID:       "seat-c",
+		Name:     "seat-c",
+		AuthMode: codex.AuthModeChatGPT,
+		AuthData: codex.AuthData{AccessToken: "tok-c", RefreshToken: "ref-c", AccountID: &wsC},
+	})
+	if err := store.Save(data); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify RoutingSummary reports OAuthActiveLoad and OAuthSlotCapacity accurately.
+	rel1, err := pool.acquireCodexSeatSlot(context.Background(), "seat-a", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel1()
+	rt, _, err := pool.RoutingSummary(store.CodexHome, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.OAuthCandidates != 3 || rt.OAuthSlotCapacity != 6 || rt.OAuthActiveLoad != 1 {
+		t.Fatalf("RoutingSummary load = (cands=%d cap=%d load=%d), want (3, 6, 1)", rt.OAuthCandidates, rt.OAuthSlotCapacity, rt.OAuthActiveLoad)
+	}
+
+	// Record a known 5h reset 4h40m away on seat-a via observeCodexQuota.
+	resetAt := now.Add(4*time.Hour + 40*time.Minute)
+	pool.observeCodexQuota("seat-a", data.Accounts[0].SeatDigest(), codex.QuotaSnapshot{
+		FiveHour: &codex.Window{RemainingPercent: 0, ResetsAt: &resetAt},
+	}, false)
+
+	// Trigger 429 storm across all 3 seats.
+	for i, seat := range []string{"seat-a", "seat-b", "seat-c"} {
+		tripped, _ := pool.recordCodexOAuthCircuitEventWithReset(codex.OAuthCircuitEvent429, seat, 429, "usage_limit_reached", time.Time{})
+		if tripped != (i == 2) {
+			t.Fatalf("seat %s tripped=%t, want %t", seat, tripped, i == 2)
+		}
+	}
+	gate, status := store.OAuthGate(now.Add(time.Minute))
+	if status != codex.OAuthPoolStatusDisabled || gate == nil || !gate.AutoRecover || gate.CooldownKind != codex.OAuthCooldownKindQuotaReset {
+		t.Fatalf("429 storm gate = (%+v, %q), want disabled auto_recover quota_reset", gate, status)
+	}
+	if gate.CooldownUntil == nil || !gate.CooldownUntil.Equal(resetAt) {
+		t.Fatalf("429 storm cooldown_until = %v, want %v", gate.CooldownUntil, resetAt)
+	}
+	if _, postStatus := store.OAuthGate(resetAt); postStatus != codex.OAuthPoolStatusFull {
+		t.Fatalf("gate did not auto-recover at 5h reset: status=%q", postStatus)
 	}
 }

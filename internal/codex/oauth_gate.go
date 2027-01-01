@@ -25,10 +25,16 @@ const (
 	OAuthPoolStatusCanary   = "canary"
 
 	DefaultCooldownDuration   = 72 * time.Hour
+	DefaultCircuit429Cooldown = 20 * time.Minute
+	MaxCircuit429Cooldown     = 5*time.Hour + 30*time.Minute
 	DefaultCanaryConfirmDelay = 20 * time.Minute
 	MinCanaryConfirmDelay     = 15 * time.Minute
 	MaxCanaryConfirmDelay     = 30 * time.Minute
 	MaxCanaryTelemetryAge     = 30 * time.Minute
+
+	OAuthCooldownKindDowngrade  = "downgrade"
+	OAuthCooldownKindBanWave    = "ban_wave"
+	OAuthCooldownKindQuotaReset = "quota_reset"
 
 	DefaultCircuit429Window        = 5 * time.Minute
 	DefaultCircuit429DistinctSeats = 3
@@ -80,6 +86,8 @@ type OAuthPoolGate struct {
 	Status           string           `json:"status"`
 	Reason           string           `json:"reason,omitempty"`
 	ItemRef          string           `json:"item_ref,omitempty"`
+	CooldownKind     string           `json:"cooldown_kind,omitempty"`
+	AutoRecover      bool             `json:"auto_recover,omitempty"`
 	DisabledAt       *time.Time       `json:"disabled_at,omitempty"`
 	CooldownUntil    *time.Time       `json:"cooldown_until,omitempty"`
 	CanarySeatID     string           `json:"canary_seat_id,omitempty"`
@@ -255,6 +263,9 @@ func (g *OAuthPoolGate) EffectiveStatus(now time.Time) string {
 	}
 	switch strings.ToLower(strings.TrimSpace(g.Status)) {
 	case OAuthPoolStatusDisabled:
+		if g.AutoRecover && g.CooldownUntil != nil && !now.Before(*g.CooldownUntil) {
+			return OAuthPoolStatusFull
+		}
 		return OAuthPoolStatusDisabled
 	case OAuthPoolStatusCanary:
 		if g.CooldownUntil != nil && now.Before(*g.CooldownUntil) {
@@ -298,6 +309,18 @@ func (g *OAuthPoolGate) AllowsSeat(acct StoredAccount, now time.Time) bool {
 
 // Disable transitions the gate to disabled with a mandatory cooldown deadline.
 func (g *OAuthPoolGate) Disable(now, cooldownUntil time.Time, reason, itemRef string) {
+	kind := ""
+	if strings.TrimSpace(itemRef) != "" {
+		kind = OAuthCooldownKindDowngrade
+	}
+	g.DisableWithPolicy(now, cooldownUntil, reason, itemRef, kind, false)
+}
+
+// DisableWithPolicy transitions the gate to disabled with an explicit cooldown
+// kind and auto-recovery policy. Confirmed downgrade locks (Item 633) and 401
+// ban waves always use autoRecover=false; temporary 429 quota-reset pauses use
+// autoRecover=true so OAuth resumes automatically at the next 5h seat reset.
+func (g *OAuthPoolGate) DisableWithPolicy(now, cooldownUntil time.Time, reason, itemRef, cooldownKind string, autoRecover bool) {
 	nowUTC := now.UTC()
 	if cooldownUntil.IsZero() {
 		cooldownUntil = now.Add(DefaultCooldownDuration)
@@ -306,6 +329,8 @@ func (g *OAuthPoolGate) Disable(now, cooldownUntil time.Time, reason, itemRef st
 	g.Status = OAuthPoolStatusDisabled
 	g.Reason = strings.TrimSpace(reason)
 	g.ItemRef = strings.TrimSpace(itemRef)
+	g.CooldownKind = strings.TrimSpace(cooldownKind)
+	g.AutoRecover = autoRecover
 	g.DisabledAt = &nowUTC
 	g.CooldownUntil = &cooldownUntil
 	g.CanarySeatID = ""
@@ -322,16 +347,35 @@ func (g *OAuthPoolGate) Disable(now, cooldownUntil time.Time, reason, itemRef st
 // Trip disables the gate due to an automatic circuit-breaker event without
 // shortening any longer active cooldown window.
 func (g *OAuthPoolGate) Trip(now time.Time, cooldown time.Duration, reason string) {
+	g.TripWithPolicy(now, cooldown, reason, g.ItemRef, "", false)
+}
+
+// TripWithPolicy disables the gate due to an automatic circuit-breaker event
+// with explicit cooldown kind and auto-recovery semantics, without shortening
+// any longer active cooldown window.
+func (g *OAuthPoolGate) TripWithPolicy(now time.Time, cooldown time.Duration, reason, itemRef, cooldownKind string, autoRecover bool) {
 	if cooldown <= 0 {
-		cooldown = DefaultCooldownDuration
+		if autoRecover {
+			cooldown = DefaultCircuit429Cooldown
+		} else {
+			cooldown = DefaultCooldownDuration
+		}
 	}
 	deadline := now.Add(cooldown)
 	if g.CooldownUntil != nil && g.CooldownUntil.After(deadline) {
 		deadline = *g.CooldownUntil
+		if !g.AutoRecover {
+			autoRecover = false
+			if g.CooldownKind != "" {
+				cooldownKind = g.CooldownKind
+			}
+			if g.ItemRef != "" {
+				itemRef = g.ItemRef
+			}
+		}
 	}
 	prevTrips := g.TripCount
-	itemRef := g.ItemRef
-	g.Disable(now, deadline, reason, itemRef)
+	g.DisableWithPolicy(now, deadline, reason, itemRef, cooldownKind, autoRecover)
 	nowUTC := now.UTC()
 	g.TripCount = prevTrips + 1
 	g.LastTrippedAt = &nowUTC
@@ -356,6 +400,8 @@ func (g *OAuthPoolGate) StartCanary(now time.Time, seatID, seatName string, conf
 	confirmAt := nowUTC.Add(confirmDelay)
 	g.Version = 1
 	g.Status = OAuthPoolStatusCanary
+	g.AutoRecover = false
+	g.CooldownKind = ""
 	g.CanarySeatID = seatID
 	g.CanarySeatName = strings.TrimSpace(seatName)
 	g.CanaryStartedAt = &nowUTC
@@ -474,6 +520,8 @@ func (g *OAuthPoolGate) ConfirmFull(now time.Time, canaryHealthy bool) error {
 	}
 	nowUTC := now.UTC()
 	g.Status = OAuthPoolStatusFull
+	g.AutoRecover = false
+	g.CooldownKind = ""
 	g.ConfirmedAt = &nowUTC
 	g.MaxSeats = 0
 	g.UpdatedAt = nowUTC
@@ -568,9 +616,16 @@ func (s *Store) RecordCanaryFailure(now time.Time, seatID string, status int, re
 }
 
 // TripOAuthGate atomically transitions codex_oauth_gate.json back to disabled
-// on an automatic circuit-breaker trip. If the gate is already disabled or
+// on an automatic circuit-breaker event. If the gate is already disabled or
 // unreadable (already failing closed), it leaves the existing file intact.
 func (s *Store) TripOAuthGate(now time.Time, cooldown time.Duration, reason string) (*OAuthPoolGate, bool, error) {
+	return s.TripOAuthGateWithPolicy(now, cooldown, reason, "", "", false, true)
+}
+
+// TripOAuthGateWithPolicy atomically transitions codex_oauth_gate.json to
+// disabled with explicit cooldown kind and auto-recovery policy. When
+// preserveItemRef is true, any existing gate item_ref is preserved.
+func (s *Store) TripOAuthGateWithPolicy(now time.Time, cooldown time.Duration, reason, itemRef, cooldownKind string, autoRecover, preserveItemRef bool) (*OAuthPoolGate, bool, error) {
 	if s == nil {
 		return nil, false, nil
 	}
@@ -605,7 +660,10 @@ func (s *Store) TripOAuthGate(now time.Time, cooldown time.Duration, reason stri
 	if gate == nil {
 		gate = &OAuthPoolGate{Version: 1}
 	}
-	gate.Trip(now, cooldown, reason)
+	if preserveItemRef && itemRef == "" {
+		itemRef = gate.ItemRef
+	}
+	gate.TripWithPolicy(now, cooldown, reason, itemRef, cooldownKind, autoRecover)
 	if err := s.saveOAuthPoolGateLocked(gate); err != nil {
 		return nil, false, err
 	}
@@ -623,6 +681,7 @@ type OAuthCircuitBreakerConfig struct {
 	DistinctSeats401 int
 	Canary401        int
 	Cooldown         time.Duration
+	Cooldown429      time.Duration
 }
 
 func DefaultOAuthCircuitBreakerConfig() OAuthCircuitBreakerConfig {
@@ -635,6 +694,7 @@ func DefaultOAuthCircuitBreakerConfig() OAuthCircuitBreakerConfig {
 		DistinctSeats401: DefaultCircuit401DistinctSeats,
 		Canary401:        DefaultCanary401Threshold,
 		Cooldown:         DefaultCooldownDuration,
+		Cooldown429:      DefaultCircuit429Cooldown,
 	}
 }
 
@@ -679,6 +739,9 @@ func NewOAuthCircuitBreaker(cfg OAuthCircuitBreakerConfig) *OAuthCircuitBreaker 
 	if cfg.Cooldown <= 0 {
 		cfg.Cooldown = def.Cooldown
 	}
+	if cfg.Cooldown429 <= 0 {
+		cfg.Cooldown429 = def.Cooldown429
+	}
 	return &OAuthCircuitBreaker{cfg: cfg}
 }
 
@@ -700,6 +763,15 @@ func pruneCircuitEvents(events []circuitEvent, now time.Time, window time.Durati
 // trips the persisted OAuthPoolGate back to disabled if storm/ban-wave
 // thresholds are reached.
 func (cb *OAuthCircuitBreaker) Record(store *Store, now time.Time, eventType, seatID string, status int, detail string) (bool, string, error) {
+	return cb.RecordWithReset(store, now, eventType, seatID, status, detail, time.Time{})
+}
+
+// RecordWithReset behaves like Record while allowing callers to supply the
+// earliest upcoming 5h seat reset timestamp for 429-storm recovery. Full-pool
+// 429 storms pause OAuth only until nextResetAt (or Cooldown429 when unknown)
+// with auto-recovery enabled, reserving the 72h hard lock for confirmed
+// downgrade locks (Item 633), 401 ban waves, and failed canary checks.
+func (cb *OAuthCircuitBreaker) RecordWithReset(store *Store, now time.Time, eventType, seatID string, status int, detail string, nextResetAt time.Time) (bool, string, error) {
 	if cb == nil || store == nil {
 		return false, "", nil
 	}
@@ -714,6 +786,10 @@ func (cb *OAuthCircuitBreaker) Record(store *Store, now time.Time, eventType, se
 
 	var shouldTrip bool
 	var reason string
+	var cooldown time.Duration
+	var cooldownKind string
+	var autoRecover bool
+	preserveItemRef := true
 
 	cb.mu.Lock()
 	switch eventType {
@@ -751,6 +827,25 @@ func (cb *OAuthCircuitBreaker) Record(store *Store, now time.Time, eventType, se
 		if shouldTrip {
 			reason = fmt.Sprintf("circuit breaker tripped: 429 storm (%d events across %d seats in %s)", total, distinct, cb.cfg.Window429)
 			cb.events429 = nil
+			if inCanary {
+				cooldown = cb.cfg.Cooldown
+				cooldownKind = OAuthCooldownKindDowngrade
+				autoRecover = false
+				preserveItemRef = true
+			} else {
+				cooldown = cb.cfg.Cooldown429
+				if !nextResetAt.IsZero() && nextResetAt.After(now) {
+					if wait := nextResetAt.Sub(now); wait > cooldown {
+						cooldown = wait
+					}
+				}
+				if cooldown > MaxCircuit429Cooldown {
+					cooldown = MaxCircuit429Cooldown
+				}
+				cooldownKind = OAuthCooldownKindQuotaReset
+				autoRecover = true
+				preserveItemRef = false
+			}
 		}
 	case OAuthCircuitEvent401:
 		cb.events401 = append(cb.events401, circuitEvent{at: now, seatID: strings.TrimSpace(seatID)})
@@ -761,14 +856,17 @@ func (cb *OAuthCircuitBreaker) Record(store *Store, now time.Time, eventType, se
 			shouldTrip = true
 			reason = fmt.Sprintf("circuit breaker tripped: 401 ban wave (%d events across %d seats in %s)", total, distinct, cb.cfg.Window401)
 			cb.events401 = nil
+			cooldown = cb.cfg.Cooldown
+			cooldownKind = OAuthCooldownKindBanWave
+			autoRecover = false
+			preserveItemRef = true
 		}
 	}
-	cooldown := cb.cfg.Cooldown
 	cb.mu.Unlock()
 
 	if !shouldTrip {
 		return false, "", nil
 	}
-	_, tripped, err := store.TripOAuthGate(now, cooldown, reason)
+	_, tripped, err := store.TripOAuthGateWithPolicy(now, cooldown, reason, "", cooldownKind, autoRecover, preserveItemRef)
 	return tripped, reason, err
 }

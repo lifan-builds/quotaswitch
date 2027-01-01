@@ -581,4 +581,123 @@ func TestOAuthCircuitBreakerTripsOn429StormAnd401BanWave(t *testing.T) {
 			t.Fatalf("existing lock altered: %+v", loaded)
 		}
 	})
+
+	t.Run("429_storm_uses_5h_reset_and_auto_recovers_without_72h_lock", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		// Seed a previously confirmed gate carrying a historical item_ref="633".
+		past := now.Add(-100 * time.Hour)
+		seed := &OAuthPoolGate{
+			Version:     1,
+			Status:      OAuthPoolStatusFull,
+			ItemRef:     "633",
+			ConfirmedAt: &past,
+			UpdatedAt:   past,
+		}
+		if err := store.SaveOAuthPoolGate(seed); err != nil {
+			t.Fatal(err)
+		}
+		data := &AccountsStore{}
+		for _, id := range []string{"seat-1", "seat-2", "seat-3"} {
+			data.Accounts = append(data.Accounts, StoredAccount{ID: id, AuthMode: AuthModeChatGPT})
+		}
+		if err := store.Save(data); err != nil {
+			t.Fatal(err)
+		}
+
+		cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
+		resetAt := now.Add(4*time.Hour + 30*time.Minute)
+		for i, seat := range []string{"seat-1", "seat-2"} {
+			tripped, _, err := cb.RecordWithReset(store, now.Add(time.Duration(i)*time.Second), OAuthCircuitEvent429, seat, 429, "usage_limit_reached", resetAt)
+			if err != nil || tripped {
+				t.Fatalf("seat %s tripped=%t err=%v, want false/nil", seat, tripped, err)
+			}
+		}
+		tripAt := now.Add(10 * time.Second)
+		tripped, reason, err := cb.RecordWithReset(store, tripAt, OAuthCircuitEvent429, "seat-3", 429, "usage_limit_reached", resetAt)
+		if err != nil || !tripped || !strings.Contains(reason, "429 storm") {
+			t.Fatalf("3rd distinct seat 429 = (tripped=%t, reason=%q, err=%v), want tripped 429 storm", tripped, reason, err)
+		}
+
+		gate, status := store.OAuthGate(tripAt.Add(time.Minute))
+		if status != OAuthPoolStatusDisabled || gate == nil {
+			t.Fatalf("during 5h reset pause gate=(%+v, %q), want disabled", gate, status)
+		}
+		if !gate.AutoRecover || gate.CooldownKind != OAuthCooldownKindQuotaReset || gate.ItemRef != "" {
+			t.Fatalf("429 storm gate policy = (auto_recover=%t kind=%q item_ref=%q), want (true, quota_reset, empty)", gate.AutoRecover, gate.CooldownKind, gate.ItemRef)
+		}
+		if gate.CooldownUntil == nil || !gate.CooldownUntil.Equal(resetAt) {
+			t.Fatalf("429 storm cooldown_until = %v, want 5h reset %v (not 72h)", gate.CooldownUntil, resetAt)
+		}
+
+		// Once the 5h reset elapses, OAuth MUST auto-recover to full without manual canary/confirm.
+		_, postStatus := store.OAuthGate(resetAt)
+		if postStatus != OAuthPoolStatusFull {
+			t.Fatalf("post-5h-reset effective status = %q, want full", postStatus)
+		}
+	})
+
+	t.Run("429_storm_without_reset_uses_short_backoff_and_caps_above_5h30m", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			resetAt  time.Time
+			wantWait time.Duration
+		}{
+			{"unknown_reset_uses_20m", time.Time{}, DefaultCircuit429Cooldown},
+			{"weekly_7d_reset_capped_at_5h30m", now.Add(7 * 24 * time.Hour), MaxCircuit429Cooldown},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+				data := &AccountsStore{}
+				for _, id := range []string{"seat-1", "seat-2", "seat-3"} {
+					data.Accounts = append(data.Accounts, StoredAccount{ID: id, AuthMode: AuthModeChatGPT})
+				}
+				if err := store.Save(data); err != nil {
+					t.Fatal(err)
+				}
+				cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
+				for i, seat := range []string{"seat-1", "seat-2", "seat-3"} {
+					tripped, _, err := cb.RecordWithReset(store, now, OAuthCircuitEvent429, seat, 429, "rate_limit_exceeded", tc.resetAt)
+					if err != nil || tripped != (i == 2) {
+						t.Fatalf("seat %s tripped=%t err=%v", seat, tripped, err)
+					}
+				}
+				gate, _ := store.OAuthGate(now.Add(time.Minute))
+				if gate == nil || !gate.AutoRecover || gate.CooldownUntil == nil {
+					t.Fatalf("unexpected gate: %+v", gate)
+				}
+				if got := gate.CooldownUntil.Sub(now); got != tc.wantWait {
+					t.Fatalf("cooldown wait = %s, want %s", got, tc.wantWait)
+				}
+			})
+		}
+	})
+
+	t.Run("downgrade_and_401_locks_stay_72h_without_auto_recover", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		g := &OAuthPoolGate{}
+		g.Disable(now, now.Add(DefaultCooldownDuration), "confirmed downgrade", "633")
+		if err := store.SaveOAuthPoolGate(g); err != nil {
+			t.Fatal(err)
+		}
+		loaded, status := store.OAuthGate(now.Add(80 * time.Hour))
+		if status != OAuthPoolStatusDisabled || loaded.AutoRecover || loaded.CooldownKind != OAuthCooldownKindDowngrade {
+			t.Fatalf("downgrade lock after 80h = (%+v, %q), want disabled without auto-recover", loaded, status)
+		}
+
+		dir2 := t.TempDir()
+		store2 := NewStore(filepath.Join(dir2, "switcher"), filepath.Join(dir2, "codex"))
+		cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
+		_, _, _ = cb.Record(store2, now, OAuthCircuitEvent401, "seat-1", 401, "token_revoked")
+		tripped, _, err := cb.Record(store2, now.Add(time.Minute), OAuthCircuitEvent401, "seat-2", 401, "token_revoked")
+		if err != nil || !tripped {
+			t.Fatalf("401 ban wave tripped=%t err=%v", tripped, err)
+		}
+		loaded2, status2 := store2.OAuthGate(now.Add(80 * time.Hour))
+		if status2 != OAuthPoolStatusDisabled || loaded2.AutoRecover || loaded2.CooldownKind != OAuthCooldownKindBanWave {
+			t.Fatalf("401 ban wave after 80h = (%+v, %q), want disabled without auto-recover", loaded2, status2)
+		}
+	})
 }

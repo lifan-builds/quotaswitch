@@ -54,6 +54,9 @@ func (a *App) emitCodexGate(store *codex.Store, gate *codex.OAuthPoolGate, now t
 		if gate.CooldownUntil != nil {
 			fmt.Fprintf(a.Out, "  cooldown_until: %s\n", gate.CooldownUntil.Format(time.RFC3339))
 		}
+		if gate.CooldownKind != "" {
+			fmt.Fprintf(a.Out, "  cooldown_kind:  %s (auto_recover=%t)\n", gate.CooldownKind, gate.AutoRecover)
+		}
 		if gate.CanarySeatID != "" {
 			fmt.Fprintf(a.Out, "  canary_seat:    %s (%s)\n", gate.CanarySeatName, gate.CanarySeatID)
 		}
@@ -100,6 +103,8 @@ func (a *App) cmdCodexGateDisable(args []string) int {
 	untilRaw := fs.String("until", "", "RFC3339 cooldown deadline (default: now + 72h)")
 	reason := fs.String("reason", "Item 633 72h zero-traffic cooldown", "reason for disabling Codex OAuth pool")
 	itemRef := fs.String("item", "633", "tracking item reference")
+	kind := fs.String("kind", "", "cooldown kind (downgrade, ban_wave, quota_reset)")
+	autoRecover := fs.Bool("auto-recover", false, "automatically restore full pool once cooldown_until elapses")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
@@ -117,7 +122,15 @@ func (a *App) cmdCodexGateDisable(args []string) int {
 		cooldownUntil = parsed
 	}
 	gate := &codex.OAuthPoolGate{}
-	gate.Disable(now, cooldownUntil, *reason, *itemRef)
+	if *autoRecover || strings.TrimSpace(*kind) != "" {
+		k := strings.TrimSpace(*kind)
+		if k == "" && *autoRecover {
+			k = codex.OAuthCooldownKindQuotaReset
+		}
+		gate.DisableWithPolicy(now, cooldownUntil, *reason, *itemRef, k, *autoRecover)
+	} else {
+		gate.Disable(now, cooldownUntil, *reason, *itemRef)
+	}
 	if err := store.SaveOAuthPoolGate(gate); err != nil {
 		return a.failCode("codex_gate_error", "", "could not save Codex OAuth gate: %v", err)
 	}

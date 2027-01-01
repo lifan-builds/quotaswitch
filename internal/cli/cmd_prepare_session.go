@@ -28,11 +28,12 @@ import (
 )
 
 const (
-	defaultOrcaGeminiModel = gateway.DefaultAgyModel
-	defaultOrcaCodexModel  = gateway.DefaultCodexModel
-	defaultOrcaEffort      = "high"
-	defaultOrcaCodexEffort = codex.GPTEffort
-	launchLedgerRetention  = 7 * 24 * time.Hour
+	defaultOrcaGeminiModel        = gateway.DefaultAgyModel
+	defaultOrcaCodexModel         = gateway.DefaultCodexModel
+	defaultOrcaEffort             = "high"
+	defaultOrcaCodexEffort        = codex.GPTEffort
+	codexAutoSpilloverHeadroomPct = 20
+	launchLedgerRetention         = 7 * 24 * time.Hour
 )
 
 type sessionPoolAttempt struct {
@@ -558,7 +559,25 @@ func probeCodexRouting(url string) (gateway.RoutingSummary, bool) {
 	return routing, ok
 }
 
+func codexRoutingHasRelay(routing gateway.RoutingSummary, model string) bool {
+	relays := routing.CodexRelays
+	if len(relays) == 0 && routing.CodexRelay != nil {
+		relays = []gateway.CodexRelayTarget{*routing.CodexRelay}
+	}
+	for i := range relays {
+		if relays[i].SupportsModel(model) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) chooseCodexSession(successDecision string) (sessionDecision, bool) {
+	d, _, ok := a.chooseCodexSessionWithRouting(successDecision, true)
+	return d, ok
+}
+
+func (a *App) chooseCodexSessionWithRouting(successDecision string, allowRelay bool) (sessionDecision, gateway.RoutingSummary, bool) {
 	const model, effort = defaultOrcaCodexModel, defaultOrcaCodexEffort
 	d := sessionDecision{
 		Bucket:   "codex_oauth",
@@ -569,29 +588,29 @@ func (a *App) chooseCodexSession(successDecision string) (sessionDecision, bool)
 	}
 	if a.CodexStore == nil || !a.CodexStore.Exists() {
 		d.Decision = "codex_unavailable"
-		return d, false
+		return d, gateway.RoutingSummary{}, false
 	}
 	url := codex.CodexPoolURL(a.gatewayCodexHome())
 	if url == "" {
 		d.Decision = "codex_unpooled"
-		return d, false
+		return d, gateway.RoutingSummary{}, false
 	}
 	liveAuth, err := a.CodexStore.ReadLiveAuth()
 	if err != nil || strings.TrimSpace(liveAuth.BearerToken()) == "" {
 		d.Decision = "codex_logged_out"
-		return d, false
+		return d, gateway.RoutingSummary{}, false
 	}
 	routing, ok := probeCodexRouting(url)
 	if !ok {
 		d.Decision = "gateway_unavailable"
-		return d, false
+		return d, gateway.RoutingSummary{}, false
 	}
 	// Strict 3-tier order: (1) official Codex OAuth -> (2) official OpenAI API credits -> (3) third-party relays.
 	d.Decision = "codex_exhausted"
 	if routing.OAuthCandidates > 0 {
 		d, ok = a.chooseOAuthSeat(d, successDecision)
 		if ok {
-			return d, true
+			return d, routing, true
 		}
 	}
 	if credit := routing.CodexCredit; credit != nil {
@@ -602,7 +621,10 @@ func (a *App) chooseCodexSession(successDecision string) (sessionDecision, bool)
 		d.Decision = "fallback_api_credits"
 		d.OrcaArgs = orcaArgsForSelection(d.Agent, model, effort)
 		d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Available: true})
-		return d, true
+		return d, routing, true
+	}
+	if !allowRelay {
+		return d, routing, false
 	}
 	relays := routing.CodexRelays
 	if len(relays) == 0 && routing.CodexRelay != nil {
@@ -618,7 +640,7 @@ func (a *App) chooseCodexSession(successDecision string) (sessionDecision, bool)
 		}
 		if matched == nil {
 			d.Decision = "relay_model_unsupported"
-			return d, false
+			return d, routing, false
 		}
 		d.Fallback = append(d.Fallback,
 			sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Reason: d.Decision},
@@ -634,9 +656,9 @@ func (a *App) chooseCodexSession(successDecision string) (sessionDecision, bool)
 		d.Model = model
 		d.OrcaArgs = orcaArgsForSelection(d.Agent, model, effort)
 		d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Available: true})
-		return d, true
+		return d, routing, true
 	}
-	return d, false
+	return d, routing, false
 }
 
 func (a *App) chooseOAuthSeat(d sessionDecision, successDecision string) (sessionDecision, bool) {
@@ -741,47 +763,60 @@ func (a *App) prepareAutoSession(work, effort, session string, routing *SessionR
 		pools[0], pools[1] = codexPool, gemini
 	}
 
+	codexLastResortQueued := false
 	for i := 0; i < len(pools); i++ {
-		preferHealthy := routing != nil && i == 0 && pools[1].Eligible
-		attempt := &pools[i]
-		if !attempt.Eligible {
-			attempt.Reason = "ineligible_for_" + work
+		preferHealthy := i == 0 && pools[1].Eligible
+		if !pools[i].Eligible {
+			pools[i].Reason = "ineligible_for_" + work
 			continue
 		}
 		var d sessionDecision
 		var ready bool
-		if attempt.Agent == "codex" {
+		if pools[i].Agent == "codex" {
 			decision := "primary_codex"
 			if i > 0 {
 				decision = "fallback_codex"
 			}
-			d, ready = a.chooseCodexSession(decision)
-			if ready && preferHealthy && d.lowHeadroom() {
-				d.Decision = "low_headroom"
-				ready = false
+			allowRelay := !preferHealthy
+			var rt gateway.RoutingSummary
+			d, rt, ready = a.chooseCodexSessionWithRouting(decision, allowRelay)
+			if ready && preferHealthy && d.Bucket == "codex_oauth" {
+				if d.codexLowHeadroom() {
+					d.Decision = "low_headroom"
+					ready = false
+				} else if rt.OAuthSlotCapacity > 0 && rt.OAuthActiveLoad >= rt.OAuthSlotCapacity {
+					d.Decision = "codex_saturated"
+					ready = false
+				}
+			}
+			if !ready && preferHealthy && !codexLastResortQueued {
+				if d.Decision == "low_headroom" || d.Decision == "codex_saturated" || codexRoutingHasRelay(rt, defaultOrcaCodexModel) {
+					codexLastResortQueued = true
+					pools = append(pools, sessionPoolAttempt{Pool: pools[i].Pool, Agent: pools[i].Agent, Eligible: true})
+				}
 			}
 		} else {
 			var fatal int
-			d, fatal, ready = a.acquireAgySession(attempt.Pool, attempt.Agent, geminiModel, geminiEffort, session, readonly, preferHealthy, running)
+			d, fatal, ready = a.acquireAgySession(pools[i].Pool, pools[i].Agent, geminiModel, geminiEffort, session, readonly, preferHealthy, running)
 			if fatal != 0 {
 				return d, fatal, false
 			}
 			if ready && i > 0 {
 				d.Decision = "fallback_gemini"
 			}
+			if !ready && preferHealthy && d.Decision == "low_headroom" {
+				// Keep a usable low seat as a last resort without taking its lease yet.
+				pools = append(pools, sessionPoolAttempt{Pool: pools[i].Pool, Agent: pools[i].Agent, Eligible: true})
+			}
 		}
 		if !ready {
-			attempt.Reason = d.Decision
-			if preferHealthy && d.Decision == "low_headroom" {
-				// Keep a usable low seat as a last resort without taking its lease yet.
-				pools = append(pools, sessionPoolAttempt{Pool: attempt.Pool, Agent: attempt.Agent, Eligible: true})
-			}
+			pools[i].Reason = d.Decision
 			if routing != nil {
-				routing.Reason += " " + attempt.Pool + "=" + d.Decision
+				routing.Reason += " " + pools[i].Pool + "=" + d.Decision
 			}
 			continue
 		}
-		attempt.Available = true
+		pools[i].Available = true
 		d.Work = work
 		d.SessionRouting = routing
 		if len(d.Fallback) > 0 {
