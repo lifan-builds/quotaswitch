@@ -4,6 +4,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"maps"
 	"math"
 	"strings"
@@ -19,6 +20,7 @@ const (
 	creditReserveBackgroundUSD = 0.15
 	creditReserveImageUSD      = 0.25
 	creditReservePlatformUSD   = 0.05
+	creditReserveJobUSD        = 2.00
 )
 
 func creditReserveForTier(tier string) float64 {
@@ -34,6 +36,39 @@ func creditReserveForModel(model, tier string) float64 {
 		return creditReserveBackgroundUSD
 	}
 	return creditReservePrimaryUSD
+}
+
+// creditReserveForRequest scales the atomic in-flight reservation to cover the
+// worst-case uncached token spend implied by input payload size and explicit
+// output token caps so large requests cannot cross the safety floor.
+func creditReserveForRequest(model, tier string, rawBody []byte) float64 {
+	base := creditReserveForModel(model, tier)
+	if len(rawBody) == 0 {
+		return base
+	}
+	var req struct {
+		MaxOutputTokens     int `json:"max_output_tokens"`
+		MaxCompletionTokens int `json:"max_completion_tokens"`
+		MaxTokens           int `json:"max_tokens"`
+		N                   int `json:"n"`
+	}
+	_ = json.Unmarshal(rawBody, &req)
+	n := req.N
+	if n < 1 {
+		n = 1
+	}
+	maxOut := max(req.MaxOutputTokens, max(req.MaxCompletionTokens, req.MaxTokens))
+	if maxOut < 0 {
+		maxOut = 0
+	}
+	estInput := (len(rawBody) + 2) / 3
+	estOutput := maxOut * n
+	estCost := codex.EstimateTokenCostUSD(model, estInput, 0, estOutput, false)
+	floor := base * float64(n)
+	if estCost > floor {
+		return estCost
+	}
+	return floor
 }
 
 type creditReservation struct {
@@ -139,12 +174,12 @@ func (s AccountCreditStatus) spendable(minReserveUSD float64) bool {
 		return false
 	}
 	if s.rawGrantUSD <= 0 {
-		return true
+		return s.IsRelay
 	}
 	if s.IsRelay {
 		return s.rawUsableUSD > 0
 	}
-	return s.rawUsableUSD > 0 && s.rawUsableUSD+1e-9 >= minReserveUSD
+	return s.ExpiresAt != nil && s.rawUsableUSD > 0 && s.rawUsableUSD+1e-9 >= minReserveUSD
 }
 
 type CreditsReport struct {
@@ -212,21 +247,36 @@ func (p *Pool) creditBudgetBlockedLocked(acct codex.StoredAccount, native bool, 
 		return true, codex.CreditEntry{}
 	}
 	if p.CodexStore == nil {
-		return false, codex.CreditEntry{}
+		return !acct.IsRelay(), codex.CreditEntry{}
+	}
+	if !acct.IsRelay() {
+		data, err := p.CodexStore.Load()
+		if err != nil {
+			return true, codex.CreditEntry{}
+		}
+		if live := data.ByID(acct.ID); live != nil {
+			acct = *live
+		}
+		if acct.SubscriptionExpiresAt == nil || !acct.SubscriptionExpiresAt.After(now) {
+			return true, codex.CreditEntry{}
+		}
+		if conflictingCreditRoutes(data.Accounts, now)[acct.ID] {
+			return true, codex.CreditEntry{}
+		}
 	}
 	ledger, err := p.CodexStore.LoadCreditLedger()
 	if err != nil {
-		return native, codex.CreditEntry{}
+		return true, codex.CreditEntry{}
 	}
 	entry, _ := ledger.Lookup(acct)
-	if entry.Exhausted {
+	if entry.Exhausted || (!acct.IsRelay() && acct.SubscriptionExpiresAt == nil) {
 		return true, entry
 	}
 	if entry.GrantUSD <= 0 {
 		if acct.IsRelay() {
 			return false, entry
 		}
-		return native, entry
+		return true, entry
 	}
 	usable := entry.UsableUSDForAccount(acct, now) - p.inFlightCredit[acct.ID]
 	if acct.IsRelay() {
@@ -301,11 +351,44 @@ func (p *Pool) CreditsSummary() (*CreditsReport, error) {
 	return p.creditForecast(data.Accounts, ledger, inFlight, now), nil
 }
 
+// conflictingCreditRoutes quarantines non-expired official API-key accounts
+// that share an OpenAI organization ID or API key, because separate ledger
+// rows for one billing org cannot enforce an independent safety floor.
+func conflictingCreditRoutes(accounts []codex.StoredAccount, now time.Time) map[string]bool {
+	owners := make(map[string]string)
+	conflicts := make(map[string]bool)
+	for _, a := range accounts {
+		if a.AuthMode != codex.AuthModeAPIKey || a.IsRelay() || (a.SubscriptionExpiresAt != nil && !a.SubscriptionExpiresAt.After(now)) {
+			continue
+		}
+		var keys []string
+		if a.AuthData.AccountID != nil {
+			if id := strings.ToLower(strings.TrimSpace(*a.AuthData.AccountID)); id != "" {
+				keys = append(keys, "org:"+id)
+			}
+		}
+		if a.AuthData.Key != nil {
+			if key := strings.TrimSpace(*a.AuthData.Key); key != "" {
+				keys = append(keys, "key:"+key)
+			}
+		}
+		for _, k := range keys {
+			if other, exists := owners[k]; exists && other != a.ID {
+				conflicts[a.ID] = true
+				conflicts[other] = true
+			}
+			owners[k] = a.ID
+		}
+	}
+	return conflicts
+}
+
 func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.CreditLedger, inFlight map[string]float64, now time.Time) *CreditsReport {
 	var officialAccts []codex.StoredAccount
 	var relayAccts []codex.StoredAccount
+	conflicts := conflictingCreditRoutes(accounts, now)
 	for _, acct := range accounts {
-		if acct.AuthMode != codex.AuthModeAPIKey {
+		if acct.AuthMode != codex.AuthModeAPIKey || conflicts[acct.ID] {
 			continue
 		}
 		if acct.IsRelay() {
@@ -337,7 +420,7 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 		reserved := inFlight[acct.ID]
 		usableNoInFlight := entry.UsableUSDForAccount(acct, now)
 		rawUsable := usableNoInFlight - reserved
-		if rawUsable < 0 {
+		if rawUsable < 0 || (!acct.IsRelay() && (acct.SubscriptionExpiresAt == nil || acct.AuthData.Key == nil || strings.TrimSpace(*acct.AuthData.Key) == "")) {
 			rawUsable = 0
 		}
 		atFloor := !expired && !entry.Exhausted && entry.GrantUSD > 0 && rem > 0 && usableNoInFlight <= 0

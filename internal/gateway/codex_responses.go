@@ -126,7 +126,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				}
 			}
 			var ok bool
-			creditRes, ok = s.Pool.reserveAPIKeyCredit(cand.Account, creditReserveForModel(candModel, cfg.decision.Tier), cfg.native)
+			creditRes, ok = s.Pool.reserveAPIKeyCredit(cand.Account, creditReserveForRequest(candModel, cfg.decision.Tier, rawBody), cfg.native)
 			if !ok {
 				skippedAPIForCredit = true
 				continue
@@ -548,10 +548,12 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		if strings.EqualFold(strings.TrimSpace(authPref), "oauth") {
 			mode = "oauth"
 		}
-		candidates, err = s.Pool.codexCandidates("", mode, TierPrimary)
+		reqReserve := creditReserveForRequest(DefaultCodexModel, TierPrimary, bodyBytes)
+		candidates, err = s.Pool.codexCandidatesForRequest("", mode, TierPrimary, reqReserve, "", true)
 	} else {
 		normAuth, _ := normalizeAuthPref(authPref)
-		candidates, err = s.Pool.codexCandidatesForRequest(acctFilter, normAuth, decision.Tier, creditReserveForTier(decision.Tier), requestedModel, true)
+		reqReserve := creditReserveForRequest(DefaultCodexModel, decision.Tier, bodyBytes)
+		candidates, err = s.Pool.codexCandidatesForRequest(acctFilter, normAuth, decision.Tier, reqReserve, requestedModel, true)
 	}
 	if err != nil || len(candidates) == 0 {
 		if !native || !s.writeCodexQuotaError(w, 0, err) {

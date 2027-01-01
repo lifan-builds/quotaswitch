@@ -232,6 +232,7 @@ func TestResponsesAPIKeyPreservesStoreAndOAuthEnforcesStreamTrue(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	seedTestGrants(t, store, now)
 
 	var mu sync.Mutex
 	var apiPayload, oauthPayload map[string]any
@@ -470,6 +471,7 @@ func TestMarkHealthyPreservesPrimaryAffinityFromBackgroundAndAPIKey(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
+	seedTestGrants(t, codexStore, now)
 	agyStore := registry.NewStore(filepath.Join(dir, "agy"))
 	agyPrim := addTestAgyRegistryAccount(t, agyStore, "agy-prim", "p@agy.test", "agy-p", true)
 	agySec := addTestAgyRegistryAccount(t, agyStore, "agy-sec", "s@agy.test", "agy-s", false)

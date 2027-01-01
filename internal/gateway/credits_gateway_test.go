@@ -322,9 +322,12 @@ func TestResponsesPassthroughStreamOutcome(t *testing.T) {
 				AuthData:  codex.AuthData{Type: codex.AuthModeAPIKey, Key: &key},
 				CreatedAt: now,
 			}
+			expiry := now.Add(24 * time.Hour)
+			acct.SubscriptionExpiresAt = &expiry
 			if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{acct}}); err != nil {
 				t.Fatal(err)
 			}
+			seedTestGrants(t, store, now)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 				_, _ = io.WriteString(w, tc.body)
@@ -487,13 +490,13 @@ func TestGatewayExhaustedAPIKeyPoolReturns429CreditBalanceExhausted(t *testing.T
 		t.Fatalf("exhausted pool unexpectedly hit upstream %d times", upstreamHits.Load())
 	}
 
-	// Explicit X-Quotaswitch-Account probe still reaches upstream directly.
+	// Pinning an exhausted key must not bypass admission.
 	probeReq := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"probe"}`))
 	probeReq.Header.Set("X-Quotaswitch-Account", "api-1")
 	probeRec := httptest.NewRecorder()
 	srv.ServeHTTP(probeRec, probeReq)
-	if upstreamHits.Load() != 1 || probeRec.Code != http.StatusTooManyRequests {
-		t.Fatalf("pinned probe hits=%d status=%d, want hits=1 status=429", upstreamHits.Load(), probeRec.Code)
+	if upstreamHits.Load() != 0 || probeRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("pinned probe hits=%d status=%d, want hits=0 status=429", upstreamHits.Load(), probeRec.Code)
 	}
 
 	// When no API key accounts exist at all, /v1/embeddings still returns 503 no_api_key_accounts.

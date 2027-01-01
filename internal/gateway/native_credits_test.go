@@ -684,6 +684,9 @@ func TestConcurrentInFlightCreditSafetyFloor(t *testing.T) {
 				<-start
 				req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-1","quality":"high","n":2}`))
 				req.Header.Set("Authorization", "Bearer test")
+				if idx%2 == 0 {
+					req.Header.Set(HeaderAccount, "first")
+				}
 				rec := httptest.NewRecorder()
 				s.ServeHTTP(rec, req)
 				codes[idx] = rec.Code
@@ -764,5 +767,184 @@ func TestChatCompletionsRetryMetering(t *testing.T) {
 				t.Fatalf("later ledger=%+v", later)
 			}
 		})
+	}
+}
+
+func TestCreditAdmissionAcrossRoutes(t *testing.T) {
+	p := nativeCreditServer(t, 2, exhaustedCodexQuota).Pool
+	store := p.CodexStore
+	data, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"acc-1", "acc-2"} {
+		p.UpdateCodexSeatHeadroom(id, 0, true)
+	}
+	for _, mode := range []string{"auto", "api_key", nativePoolAuth} {
+		for range 3 {
+			got, err := p.codexCandidates("", mode, TierPrimary)
+			if err != nil || len(got) != 2 || got[0].ID != "first" || got[1].ID != "later" {
+				t.Errorf("%s must admit funded routes in exact expiry order, count=%d err=%v", mode, len(got), err)
+				break
+			}
+		}
+	}
+	for _, id := range []string{"unknown", "at-floor", "spent"} {
+		if got, _ := p.OpenAIAPIKeyCandidates(id); len(got) > 0 {
+			t.Errorf("pin bypassed budget for %s", id)
+		}
+		if res, ok := p.reserveAPIKeyCredit(*data.ByID(id), creditReservePrimaryUSD, false); ok {
+			res.Release()
+			t.Errorf("reserved %s", id)
+		}
+	}
+
+	// Duplicate organization ID quarantines both routes.
+	org := "org-fixture"
+	data.ByID("first").AuthData.AccountID = &org
+	data.ByID("later").AuthData.AccountID = &org
+	if err := store.Save(data); err != nil {
+		t.Fatal(err)
+	}
+	for _, filter := range []string{"", "first", "later"} {
+		if got, _ := p.OpenAIAPIKeyCandidates(filter); len(got) != 0 {
+			t.Errorf("duplicate organization admitted by filter %q", filter)
+		}
+	}
+	if res, ok := p.reserveAPIKeyCredit(*data.ByID("first"), creditReservePrimaryUSD, false); ok {
+		res.Release()
+		t.Errorf("reserved duplicate organization account")
+	}
+	report, err := p.CreditsSummary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.ActivePoolAccounts != 0 || report.TotalUsableUSD != 0 {
+		t.Errorf("ambiguous org balance counted: active=%d usable=%v", report.ActivePoolAccounts, report.TotalUsableUSD)
+	}
+
+	// Distinct org IDs but duplicate API key also quarantines both routes.
+	org1, org2 := "org-one", "org-two"
+	sharedKey := "sk-shared-fixture"
+	data.ByID("first").AuthData.AccountID = &org1
+	data.ByID("later").AuthData.AccountID = &org2
+	data.ByID("first").AuthData.Key = &sharedKey
+	data.ByID("later").AuthData.Key = &sharedKey
+	if err := store.Save(data); err != nil {
+		t.Fatal(err)
+	}
+	for _, filter := range []string{"", "first", "later"} {
+		if got, _ := p.OpenAIAPIKeyCandidates(filter); len(got) != 0 {
+			t.Errorf("duplicate key admitted by filter %q", filter)
+		}
+	}
+	report, err = p.CreditsSummary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.ActivePoolAccounts != 0 || report.TotalUsableUSD != 0 {
+		t.Errorf("ambiguous key balance counted: active=%d usable=%v", report.ActivePoolAccounts, report.TotalUsableUSD)
+	}
+}
+
+func TestRequestSizedCreditReservationPreventsFloorCrossing(t *testing.T) {
+	s := nativeCreditServer(t, 2, exhaustedCodexQuota)
+	store := s.Pool.CodexStore
+	now := s.Pool.now()
+	data, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep only OAuth seats (exhausted) and a single API-key org with $4.00 remaining ($1.00 usable above $3.00 floor).
+	data.Accounts = []codex.StoredAccount{*data.ByID("acc-1"), *data.ByID("acc-2"), *data.ByID("first")}
+	if err := store.Save(data); err != nil {
+		t.Fatal(err)
+	}
+	first := *data.ByID("first")
+	if _, err := store.CalibrateCredit(first, CreditCalibrationHelper(40, 36, nil), now); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"acc-1", "acc-2"} {
+		s.Pool.UpdateCodexSeatHeadroom(id, 0, true)
+	}
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","status":"completed","data":[],"usage":{"input_tokens":10,"output_tokens":5}}`))
+	}))
+	defer upstream.Close()
+	s.OpenAIBaseURL = upstream.URL
+	s.CodexResponsesURL = upstream.URL
+	s.HTTPClient = upstream.Client()
+
+	// 1. Responses request with max_output_tokens=100000 on gpt-6.3-astra ($4.00 output reserve > $1.00 usable) must fail closed even when pinned.
+	for _, pinned := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","max_output_tokens":100000,"input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer test")
+		req.Header.Set(HeaderAuth, "api_key")
+		if pinned {
+			req.Header.Set(HeaderAccount, "first")
+		}
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("large max_output_tokens (pinned=%t): status=%d body=%s, want 429", pinned, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Chat completions request with large prompt (~450KB -> ~150k tokens -> ~$1.20 input > $1.00 usable) must fail closed.
+	largePrompt := strings.Repeat("a", 450*1024)
+	chatReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"`+largePrompt+`"}]}`))
+	chatReq.Header.Set("Authorization", "Bearer test")
+	chatReq.Header.Set(HeaderAuth, "api_key")
+	chatRec := httptest.NewRecorder()
+	s.ServeHTTP(chatRec, chatReq)
+	if chatRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("large prompt chat: status=%d body=%s, want 429", chatRec.Code, chatRec.Body.String())
+	}
+
+	// 3. Batch and video job creation require creditReserveJobUSD ($2.00 > $1.00 usable) and must fail closed.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/v1/batches", `{"input_file_id":"file-1","endpoint":"/v1/embeddings","completion_window":"24h"}`},
+		{"/v1/videos", `{"model":"sora-2","prompt":"sunset"}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer test")
+		req.Header.Set(HeaderAccount, "first")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s with $1.00 usable: status=%d body=%s, want 429", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("rejected floor-crossing requests hit upstream %d times", upstreamHits.Load())
+	}
+
+	// 4. Small responses request ($0.50 reserve <= $1.00 usable) succeeds, and after topping up to $6.00 ($3.00 usable) /v1/videos succeeds.
+	smallReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","max_output_tokens":200,"input":"hi"}`))
+	smallReq.Header.Set("Authorization", "Bearer test")
+	smallReq.Header.Set(HeaderAuth, "api_key")
+	smallRec := httptest.NewRecorder()
+	s.ServeHTTP(smallRec, smallReq)
+	if smallRec.Code != http.StatusOK || upstreamHits.Load() != 1 {
+		t.Fatalf("small responses: status=%d hits=%d body=%s", smallRec.Code, upstreamHits.Load(), smallRec.Body.String())
+	}
+
+	if _, err := store.CalibrateCredit(first, CreditCalibrationHelper(40, 34, nil), now); err != nil {
+		t.Fatal(err)
+	}
+	videoReq := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"sora-2","prompt":"sunset"}`))
+	videoReq.Header.Set("Authorization", "Bearer test")
+	videoRec := httptest.NewRecorder()
+	s.ServeHTTP(videoRec, videoReq)
+	if videoRec.Code != http.StatusOK || upstreamHits.Load() != 2 {
+		t.Fatalf("videos with $3.00 usable: status=%d hits=%d body=%s", videoRec.Code, upstreamHits.Load(), videoRec.Body.String())
 	}
 }

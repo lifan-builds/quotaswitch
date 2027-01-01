@@ -99,6 +99,7 @@ func TestChatPromptCacheKeyAndSessionHeadersOnWire(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			seedTestGrants(t, store, now)
 
 			type observedReq struct {
 				auth           string

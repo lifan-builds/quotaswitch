@@ -536,18 +536,21 @@ func TestFirstRoutingSummaryAfterLiveAPIKeyImport(t *testing.T) {
 			}
 			srv := NewServer(NewPool(store, nil, nil, nil), store.CodexHome, "fixture")
 			for i := range 3 {
-				primary, background := "api_credits_only", CreditFallback
-				if i == 2 {
+				primary, background := "unavailable", "unavailable"
+				if i > 0 {
 					data, err := store.Load()
 					if err != nil {
 						t.Fatal(err)
 					}
-					expired := time.Now().Add(-time.Hour)
-					data.Accounts[0].SubscriptionExpiresAt = &expired
+					expiry := time.Now().Add(-time.Hour)
+					if i == 1 {
+						expiry = time.Now().Add(time.Hour)
+						primary, background = "api_credits_only", CreditFallback
+					}
+					data.Accounts[0].SubscriptionExpiresAt = &expiry
 					if err := store.Save(data); err != nil {
 						t.Fatal(err)
 					}
-					primary, background = "unavailable", "unavailable"
 				}
 				r := httptest.NewRequest(http.MethodGet, path, nil)
 				r.Header.Set("Authorization", "Bearer fixture")
@@ -788,7 +791,6 @@ func TestStrictSubscriptionFirstNeverPreemptsOAuthWithExpiringCredits(t *testing
 		{"expiring in 2d shortfall", 2 * 24 * time.Hour, 1},
 		{"expiring in 14d idle", 14 * 24 * time.Hour, 0},
 		{"outside window", 14*24*time.Hour + time.Second, 0},
-		{"no expiry", 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := codex.NewStore(t.TempDir(), t.TempDir())

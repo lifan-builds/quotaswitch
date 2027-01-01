@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/agy"
@@ -128,7 +127,6 @@ type Pool struct {
 	projectCache      map[string]string
 	creditMu          sync.Mutex
 	inFlightCredit    map[string]float64
-	apiKeyRoundRobin  atomic.Uint64
 	codexRefreshLocks sync.Map
 }
 
@@ -1215,8 +1213,7 @@ func (p *Pool) CodexCandidatesForRequest(accountFilter, authPref, tier, requeste
 	return p.codexCandidatesForRequest(accountFilter, normAuth, tier, creditReserveForTier(tier), requestedModel, false)
 }
 
-// Native Codex can spend tracked grants, never an uncalibrated pay-as-you-go key.
-// This policy is internal to the authenticated native route.
+// Native Codex uses subscription-first routing and skips cooling keys.
 const nativePoolAuth = "native"
 
 func (p *Pool) codexCandidates(accountFilter, normAuth, tier string) ([]CodexCandidate, error) {
@@ -1273,6 +1270,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 
 	var ledger *codex.CreditLedger
 	var inFlight map[string]float64
+	var ledgerErr error
 	var officialAPIAccts []codex.StoredAccount
 	var relayAccts []codex.StoredAccount
 	oauthAccts := make([]int, 0, len(data.Accounts))
@@ -1280,7 +1278,8 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 	disallowedRelayModel := false
 	isolatedOAuth := false
 	benchedOAuth := false
-	needLedger := strings.TrimSpace(accountFilter) == ""
+	needLedger := true
+	conflicts := conflictingCreditRoutes(data.Accounts, now)
 	reqDecision := RouteDecision{Tier: tier, RequestedModel: strings.TrimPrefix(strings.TrimSpace(requestedModel), "models/")}
 	if d, err := ClassifyRequest(requestedModel, "", ""); err == nil {
 		reqDecision = d
@@ -1311,7 +1310,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 					}
 				}
 				if needLedger {
-					ledger, inFlight, _ = p.snapshotCreditState()
+					ledger, inFlight, ledgerErr = p.snapshotCreditState()
 					needLedger = false
 				}
 				entry, _ := ledger.Lookup(acct)
@@ -1334,23 +1333,22 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 				continue
 			}
 			if needLedger {
-				ledger, inFlight, _ = p.snapshotCreditState()
+				ledger, inFlight, ledgerErr = p.snapshotCreditState()
 				needLedger = false
 			}
-			entry, _ := ledger.Lookup(acct)
-			if entry.Exhausted {
+			if ledgerErr != nil || conflicts[acct.ID] || acct.SubscriptionExpiresAt == nil {
 				exhaustedAPICount++
 				continue
 			}
-			if native && entry.GrantUSD <= 0 {
+			entry, _ := ledger.Lookup(acct)
+			if entry.Exhausted || entry.GrantUSD <= 0 {
+				exhaustedAPICount++
 				continue
 			}
-			if entry.GrantUSD > 0 {
-				usable := entry.UsableUSD(now, acct.SubscriptionExpiresAt) - inFlight[acct.ID]
-				if usable <= 0 || usable+1e-9 < minReserveUSD {
-					exhaustedAPICount++
-					continue
-				}
+			usable := entry.UsableUSD(now, acct.SubscriptionExpiresAt) - inFlight[acct.ID]
+			if usable <= 0 || usable+1e-9 < minReserveUSD {
+				exhaustedAPICount++
+				continue
 			}
 			officialAPIAccts = append(officialAPIAccts, acct)
 		} else if useOAuth && acct.AuthMode == codex.AuthModeChatGPT {
@@ -1451,25 +1449,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 	if !apiFirst {
 		appendOAuth()
 	}
-	if native {
-		out = append(out, readyAPI...)
-	} else if len(readyAPI) > 0 {
-		soonest := readyAPI[0].Account.SubscriptionExpiresAt
-		bucketSize := 1
-		for ; bucketSize < len(readyAPI); bucketSize++ {
-			expiry := readyAPI[bucketSize].Account.SubscriptionExpiresAt
-			if soonest != nil && (expiry == nil || expiry.Sub(*soonest) >= 24*time.Hour) {
-				break
-			}
-		}
-		start := 0
-		if bucketSize > 1 {
-			start = int((p.apiKeyRoundRobin.Add(1) - 1) % uint64(bucketSize))
-		}
-		out = append(out, readyAPI[start:bucketSize]...)
-		out = append(out, readyAPI[:start]...)
-		out = append(out, readyAPI[bucketSize:]...)
-	}
+	out = append(out, readyAPI...)
 
 	if apiFirst {
 		appendOAuth()
@@ -1509,7 +1489,11 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 }
 
 func (p *Pool) OpenAIAPIKeyCandidates(accountFilter string) ([]CodexCandidate, error) {
-	return p.codexCandidatesWithReserve(accountFilter, "api_key", TierPrimary, creditReservePlatformUSD)
+	return p.OpenAIAPIKeyCandidatesWithReserve(accountFilter, creditReservePlatformUSD)
+}
+
+func (p *Pool) OpenAIAPIKeyCandidatesWithReserve(accountFilter string, minReserveUSD float64) ([]CodexCandidate, error) {
+	return p.codexCandidatesWithReserve(accountFilter, "api_key", TierPrimary, minReserveUSD)
 }
 
 // EnsureCodexToken refreshes a Codex candidate's OAuth token if it is expired or Force is true.

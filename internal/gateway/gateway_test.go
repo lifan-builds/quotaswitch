@@ -260,6 +260,7 @@ func TestPoolAPIKeyExpiryFirstAndCooldown(t *testing.T) {
 	if err := codexStore.Save(storeData); err != nil {
 		t.Fatal(err)
 	}
+	seedTestGrants(t, codexStore, now)
 
 	pool := NewPool(codexStore, nil, nil, nil)
 	pool.Now = func() time.Time { return now }
@@ -314,7 +315,7 @@ func TestPoolAPIKeyExpiryFirstAndCooldown(t *testing.T) {
 	}
 }
 
-func TestPoolAPIKeyRoundRobinWithinSoonestExpiry(t *testing.T) {
+func TestPoolAPIKeyStrictExpiry(t *testing.T) {
 	tmp := t.TempDir()
 	store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
 	now := time.Date(2026, 11, 14, 18, 0, 0, 0, time.UTC)
@@ -344,15 +345,12 @@ func TestPoolAPIKeyRoundRobinWithinSoonestExpiry(t *testing.T) {
 	if err := store.Save(data); err != nil {
 		t.Fatal(err)
 	}
+	seedTestGrants(t, store, now)
 	pool := NewPool(store, nil, nil, nil)
 	pool.Now = func() time.Time { return now }
 
-	for i, want := range [][]string{
-		{"soonest", "sameDay", "within24Hours", "later", "undated"},
-		{"sameDay", "within24Hours", "soonest", "later", "undated"},
-		{"within24Hours", "soonest", "sameDay", "later", "undated"},
-		{"soonest", "sameDay", "within24Hours", "later", "undated"},
-	} {
+	want := []string{"soonest", "sameDay", "within24Hours", "later"}
+	for i := range 4 {
 		cands, err := pool.OpenAIAPIKeyCandidates("")
 		if err != nil {
 			t.Fatal(err)
@@ -399,6 +397,7 @@ func platformTestServer(t *testing.T) *Server {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	seedTestGrants(t, codexStore, now)
 
 	pool := NewPool(codexStore, nil, nil, nil)
 	pool.Now = func() time.Time { return now }
@@ -908,5 +907,20 @@ func TestOpaqueGPTBatchRejected(t *testing.T) {
 	s.ServeHTTP(w, r)
 	if w.Code != 400 || !strings.Contains(w.Body.String(), "unsupported_batch") {
 		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func seedTestGrants(t *testing.T, store *codex.Store, now time.Time) {
+	t.Helper()
+	data, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range data.Accounts {
+		if a.AuthMode == codex.AuthModeAPIKey {
+			if _, err := store.CalibrateCredit(a, CreditCalibrationHelper(100, 0, nil), now); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

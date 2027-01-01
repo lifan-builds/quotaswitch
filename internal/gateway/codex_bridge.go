@@ -293,7 +293,12 @@ func (s *Server) tryCodexChatCompletions(
 	if s.Pool == nil {
 		return false, 0, errors.New("Codex account store is not configured")
 	}
-	candidates, err := s.Pool.CodexCandidatesForRequest(acctFilter, authPref, decision.Tier, req.Model)
+	normAuth, authErr := normalizeAuthPref(authPref)
+	if authErr != nil {
+		return false, 0, authErr
+	}
+	reqReserve := creditReserveForRequest(decision.APIKeyModel(), decision.Tier, rawChatBody)
+	candidates, err := s.Pool.codexCandidatesForRequest(acctFilter, normAuth, decision.Tier, reqReserve, req.Model, false)
 	if err != nil || len(candidates) == 0 {
 		return false, 0, err
 	}

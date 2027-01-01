@@ -203,7 +203,7 @@ func summarizeCodex(rows []accountRow, credits *gateway.CreditsReport, now time.
 			continue
 		}
 		officialCount++
-		if !st.Expired && !st.Exhausted && !st.CoolingDown && !st.AtSafetyFloor && (st.GrantUSD <= 0 || st.UsableUSD > 0) {
+		if !st.Expired && !st.Exhausted && !st.CoolingDown && !st.AtSafetyFloor && st.UsableUSD > 0 {
 			officialActive++
 		}
 		if !st.Expired {

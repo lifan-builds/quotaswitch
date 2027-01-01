@@ -17,12 +17,14 @@ import (
 func TestOrcaOAuthExhaustedNeverUsesCredits(t *testing.T) {
 	store := codex.NewStore(t.TempDir(), t.TempDir())
 	key, ws := "fixture", "ws"
+	exp := time.Now().Add(24 * time.Hour)
 	if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{
-		{ID: "org", Name: "org", AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Key: &key}},
+		{ID: "org", SubscriptionExpiresAt: &exp, Name: "org", AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Key: &key}},
 		{ID: "seat", Name: "seat", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccountID: &ws, AccessToken: makeGatewayTestJWT(t, time.Now().Add(time.Hour))}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
+	seedTestGrants(t, store, time.Now())
 	var paid, oauth atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("ChatGPT-Account-Id") == ws {

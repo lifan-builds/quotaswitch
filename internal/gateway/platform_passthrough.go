@@ -67,8 +67,17 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 			return
 		}
 	}
+	baseURL := strings.TrimRight(strings.TrimSpace(s.OpenAIBaseURL), "/")
+	if baseURL == "" {
+		baseURL = "https://api.openai.com"
+	}
+	upPath := r.URL.Path
+	if !strings.HasPrefix(upPath, "/v1/") {
+		upPath = "/v1" + upPath
+	}
+	reserveUSD := platformCreditReserve(r.Method, upPath, r.Header.Get("Content-Type"), bodyBytes)
 	acctFilter := r.Header.Get(HeaderAccount)
-	candidates, err := s.Pool.OpenAIAPIKeyCandidates(acctFilter)
+	candidates, err := s.Pool.OpenAIAPIKeyCandidatesWithReserve(acctFilter, reserveUSD)
 	if err != nil || len(candidates) == 0 {
 		if errors.Is(err, ErrAPIKeyCreditsExhausted) {
 			writeOpenAIError(w, http.StatusTooManyRequests, "credit_balance_exhausted", err.Error())
@@ -78,14 +87,6 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 		return
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(s.OpenAIBaseURL), "/")
-	if baseURL == "" {
-		baseURL = "https://api.openai.com"
-	}
-	upPath := r.URL.Path
-	if !strings.HasPrefix(upPath, "/v1/") {
-		upPath = "/v1" + upPath
-	}
 	collection := strings.TrimSuffix(upPath, "/")
 	creatingJob := r.Method == http.MethodPost && (collection == "/v1/batches" || collection == "/v1/videos")
 	targetURL := baseURL + upPath
@@ -101,25 +102,22 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 	var lastStatus int
 	var lastErr error
 	var skippedForCredit bool
-	reserveUSD := platformCreditReserve(r.Method, upPath, r.Header.Get("Content-Type"), bodyBytes)
 	for i := range candidates {
 		if r.Context().Err() != nil {
 			return
 		}
 		cand := candidates[i]
 		var creditRes *creditReservation
-		if acctFilter == "" {
-			if r.Method == http.MethodPost {
-				var ok bool
-				creditRes, ok = s.Pool.reserveAPIKeyCredit(cand.Account, reserveUSD, false)
-				if !ok {
-					skippedForCredit = true
-					continue
-				}
-			} else if s.Pool.codexCreditBlocked(cand.Account, false, 0) {
+		if r.Method == http.MethodPost {
+			var ok bool
+			creditRes, ok = s.Pool.reserveAPIKeyCredit(cand.Account, reserveUSD, false)
+			if !ok {
 				skippedForCredit = true
 				continue
 			}
+		} else if s.Pool.codexCreditBlocked(cand.Account, false, 0) {
+			skippedForCredit = true
+			continue
 		}
 
 		handled := func() bool {
@@ -267,10 +265,39 @@ func platformCreditReserve(method, upPath, contentType string, reqBody []byte) f
 		return reserve
 	case strings.HasPrefix(upPath, "/v1/audio/speech"):
 		reserve := creditReservePlatformUSD
-		if delta, ok := buildPlatformCreditDelta(upPath, contentType, reqBody, nil); ok && delta.CostUSD > reserve {
-			reserve = delta.CostUSD
+		if delta, ok := buildPlatformCreditDelta(upPath, contentType, reqBody, nil); ok {
+			if delta.CostUSD > reserve {
+				reserve = delta.CostUSD
+			}
+		} else if len(reqBody) > 0 {
+			if est := codex.EstimateAudioSpeechCostUSD("tts-1-hd", len(reqBody)); est > reserve {
+				reserve = est
+			}
 		}
 		return reserve
+	case strings.HasPrefix(upPath, "/v1/embeddings"):
+		reserve := creditReservePlatformUSD
+		var reqObj struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(reqBody, &reqObj)
+		model := strings.TrimSpace(reqObj.Model)
+		if model == "" {
+			model = "text-embedding-3-large"
+		}
+		estTokens := (len(reqBody) + 2) / 3
+		if est := codex.EstimateEmbeddingCostUSD(model, estTokens); est > reserve {
+			reserve = est
+		}
+		return reserve
+	case strings.HasPrefix(upPath, "/v1/audio/transcriptions"), strings.HasPrefix(upPath, "/v1/audio/translations"):
+		reserve := creditReservePlatformUSD
+		if est := (float64(len(reqBody)) / float64(1024*1024)) * 0.06; est > reserve {
+			reserve = est
+		}
+		return reserve
+	case strings.HasPrefix(upPath, "/v1/batches"), strings.HasPrefix(upPath, "/v1/videos"):
+		return creditReserveJobUSD
 	default:
 		return creditReservePlatformUSD
 	}

@@ -106,10 +106,9 @@ func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
 				must(json.Unmarshal(doc.Data, &report))
 				data, err := store.Load()
 				must(err)
-				primary, background := "api_credits_only", gateway.CreditFallback
+				primary, background := "unavailable", "unavailable"
 				if kind == "late" && step == 1 {
 					must(os.Remove(store.CreditLedgerPath()))
-					primary, background = "unavailable", "unavailable"
 				}
 				if code != 0 || len(report.CreditGrants) != step-1 || report.Codex.APICredits.Orgs != step-1 || len(data.Accounts) != 1 || data.ActiveAccountID == nil ||
 					report.Routing.Primary.Mode != primary || report.Routing.Background.Mode != background {
