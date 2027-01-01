@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds and contributors. QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
+
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestCodexSeatSlotFIFOAndCancelHandoff(t *testing.T) {
+	pool := NewPool(nil, nil, nil, nil)
+	pool.CodexMaxConcurrencyPerSeat = 1
+
+	rel0, err := pool.acquireCodexSeatSlot(context.Background(), "seat-1", false, nil)
+	if err != nil {
+		t.Fatalf("initial acquire failed: %v", err)
+	}
+
+	const total = 5
+	ctxs := make([]context.Context, total)
+	cancels := make([]context.CancelFunc, total)
+	for i := range total {
+		ctxs[i], cancels[i] = context.WithCancel(context.Background())
+		defer cancels[i]()
+	}
+
+	var mu sync.Mutex
+	var order []int
+	relCh := make(chan func(), total)
+	errCh := make(chan error, total)
+
+	for i := range total {
+		go func(idx int) {
+			rel, err := pool.acquireCodexSeatSlot(ctxs[idx], "seat-1", false, nil)
+			if err != nil {
+				errCh <- fmt.Errorf("waiter %d: %w", idx, err)
+				return
+			}
+			mu.Lock()
+			order = append(order, idx)
+			mu.Unlock()
+			relCh <- rel
+		}(i)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			pool.mu.Lock()
+			n := 0
+			if p := pool.seatPacers["seat-1"]; p != nil {
+				n = len(p.waiters)
+			}
+			pool.mu.Unlock()
+			if n >= i+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for waiter %d to enqueue (have %d)", i, n)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// Cancel waiter #2 before releasing any slots; it must leave the queue cleanly.
+	cancels[2]()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected cancel error for waiter 2")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled waiter 2")
+	}
+
+	rel0()
+	for step := range total - 1 {
+		select {
+		case rel := <-relCh:
+			rel()
+		case err := <-errCh:
+			t.Fatalf("unexpected error on step %d: %v", step, err)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for granted waiter on step %d", step)
+		}
+	}
+
+	want := []int{0, 1, 3, 4}
+	mu.Lock()
+	got := append([]int(nil), order...)
+	mu.Unlock()
+	if len(got) != len(want) {
+		t.Fatalf("acquisition order = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("acquisition order = %v, want %v", got, want)
+		}
+	}
+
+	pool.mu.Lock()
+	pacer := pool.seatPacers["seat-1"]
+	pool.mu.Unlock()
+	if pacer != nil {
+		t.Fatalf("expected seatPacer cleanup after all releases, got %+v", pacer)
+	}
+}
+
+func TestCodexSeatSlotConcurrentCancelDoesNotLeakSlots(t *testing.T) {
+	pool := NewPool(nil, nil, nil, nil)
+	pool.CodexMaxConcurrencyPerSeat = 2
+
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(2+(idx%7))*time.Millisecond)
+			defer cancel()
+			rel, err := pool.acquireCodexSeatSlot(ctx, "seat-stress", false, nil)
+			if err != nil {
+				return
+			}
+			time.Sleep(3 * time.Millisecond)
+			rel()
+		}(i)
+	}
+	wg.Wait()
+
+	pool.mu.Lock()
+	pacer := pool.seatPacers["seat-stress"]
+	pool.mu.Unlock()
+	if pacer != nil && (pacer.inFlight != 0 || len(pacer.waiters) != 0) {
+		t.Fatalf("leaked slot state after concurrent cancels: inFlight=%d waiters=%d", pacer.inFlight, len(pacer.waiters))
+	}
+
+	// Verify both slots can still be acquired immediately.
+	r1, err := pool.acquireCodexSeatSlot(context.Background(), "seat-stress", false, nil)
+	if err != nil {
+		t.Fatalf("post-stress acquire 1 failed: %v", err)
+	}
+	r2, err := pool.acquireCodexSeatSlot(context.Background(), "seat-stress", false, nil)
+	if err != nil {
+		r1()
+		t.Fatalf("post-stress acquire 2 failed: %v", err)
+	}
+	r1()
+	r2()
+}
+
+func TestCodexBusySeatSpilloverSpreadsBoundSessionsWithoutLeakingKeys(t *testing.T) {
+	now := time.Date(2027, 1, 1, 23, 5, 0, 0, time.UTC)
+	type callRec struct {
+		auth      string
+		sessionID string
+		convID    string
+		pck       string
+		turnState string
+	}
+	var mu sync.Mutex
+	var calls []callRec
+	var holdConcurrent atomic.Bool
+	var inFlightA, peakA, inFlightB, peakB atomic.Int32
+	seatAHoldReady := make(chan struct{}, 2)
+	releaseHold := make(chan struct{})
+
+	srv, pool, _ := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		decoded, _ := decodeCodexRequestBody(raw, r.Header.Get("Content-Encoding"))
+		var doc map[string]any
+		_ = json.Unmarshal(decoded, &doc)
+		pck, _ := doc["prompt_cache_key"].(string)
+		auth := r.Header.Get("Authorization")
+
+		if auth == "Bearer tok-a" {
+			cur := inFlightA.Add(1)
+			for {
+				prev := peakA.Load()
+				if cur <= prev || peakA.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlightA.Add(-1)
+			if holdConcurrent.Load() {
+				select {
+				case seatAHoldReady <- struct{}{}:
+				default:
+				}
+				<-releaseHold
+			}
+		} else if auth == "Bearer tok-b" {
+			cur := inFlightB.Add(1)
+			for {
+				prev := peakB.Load()
+				if cur <= prev || peakB.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlightB.Add(-1)
+		}
+
+		mu.Lock()
+		calls = append(calls, callRec{
+			auth:      auth,
+			sessionID: r.Header.Get("session_id"),
+			convID:    r.Header.Get("conversation_id"),
+			pck:       pck,
+			turnState: r.Header.Get("x-codex-turn-state"),
+		})
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, completedCodexTestStream)
+	})
+	pool.CodexMaxConcurrencyPerSeat = 2
+	pool.SessionAffinityTTL = 36 * time.Hour
+
+	// Simulate drought: only weekly-only seat-a has headroom; seat-b is at 0%.
+	pool.UpdateCodexSeatHeadroom("seat-a", 35, false)
+	pool.UpdateCodexSeatHeadroom("seat-b", 0, true)
+
+	sendTurn := func(sid, cid, pck string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"model":            "gpt-6.3-astra",
+			"stream":           true,
+			"prompt_cache_key": pck,
+			"input":            "turn",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(HeaderAuth, "oauth")
+		req.Header.Set("session_id", sid)
+		req.Header.Set("conversation_id", cid)
+		req.Header.Set("x-codex-turn-state", "turn-state-"+sid)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Bind 3 distinct sessions to seat-a during drought.
+	for i := 1; i <= 3; i++ {
+		rec := sendTurn(fmt.Sprintf("sess-%d", i), fmt.Sprintf("conv-%d", i), fmt.Sprintf("pck-%d", i))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("bind sess-%d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Seat-b resets to 100% 5h headroom.
+	pool.UpdateCodexSeatHeadroom("seat-b", 100, true)
+
+	// Idle sequential turn on sess-1 must stay sticky on seat-a.
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	if rec := sendTurn("sess-1", "conv-1", "pck-1"); rec.Code != http.StatusOK {
+		t.Fatalf("idle sticky turn failed: %d", rec.Code)
+	}
+	mu.Lock()
+	if len(calls) != 1 || calls[0].auth != "Bearer tok-a" || calls[0].sessionID != "sess-1" {
+		t.Fatalf("idle sequential turn did not stay sticky on seat-a: %+v", calls)
+	}
+	calls = nil
+	mu.Unlock()
+
+	// Fill seat-a's 2 slots with sess-1 and sess-2, then send sess-3 concurrently:
+	// sess-3 must spill to idle seat-b WITHOUT waiting for seat-a and WITHOUT leaking seat-a keys!
+	holdConcurrent.Store(true)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, i := range []int{1, 2} {
+		go func(idx int) {
+			defer wg.Done()
+			rec := sendTurn(fmt.Sprintf("sess-%d", idx), fmt.Sprintf("conv-%d", idx), fmt.Sprintf("pck-%d", idx))
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent sess-%d status=%d", idx, rec.Code)
+			}
+		}(i)
+	}
+	for range 2 {
+		select {
+		case <-seatAHoldReady:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for seat-a slots to fill")
+		}
+	}
+
+	// While seat-a is saturated, sess-3 MUST spill immediately to seat-b and complete before releaseHold!
+	rec3 := sendTurn("sess-3", "conv-3", "pck-3")
+	if rec3.Code != http.StatusOK {
+		close(releaseHold)
+		wg.Wait()
+		t.Fatalf("spillover sess-3 failed: %d %s", rec3.Code, rec3.Body.String())
+	}
+
+	mu.Lock()
+	if len(calls) != 1 {
+		mu.Unlock()
+		close(releaseHold)
+		wg.Wait()
+		t.Fatalf("expected sess-3 to complete on seat-b while seat-a was held; calls=%+v", calls)
+	}
+	spillRec := calls[0]
+	mu.Unlock()
+
+	close(releaseHold)
+	wg.Wait()
+	holdConcurrent.Store(false)
+
+	if spillRec.auth != "Bearer tok-b" {
+		t.Fatalf("sess-3 did not spill to seat-b: %+v", spillRec)
+	}
+	if spillRec.sessionID == "sess-3" || spillRec.convID == "conv-3" || spillRec.pck == "pck-3" || spillRec.turnState != "" {
+		t.Fatalf("spillover leaked seat-a session state onto seat-b: %+v", spillRec)
+	}
+	if peakA.Load() > 2 || peakB.Load() > 2 {
+		t.Fatalf("per-seat concurrency cap exceeded: peakA=%d peakB=%d", peakA.Load(), peakB.Load())
+	}
+
+	// Subsequent turn on sess-3 must stay sticky on seat-b with the same rotated keys (no ping-pong).
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	if rec := sendTurn("sess-3", "conv-3", "pck-3"); rec.Code != http.StatusOK {
+		t.Fatalf("post-spillover sess-3 failed: %d", rec.Code)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 || calls[0].auth != "Bearer tok-b" || calls[0].sessionID != spillRec.sessionID || calls[0].pck != spillRec.pck {
+		t.Fatalf("post-spillover turn did not stay sticky on seat-b: got=%+v want_sid=%q want_pck=%q", calls, spillRec.sessionID, spillRec.pck)
+	}
+}

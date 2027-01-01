@@ -73,8 +73,10 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	sessionInfo := extractRequestSessionInfo(r, infoBody, infoEnc)
 	var boundSession sessionAffinityBinding
 	cfg.candidates, boundSession = s.Pool.applyCodexSessionAffinity(cfg.candidates, sessionInfo)
+	cfg.candidates = s.Pool.reorderCodexCandidatesForAvailability(cfg.candidates, boundSession)
 	attemptedSeats := make(map[string]bool, len(cfg.candidates))
-	initial := len(cfg.candidates)
+	deferredBusySeats := make(map[string]bool, len(cfg.candidates))
+	retriedQuotaCheck := false
 	hasOtherReadyOAuth := func(cur int) bool {
 		now := s.Pool.now()
 		for j := cur + 1; j < len(cfg.candidates); j++ {
@@ -154,7 +156,8 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					}
 					// Retry one failed metadata read after trying the other seats.
 					// No inference request has been sent on this candidate.
-					if len(cfg.candidates) == initial && transientQuotaCheck(err) {
+					if !retriedQuotaCheck && transientQuotaCheck(err) {
+						retriedQuotaCheck = true
 						cfg.candidates = append(cfg.candidates, cand)
 						return false, false, 0, nil
 					}
@@ -175,6 +178,11 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				scarceOAuth := cand.AuthMode == codex.AuthModeChatGPT && !hasOtherReadyOAuth(i)
 				releaseSlot := func() {}
 				if cand.AuthMode == codex.AuthModeChatGPT {
+					if !attemptedSeats[cand.ID] && !deferredBusySeats[cand.ID] && s.Pool.shouldDeferBusyCodexSeat(cand.ID, cfg.candidates[i+1:], deferredBusySeats) {
+						deferredBusySeats[cand.ID] = true
+						cfg.candidates = append(cfg.candidates, cand)
+						return false, false, 0, nil
+					}
 					var slotErr error
 					releaseSlot, slotErr = s.Pool.acquireCodexSeatSlot(ctx, cand.ID, scarceOAuth, s.sleep)
 					if slotErr != nil {

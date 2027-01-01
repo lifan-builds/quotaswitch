@@ -39,6 +39,11 @@ const (
 	pacerSuccessStepUp           = 4
 )
 
+type codexSlotWaiter struct {
+	ch      chan struct{}
+	granted bool
+}
+
 type codexSeatPacer struct {
 	inFlight        int
 	limit           int // 0 = uncapped unless scarce-seat concurrency cap applies
@@ -46,7 +51,7 @@ type codexSeatPacer struct {
 	consecutive429  int
 	paceUntil       time.Time
 	lastRateLimitAt time.Time
-	notify          chan struct{}
+	waiters         []*codexSlotWaiter
 }
 
 type CodexCandidate struct {
@@ -498,14 +503,190 @@ func (p *Pool) recordCodexSeatSuccess(id string, attemptStartedAt time.Time) {
 		if pacer.limit >= singleSeatDefaultConcurrency {
 			pacer.limit = 0
 		}
-		if pacer.notify != nil {
-			close(pacer.notify)
-			pacer.notify = nil
-		}
+		p.grantCodexSeatWaitersLocked(id, pacer)
 	}
-	if pacer.inFlight == 0 && pacer.limit == 0 && pacer.paceUntil.IsZero() {
+	if pacer.inFlight == 0 && len(pacer.waiters) == 0 && pacer.limit == 0 && pacer.paceUntil.IsZero() {
 		delete(p.seatPacers, id)
 	}
+}
+
+func (p *Pool) codexSeatEffectiveLimitLocked(pacer *codexSeatPacer) int {
+	effLimit := p.codexSeatConcurrencyLimit()
+	if pacer != nil && pacer.limit > 0 && pacer.limit < effLimit {
+		effLimit = pacer.limit
+	}
+	return effLimit
+}
+
+func (p *Pool) grantCodexSeatWaitersLocked(id string, pacer *codexSeatPacer) {
+	if pacer == nil || len(pacer.waiters) == 0 {
+		return
+	}
+	effLimit := p.codexSeatEffectiveLimitLocked(pacer)
+	for len(pacer.waiters) > 0 && (effLimit <= 0 || pacer.inFlight < effLimit) {
+		w := pacer.waiters[0]
+		pacer.waiters[0] = nil
+		pacer.waiters = pacer.waiters[1:]
+		pacer.inFlight++
+		w.granted = true
+		close(w.ch)
+	}
+	if len(pacer.waiters) == 0 {
+		pacer.waiters = nil
+	}
+}
+
+func (p *Pool) releaseCodexSeatSlotLocked(id string) {
+	cur := p.seatPacers[id]
+	if cur == nil {
+		return
+	}
+	if cur.inFlight > 0 {
+		cur.inFlight--
+	}
+	p.grantCodexSeatWaitersLocked(id, cur)
+	if cur.inFlight == 0 && len(cur.waiters) == 0 && cur.limit == 0 && !cur.paceUntil.After(p.now()) {
+		delete(p.seatPacers, id)
+	}
+}
+
+func (p *Pool) makeCodexSlotReleaser(id string) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			p.releaseCodexSeatSlotLocked(id)
+			p.mu.Unlock()
+		})
+	}
+}
+
+// reorderCodexCandidatesForAvailability spills saturated OAuth seats onto
+// available peer seats so concurrent bursts and post-reset sessions do not
+// queue behind one pinned seat while healthy seats sit idle. When candidates[0]
+// already has an open slot, the existing affinity/priority order is preserved.
+func (p *Pool) reorderCodexCandidatesForAvailability(candidates []CodexCandidate, bound sessionAffinityBinding) []CodexCandidate {
+	if p == nil || len(candidates) < 2 || candidates[0].AuthMode != codex.AuthModeChatGPT {
+		return candidates
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	seatState := func(cand CodexCandidate) (tier int, inFlight int, waiters int, effLimit int, paced bool) {
+		tier = p.codexStickyTierLocked(cand.ID, now)
+		pacer := p.seatPacers[cand.ID]
+		effLimit = p.codexSeatEffectiveLimitLocked(pacer)
+		if pacer != nil {
+			inFlight = pacer.inFlight
+			waiters = len(pacer.waiters)
+			paced = pacer.paceUntil.After(now)
+		}
+		return tier, inFlight, waiters, effLimit, paced
+	}
+
+	c0Tier, c0InFlight, c0Waiters, c0Limit, c0Paced := seatState(candidates[0])
+	if !c0Paced && (c0Limit <= 0 || (c0InFlight < c0Limit && c0Waiters == 0)) {
+		return candidates
+	}
+
+	c0Load := c0InFlight + c0Waiters
+	isBound := bound.seatID != "" && bound.seatID == candidates[0].ID
+
+	bestFreeIdx := -1
+	bestFreeTier := -1
+	bestFreeInFlight := 0
+
+	bestQueuedIdx := -1
+	bestQueuedTier := -1
+	bestQueuedLoad := 0
+
+	for i := 1; i < len(candidates); i++ {
+		cand := candidates[i]
+		if cand.AuthMode != codex.AuthModeChatGPT {
+			continue
+		}
+		tier, inFlight, waiters, effLimit, paced := seatState(cand)
+		if tier == 0 {
+			continue
+		}
+		if e, ok := p.seatHeadroomEntryLocked(BackendCodex, cand.ID, now); ok && e.remainingPct <= CodexSessionReservePct {
+			continue
+		}
+		if !paced && (effLimit <= 0 || (inFlight < effLimit && waiters == 0)) {
+			if bestFreeIdx == -1 || tier > bestFreeTier || (tier == bestFreeTier && inFlight < bestFreeInFlight) {
+				bestFreeIdx = i
+				bestFreeTier = tier
+				bestFreeInFlight = inFlight
+			}
+			continue
+		}
+		if paced {
+			continue
+		}
+		load := inFlight + waiters
+		better := false
+		if isBound {
+			better = load+1 < c0Load || (tier > c0Tier && load <= c0Load)
+		} else {
+			better = load < c0Load || (tier > c0Tier && load <= c0Load)
+		}
+		if !better {
+			continue
+		}
+		if bestQueuedIdx == -1 || load < bestQueuedLoad || (load == bestQueuedLoad && tier > bestQueuedTier) {
+			bestQueuedIdx = i
+			bestQueuedTier = tier
+			bestQueuedLoad = load
+		}
+	}
+
+	pick := bestFreeIdx
+	if pick == -1 {
+		pick = bestQueuedIdx
+	}
+	if pick <= 0 {
+		return candidates
+	}
+	ordered := make([]CodexCandidate, 0, len(candidates))
+	ordered = append(ordered, candidates[pick])
+	ordered = append(ordered, candidates[:pick]...)
+	ordered = append(ordered, candidates[pick+1:]...)
+	return ordered
+}
+
+// shouldDeferBusyCodexSeat reports whether candID is currently full and at
+// least one later non-deferred OAuth candidate has an open slot right now.
+func (p *Pool) shouldDeferBusyCodexSeat(candID string, rest []CodexCandidate, deferred map[string]bool) bool {
+	if p == nil || candID == "" || len(rest) == 0 {
+		return false
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pacer := p.seatPacers[candID]
+	effLimit := p.codexSeatEffectiveLimitLocked(pacer)
+	if pacer == nil || (effLimit <= 0 || (pacer.inFlight < effLimit && len(pacer.waiters) == 0)) {
+		return false
+	}
+	for _, other := range rest {
+		if other.AuthMode != codex.AuthModeChatGPT || deferred[other.ID] || other.ID == candID {
+			continue
+		}
+		if p.codexStickyTierLocked(other.ID, now) == 0 {
+			continue
+		}
+		if e, ok := p.seatHeadroomEntryLocked(BackendCodex, other.ID, now); ok && e.remainingPct <= CodexSessionReservePct {
+			continue
+		}
+		op := p.seatPacers[other.ID]
+		oLimit := p.codexSeatEffectiveLimitLocked(op)
+		if op == nil || (!op.paceUntil.After(now) && (oLimit <= 0 || (op.inFlight < oLimit && len(op.waiters) == 0))) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool, sleepFn func(context.Context, time.Duration) error) (func(), error) {
@@ -540,21 +721,61 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 			}
 			continue
 		}
-		effLimit := p.codexSeatConcurrencyLimit()
-		if pacer != nil && pacer.limit > 0 && pacer.limit < effLimit {
-			effLimit = pacer.limit
-		}
-		if effLimit > 0 && pacer != nil && pacer.inFlight >= effLimit {
-			if pacer.notify == nil {
-				pacer.notify = make(chan struct{})
-			}
-			ch := pacer.notify
+		effLimit := p.codexSeatEffectiveLimitLocked(pacer)
+		if effLimit > 0 && pacer != nil && (pacer.inFlight >= effLimit || len(pacer.waiters) > 0) {
+			w := &codexSlotWaiter{ch: make(chan struct{})}
+			pacer.waiters = append(pacer.waiters, w)
 			p.mu.Unlock()
 			select {
 			case <-ctx.Done():
+				p.mu.Lock()
+				if w.granted {
+					p.releaseCodexSeatSlotLocked(id)
+				} else if cur := p.seatPacers[id]; cur != nil {
+					for i, cand := range cur.waiters {
+						if cand == w {
+							copy(cur.waiters[i:], cur.waiters[i+1:])
+							cur.waiters[len(cur.waiters)-1] = nil
+							cur.waiters = cur.waiters[:len(cur.waiters)-1]
+							break
+						}
+					}
+					if len(cur.waiters) == 0 {
+						cur.waiters = nil
+					}
+					if cur.inFlight == 0 && len(cur.waiters) == 0 && cur.limit == 0 && !cur.paceUntil.After(p.now()) {
+						delete(p.seatPacers, id)
+					}
+				}
+				p.mu.Unlock()
 				return nil, ctx.Err()
-			case <-ch:
-				continue
+			case <-w.ch:
+				if err := ctx.Err(); err != nil {
+					p.mu.Lock()
+					p.releaseCodexSeatSlotLocked(id)
+					p.mu.Unlock()
+					return nil, err
+				}
+				p.mu.Lock()
+				now = p.now()
+				if scarce && !pacedOnce && p.seatPacers[id] != nil && p.seatPacers[id].paceUntil.After(now) {
+					wait := p.seatPacers[id].paceUntil.Sub(now)
+					p.releaseCodexSeatSlotLocked(id)
+					p.mu.Unlock()
+					if err := sleepFn(ctx, wait); err != nil {
+						return nil, err
+					}
+					if !p.now().After(now) {
+						pacedOnce = true
+					}
+					continue
+				}
+				if p.seatUsedAt == nil {
+					p.seatUsedAt = make(map[string]time.Time)
+				}
+				p.seatUsedAt[id] = now
+				p.mu.Unlock()
+				return p.makeCodexSlotReleaser(id), nil
 			}
 		}
 		if p.seatPacers == nil {
@@ -571,25 +792,7 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 		p.seatUsedAt[id] = p.now()
 		p.mu.Unlock()
 
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				p.mu.Lock()
-				if cur := p.seatPacers[id]; cur != nil {
-					if cur.inFlight > 0 {
-						cur.inFlight--
-					}
-					if cur.notify != nil {
-						close(cur.notify)
-						cur.notify = nil
-					}
-					if cur.inFlight == 0 && cur.limit == 0 && !cur.paceUntil.After(p.now()) {
-						delete(p.seatPacers, id)
-					}
-				}
-				p.mu.Unlock()
-			})
-		}, nil
+		return p.makeCodexSlotReleaser(id), nil
 	}
 }
 
