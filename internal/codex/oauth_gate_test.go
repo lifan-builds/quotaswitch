@@ -460,11 +460,63 @@ func TestOAuthPoolGateConfirmFullVerifiesCanaryTelemetry(t *testing.T) {
 func TestOAuthCircuitBreakerTripsOn429StormAnd401BanWave(t *testing.T) {
 	now := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
 
+	t.Run("429_requires_majority_and_expires_old_events", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		data := &AccountsStore{}
+		for _, id := range []string{"a", "b", "c", "d", "e", "f"} {
+			data.Accounts = append(data.Accounts, StoredAccount{ID: id, AuthMode: AuthModeChatGPT})
+		}
+		for _, id := range []string{"relay", "api"} {
+			data.Accounts = append(data.Accounts, StoredAccount{ID: id, AuthMode: AuthModeAPIKey})
+		}
+		if err := store.Save(data); err != nil {
+			t.Fatal(err)
+		}
+		cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
+		for i, id := range []string{"a", "b", "c", "removed", "d", "e", "f", "b"} {
+			at := now.Add(time.Duration(i) * time.Second)
+			if i >= 4 {
+				at = at.Add(DefaultCircuit429Window)
+			}
+			tripped, _, err := cb.Record(store, at, OAuthCircuitEvent429, id, 429, "rate limit")
+			if err != nil || tripped != (i == 7) {
+				t.Fatalf("event %d, seat %s: tripped=%t err=%v", i, id, tripped, err)
+			}
+		}
+	})
+
+	t.Run("canary_still_trips_on_repeated_429", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+		g := &OAuthPoolGate{}
+		if err := g.StartCanary(now, "seat", "seat", 20*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveOAuthPoolGate(g); err != nil {
+			t.Fatal(err)
+		}
+		cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
+		for i := 1; i <= 2; i++ {
+			tripped, _, err := cb.Record(store, now, OAuthCircuitEvent429, "seat", 429, "rate limit")
+			if err != nil || tripped != (i == 2) {
+				t.Fatalf("canary event %d: tripped=%t err=%v", i, tripped, err)
+			}
+		}
+	})
+
 	t.Run("429_storm_distinct_seats_trips_disabled", func(t *testing.T) {
 		dir := t.TempDir()
 		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
 		cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
 
+		data := &AccountsStore{}
+		for _, id := range []string{"seat-1", "seat-2", "seat-3"} {
+			data.Accounts = append(data.Accounts, StoredAccount{ID: id, AuthMode: AuthModeChatGPT})
+		}
+		if err := store.Save(data); err != nil {
+			t.Fatal(err)
+		}
 		for i, seat := range []string{"seat-1", "seat-2"} {
 			tripped, _, err := cb.Record(store, now.Add(time.Duration(i)*time.Second), OAuthCircuitEvent429, seat, 429, "rate_limit_exceeded")
 			if err != nil || tripped {

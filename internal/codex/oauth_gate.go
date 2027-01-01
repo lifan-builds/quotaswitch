@@ -31,7 +31,6 @@ const (
 	MaxCanaryTelemetryAge     = 30 * time.Minute
 
 	DefaultCircuit429Window        = 5 * time.Minute
-	DefaultCircuit429Threshold     = 4
 	DefaultCircuit429DistinctSeats = 3
 	DefaultCircuit401Window        = 10 * time.Minute
 	DefaultCircuit401Threshold     = 5
@@ -617,7 +616,6 @@ func (s *Store) TripOAuthGate(now time.Time, cooldown time.Duration, reason stri
 // that automatically disable codex_oauth_gate.json on 429 storms and 401 ban waves.
 type OAuthCircuitBreakerConfig struct {
 	Window429        time.Duration
-	Threshold429     int
 	DistinctSeats429 int
 	Canary429        int
 	Window401        time.Duration
@@ -630,7 +628,6 @@ type OAuthCircuitBreakerConfig struct {
 func DefaultOAuthCircuitBreakerConfig() OAuthCircuitBreakerConfig {
 	return OAuthCircuitBreakerConfig{
 		Window429:        DefaultCircuit429Window,
-		Threshold429:     DefaultCircuit429Threshold,
 		DistinctSeats429: DefaultCircuit429DistinctSeats,
 		Canary429:        DefaultCanary429Threshold,
 		Window401:        DefaultCircuit401Window,
@@ -661,9 +658,6 @@ func NewOAuthCircuitBreaker(cfg OAuthCircuitBreakerConfig) *OAuthCircuitBreaker 
 	if cfg.Window429 <= 0 {
 		cfg.Window429 = def.Window429
 	}
-	if cfg.Threshold429 <= 0 {
-		cfg.Threshold429 = def.Threshold429
-	}
 	if cfg.DistinctSeats429 <= 0 {
 		cfg.DistinctSeats429 = def.DistinctSeats429
 	}
@@ -688,7 +682,7 @@ func NewOAuthCircuitBreaker(cfg OAuthCircuitBreakerConfig) *OAuthCircuitBreaker 
 	return &OAuthCircuitBreaker{cfg: cfg}
 }
 
-func pruneCircuitEvents(events []circuitEvent, now time.Time, window time.Duration) ([]circuitEvent, int) {
+func pruneCircuitEvents(events []circuitEvent, now time.Time, window time.Duration) ([]circuitEvent, map[string]struct{}) {
 	kept := events[:0]
 	seats := make(map[string]struct{}, len(events))
 	for _, ev := range events {
@@ -699,7 +693,7 @@ func pruneCircuitEvents(events []circuitEvent, now time.Time, window time.Durati
 			}
 		}
 	}
-	return kept, len(seats)
+	return kept, seats
 }
 
 // Record records a ChatGPT OAuth 429 or unrecovered 401/revocation event and
@@ -725,19 +719,44 @@ func (cb *OAuthCircuitBreaker) Record(store *Store, now time.Time, eventType, se
 	switch eventType {
 	case OAuthCircuitEvent429:
 		cb.events429 = append(cb.events429, circuitEvent{at: now, seatID: strings.TrimSpace(seatID)})
-		var distinct int
-		cb.events429, distinct = pruneCircuitEvents(cb.events429, now, cb.cfg.Window429)
-		total := len(cb.events429)
-		if (inCanary && total >= cb.cfg.Canary429) || (!inCanary && (total >= cb.cfg.Threshold429 || distinct >= cb.cfg.DistinctSeats429)) {
-			shouldTrip = true
+		var seats map[string]struct{}
+		cb.events429, seats = pruneCircuitEvents(cb.events429, now, cb.cfg.Window429)
+		total, distinct := len(cb.events429), len(seats)
+		// Overlapping requests can all fail on the same rate-limited seats.
+		// Only a broad incident warrants a pool-wide lock. Individual seats
+		// are benched by the gateway independently of this decision.
+		if inCanary {
+			shouldTrip = total >= cb.cfg.Canary429
+		} else if distinct >= cb.cfg.DistinctSeats429 {
+			accounts, err := store.Load()
+			if err != nil {
+				cb.mu.Unlock()
+				return false, "", err
+			}
+			// Use the same membership for both counts, even if a seat
+			// was removed or lost authentication during the window.
+			eligible := 0
+			distinct = 0
+			for _, acct := range accounts.Accounts {
+				if acct.AuthMode != AuthModeChatGPT || acct.IsAuthInvalid() {
+					continue
+				}
+				eligible++
+				if _, hit := seats[acct.ID]; hit {
+					distinct++
+				}
+			}
+			shouldTrip = distinct >= cb.cfg.DistinctSeats429 && distinct*2 > eligible
+		}
+		if shouldTrip {
 			reason = fmt.Sprintf("circuit breaker tripped: 429 storm (%d events across %d seats in %s)", total, distinct, cb.cfg.Window429)
 			cb.events429 = nil
 		}
 	case OAuthCircuitEvent401:
 		cb.events401 = append(cb.events401, circuitEvent{at: now, seatID: strings.TrimSpace(seatID)})
-		var distinct int
-		cb.events401, distinct = pruneCircuitEvents(cb.events401, now, cb.cfg.Window401)
-		total := len(cb.events401)
+		var seats map[string]struct{}
+		cb.events401, seats = pruneCircuitEvents(cb.events401, now, cb.cfg.Window401)
+		total, distinct := len(cb.events401), len(seats)
 		if (inCanary && total >= cb.cfg.Canary401) || (!inCanary && (total >= cb.cfg.Threshold401 || distinct >= cb.cfg.DistinctSeats401)) {
 			shouldTrip = true
 			reason = fmt.Sprintf("circuit breaker tripped: 401 ban wave (%d events across %d seats in %s)", total, distinct, cb.cfg.Window401)

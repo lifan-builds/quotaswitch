@@ -6,6 +6,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -954,6 +955,40 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 		srv.CodexResponsesURL = up.URL + "/responses"
 		return srv, pool, store
 	}
+
+	t.Run("overlapping_429s_on_two_seats_leave_third_serving", func(t *testing.T) {
+		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
+		var calls atomic.Int32
+		srv, pool, store := setupThreeSeat(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.Header.Get("Authorization") != "Bearer tok-c" {
+				t.Error("sent a new request to a benched seat")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"ok\",\"output\":[]}}\n\n")
+		})
+
+		// Two in-flight requests per seat may all fail before the bench takes effect.
+		for _, id := range []string{"seat-a", "seat-b", "seat-a", "seat-b"} {
+			srv.coolCodexCandidate(CodexCandidate{ID: id, AuthMode: codex.AuthModeChatGPT}, 429, errors.New("rate_limit_exceeded"))
+		}
+		if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusFull {
+			t.Fatalf("two seats disabled the pool: %s", status)
+		}
+		for _, id := range []string{"seat-a", "seat-b"} {
+			if until, ok := pool.CodexBenchedUntil(id); !ok || until.Before(now.Add(6*time.Hour)) {
+				t.Fatalf("seat %s bench until %v", id, until)
+			}
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(HeaderAuth, "oauth")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || calls.Load() != 1 {
+			t.Fatalf("healthy seat status=%d calls=%d", rec.Code, calls.Load())
+		}
+	})
 
 	t.Run("429_storm_trips_gate_to_disabled", func(t *testing.T) {
 		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
