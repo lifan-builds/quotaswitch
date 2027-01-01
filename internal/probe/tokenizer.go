@@ -42,7 +42,7 @@ func RunTokenizerProbe(ctx context.Context, client *Client, bank *Bank, claimedM
 
 	// Opening baseline request cancels any fixed provider/system prompt wrapper.
 	basePrompt := tb.WrapperPrefix + tb.WrapperSuffix
-	baseStart, err := client.Complete(ctx, claimedModel, basePrompt, 4)
+	baseStart, err := client.Complete(ctx, claimedModel, basePrompt, tokenizerMaxOutputTokens)
 	if err != nil {
 		return nil, 1, fmt.Errorf("tokenizer baseline request failed: %w", err)
 	}
@@ -61,7 +61,7 @@ func RunTokenizerProbe(ctx context.Context, client *Client, bank *Bank, claimedM
 		p := tb.Probes[i]
 		prompt := tb.WrapperPrefix + p.Text + tb.WrapperSuffix
 		t0 := time.Now()
-		res, err := client.Complete(ctx, claimedModel, prompt, 4)
+		res, err := client.Complete(ctx, claimedModel, prompt, tokenizerMaxOutputTokens)
 		calls++
 		if err != nil {
 			return nil, calls, fmt.Errorf("tokenizer probe %q failed: %w", p.ID, err)
@@ -86,7 +86,7 @@ func RunTokenizerProbe(ctx context.Context, client *Client, bank *Bank, claimedM
 	}
 
 	// Closing baseline detects dynamic hidden prompt injection across requests.
-	baseEnd, err := client.Complete(ctx, claimedModel, basePrompt, 4)
+	baseEnd, err := client.Complete(ctx, claimedModel, basePrompt, tokenizerMaxOutputTokens)
 	calls++
 	if err != nil {
 		return nil, calls, fmt.Errorf("tokenizer closing baseline failed: %w", err)
@@ -314,3 +314,7 @@ func logSumExp(vals []float64) float64 {
 	}
 	return m + math.Log(sum)
 }
+
+// tokenizerMaxOutputTokens is the smallest output cap OpenAI Responses accepts
+// (max_output_tokens >= 16); the probe only reads prompt-token usage.
+const tokenizerMaxOutputTokens = 16
