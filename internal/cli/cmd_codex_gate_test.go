@@ -93,9 +93,8 @@ func TestCodexGateCLIAndZeroPollingWhenDisabled(t *testing.T) {
 			t.Fatalf("cmd %v failed (%d): out=%s err=%s", cmd, code, out, errOut)
 		}
 	}
-	// Remote OAuth commands (billing, warmup, reset) must also fail closed with ZERO OpenAI calls.
+	// Remote OAuth commands (warmup, reset) must also fail closed with ZERO OpenAI calls.
 	for _, cmd := range [][]string{
-		{"--json", "codex", "billing"},
 		{"--json", "codex", "warmup", "--all"},
 		{"--json", "codex", "reset"},
 	} {
@@ -209,7 +208,6 @@ func TestCodexGateCLIFailsClosedOnCorruptedGateFile(t *testing.T) {
 		}
 	}
 	for _, cmd := range [][]string{
-		{"--json", "codex", "billing"},
 		{"--json", "codex", "warmup", "--all"},
 		{"--json", "codex", "reset"},
 	} {

@@ -314,18 +314,16 @@ func (a *App) cmdService(args []string) int {
 		return a.printCommandHelp("service")
 	case "status", "restart":
 		a.Command = "service." + args[0]
-		return a.runService("service", args[0], args[1:])
+		return a.runService(args[0], args[1:])
 	default:
 		return a.usageFor("service", "expected status or restart")
 	}
 }
 
-func (a *App) runService(command, action string, args []string) int {
-	fs := a.newFlagSet(command)
-	role := "gateway"
-	if command == "service" {
-		fs.StringVar(&role, "role", "all", "service role: all, autoswitch, or gateway")
-	}
+func (a *App) runService(action string, args []string) int {
+	fs := a.newFlagSet("service")
+	var role string
+	fs.StringVar(&role, "role", "all", "service role: all, autoswitch, or gateway")
 	var ifLoaded, dryRun bool
 	var binary string
 	if action == "restart" {
@@ -337,14 +335,14 @@ func (a *App) runService(command, action string, args []string) int {
 		return code
 	}
 	if fs.NArg() != 0 {
-		return a.usageFor(command, "%s takes no positional arguments", action)
+		return a.usageFor("service", "%s takes no positional arguments", action)
 	}
 	switch role {
 	case "rotate":
 		role = "autoswitch"
 	case "gateway", "autoswitch", "all":
 	default:
-		return a.usageFor(command, "role must be 'all', 'autoswitch', or 'gateway'")
+		return a.usageFor("service", "role must be 'all', 'autoswitch', or 'gateway'")
 	}
 	report := serviceReport{Platform: runtime.GOOS, Supported: runtime.GOOS == "darwin", RoleFilter: role, DryRun: dryRun, Services: []serviceEntryReport{}}
 	if !report.Supported {

@@ -8,11 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/signal"
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
@@ -40,13 +38,13 @@ func (a *App) cmdCodex(args []string) int {
 	case "help", "-h", "--help":
 		a.printCommandHelp("codex")
 		return 0
-	case "list", "ls":
+	case "list":
 		a.Command = "codex.list"
-		return a.cmdCodexList(rest)
+		return a.cmdList(rest, true)
 	case "usage":
 		a.Command = "codex.usage"
-		return a.cmdCodexUsage(rest)
-	case "switch", "use":
+		return a.cmdUsage(rest, true)
+	case "switch":
 		a.Command = "codex.switch"
 		return a.cmdCodexSwitch(rest)
 	case "rotate":
@@ -70,12 +68,9 @@ func (a *App) cmdCodex(args []string) int {
 	case "warmup":
 		a.Command = "codex.warmup"
 		return a.cmdCodexWarmup(rest)
-	case "credits", "credit":
+	case "credits":
 		a.Command = "codex.credits"
 		return a.cmdCodexCredits(rest)
-	case "billing":
-		a.Command = "codex.billing"
-		return a.cmdCodexBilling(rest)
 	case "exec":
 		a.Command = "codex.exec"
 		return a.cmdCodexExec(rest)
@@ -89,7 +84,7 @@ func (a *App) cmdCodex(args []string) int {
 		a.Command = "codex.gate"
 		return a.cmdCodexGate(rest)
 	default:
-		return a.usageFor("codex", "unknown codex subcommand %q (expected list, usage, credits, billing, summary, exec, switch, rotate, reset, add, add-relay, relay-test, login, warmup, status, or gate)", sub)
+		return a.usageFor("codex", "unknown codex subcommand %q (expected list, usage, credits, summary, exec, switch, rotate, reset, add, add-relay, relay-test, login, warmup, status, or gate)", sub)
 	}
 }
 
@@ -121,9 +116,6 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 	if data.ActiveAccountID != nil {
 		activeID = *data.ActiveAccountID
 	}
-	proc := a.codexOps().Inspect()
-	codexRunning := proc.Running()
-
 	emailCounts := make(map[string]int, len(data.Accounts))
 	for _, acct := range data.Accounts {
 		if e := strings.ToLower(acct.EmailString()); e != "" {
@@ -169,20 +161,17 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 		}
 	}
 
-	gate, gateStatus := store.OAuthGate(now)
-	if gateStatus == codex.OAuthPoolStatusDisabled {
-		fetchUsage = false
+	if !fetchUsage || a.CodexUsage == nil || len(rows) == 0 {
+		return rows
 	}
-	if fetchUsage && a.CodexUsage != nil && len(data.Accounts) > 0 {
+	gate, gateStatus := store.OAuthGate(now)
+	if gateStatus != codex.OAuthPoolStatusDisabled {
+		codexRunning := a.codexOps().Inspect().Running()
 		ctx, cancel := context.WithTimeout(context.Background(), codexUsageTimeout)
 		defer cancel()
 		jobs := make(chan int, len(data.Accounts))
-		workers := codexUsageWorkers
-		if len(data.Accounts) < workers {
-			workers = len(data.Accounts)
-		}
 		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
+		for range min(codexUsageWorkers, len(data.Accounts)) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -253,40 +242,18 @@ func (a *App) buildCodexAccountRows(store *codex.Store, data *codex.AccountsStor
 	return rows
 }
 
-func (a *App) cmdCodexList(args []string) int {
-	fs := a.newFlagSet("codex")
-	activeOnly := fs.Bool("active", false, "only show the active Codex account")
-	noSync := fs.Bool("no-sync", false, "do not reconcile live ~/.codex/auth.json tokens")
-	noUsage := fs.Bool("no-usage", false, "do not fetch ChatGPT/Codex 5-hour and weekly quota")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() > 0 {
-		return a.usageFor("codex", "codex list takes no arguments")
-	}
-
+func (a *App) listCodex(activeOnly, noSync, noUsage bool) int {
 	store, code := a.requireCodexStore()
 	if code != 0 {
 		return code
 	}
-	data, err := store.Load()
+	now := a.now()
+	rows, err := a.codexListRows(store, now, noSync, noUsage)
 	if err != nil {
 		return a.failCode("codex_store_error", "Check "+store.AccountsPath()+".", "could not load Codex accounts: %v", err)
 	}
-	now := a.now()
-	if !*noSync {
-		_, _ = store.SyncActiveFromLiveAuth(data, now)
-	}
-
-	rows := a.buildCodexAccountRows(store, data, now, !*noUsage)
-	if *activeOnly {
-		filtered := make([]accountRow, 0, 1)
-		for _, r := range rows {
-			if r.Active {
-				filtered = append(filtered, r)
-			}
-		}
-		rows = filtered
+	if activeOnly {
+		rows = activeRows(rows)
 	}
 
 	if a.JSON {
@@ -314,19 +281,7 @@ func (a *App) cmdCodexList(args []string) int {
 	return 0
 }
 
-func (a *App) cmdCodexUsage(args []string) int {
-	fs := a.newFlagSet("codex")
-	all := fs.Bool("all", false, "show every stored Codex account")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() > 1 {
-		return a.usageFor("codex", "codex usage accepts at most one query")
-	}
-	if *all && fs.NArg() > 0 {
-		return a.usageFor("codex", "codex usage --all does not take a query")
-	}
-
+func (a *App) usageCodex(all bool, queries []string) int {
 	store, code := a.requireCodexStore()
 	if code != 0 {
 		return code
@@ -344,10 +299,10 @@ func (a *App) cmdCodexUsage(args []string) int {
 	}
 
 	targets := data.Accounts
-	if !*all {
+	if !all {
 		var target *codex.StoredAccount
-		if fs.NArg() == 1 {
-			resolved, rErr := codex.Resolve(data, fs.Arg(0))
+		if len(queries) == 1 {
+			resolved, rErr := codex.Resolve(data, queries[0])
 			if rErr != nil {
 				return a.failCode("account_not_found", "Run `quotaswitch codex list` to view accounts.", "%v", rErr)
 			}
@@ -703,38 +658,10 @@ func (a *App) cmdCodexRotate(args []string) int {
 	step := func() int {
 		return a.rotateCodexOnce(*relaunch, *closeDesktop, *force, *noAutoContinue)
 	}
-	if *watch {
-		watchCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		if a.CodexStore == nil || !a.CodexStore.OAuthGateDisabled(a.now()) {
-			a.ensureWatchAutoRelogin(watchCtx)
-		}
-		var lastIgnite time.Time
-		ignEvery := *igniteInterval
-		if ignEvery < 10*time.Second {
-			ignEvery = 10 * time.Second
-		}
-		watchStep := func() int {
-			code := step()
-			if !*noIgnite && watchCtx.Err() == nil {
-				now := a.now()
-				if lastIgnite.IsZero() || now.Sub(lastIgnite) >= ignEvery {
-					lastIgnite = now
-					a.runWatchIgnite("codex")
-				}
-			}
-			return code
-		}
-		return a.runWatchLoop(
-			watchCtx,
-			*interval,
-			"quotaswitch (Codex)",
-			"No Codex account has available quota. Re-login or wait for a window reset.",
-			watchStep,
-		)
+	if !*watch {
+		return step()
 	}
-
-	return step()
+	return a.watchRotation("codex", *interval, *igniteInterval, *noIgnite, true, step)
 }
 
 type codexRotateOutcome struct {
@@ -1795,63 +1722,52 @@ func sortedAutoReloginIDs(seats map[string]codex.AutoReloginSeatState) []string 
 	return ids
 }
 
+func (a *App) codexListRows(store *codex.Store, now time.Time, noSync, noUsage bool) ([]accountRow, error) {
+	var data *codex.AccountsStore
+	var err error
+	if noSync {
+		data, err = store.Load()
+	} else {
+		data, err = store.LoadSynced(now)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return a.buildCodexAccountRows(store, data, now, !noUsage), nil
+}
+
 func (a *App) cmdListAllProviders(activeOnly, noSync, noUsage bool) int {
 	if a.JSON {
+		agyRows, err := a.agyAccountRows(!noUsage)
+		if err != nil {
+			return a.registryFailure(err, "could not read the account registry")
+		}
+		if activeOnly {
+			agyRows = activeRows(agyRows)
+		}
 		var codexRows []accountRow
 		if a.CodexStore != nil && a.CodexStore.Exists() {
-			if data, err := a.CodexStore.Load(); err == nil {
-				if !noSync {
-					_, _ = a.CodexStore.SyncActiveFromLiveAuth(data, a.now())
-				}
-				codexRows = a.buildCodexAccountRows(a.CodexStore, data, a.now(), !noUsage)
-				if activeOnly {
-					filtered := make([]accountRow, 0, 1)
-					for _, r := range codexRows {
-						if r.Active {
-							filtered = append(filtered, r)
-						}
-					}
-					codexRows = filtered
-				}
+			codexRows, err = a.codexListRows(a.CodexStore, a.now(), noSync, noUsage)
+			if err != nil {
+				return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
 			}
-		}
-		agyRows, err := a.agyAccountRows(!noUsage)
-		if err == nil {
 			if activeOnly {
-				filtered := make([]accountRow, 0, 1)
-				for _, r := range agyRows {
-					if r.Active {
-						filtered = append(filtered, r)
-					}
-				}
-				agyRows = filtered
+				codexRows = activeRows(codexRows)
 			}
 		}
-		return a.okJSON(map[string]any{
-			"agy":   agyRows,
-			"codex": codexRows,
-		})
+		return a.okJSON(map[string]any{"agy": agyRows, "codex": codexRows})
 	}
 
 	fmt.Fprintln(a.Out, "=== Antigravity (agy) ===")
-	var agyArgs []string
-	if activeOnly {
-		agyArgs = append(agyArgs, "--active")
+	if code := a.listAgy(activeOnly, noSync, noUsage); code != 0 {
+		return code
 	}
-	if noSync {
-		agyArgs = append(agyArgs, "--no-sync")
-	}
-	if noUsage {
-		agyArgs = append(agyArgs, "--no-usage")
-	}
-	_ = a.cmdList(append([]string{"--provider=agy"}, agyArgs...))
-
 	fmt.Fprintln(a.Out, "\n=== OpenAI Codex (codex) ===")
 	if a.CodexStore == nil || !a.CodexStore.Exists() {
 		fmt.Fprintln(a.Out, "No Codex accounts stored.")
 		return 0
 	}
-	return a.cmdCodexList(agyArgs)
+	return a.listCodex(activeOnly, noSync, noUsage)
 }
 
 func (a *App) agyAccountRows(fetchUsage bool) ([]accountRow, error) {

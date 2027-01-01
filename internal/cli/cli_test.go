@@ -489,8 +489,8 @@ func TestRemoveClearsPrevious(t *testing.T) {
 func TestCLIWithoutCredentials(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"current"}); code != 1 {
-		t.Fatalf("current exit = %d", code)
+	if code := app.Run([]string{"add"}); code != 1 {
+		t.Fatalf("add exit = %d", code)
 	}
 	if !strings.Contains(errOut.String(), "no agy credentials") {
 		t.Errorf("stderr = %q", errOut.String())
@@ -535,9 +535,14 @@ func TestGeneratedHelpListsEverySpec(t *testing.T) {
 	if code := app.Run([]string{"help"}); code != 0 {
 		t.Fatalf("help exit = %d, stderr = %s", code, errOut)
 	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if len(line) > 80 {
+			t.Errorf("help exceeds 80 columns: %s", line)
+		}
+	}
 	for _, spec := range commandSpecs {
-		if !strings.Contains(out.String(), spec.Synopsis) {
-			t.Errorf("help output missing %q", spec.Synopsis)
+		if !strings.Contains(out.String(), "\n  "+spec.Name+" ") {
+			t.Errorf("help output missing %q", spec.Name)
 		}
 	}
 }
@@ -561,7 +566,6 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 		{"alias list extra", []string{"alias", "list", "extra"}},
 		{"import missing path", []string{"import"}},
 		{"status extra", []string{"status", "extra"}},
-		{"current extra", []string{"current", "extra"}},
 		{"path extra", []string{"path", "extra"}},
 		{"version extra", []string{"version", "extra"}},
 		{"unknown flag", []string{"list", "--nope"}},
@@ -586,7 +590,6 @@ func TestAliasSubcommandHelp(t *testing.T) {
 	env := newTestEnv(t, false)
 	for _, args := range [][]string{
 		{"alias", "--help"},
-		{"alias", "list", "--help"},
 	} {
 		app, out, errOut := env.app("")
 		if code := app.Run(args); code != 0 {
@@ -690,11 +693,11 @@ func TestJSONUsageErrors(t *testing.T) {
 func TestJSONOperationError(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"current", "--json"}); code != 1 {
+	if code := app.Run([]string{"add", "--json"}); code != 1 {
 		t.Fatalf("exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
-	if envelope.SchemaVersion != 1 || envelope.Command != "current" {
+	if envelope.SchemaVersion != 1 || envelope.Command != "add" {
 		t.Fatalf("unexpected envelope: %+v", envelope)
 	}
 	if envelope.Error == nil || envelope.Error.Code != "credential_not_found" {
@@ -1826,7 +1829,7 @@ func TestImportErrorCode(t *testing.T) {
 func TestHumanErrorHint(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"current"}); code != 1 {
+	if code := app.Run([]string{"add"}); code != 1 {
 		t.Fatalf("exit = %d", code)
 	}
 	if !strings.Contains(errOut.String(), "error: no agy credentials") {
@@ -2874,7 +2877,7 @@ func TestConfigLiveInterval(t *testing.T) {
 	store := registry.NewStore(env.storeDir)
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"config", "live", "--json"}); code != 0 {
+	if code := app.Run([]string{"config", "--json"}); code != 0 {
 		t.Fatalf("config get exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2889,7 +2892,7 @@ func TestConfigLiveInterval(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"config", "live", "--interval", "15", "--json"}); code != 0 {
+	if code := app.Run([]string{"config", "--interval", "15", "--json"}); code != 0 {
 		t.Fatalf("config set exit = %d, stderr = %s", code, errOut)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -2908,7 +2911,7 @@ func TestConfigLiveInterval(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"config", "live"}); code != 0 {
+	if code := app.Run([]string{"config"}); code != 0 {
 		t.Fatalf("config human exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "15s") {
@@ -2920,7 +2923,7 @@ func TestConfigLiveInterval(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"config", "live", "--interval", "4", "--json"}); code != 2 {
+	if code := app.Run([]string{"config", "--interval", "4", "--json"}); code != 2 {
 		t.Fatalf("invalid interval exit = %d, stderr = %s", code, errOut)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -2943,7 +2946,7 @@ func TestConfigLiveIntervalSurvivesPurge(t *testing.T) {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"config", "live", "--interval", "30"}); code != 0 {
+	if code := app.Run([]string{"config", "--interval", "30"}); code != 0 {
 		t.Fatalf("config exit = %d, stderr = %s", code, errOut)
 	}
 	app, _, errOut = env.app("")
@@ -2961,30 +2964,12 @@ func TestConfigLiveIntervalSurvivesPurge(t *testing.T) {
 
 func TestEveryCommandHasHelp(t *testing.T) {
 	env := newTestEnv(t, false)
-	commands := []string{
-		"list", "add", "login", "switch", "rotate", "codex", "remove", "alias",
-		"status", "current", "usage", "import", "export", "path", "clean", "config", "version",
-	}
-	for _, command := range commands {
-		app, out, errOut := env.app("")
-		if code := app.Run([]string{command, "--help"}); code != 0 {
-			t.Errorf("%s --help exit = %d, stderr = %s", command, code, errOut)
-			continue
-		}
-		if !strings.Contains(out.String(), "Usage:") {
-			t.Errorf("%s --help output does not contain Usage: %q", command, out.String())
-		}
-	}
-
-	aliases := []string{"ls", "use", "rm", "paths"}
-	for _, alias := range aliases {
-		app, out, errOut := env.app("")
-		if code := app.Run([]string{alias, "--help"}); code != 0 {
-			t.Errorf("%s --help exit = %d, stderr = %s", alias, code, errOut)
-			continue
-		}
-		if !strings.Contains(out.String(), "Usage:") {
-			t.Errorf("%s --help output does not contain Usage: %q", alias, out.String())
+	for _, spec := range commandSpecs {
+		for _, name := range append([]string{spec.Name}, spec.Aliases...) {
+			app, out, errOut := env.app("")
+			if code := app.Run([]string{name, "--help"}); code != 0 || !strings.Contains(out.String(), "Usage:") || app.Command != spec.Name {
+				t.Errorf("%s --help exit=%d command=%s stderr=%s", name, code, app.Command, errOut)
+			}
 		}
 	}
 }
@@ -3735,5 +3720,30 @@ func TestRotateAntiThrashAndTransientErrorGuard(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Rotated to fresh2") {
 		t.Fatalf("expected rotation to healthy fresh2 on refresh_failed, got: %s", out.String())
+	}
+}
+
+func TestRetiredCommandsFailBeforeDoingWork(t *testing.T) {
+	for _, command := range []string{"ls", "use", "rm", "daemon restart", "current", "alias list", "config live", "report-issue", "codex ls", "codex use", "codex credit", "codex billing", "gateway setup", "gateway restart", "update --background-apply"} {
+		var out bytes.Buffer
+		app := App{Out: &out, Err: &out}
+		if code := app.Run(append(strings.Fields(command), "--json")); code != 2 {
+			t.Fatalf("%s exit %d", command, code)
+		}
+		if got := decodeTestEnvelope(t, &out); got.Error == nil || got.Error.Code != "usage" {
+			t.Errorf("%s: %+v", command, got)
+		}
+	}
+}
+
+func TestStatusReadsLiveIdentityBeforeRegistration(t *testing.T) {
+	env := newTestEnv(t, true)
+	app, out, stderr := env.app("")
+	if code := app.Run([]string{"status", "--json"}); code != 0 {
+		t.Fatalf("status exit %d: %s", code, stderr)
+	}
+	var data struct{ Current *accountRow }
+	if err := json.Unmarshal(decodeTestEnvelope(t, out).Data, &data); err != nil || data.Current == nil || data.Current.Email != "user@example.com" || data.Current.Stored {
+		t.Fatalf("unexpected identity: %+v, err=%v", data.Current, err)
 	}
 }

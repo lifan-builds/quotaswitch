@@ -29,50 +29,46 @@ var Commit = "dev"
 const Attribution = "Based on QuotaSwitch by lifan-builds (https://github.com/lifan-builds/quotaswitch)"
 
 type App struct {
-	In                    io.Reader
-	Out                   io.Writer
-	Err                   io.Writer
-	Store                 *registry.Store
-	Storage               *agy.Storage
-	Desktop               *desktop.Manager
-	CodexStore            *codex.Store
-	CodexUsage            *codex.UsageClient
-	ProbeHTTPClient       *http.Client
-	CodexOps              *codex.ProcessOps
-	CodexAutoRelogin      *codex.AutoReloginer
-	CodexIgniteDelay      time.Duration
-	Sleep                 func(time.Duration)
-	OrcaExec              func(args []string) (stdout, stderr string, exitCode int, err error)
-	GHExec                func(args []string) (stdout, stderr string, exitCode int, err error)
-	CollectDiagnostics    func() (string, error)
-	AntigravityDataDir    string
-	GatewaySettingsPath   string
-	GatewayListenAddr     string
-	AutoContinueTimeout   time.Duration
-	Usage                 usage.Provider
-	UsageFull             usage.FullProvider
-	UsageGroups           usage.GroupsProvider
-	UsageIgniter          usage.GroupIgniter
-	UpdateURL             string
-	UpdateReleaseURL      string
-	ExecutablePath        func() (string, error)
-	SpawnBackgroundUpdate func(executable string, args []string, env []string) error
-	InspectAgyProcesses   func(switchedAt time.Time) agyProcessSummary
-	AgyRecoveryOps        *agyRecoveryOps
-	Now                   func() time.Time
-	TTY                   bool
-	OutTTY                bool
-	JSON                  bool
-	NoColor               bool
-	Width                 int
-	Height                int
-	Command               string
-	StdinFile             *os.File
-	StdoutFile            *os.File
-	StderrFile            *os.File
-	reader                *bufio.Reader
-	lastNotifiedUpdate    string
-	lastQuotaWarning      string
+	In                  io.Reader
+	Out                 io.Writer
+	Err                 io.Writer
+	Store               *registry.Store
+	Storage             *agy.Storage
+	Desktop             *desktop.Manager
+	CodexStore          *codex.Store
+	CodexUsage          *codex.UsageClient
+	ProbeHTTPClient     *http.Client
+	CodexOps            *codex.ProcessOps
+	CodexAutoRelogin    *codex.AutoReloginer
+	CodexIgniteDelay    time.Duration
+	Sleep               func(time.Duration)
+	OrcaExec            func(args []string) (stdout, stderr string, exitCode int, err error)
+	AntigravityDataDir  string
+	GatewaySettingsPath string
+	GatewayListenAddr   string
+	AutoContinueTimeout time.Duration
+	Usage               usage.Provider
+	UsageFull           usage.FullProvider
+	UsageGroups         usage.GroupsProvider
+	UsageIgniter        usage.GroupIgniter
+	UpdateURL           string
+	UpdateReleaseURL    string
+	ExecutablePath      func() (string, error)
+	InspectAgyProcesses func(switchedAt time.Time) agyProcessSummary
+	AgyRecoveryOps      *agyRecoveryOps
+	Now                 func() time.Time
+	TTY                 bool
+	OutTTY              bool
+	JSON                bool
+	NoColor             bool
+	Width               int
+	Height              int
+	Command             string
+	StdinFile           *os.File
+	StdoutFile          *os.File
+	StderrFile          *os.File
+	reader              *bufio.Reader
+	lastQuotaWarning    string
 }
 
 func New() (*App, error) {
@@ -133,11 +129,8 @@ func (a *App) Run(args []string) int {
 	command := args[0]
 	a.Command = canonicalCommand(command)
 	rest := args[1:]
-	if shouldCheckForUpdates(command, rest) {
-		defer a.maybeNotifyUpdate()
-	}
-	switch command {
-	case "help", "-h", "--help":
+	switch a.Command {
+	case "help":
 		if len(rest) > 1 {
 			return a.usageTop("help accepts at most one topic")
 		}
@@ -145,25 +138,25 @@ func (a *App) Run(args []string) int {
 			return a.printCommandHelp(canonicalCommand(rest[0]))
 		}
 		return a.printHelp()
-	case "version", "--version", "-v":
+	case "version":
 		return a.cmdVersion(rest)
 	case "update":
 		return a.cmdUpdate(rest)
-	case "list", "ls":
-		return a.cmdList(rest)
+	case "list":
+		return a.cmdList(rest, false)
 	case "add":
 		return a.cmdAdd(rest)
 	case "login":
 		return a.cmdLogin(rest)
-	case "switch", "use":
+	case "switch":
 		return a.cmdSwitch(rest)
 	case "prepare-session":
 		return a.cmdPrepareSession(rest, runningAgyCount)
 	case "rotate":
 		return a.cmdRotate(rest)
-	case "ignite", "warmup":
+	case "ignite":
 		return a.cmdIgnite(rest)
-	case "remove", "rm":
+	case "remove":
 		return a.cmdRemove(rest)
 	case "alias":
 		return a.cmdAlias(rest)
@@ -173,20 +166,18 @@ func (a *App) Run(args []string) int {
 		return a.cmdSavings(rest)
 	case "dash":
 		return a.cmdDash(rest)
-	case "current":
-		return a.cmdCurrent(rest)
 	case "import":
 		return a.cmdImport(rest)
 	case "export":
 		return a.cmdExport(rest)
-	case "path", "paths":
+	case "path":
 		return a.cmdPath(rest)
 	case "clean":
 		return a.cmdClean(rest)
 	case "config":
 		return a.cmdConfig(rest)
 	case "usage":
-		return a.cmdUsage(rest)
+		return a.cmdUsage(rest, false)
 	case "codex":
 		return a.cmdCodex(rest)
 	case "health":
@@ -195,10 +186,8 @@ func (a *App) Run(args []string) int {
 		return a.cmdProbe(rest)
 	case "gateway":
 		return a.cmdGateway(rest)
-	case "service", "daemon":
+	case "service":
 		return a.cmdService(rest)
-	case "report-issue":
-		return a.cmdReportIssue(rest)
 	default:
 		return a.usageTop("unknown command %q", command)
 	}
@@ -335,7 +324,7 @@ func (a *App) cmdVersion(args []string) int {
 		}
 	}
 	if check {
-		status, err := a.checkForUpdate(true)
+		status, err := a.checkForUpdate()
 		if err != nil {
 			return a.failCode("update_check_failed", "Check network access to api.github.com and try again.", "could not check for updates")
 		}
@@ -361,6 +350,5 @@ func (a *App) cmdVersion(args []string) int {
 	} else {
 		fmt.Fprintf(a.Out, "quotaswitch %s\n%s\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)\n", Version, Attribution)
 	}
-	a.maybeNotifyUpdate()
 	return 0
 }

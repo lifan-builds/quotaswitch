@@ -1256,3 +1256,53 @@ func TestCodexRotatePrefersFiveHourLimitedSeatsOverWeeklyOnly(t *testing.T) {
 		t.Fatalf("expected fallback rotation to weekly-only ws-4970df, got %q", out2.String())
 	}
 }
+
+func TestCodexLocalInventorySkipsProcessScan(t *testing.T) {
+	env := newTestEnv(t, false)
+	store := codex.NewStore(filepath.Join(env.dir, "qs"), filepath.Join(env.dir, "codex"))
+	ws := "ws"
+	_, _, err := store.UpsertTokens(codex.TokenData{
+		IDToken:     makeCodexIDToken(t, "seat@example.com", "sub", ws, "team"),
+		AccessToken: "fake", RefreshToken: "fake", AccountID: &ws,
+	}, "seat", true, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for command, want := range map[string]string{"codex list": "codex.list", "list --provider=codex": "list"} {
+		app, out, stderr := env.app("")
+		app.CodexStore, app.CodexUsage = store, codex.NewUsageClient()
+		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary {
+			t.Fatal("local inventory must not inspect processes")
+			return codex.ProcessSummary{}
+		}}
+		args := append(strings.Fields(command), "--active", "--no-usage", "--json")
+		if code := app.Run(args); code != 0 {
+			t.Fatalf("%s exit=%d: %s", command, code, stderr)
+		}
+		var data struct {
+			Accounts []accountRow
+			Current  *accountRow
+		}
+		doc := decodeTestEnvelope(t, out)
+		if err := json.Unmarshal(doc.Data, &data); err != nil || len(data.Accounts) != 1 || data.Current == nil || !data.Current.Active || data.Current.ID != data.Accounts[0].ID || doc.Command != want {
+			t.Fatalf("%s: %s (%v)", command, doc.Data, err)
+		}
+	}
+}
+
+func TestCombinedReportsRejectBrokenCodexStore(t *testing.T) {
+	env, store := newDashEnv(t)
+	if err := os.WriteFile(store.AccountsPath(), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"list", "usage"} {
+		app, out, _ := env.app("")
+		app.CodexStore = store
+		if code := app.Run([]string{command, "--provider=all", "--json"}); code != 1 {
+			t.Fatalf("%s exit=%d, want failure", command, code)
+		}
+		if doc := decodeTestEnvelope(t, out); doc.Error == nil || doc.Error.Code != "codex_store_error" {
+			t.Fatalf("%s: %+v", command, doc)
+		}
+	}
+}

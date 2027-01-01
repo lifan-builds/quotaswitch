@@ -16,7 +16,6 @@ This page covers behavior beyond the [README](../README.md): storage, quota view
   accounts/<account-id>.json
   backups/active-<timestamp>.json
   backups/registry-<timestamp>.json
-  update-check.json
 ```
 
 `accounts/*.json` and `backups/active-*.json` are encrypted with AES-256-GCM (`quotaswitch-encrypted:v1:`). `encryption.key` is the separate 32-byte key file (`0600`, directory `0700`). Back up `encryption.key` separately; losing it makes the snapshots unrecoverable. Registry backups contain metadata only and remain plaintext.
@@ -124,7 +123,7 @@ While the Desktop gateway is enabled, automatic Antigravity rotation preserves y
 
 ```bash
 quotaswitch gateway status    # settings, LaunchAgent, health, pooled account counts
-quotaswitch gateway restart   # kickstart loaded gateway LaunchAgent
+quotaswitch service restart --role gateway  # restart only the gateway LaunchAgent
 quotaswitch gateway models    # model IDs and which pool serves each
 quotaswitch gateway disable   # remove settings keys and LaunchAgent
 ```
@@ -242,21 +241,34 @@ Run `quotaswitch health events --json` from one consumer. Successful output ackn
 
 Run `quotaswitch health probe --listen 127.0.0.1:18455 --json` from the host supervisor every minute. For a custom gateway credential inject `QUOTASWITCH_GATEWAY_API_KEY` through the supervisor's secret store. The probe checks `HEAD /healthz` and authenticated `GET /v1/routing` without inference. Inspect `healthz`, `authenticated_routing`, `health_write_failed` and `oauth_candidates` separately. Zero candidates means pause dispatch. Any supervisor restart policy should verify service ownership and require three consecutive liveness failures. The probe itself never restarts a process.
 
+## Command changes
+
+Existing account files, credentials, aliases and saved live intervals stay in place. Change scripts before upgrading. Removed commands exit with usage code 2.
+
+| Previous command | Use now |
+| --- | --- |
+| `ls`, `use`, `rm` | `list`, `switch`, `remove` |
+| `codex ls`, `codex use`, `codex credit` | `codex list`, `codex switch`, `codex credits` |
+| `current` | `status`. In JSON check `data.current` for null. A missing sign-in can return success with a null identity. |
+| `alias list` | `list --no-sync --no-usage`. Read `data.accounts[].alias` in JSON. |
+| `config live` | `config` with the same optional `--interval <seconds>` |
+| `gateway setup` | `gateway enable` with the same client and options |
+| `gateway restart` | `service restart --role gateway`. The role matters because `service restart` defaults to all services. |
+| `daemon` | `service` |
+| `codex billing` | Use the provider's billing page for subscription details. `codex credits` still handles API credit limits. |
+| `report-issue` | Use the repository issue page. Review any diagnostics and remove secrets and personal data first. |
+
+`warmup` and `paths` still work as aliases for `ignite` and `path`. Combined JSON reports (`list` and `usage` with `--provider all`) return an error on an unreadable registry or malformed Codex store so automation can distinguish failure from an empty pool.
+
 ## Updates
 
-After `list`, `switch`, `status`, or `usage`, `quotaswitch` checks the published npm version at most once every 24 hours. In an interactive terminal it asks `Update now? [y/N]`; non-interactive runs print the update commands. Live views and `--json` do not check. Failures are silent.
+Only `update`, `update --check` and `version --check` fetch release metadata from GitHub. The two check commands never install. `update --check --json` reports `auto_update_enabled: false`. Background workers, update locks, and automatic release checks have been removed. Previous opt-out variables and local update caches are unnecessary and can stay in place.
 
-- Go/source installs update through `go install github.com/lifan-builds/quotaswitch/cmd/quotaswitch@latest`.
-- Standalone Linux/macOS binaries download the matching GitHub release asset and verify its SHA-256 checksum before replacing the executable.
-- Windows standalone installs and unsupported platforms print the manual `go install` update command.
-- Declining suppresses the prompt for that published version.
-- Checksums protect against corrupted downloads, not a compromised GitHub release.
-
-`quotaswitch version --check` forces an immediate check without applying an update. The check only fetches `quotaswitch` metadata from `registry.npmjs.org`; it sends no account or token data. The result is cached in `update-check.json` (`0600`). Disable automatic checks with `QUOTASWITCH_NO_UPDATE_CHECK=1`.
+`quotaswitch update` installs writable standalone releases on supported Unix systems after verifying the SHA-256 checksum, or invokes npm for writable npm installs. Managed and unsupported installations print manual instructions. Restart long-running instances after an update.
 
 ## JSON output
 
-`list`, `add`, `login`, `switch`, `rotate`, `remove`, `current`, `status`, `usage`, `config`, `import`, `export`, `path`, and `version` support `--json`. Every response is one versioned envelope on stdout; warnings go to stderr.
+`list`, `add`, `login`, `switch`, `rotate`, `remove`, `status`, `usage`, `config`, `import`, `export`, `path`, and `version` support `--json`. Every response is one versioned envelope on stdout; warnings go to stderr.
 
 Example (`quotaswitch list --json`):
 
@@ -348,7 +360,6 @@ Usage errors print `error:`, the command's `Usage:` block, and a `hint:` on stde
 | `AGY_AUTH_CLIENT_ID` | Override the OAuth client ID |
 | `AGY_AUTH_CLIENT_SECRET` | Override the OAuth client secret |
 | `AGY_AUTH_PROJECT_ID` | Override the Code Assist project ID used for quota lookups |
-| `QUOTASWITCH_NO_UPDATE_CHECK=1` | Disable automatic update checks |
 
 ## Limitations
 

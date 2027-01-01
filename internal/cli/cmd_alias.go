@@ -12,31 +12,26 @@ import (
 
 func (a *App) cmdAlias(args []string) int {
 	if len(args) == 0 {
-		return a.usageFor("alias", "alias requires set, clear, or list")
+		return a.usageFor("alias", "alias requires set or clear")
 	}
-	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		a.printCommandHelp("alias")
-		return 0
+	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		return a.printCommandHelp("alias")
+	}
+	fs := a.newFlagSet("alias")
+	if ok, code := a.parseFlags(fs, args[1:]); !ok {
+		return code
 	}
 	switch args[0] {
 	case "set":
-		return a.cmdAliasSet(args[1:])
+		if fs.NArg() != 2 {
+			return a.usageFor("alias", "alias set requires a selector and alias")
+		}
 	case "clear":
-		return a.cmdAliasClear(args[1:])
-	case "list":
-		return a.cmdAliasList(args[1:])
+		if fs.NArg() != 1 {
+			return a.usageFor("alias", "alias clear requires a selector")
+		}
 	default:
-		return a.usageFor("alias", "unknown alias command %q; use set, clear, or list", args[0])
-	}
-}
-
-func (a *App) cmdAliasSet(args []string) int {
-	fs := a.newFlagSet("alias")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() != 2 {
-		return a.usageFor("alias", "alias set requires a selector and alias")
+		return a.usageFor("alias", "unknown alias command %q; use set or clear", args[0])
 	}
 	reg, err := a.Store.Load()
 	if err != nil {
@@ -48,7 +43,11 @@ func (a *App) cmdAliasSet(args []string) int {
 	}
 	previous := account.Alias
 	display := account.DisplayName()
-	if err := reg.SetAlias(account.ID, fs.Arg(1)); err != nil {
+	if args[0] == "clear" {
+		if err := reg.ClearAlias(account.ID); err != nil {
+			return a.failCode("registry_error", "Run `quotaswitch status` to check storage health.", "could not clear the alias")
+		}
+	} else if err := reg.SetAlias(account.ID, fs.Arg(1)); err != nil {
 		return a.usageFor("alias", "%s", err)
 	}
 	if err := a.Store.Save(reg); err != nil {
@@ -59,6 +58,10 @@ func (a *App) cmdAliasSet(args []string) int {
 		return a.okJSON(updated)
 	}
 	switch {
+	case updated.Alias == "" && previous == "":
+		fmt.Fprintf(a.Out, "%s has no alias.\n", display)
+	case updated.Alias == "":
+		fmt.Fprintf(a.Out, "Cleared alias %q for %s.\n", previous, display)
 	case previous == "":
 		fmt.Fprintf(a.Out, "Set alias %q for %s.\n", updated.Alias, display)
 	case previous == updated.Alias:
@@ -66,65 +69,6 @@ func (a *App) cmdAliasSet(args []string) int {
 	default:
 		fmt.Fprintf(a.Out, "Updated alias for %s from %q to %q.\n", display, previous, updated.Alias)
 	}
-	return 0
-}
-
-func (a *App) cmdAliasClear(args []string) int {
-	fs := a.newFlagSet("alias")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() != 1 {
-		return a.usageFor("alias", "alias clear requires a selector")
-	}
-	reg, err := a.Store.Load()
-	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
-	}
-	account, code := a.resolveOne(reg, fs.Arg(0), "Select an account", false)
-	if code != 0 {
-		return code
-	}
-	display := account.DisplayName()
-	previous := account.Alias
-	if err := reg.ClearAlias(account.ID); err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch status` to check storage health.", "could not clear the alias")
-	}
-	if err := a.Store.Save(reg); err != nil {
-		return a.registryFailure(err, "could not save the account registry")
-	}
-	updated := reg.FindByID(account.ID)
-	if a.JSON {
-		return a.okJSON(updated)
-	}
-	if previous == "" {
-		fmt.Fprintf(a.Out, "%s has no alias.\n", display)
-	} else {
-		fmt.Fprintf(a.Out, "Cleared alias %q for %s.\n", previous, display)
-	}
-	return 0
-}
-
-func (a *App) cmdAliasList(args []string) int {
-	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		a.printCommandHelp("alias")
-		return 0
-	}
-	if len(args) > 0 {
-		return a.usageFor("alias", "alias list takes no arguments")
-	}
-	reg, err := a.Store.Load()
-	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
-	}
-	if a.JSON {
-		return a.okJSON(reg.Accounts)
-	}
-	if len(reg.Accounts) == 0 {
-		fmt.Fprintln(a.Out, "No accounts stored.")
-		return 0
-	}
-	a.renderAccountRows(a.pickerRows(reg.Accounts, reg.Active, accountNumbers(reg)), a.now())
 	return 0
 }
 

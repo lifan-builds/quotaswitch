@@ -22,26 +22,16 @@ import (
 )
 
 const (
-	defaultUpdateURL         = "https://api.github.com/repos/lifan-builds/quotaswitch/releases/latest"
-	defaultUpdateReleaseURL  = "https://github.com/lifan-builds/quotaswitch/releases/download"
-	updateCheckInterval      = 24 * time.Hour
-	updateCheckTimeout       = 2 * time.Second
-	updateDownloadTimeout    = 60 * time.Second
-	autoUpdateLockStaleAfter = 15 * time.Minute
-	autoUpdateRetryCooldown  = 6 * time.Hour
-	noUpdateCheckEnv         = "QUOTASWITCH_NO_UPDATE_CHECK"
-	noUpdateNotifierEnv      = "NO_UPDATE_NOTIFIER"
-	ciEnv                    = "CI"
-	noAutoUpdateEnv          = "QUOTASWITCH_NO_AUTO_UPDATE"
-	disableAutoUpdaterEnv    = "DISABLE_AUTOUPDATER"
-	updateInstructions       = "go install github.com/lifan-builds/quotaswitch/cmd/quotaswitch@latest"
-	homebrewUpdateCmd        = "brew upgrade quotaswitch"
-	gitUpdateCmd             = "git pull && make install"
-	npmUpdateCmd             = "npm install -g quotaswitch@latest"
-	updateCacheFilename      = "update-check.json"
-	autoUpdateLockFilename   = "auto-update.lock"
-	updateResponseLimit      = 1 << 20
-	updateBinaryLimit        = 64 << 20
+	defaultUpdateURL        = "https://api.github.com/repos/lifan-builds/quotaswitch/releases/latest"
+	defaultUpdateReleaseURL = "https://github.com/lifan-builds/quotaswitch/releases/download"
+	updateCheckTimeout      = 2 * time.Second
+	updateDownloadTimeout   = 60 * time.Second
+	updateInstructions      = "go install github.com/lifan-builds/quotaswitch/cmd/quotaswitch@latest"
+	homebrewUpdateCmd       = "brew upgrade quotaswitch"
+	gitUpdateCmd            = "git pull && make install"
+	npmUpdateCmd            = "npm install -g quotaswitch@latest"
+	updateResponseLimit     = 1 << 20
+	updateBinaryLimit       = 64 << 20
 )
 
 type updateStatus struct {
@@ -52,340 +42,38 @@ type updateStatus struct {
 }
 
 type updateCheckResult struct {
-	Current           string     `json:"current"`
-	Latest            string     `json:"latest,omitempty"`
-	Available         bool       `json:"update_available"`
-	CheckedAt         *time.Time `json:"checked_at,omitempty"`
-	InstallMethod     string     `json:"install_method"`
-	AutoUpdateEnabled bool       `json:"auto_update_enabled"`
-	AutoUpdatedTo     string     `json:"auto_updated_to,omitempty"`
-	AutoUpdateError   string     `json:"auto_update_error,omitempty"`
+	updateStatus
+	InstallMethod     string `json:"install_method"`
+	AutoUpdateEnabled bool   `json:"auto_update_enabled"`
 }
 
-type updateCache struct {
-	CheckedAt                  time.Time `json:"checked_at"`
-	Latest                     string    `json:"latest,omitempty"`
-	Skipped                    string    `json:"skipped,omitempty"`
-	AutoUpdateAttemptedVersion string    `json:"auto_update_attempted_version,omitempty"`
-	AutoUpdateAttemptedAt      time.Time `json:"auto_update_attempted_at,omitempty"`
-	AutoUpdatedTo              string    `json:"auto_updated_to,omitempty"`
-	AutoUpdatedReported        string    `json:"auto_updated_reported,omitempty"`
-	AutoUpdateError            string    `json:"auto_update_error,omitempty"`
-}
-
-func envSetNotFalse(name string) bool {
-	value := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
-	return value != "" && value != "0" && value != "false"
-}
-
-func envTruthy(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
-	case "1", "true", "yes":
-		return true
-	default:
-		return false
-	}
-}
-
-func isUpdateCheckDisabled() bool {
-	return envSetNotFalse(noUpdateCheckEnv) ||
-		envSetNotFalse(noUpdateNotifierEnv) ||
-		envSetNotFalse(ciEnv)
-}
-
-func isAutoUpdateDisabled() bool {
-	return isUpdateCheckDisabled() ||
-		envTruthy(noAutoUpdateEnv) ||
-		envTruthy(disableAutoUpdaterEnv)
-}
-
-func (a *App) checkForUpdate(force bool) (updateStatus, error) {
-	status := updateStatus{Current: Version}
-	if a.UpdateURL == "" {
-		return status, errors.New("update checks are not configured")
-	}
-	now := a.now()
-	cached, cacheOK := a.readUpdateCache()
-	if !force && cacheOK && !cached.CheckedAt.IsZero() {
-		elapsed := now.Sub(cached.CheckedAt)
-		if elapsed >= 0 && elapsed < updateCheckInterval {
-			return a.updateStatus(cached.Latest, cached.CheckedAt), nil
-		}
-	}
-
+func (a *App) checkForUpdate() (updateStatus, error) {
 	latest, err := fetchLatestVersion(a.UpdateURL)
-	checkedAt := now
 	if err != nil {
-		cached.CheckedAt = checkedAt
-		a.writeUpdateCache(cached)
-		return a.updateStatus(cached.Latest, checkedAt), err
-	}
-	if cached.Latest != latest {
-		cached.Skipped = ""
-	}
-	cached.CheckedAt = checkedAt
-	cached.Latest = latest
-	a.writeUpdateCache(cached)
-	return a.updateStatus(latest, checkedAt), nil
-}
-
-func (a *App) updateStatus(latest string, checkedAt time.Time) updateStatus {
-	status := updateStatus{Current: Version, Latest: latest, Available: versionNewer(latest, Version)}
-	if !checkedAt.IsZero() {
-		value := checkedAt
-		status.CheckedAt = &value
-	}
-	return status
-}
-
-func (a *App) maybeNotifyUpdate() {
-	if a.UpdateURL == "" || isUpdateCheckDisabled() {
-		return
-	}
-	cache, _ := a.readUpdateCache()
-	if cache.AutoUpdatedTo != "" && versionNewer(cache.AutoUpdatedTo, Version) && cache.AutoUpdatedReported != cache.AutoUpdatedTo {
-		if !a.JSON {
-			fmt.Fprintf(a.Err, "Updated quotaswitch to %s in the background (active on next run; restart running gateway/rotate instances).\n", cache.AutoUpdatedTo)
-			cache.AutoUpdatedReported = cache.AutoUpdatedTo
-			a.writeUpdateCache(cache)
-		}
-	}
-
-	status, err := a.checkForUpdate(false)
-	if err != nil || !status.Available {
-		return
-	}
-	cache, _ = a.readUpdateCache()
-	if cache.AutoUpdatedTo != "" && !versionNewer(status.Latest, cache.AutoUpdatedTo) {
-		return
-	}
-	if !isAutoUpdateDisabled() && a.canAutoUpdate() {
-		a.maybeTriggerAutoUpdate(status)
-		return
-	}
-	if a.JSON || cache.Skipped == status.Latest {
-		return
-	}
-	if a.lastNotifiedUpdate == status.Latest {
-		return
-	}
-	a.lastNotifiedUpdate = status.Latest
-	fmt.Fprintf(a.Err, "\nupdate available: %s -> %s\n  %s\n", status.Current, status.Latest, updateInstructionsForMethod(a.installMethod()))
-}
-
-func (a *App) maybeTriggerAutoUpdate(status updateStatus) bool {
-	if isAutoUpdateDisabled() || !a.canAutoUpdate() || a.Store == nil {
-		return false
-	}
-	if a.isAutoUpdateLocked() {
-		return false
+		return updateStatus{}, err
 	}
 	now := a.now()
-	cache, _ := a.readUpdateCache()
-	if cache.AutoUpdatedTo != "" && !versionNewer(status.Latest, cache.AutoUpdatedTo) {
-		return false
-	}
-	if cache.AutoUpdateAttemptedVersion == status.Latest && !cache.AutoUpdateAttemptedAt.IsZero() {
-		elapsed := now.Sub(cache.AutoUpdateAttemptedAt)
-		if elapsed >= 0 && elapsed < autoUpdateRetryCooldown {
-			return false
-		}
-	}
-	executable, err := a.executablePath()
-	if err != nil || executable == "" {
-		return false
-	}
-	if cache.CheckedAt.IsZero() {
-		cache.CheckedAt = now
-	}
-	if cache.Latest == "" {
-		cache.Latest = status.Latest
-	}
-	cache.AutoUpdateAttemptedVersion = status.Latest
-	cache.AutoUpdateAttemptedAt = now
-	a.writeUpdateCache(cache)
-	if err := a.spawnBackgroundUpdate(executable); err != nil {
-		cache.AutoUpdateError = err.Error()
-		a.writeUpdateCache(cache)
-		return false
-	}
-	return true
-}
-
-func (a *App) spawnBackgroundUpdate(executable string) error {
-	args := []string{"update", "--background-apply"}
-	env := backgroundUpdateEnv(os.Environ())
-	if a.SpawnBackgroundUpdate != nil {
-		return a.SpawnBackgroundUpdate(executable, args, env)
-	}
-	cmd := exec.Command(executable, args...)
-	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.Env = env
-	setDetachedSysProcAttr(cmd)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
-	}
-	return nil
-}
-
-func backgroundUpdateEnv(base []string) []string {
-	filtered := make([]string, 0, len(base)+3)
-	for _, entry := range base {
-		key, _, _ := strings.Cut(entry, "=")
-		if strings.EqualFold(key, noAutoUpdateEnv) ||
-			strings.EqualFold(key, noUpdateCheckEnv) ||
-			strings.EqualFold(key, disableAutoUpdaterEnv) {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	return append(filtered,
-		noAutoUpdateEnv+"=1",
-		noUpdateCheckEnv+"=1",
-		disableAutoUpdaterEnv+"=1",
-	)
-}
-
-func (a *App) runBackgroundAutoUpdate() {
-	if a.UpdateURL == "" || !a.canAutoUpdate() {
-		return
-	}
-	release, ok := a.acquireAutoUpdateLock()
-	if !ok {
-		return
-	}
-	defer release()
-
-	now := a.now()
-	status, err := a.checkForUpdate(true)
-	if err != nil {
-		cache, _ := a.readUpdateCache()
-		cache.AutoUpdateError = err.Error()
-		a.writeUpdateCache(cache)
-		return
-	}
-	if !status.Available {
-		cache, _ := a.readUpdateCache()
-		if cache.AutoUpdateError != "" {
-			cache.AutoUpdateError = ""
-			a.writeUpdateCache(cache)
-		}
-		return
-	}
-	cache, _ := a.readUpdateCache()
-	if cache.AutoUpdatedTo != "" && !versionNewer(status.Latest, cache.AutoUpdatedTo) {
-		return
-	}
-	cache.AutoUpdateAttemptedVersion = status.Latest
-	cache.AutoUpdateAttemptedAt = now
-	a.writeUpdateCache(cache)
-
-	if err := a.applyUpdate(status, true); err != nil {
-		cache, _ = a.readUpdateCache()
-		cache.AutoUpdateAttemptedVersion = status.Latest
-		cache.AutoUpdateAttemptedAt = a.now()
-		cache.AutoUpdateError = err.Error()
-		a.writeUpdateCache(cache)
-		return
-	}
-	cache, _ = a.readUpdateCache()
-	cache.AutoUpdateAttemptedVersion = status.Latest
-	cache.AutoUpdateAttemptedAt = a.now()
-	cache.AutoUpdatedTo = status.Latest
-	cache.AutoUpdateError = ""
-	a.writeUpdateCache(cache)
-}
-
-func (a *App) autoUpdateLockPath() string {
-	if a.Store == nil {
-		return ""
-	}
-	return filepath.Join(a.Store.Dir, autoUpdateLockFilename)
-}
-
-func (a *App) isAutoUpdateLocked() bool {
-	lockPath := a.autoUpdateLockPath()
-	if lockPath == "" {
-		return false
-	}
-	info, err := os.Stat(lockPath)
-	if err != nil {
-		return false
-	}
-	age := a.now().Sub(info.ModTime())
-	return age < autoUpdateLockStaleAfter
-}
-
-func (a *App) acquireAutoUpdateLock() (func(), bool) {
-	lockPath := a.autoUpdateLockPath()
-	if lockPath == "" {
-		return nil, false
-	}
-	if err := os.MkdirAll(a.Store.Dir, 0o700); err != nil {
-		return nil, false
-	}
-	now := a.now()
-	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		info, statErr := os.Stat(lockPath)
-		if statErr != nil || now.Sub(info.ModTime()) < autoUpdateLockStaleAfter {
-			return nil, false
-		}
-		_ = os.Remove(lockPath)
-		file, err = os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	}
-	if err != nil {
-		return nil, false
-	}
-	_, _ = fmt.Fprintf(file, "%d\n", os.Getpid())
-	_ = file.Close()
-	if a.Now != nil {
-		_ = os.Chtimes(lockPath, now, now)
-	}
-	return func() {
-		_ = os.Remove(lockPath)
-	}, true
+	return updateStatus{Current: Version, Latest: latest, Available: versionNewer(latest, Version), CheckedAt: &now}, nil
 }
 
 func (a *App) cmdUpdate(args []string) int {
 	fs := a.newFlagSet("update")
 	check := fs.Bool("check", false, "check for updates without installing")
-	backgroundApply := fs.Bool("background-apply", false, "apply update silently in background")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
 		return a.usageFor("update", "update takes no arguments")
 	}
-	if *check && *backgroundApply {
-		return a.usageFor("update", "--check and --background-apply cannot be used together")
-	}
-	if *backgroundApply {
-		a.runBackgroundAutoUpdate()
-		return 0
-	}
-
-	status, err := a.checkForUpdate(true)
+	status, err := a.checkForUpdate()
 	if err != nil {
 		return a.failCode("update_check_failed", "Check network access to api.github.com and try again.", "could not check for updates")
 	}
 	method := a.installMethod()
 	if *check {
-		cache, _ := a.readUpdateCache()
 		result := updateCheckResult{
-			Current:           status.Current,
-			Latest:            status.Latest,
-			Available:         status.Available,
-			CheckedAt:         status.CheckedAt,
-			InstallMethod:     method,
-			AutoUpdateEnabled: !isAutoUpdateDisabled() && a.canAutoUpdate(),
-			AutoUpdatedTo:     cache.AutoUpdatedTo,
-			AutoUpdateError:   cache.AutoUpdateError,
+			updateStatus:  status,
+			InstallMethod: method,
 		}
 		if a.JSON {
 			return a.okJSON(result)
@@ -395,14 +83,7 @@ func (a *App) cmdUpdate(args []string) int {
 			fmt.Fprintf(a.Out, "latest %s\n", result.Latest)
 		}
 		fmt.Fprintf(a.Out, "install method: %s\n", result.InstallMethod)
-		if result.AutoUpdateEnabled {
-			fmt.Fprintln(a.Out, "auto-update: enabled")
-		} else {
-			fmt.Fprintln(a.Out, "auto-update: disabled")
-		}
-		if result.AutoUpdatedTo != "" && versionNewer(result.AutoUpdatedTo, Version) {
-			fmt.Fprintf(a.Out, "background update applied: %s (active on next run)\n", result.AutoUpdatedTo)
-		}
+		fmt.Fprintln(a.Out, "auto-update: disabled")
 		if result.Available {
 			fmt.Fprintf(a.Out, "update available\n  %s\n", updateInstructionsForMethod(method))
 		} else {
@@ -425,7 +106,7 @@ func (a *App) cmdUpdate(args []string) int {
 		return 0
 	}
 
-	if !a.canAutoUpdate() {
+	if !a.canApplyUpdate() {
 		instructions := updateInstructionsForMethod(method)
 		if a.JSON {
 			return a.okJSON(map[string]any{
@@ -445,21 +126,8 @@ func (a *App) cmdUpdate(args []string) int {
 		fmt.Fprintf(a.Out, "Updating quotaswitch %s -> %s...\n", status.Current, status.Latest)
 	}
 	if err := a.applyUpdate(status, a.JSON); err != nil {
-		cache, _ := a.readUpdateCache()
-		cache.AutoUpdateAttemptedVersion = status.Latest
-		cache.AutoUpdateAttemptedAt = a.now()
-		cache.AutoUpdateError = err.Error()
-		a.writeUpdateCache(cache)
 		return a.failCode("update_failed", updateInstructionsForMethod(method), "update failed: %v", err)
 	}
-
-	cache, _ := a.readUpdateCache()
-	cache.AutoUpdateAttemptedVersion = status.Latest
-	cache.AutoUpdateAttemptedAt = a.now()
-	cache.AutoUpdatedTo = status.Latest
-	cache.AutoUpdatedReported = status.Latest
-	cache.AutoUpdateError = ""
-	a.writeUpdateCache(cache)
 
 	if a.JSON {
 		return a.okJSON(map[string]any{
@@ -489,7 +157,7 @@ func (a *App) installMethod() string {
 	return installMethodForPath(executable)
 }
 
-func (a *App) canAutoUpdate() bool {
+func (a *App) canApplyUpdate() bool {
 	executable, err := a.executablePath()
 	if err != nil || executable == "" {
 		return false
@@ -516,14 +184,6 @@ func (a *App) canAutoUpdate() bool {
 	default:
 		return false
 	}
-}
-
-func installMethod() string {
-	executable, err := os.Executable()
-	if err != nil {
-		return "manual"
-	}
-	return installMethodForPath(executable)
 }
 
 func installMethodForPath(executable string) string {
@@ -631,7 +291,7 @@ func (a *App) applyUpdate(status updateStatus, quiet bool) error {
 		}
 		return installReleaseBinary(base, status.Latest, target)
 	default:
-		return errors.New("automatic update is not supported for this install")
+		return errors.New("in-place update is not supported for this install")
 	}
 }
 
@@ -764,35 +424,6 @@ func replaceExecutable(target string, binary []byte) error {
 	return nil
 }
 
-func (a *App) readUpdateCache() (updateCache, bool) {
-	if a.Store == nil {
-		return updateCache{}, false
-	}
-	raw, err := os.ReadFile(filepath.Join(a.Store.Dir, updateCacheFilename))
-	if err != nil {
-		return updateCache{}, false
-	}
-	var cache updateCache
-	if err := json.Unmarshal(raw, &cache); err != nil {
-		return updateCache{}, false
-	}
-	return cache, true
-}
-
-func (a *App) writeUpdateCache(cache updateCache) {
-	if a.Store == nil {
-		return
-	}
-	raw, err := json.Marshal(cache)
-	if err != nil {
-		return
-	}
-	if err := os.MkdirAll(a.Store.Dir, 0o700); err != nil {
-		return
-	}
-	_ = os.WriteFile(filepath.Join(a.Store.Dir, updateCacheFilename), append(raw, '\n'), 0o600)
-}
-
 func fetchLatestVersion(url string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), updateCheckTimeout)
 	defer cancel()
@@ -859,18 +490,4 @@ func parseVersion(value string) ([3]int, bool) {
 		result[i] = number
 	}
 	return result, true
-}
-
-func shouldCheckForUpdates(command string, args []string) bool {
-	for _, arg := range args {
-		if arg == "--live" || arg == "-h" || arg == "--help" || arg == "help" {
-			return false
-		}
-	}
-	switch canonicalCommand(command) {
-	case "list", "switch", "status", "usage", "codex", "rotate", "gateway", "dash", "current", "ignite", "add", "login", "remove", "alias", "import", "export", "path", "clean", "config":
-		return true
-	default:
-		return false
-	}
 }

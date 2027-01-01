@@ -4,7 +4,6 @@
 package cli
 
 import (
-	"flag"
 	"fmt"
 	"time"
 
@@ -19,41 +18,19 @@ const (
 )
 
 func (a *App) cmdConfig(args []string) int {
-	if len(args) == 0 {
-		return a.cmdConfigLive(nil)
-	}
-	switch args[0] {
-	case "live":
-		return a.cmdConfigLive(args[1:])
-	case "-h", "--help":
-		a.printCommandHelp("config")
-		return 0
-	default:
-		return a.usageFor("config", "unknown config section %q", args[0])
-	}
-}
-
-func (a *App) cmdConfigLive(args []string) int {
 	fs := a.newFlagSet("config")
 	interval := fs.Int("interval", defaultLiveIntervalSeconds, "live refresh interval in seconds (5-3600)")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("config", "config live takes no positional arguments")
+		return a.usageFor("config", "config takes no positional arguments")
 	}
-	set := false
-	fs.Visit(func(value *flag.Flag) {
-		if value.Name == "interval" {
-			set = true
-		}
-	})
-
 	reg, err := a.Store.Load()
 	if err != nil {
 		return a.registryFailure(err, "could not read the account registry")
 	}
-	if !set {
+	if fs.NFlag() == 0 {
 		seconds := effectiveLiveIntervalSeconds(reg)
 		if a.JSON {
 			return a.okJSON(map[string]int{"live_interval_seconds": seconds})

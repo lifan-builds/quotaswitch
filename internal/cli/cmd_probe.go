@@ -430,7 +430,7 @@ func (a *App) renderProbeReport(r *probe.Report, includeBenchmark bool) {
 		fmt.Fprintf(a.Out, "\nTokenizer (%s):\n", t.Status)
 		if t.ExpectedClass != "" || t.PredictedClass != "" {
 			fmt.Fprintf(a.Out, "  expected=%s  predicted=%s (p=%.1f%%, L1=%d)\n",
-				nonEmptyOrDash(t.ExpectedClass), nonEmptyOrDash(t.PredictedClass), t.PredictedProb*100, t.PredictedL1Distance)
+				valueOr(strings.TrimSpace(t.ExpectedClass), "-"), valueOr(strings.TrimSpace(t.PredictedClass), "-"), t.PredictedProb*100, t.PredictedL1Distance)
 		}
 		if t.BaselineStartTokens > 0 {
 			fmt.Fprintf(a.Out, "  baseline:      start=%d end=%d drift=%+d (%d probes)\n",

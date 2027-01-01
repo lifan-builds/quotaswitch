@@ -24,8 +24,6 @@ const (
 	DefaultUsageURL              = "https://chatgpt.com/backend-api/wham/usage"
 	DefaultResetCreditsURL       = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 	DefaultConsumeResetCreditURL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
-	DefaultAccountsCheckURL      = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27"
-	DefaultSubscriptionsURL      = "https://chatgpt.com/backend-api/subscriptions"
 	DefaultWarmupURL             = "https://chatgpt.com/backend-api/codex/responses"
 	DefaultAPIWarmupURL          = "https://api.openai.com/v1/responses"
 	browserUserAgent             = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
@@ -274,8 +272,6 @@ type UsageClient struct {
 	UsageURL              string
 	ResetCreditsURL       string
 	ConsumeResetCreditURL string
-	AccountsCheckURL      string
-	SubscriptionsURL      string
 	WarmupURL             string
 	APIWarmupURL          string
 	OpenAIBaseURL         string
@@ -289,8 +285,6 @@ func NewUsageClient() *UsageClient {
 		UsageURL:              DefaultUsageURL,
 		ResetCreditsURL:       DefaultResetCreditsURL,
 		ConsumeResetCreditURL: DefaultConsumeResetCreditURL,
-		AccountsCheckURL:      DefaultAccountsCheckURL,
-		SubscriptionsURL:      DefaultSubscriptionsURL,
 		WarmupURL:             DefaultWarmupURL,
 		APIWarmupURL:          DefaultAPIWarmupURL,
 		OpenAIBaseURL:         DefaultOpenAIBaseURL,

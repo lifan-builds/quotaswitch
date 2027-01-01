@@ -17,7 +17,7 @@ Do not open a public issue for token leakage, credential storage flaws, or authe
 - Before changing the live credential or registry, timestamped active-credential backups are encrypted under `~/.config/quotaswitch/backups/`; registry backups contain metadata only. Files keep the newest 5 of each kind.
 - `export` deliberately writes plaintext credential JSON. Exported files are secrets.
 - Codex accounts are plaintext JSON at `<quotaswitch config home>/codex/accounts.json` (or the selected legacy store), with `0600` files and `0700` directories. Live Codex auth remains in `~/.codex/auth.json`. The Antigravity snapshot vault does not encrypt these Codex files.
-- No telemetry. Tokens go to the corresponding Google/OpenAI OAuth and service endpoints, or the local CLI runtime. The update check sends only the package metadata request to `registry.npmjs.org`; it sends no account or token data.
+- No telemetry. Tokens go to the corresponding Google/OpenAI OAuth and service endpoints, or the local CLI runtime. Explicit update checks request GitHub release metadata without account or token data.
 
 ## Trust model
 

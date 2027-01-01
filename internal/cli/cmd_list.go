@@ -14,52 +14,50 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/registry"
 )
 
-func (a *App) cmdList(args []string) int {
-	fs := a.newFlagSet("list")
-	provider := fs.String("provider", "agy", "provider to list: agy, codex, or all")
+func (a *App) cmdList(args []string, codexOnly bool) int {
+	name, provider := "list", "agy"
+	if codexOnly {
+		name, provider = "codex", "codex"
+	}
+	fs := a.newFlagSet(name)
+	var live bool
+	if !codexOnly {
+		fs.StringVar(&provider, "provider", provider, "provider to list: agy, codex, or all")
+		fs.BoolVar(&live, "live", false, "interactive live view")
+	}
 	activeOnly := fs.Bool("active", false, "only show the active account")
 	noSync := fs.Bool("no-sync", false, "do not refresh the stored snapshot of the live account")
 	noUsage := fs.Bool("no-usage", false, "do not look up plan and quota")
-	live := fs.Bool("live", false, "interactive live view")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("list", "list takes no arguments")
+		return a.usageFor(name, "list takes no arguments")
 	}
-	prov := strings.ToLower(strings.TrimSpace(*provider))
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if live && prov != "agy" {
+		return a.usageFor("list", "list --live is currently supported for --provider=agy")
+	}
 	switch prov {
 	case "agy":
 	case "codex":
-		if *live {
-			return a.usageFor("list", "list --live is currently supported for --provider=agy")
-		}
-		var fwd []string
-		if *activeOnly {
-			fwd = append(fwd, "--active")
-		}
-		if *noSync {
-			fwd = append(fwd, "--no-sync")
-		}
-		if *noUsage {
-			fwd = append(fwd, "--no-usage")
-		}
-		return a.cmdCodexList(fwd)
+		return a.listCodex(*activeOnly, *noSync, *noUsage)
 	case "all":
-		if *live {
-			return a.usageFor("list", "list --live is currently supported for --provider=agy")
-		}
 		return a.cmdListAllProviders(*activeOnly, *noSync, *noUsage)
 	default:
 		return a.usageFor("list", "provider must be 'agy', 'codex', or 'all'")
 	}
-	if *live {
+	if live {
 		if *activeOnly {
 			return a.usageFor("list", "list --live cannot be combined with --active")
 		}
 		return a.runLive(liveModeList, &liveState{})
 	}
 
+	return a.listAgy(*activeOnly, *noSync, *noUsage)
+}
+
+func (a *App) listAgy(activeOnly, noSync, noUsage bool) int {
 	reg, err := a.Store.Load()
 	if err != nil {
 		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
@@ -80,7 +78,7 @@ func (a *App) cmdList(args []string) int {
 	var matched *registry.Account
 	if current != nil {
 		matched, _ = reg.Match(currentRaw)
-		if matched != nil && !*noSync {
+		if matched != nil && !noSync {
 			if matched.Fingerprint != current.Fingerprint() || (current.Email() != "" && matched.Email != current.Email()) {
 				if _, err := a.Store.Upsert(currentRaw, "", false); err != nil {
 					a.warn("could not refresh the stored snapshot of the live account: %v", err)
@@ -140,7 +138,7 @@ func (a *App) cmdList(args []string) int {
 		}
 	}
 
-	if !*noUsage {
+	if !noUsage {
 		failures := map[string]int{}
 		for code, count := range a.enrichUsage(storedRows, "") {
 			failures[code] += count
@@ -171,7 +169,7 @@ func (a *App) cmdList(args []string) int {
 	if matched == nil && currentRow != nil {
 		displayRows = append([]accountRow{*currentRow}, storedRows...)
 	}
-	if *activeOnly {
+	if activeOnly {
 		if currentRow != nil {
 			displayRows = []accountRow{*currentRow}
 		} else {
@@ -183,7 +181,7 @@ func (a *App) cmdList(args []string) int {
 		if a.JSON {
 			return a.okJSON(map[string]any{"accounts": []accountRow{}, "current": nil})
 		}
-		if *activeOnly && len(reg.Accounts) > 0 {
+		if activeOnly && len(reg.Accounts) > 0 {
 			fmt.Fprintln(a.Out, "No active account. Run \"quotaswitch switch\" to choose one.")
 			return 0
 		}
@@ -193,8 +191,8 @@ func (a *App) cmdList(args []string) int {
 	}
 
 	if a.JSON {
-		if *activeOnly {
-			storedRows = filterActiveRows(storedRows, matched)
+		if activeOnly {
+			storedRows = activeRows(storedRows)
 		}
 		payload := map[string]any{"accounts": storedRows}
 		if currentRow != nil {
@@ -217,12 +215,9 @@ func (a *App) cmdList(args []string) int {
 	return 0
 }
 
-func filterActiveRows(rows []accountRow, matched *registry.Account) []accountRow {
-	if matched == nil {
-		return []accountRow{}
-	}
+func activeRows(rows []accountRow) []accountRow {
 	for _, row := range rows {
-		if row.ID == matched.ID {
+		if row.Active {
 			return []accountRow{row}
 		}
 	}
@@ -295,55 +290,6 @@ func (a *App) cmdAdd(args []string) int {
 	if desktopCaptured {
 		fmt.Fprintln(a.Out, "Captured Antigravity Desktop profile.")
 	}
-	return 0
-}
-
-func (a *App) cmdCurrent(args []string) int {
-	fs := a.newFlagSet("current")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() > 0 {
-		return a.usageFor("current", "current takes no arguments")
-	}
-
-	read, err := a.Storage.Read()
-	if errors.Is(err, agy.ErrNoCredentials) {
-		return a.failCode("credential_not_found", "Sign in with `agy`, or use `quotaswitch login`.", "no agy credentials found")
-	}
-	if err != nil {
-		return a.failCode("credential_error", "Run `quotaswitch status` to check keyring and file-mirror access.", "could not read the agy credential")
-	}
-	tf, err := agy.ParseTokenFile(read.Raw)
-	if err != nil {
-		return a.failCode("credential_error", "Sign in again with `agy` or `quotaswitch login`.", "the live agy credential is invalid")
-	}
-	now := a.now()
-	row := accountRow{
-		Active:     true,
-		Stored:     true,
-		Email:      tf.Email(),
-		AuthMethod: tf.AuthMethod,
-		Source:     string(read.Source),
-	}
-	if expiry, ok := tf.ExpiryTime(); ok {
-		value := expiry
-		row.ExpiresAt = &value
-		row.Expired = !expiry.After(now)
-	}
-	if a.JSON {
-		return a.okJSON(row)
-	}
-	name := row.Email
-	if name == "" {
-		name = "(unknown account)"
-	}
-	fmt.Fprintf(a.Out, "%s\n", name)
-	fmt.Fprintf(a.Out, "  source: %s\n", read.Source)
-	if row.ExpiresAt != nil {
-		fmt.Fprintf(a.Out, "  token:  %s\n", humanUntil(*row.ExpiresAt, now))
-	}
-	fmt.Fprintf(a.Out, "  method: %s\n", valueOr(row.AuthMethod, "-"))
 	return 0
 }
 

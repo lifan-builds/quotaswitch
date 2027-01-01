@@ -163,7 +163,7 @@ esac
 	}
 	t.Setenv("UNLOADED", "yes")
 	run(0, "service", "restart", "--if-loaded")
-	run(1, "gateway", "restart")
+	run(1, "service", "restart", "--role=gateway")
 	t.Setenv("UNLOADED", "no")
 	var status struct{ Data serviceReport }
 	if err := json.Unmarshal([]byte(run(0, "service", "status", "--json")), &status); err != nil || status.Data.Loaded != 2 || status.Data.Running != 2 || status.Data.Unhealthy != 0 {
@@ -173,11 +173,11 @@ esac
 	if !strings.Contains(textStatus, "running (pid 4242)") {
 		t.Fatalf("status text = %q, want running (pid 4242)", textStatus)
 	}
-	run(0, "daemon", "restart", "--dry-run")
+	run(0, "service", "restart", "--dry-run")
 	run(0, "service", "restart", "--if-loaded", "--binary", "/tmp/staging")
 	run(0, "service", "restart", "--if-loaded", "--binary", "/bin/quotaswitch")
 	t.Setenv("KICK_EXIT", "7")
-	run(7, "gateway", "restart")
+	run(7, "service", "restart", "--role=gateway")
 	got, err := os.ReadFile(log)
 	prefix := "kickstart -k " + launchctlDomain() + "/"
 	want := prefix + autoswitchLaunchAgentLabel + "\n" + strings.Repeat(prefix+gatewayLaunchAgentLabel+"\n", 2)

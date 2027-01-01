@@ -20,45 +20,45 @@ import (
 const usageGroupTimeout = 60 * time.Second
 const usageGroupWorkers = 8
 
-func (a *App) cmdUsage(args []string) int {
-	fs := a.newFlagSet("usage")
-	provider := fs.String("provider", "agy", "provider to inspect: agy, codex, or all")
-	model := fs.String("model", "", "Antigravity model to sample")
+func (a *App) cmdUsage(args []string, codexOnly bool) int {
+	name, provider := "usage", "agy"
+	if codexOnly {
+		name, provider = "codex", "codex"
+	}
+	fs := a.newFlagSet(name)
+	var model string
+	if !codexOnly {
+		fs.StringVar(&provider, "provider", provider, "provider to inspect: agy, codex, or all")
+		fs.StringVar(&model, "model", "", "Antigravity model to sample")
+	}
 	all := fs.Bool("all", false, "show every stored account")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 1 {
-		return a.usageFor("usage", "usage accepts at most one query")
+		return a.usageFor(name, "usage accepts at most one query")
 	}
 	if *all && fs.NArg() > 0 {
-		return a.usageFor("usage", "usage --all does not take a query")
+		return a.usageFor(name, "usage --all does not take a query")
 	}
-	prov := strings.ToLower(strings.TrimSpace(*provider))
-	if *model != "" && prov != "agy" {
-		return a.usageFor("usage", "--model requires the agy provider")
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if model != "" && prov != "agy" {
+		return a.usageFor(name, "--model requires the agy provider")
 	}
 	switch prov {
 	case "agy":
 	case "codex":
-		var fwd []string
-		if *all {
-			fwd = append(fwd, "--all")
-		}
-		if fs.NArg() == 1 {
-			fwd = append(fwd, fs.Arg(0))
-		}
-		return a.cmdCodexUsage(fwd)
+		return a.usageCodex(*all, fs.Args())
 	case "all":
 		if fs.NArg() > 0 {
-			return a.usageFor("usage", "usage --provider=all takes no account query")
+			return a.usageFor(name, "usage --provider=all takes no account query")
 		}
 		return a.cmdUsageAllProviders()
 	default:
-		return a.usageFor("usage", "provider must be 'agy', 'codex', or 'all'")
+		return a.usageFor(name, "provider must be 'agy', 'codex', or 'all'")
 	}
 	if *all {
-		return a.cmdUsageAll(*model)
+		return a.cmdUsageAll(model)
 	}
 
 	reg, err := a.Store.Load()
@@ -72,7 +72,7 @@ func (a *App) cmdUsage(args []string) int {
 	if a.UsageGroups == nil {
 		return a.failCode("quota_error", "Try again later.", "quota group provider is unavailable")
 	}
-	ctx, cancel := context.WithTimeout(a.quotaContext(context.Background(), *model), usageGroupTimeout)
+	ctx, cancel := context.WithTimeout(a.quotaContext(context.Background(), model), usageGroupTimeout)
 	defer cancel()
 	groups, err := a.UsageGroups.FetchGroups(ctx, tokenFile)
 	if err != nil {
@@ -420,19 +420,20 @@ func usageLabel(account *registry.Account, tokenFile *agy.TokenFile) string {
 }
 
 func (a *App) cmdUsageAllProviders() int {
+	if a.JSON {
+		return a.cmdListAllProviders(false, false, false)
+	}
 	now := a.now()
-	agyRows, _ := a.agyAccountRows(true)
+	agyRows, err := a.agyAccountRows(true)
+	if err != nil {
+		return a.registryFailure(err, "could not read the account registry")
+	}
 	var codexRows []accountRow
 	if a.CodexStore != nil && a.CodexStore.Exists() {
-		if data, err := a.CodexStore.LoadSynced(now); err == nil {
-			codexRows = a.buildCodexAccountRows(a.CodexStore, data, now, true)
+		codexRows, err = a.codexListRows(a.CodexStore, now, false, false)
+		if err != nil {
+			return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
 		}
-	}
-	if a.JSON {
-		return a.okJSON(map[string]any{
-			"agy":   agyRows,
-			"codex": codexRows,
-		})
 	}
 	fmt.Fprintln(a.Out, "=== Antigravity (agy) ===")
 	if len(agyRows) == 0 {

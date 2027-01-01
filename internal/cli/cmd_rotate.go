@@ -108,40 +108,40 @@ func (a *App) cmdRotate(args []string) int {
 		}
 	}
 
-	if *watch {
-		watchCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		if (prov == "codex" || prov == "all") && (a.CodexStore == nil || !a.CodexStore.OAuthGateDisabled(a.now())) {
-			a.ensureWatchAutoRelogin(watchCtx)
-		}
-		var lastIgnite time.Time
-		ignEvery := *igniteInterval
-		if ignEvery < 10*time.Second {
-			ignEvery = 10 * time.Second
-		}
-		watchStep := func() int {
-			a.maybeNotifyUpdate()
-			a.ensureGatewayWatchHealthy()
-			code := runCycle()
-			if !*noIgnite && watchCtx.Err() == nil {
-				now := a.now()
-				if lastIgnite.IsZero() || now.Sub(lastIgnite) >= ignEvery {
-					lastIgnite = now
-					a.runWatchIgnite(prov)
-				}
-			}
-			return code
-		}
-		return a.runWatchLoop(
-			watchCtx,
-			*interval,
-			"quotaswitch",
-			"One or more providers have no account with available quota. Sign in or wait for a reset.",
-			watchStep,
-		)
+	if !*watch {
+		return runCycle()
 	}
+	return a.watchRotation(prov, *interval, *igniteInterval, *noIgnite, false, runCycle)
+}
 
-	return runCycle()
+func (a *App) watchRotation(prov string, interval, igniteInterval time.Duration, noIgnite, codexOnly bool, runCycle func() int) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if (prov == "codex" || prov == "all") && (a.CodexStore == nil || !a.CodexStore.OAuthGateDisabled(a.now())) {
+		a.ensureWatchAutoRelogin(ctx)
+	}
+	title := "quotaswitch"
+	message := "One or more providers have no account with available quota. Sign in or wait for a reset."
+	if codexOnly {
+		title = "quotaswitch (Codex)"
+		message = "No Codex account has available quota. Re-login or wait for a window reset."
+	}
+	var lastIgnite time.Time
+	igniteInterval = max(igniteInterval, 10*time.Second)
+	return a.runWatchLoop(ctx, interval, title, message, func() int {
+		if !codexOnly {
+			a.ensureGatewayWatchHealthy()
+		}
+		code := runCycle()
+		if !noIgnite && ctx.Err() == nil {
+			now := a.now()
+			if lastIgnite.IsZero() || now.Sub(lastIgnite) >= igniteInterval {
+				lastIgnite = now
+				a.runWatchIgnite(prov)
+			}
+		}
+		return code
+	})
 }
 
 func gatewayWatchListenAddr(rawURL string) (baseURL, listen string, ok bool) {

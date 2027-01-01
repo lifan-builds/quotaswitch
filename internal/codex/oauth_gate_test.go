@@ -186,11 +186,6 @@ func TestOAuthGateBlocksCoreClientsAndAutoRelogin(t *testing.T) {
 			_, _ = w.Write([]byte(`{"plan_type":"team","rate_limit":{"allowed":true,"primary_window":{"used_percent":10,"limit_window_seconds":18000}}}`))
 			return
 		}
-		if strings.Contains(r.URL.Path, "/accounts/check") {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"accounts":{}}`))
-			return
-		}
 		http.Error(w, "unexpected endpoint", http.StatusTeapot)
 	}))
 	defer mockOpenAI.Close()
@@ -199,8 +194,6 @@ func TestOAuthGateBlocksCoreClientsAndAutoRelogin(t *testing.T) {
 	client.UsageURL = mockOpenAI.URL + "/wham/usage"
 	client.ResetCreditsURL = mockOpenAI.URL + "/wham/credits"
 	client.ConsumeResetCreditURL = mockOpenAI.URL + "/wham/credits/consume"
-	client.AccountsCheckURL = mockOpenAI.URL + "/accounts/check"
-	client.SubscriptionsURL = mockOpenAI.URL + "/subscriptions"
 	client.WarmupURL = mockOpenAI.URL + "/codex/responses"
 	client.OAuth.Issuer = mockOpenAI.URL
 	client.Now = func() time.Time { return now }
@@ -221,9 +214,7 @@ func TestOAuthGateBlocksCoreClientsAndAutoRelogin(t *testing.T) {
 	if _, _, err := client.FetchUsageWithAutoReset(t.Context(), store, seatA, false); !errors.Is(err, ErrCodexOAuthDisabled) {
 		t.Fatalf("FetchUsageWithAutoReset while disabled err = %v, want ErrCodexOAuthDisabled", err)
 	}
-	if _, err := client.FetchBilling(t.Context(), store, []StoredAccount{seatA, seatB}, seatA.ID, false); !errors.Is(err, ErrCodexOAuthDisabled) {
-		t.Fatalf("FetchBilling while disabled err = %v, want ErrCodexOAuthDisabled", err)
-	}
+
 	if err := client.WarmupAccount(t.Context(), store, seatA, false); !errors.Is(err, ErrCodexOAuthDisabled) {
 		t.Fatalf("WarmupAccount while disabled err = %v, want ErrCodexOAuthDisabled", err)
 	}
@@ -277,9 +268,7 @@ func TestOAuthGateBlocksCoreClientsAndAutoRelogin(t *testing.T) {
 	if err := client.WarmupAccount(t.Context(), store, seatB, false); !errors.Is(err, ErrCodexOAuthDisabled) {
 		t.Fatalf("non-canary seat-b WarmupAccount err = %v, want ErrCodexOAuthDisabled", err)
 	}
-	if _, err := client.FetchBilling(t.Context(), store, []StoredAccount{seatA, seatB}, seatA.ID, false); err != nil {
-		t.Fatalf("canary FetchBilling failed: %v", err)
-	}
+
 	resB := relog.processRequest(t.Context(), AutoReloginRequest{AccountID: seatB.ID, Force: true})
 	if resB.Outcome != "skipped" || resB.Reason != "oauth_pool_disabled" || runnerCalls.Load() != 0 {
 		t.Fatalf("non-canary AutoReloginer = %+v (runner=%d), want skipped oauth_pool_disabled", resB, runnerCalls.Load())

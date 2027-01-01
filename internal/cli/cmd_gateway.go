@@ -39,7 +39,7 @@ func (a *App) cmdGateway(args []string) int {
 	case "serve":
 		a.Command = "gateway.serve"
 		return a.cmdGatewayServe(rest)
-	case "enable", "setup":
+	case "enable":
 		a.Command = "gateway.enable"
 		return a.cmdGatewayEnable(rest)
 	case "disable":
@@ -48,14 +48,11 @@ func (a *App) cmdGateway(args []string) int {
 	case "status":
 		a.Command = "gateway.status"
 		return a.cmdGatewayStatus(rest)
-	case "restart":
-		a.Command = "gateway.restart"
-		return a.runService("gateway", "restart", rest)
 	case "models":
 		a.Command = "gateway.models"
 		return a.cmdGatewayModels(rest)
 	default:
-		return a.usageFor("gateway", "unknown gateway subcommand %q (expected serve, setup, enable, disable, status, restart, or models)", sub)
+		return a.usageFor("gateway", "unknown gateway subcommand %q (expected serve, enable, disable, status, or models)", sub)
 	}
 }
 
@@ -131,7 +128,6 @@ func (a *App) cmdGatewayServe(args []string) int {
 	srv.Pool.StartAuthAlerts(ctx)
 	go func() {
 		syncOnce := func() {
-			a.maybeNotifyUpdate()
 			syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			srv.Pool.SyncSeatHeadroom(a.quotaContext(syncCtx, ""), srv.CodexUsage)

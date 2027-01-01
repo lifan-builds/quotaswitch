@@ -39,7 +39,7 @@ func TestClaudeGatewaySetupAndRestore(t *testing.T) {
 		}
 		return out.String()
 	}
-	run("setup", "--no-service")
+	run("enable", "--no-service")
 	s, err := readClaudeSettings(path)
 	if err != nil || string(s.env[claudeURL]) != `"http://127.0.0.1:18455"` || string(s.env[claudeToken]) != `"`+gateway.DefaultAPIKey+`"` || s.env[claudeAPIKey] != nil || string(s.root["other"]) != "9007199254740993" || string(s.env["EDITOR"]) != `"vim"` {
 		t.Fatalf("%+v %v", s, err)
@@ -76,7 +76,7 @@ func TestClaudeSettingsMissingAndInvalid(t *testing.T) {
 	env := newTestEnv(t, false)
 	t.Setenv("HOME", env.dir)
 	path := filepath.Join(env.dir, "custom", "settings.json")
-	args := []string{"gateway", "setup", "--client=claude-code", "--settings", path, "--no-service"}
+	args := []string{"gateway", "enable", "--client=claude-code", "--settings", path, "--no-service"}
 	a, _, stderr := env.app("")
 	if code := a.Run(args); code != 0 {
 		t.Fatal(stderr)
@@ -115,7 +115,7 @@ func TestClaudeGatewayInstalledListenerAndKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, out, stderr := env.app("")
-	if a.Run([]string{"gateway", "setup", "--client", "claude-code", "--no-service"}) != 0 {
+	if a.Run([]string{"gateway", "enable", "--client", "claude-code", "--no-service"}) != 0 {
 		t.Fatal(stderr)
 	}
 	s, err := readClaudeSettings("")

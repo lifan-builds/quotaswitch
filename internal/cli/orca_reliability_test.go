@@ -213,7 +213,7 @@ func TestStaleAgyProcessDetection(t *testing.T) {
 	}
 }
 
-func TestRotateGroupFlagOrcaACPAwarenessAndNoUpdateSpam(t *testing.T) {
+func TestRotateGroupFlagOrcaACPAwareness(t *testing.T) {
 	env := newTestEnv(t, false)
 	seedApp, _, _ := env.app("")
 
@@ -291,27 +291,6 @@ func TestRotateGroupFlagOrcaACPAwarenessAndNoUpdateSpam(t *testing.T) {
 		t.Fatalf("expected auto rotate with running Orca agy acp to rotate when Gemini=0%%, got: %s", out3.String())
 	}
 
-	// 4. Verify `maybeNotifyUpdate()` prints at most once per version in a long-running watch loop.
-	clearUpdateEnv(t)
-	t.Setenv(disableAutoUpdaterEnv, "1")
-	nextVer := newerTestVersion()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"version":"` + nextVer + `"}`))
-	}))
-	defer srv.Close()
-
-	var watchOut, watchErr bytes.Buffer
-	watchApp, _, _ := env.app("")
-	watchApp.Out = &watchOut
-	watchApp.Err = &watchErr
-	watchApp.UpdateURL = srv.URL
-	watchApp.ExecutablePath = func() (string, error) { return "/opt/homebrew/bin/quotaswitch", nil }
-	for range 5 {
-		watchApp.maybeNotifyUpdate()
-	}
-	if got := strings.Count(watchErr.String(), "update available:"); got != 1 {
-		t.Fatalf("update available count across 5 watch ticks = %d, want 1:\n%s", got, watchErr.String())
-	}
 }
 
 func TestPrepareSessionArgonAndProPlanSupport(t *testing.T) {

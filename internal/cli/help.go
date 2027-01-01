@@ -10,45 +10,18 @@ import (
 
 func (a *App) printHelp() int {
 	var help strings.Builder
-	fmt.Fprintln(&help, "quotaswitch - quota-driven multi-account switcher for Antigravity (agy) and OpenAI Codex")
-	fmt.Fprintln(&help)
-	fmt.Fprintln(&help, "Usage:")
-	fmt.Fprintln(&help, "  quotaswitch <command> [options]")
-
-	width := 20
-	for _, spec := range commandSpecs {
-		if len(spec.Synopsis) > width {
-			width = len(spec.Synopsis)
-		}
-	}
+	fmt.Fprintln(&help, "QuotaSwitch for Antigravity and Codex")
+	fmt.Fprintln(&help, "Usage: quotaswitch <command> [options] [--json] [--no-color]")
 	group := ""
 	for _, spec := range commandSpecs {
 		if spec.Group != group {
-			fmt.Fprintf(&help, "\n%s:\n", spec.Group)
+			fmt.Fprintf(&help, "\n%s\n", spec.Group)
 			group = spec.Group
 		}
-		fmt.Fprintf(&help, "  %-*s  %s\n", width, spec.Synopsis, spec.Summary)
+		fmt.Fprintf(&help, "  %-15s  %s\n", spec.Name, spec.Summary)
 	}
 
-	fmt.Fprintln(&help)
-	fmt.Fprintln(&help, "Global options:")
-	fmt.Fprintf(&help, "  %-*s  %s\n", 12, "--json", "Machine-readable output")
-	fmt.Fprintf(&help, "  %-*s  %s\n", 12, "--no-color", "Disable ANSI colors")
-
-	fmt.Fprintln(&help)
-	fmt.Fprintln(&help, "Examples:")
-	for _, example := range []string{
-		"quotaswitch add",
-		"quotaswitch list",
-		"quotaswitch switch personal",
-		"quotaswitch login --alias work",
-		"quotaswitch switch 2",
-	} {
-		fmt.Fprintf(&help, "  %s\n", example)
-	}
-
-	fmt.Fprintln(&help)
-	fmt.Fprint(&help, helpFooter)
+	fmt.Fprintln(&help, "\nRun quotaswitch help <command> for options and examples.")
 	return a.writeHelp(help.String())
 }
 
@@ -137,10 +110,3 @@ func optionWidth(options []OptionSpec) int {
 	}
 	return width
 }
-
-const helpFooter = `Antigravity CLI keeps one credential in the OS keyring (service "gemini",
-account "antigravity") with a file fallback at
-~/.gemini/antigravity-cli/antigravity-oauth-token. quotaswitch stores additional
-accounts in its own registry and writes the selected account back to agy.
-Restart agy after switching.
-`
