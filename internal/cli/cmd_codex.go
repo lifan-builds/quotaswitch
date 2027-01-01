@@ -810,6 +810,10 @@ func (a *App) triggerCodexAutoRelogin(acct codex.StoredAccount, err error, sourc
 	})
 }
 
+// pooledCodexSweepInterval spaces full usage sweeps of every pooled seat in
+// the autoswitch watcher; the gateway samples seats it routes to.
+const pooledCodexSweepInterval = 5 * time.Minute
+
 func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore, relaunch, closeDesktop, noAutoContinue bool) codexRotateOutcome {
 	live, err := store.ReadLiveAuth()
 	if err != nil && !errors.Is(err, codex.ErrNoLiveAuth) {
@@ -825,6 +829,7 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 		reset   *codex.ConsumeResetResult
 		err     error
 		skipped bool
+		polled  bool
 	}
 	now := a.now()
 	gate, gateStatus := store.OAuthGate(now)
@@ -838,36 +843,63 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 		return codexRotateOutcome{}
 	}
 	results := make([]check, len(data.Accounts))
-	workers := make(chan struct{}, codexUsageWorkers)
-	var wg sync.WaitGroup
 	checked := 0
-	for i, acct := range data.Accounts {
-		if acct.AuthMode != codex.AuthModeChatGPT {
-			continue
+	// The gateway already samples pooled seats; between full sweeps only the
+	// signed-in account is polled, so usage endpoints see far fewer calls.
+	runChecks := func(full bool) {
+		workers := make(chan struct{}, codexUsageWorkers)
+		var wg sync.WaitGroup
+		for i, acct := range data.Accounts {
+			if acct.AuthMode != codex.AuthModeChatGPT || results[i].polled || results[i].skipped {
+				continue
+			}
+			active := data.ActiveAccountID != nil && acct.ID == *data.ActiveAccountID
+			sharesLiveToken := liveRefresh != "" && acct.AuthData.RefreshToken == liveRefresh
+			if !full && !active && !sharesLiveToken {
+				continue
+			}
+			if !gate.AllowsSeat(acct, now) {
+				results[i].skipped = true
+				continue
+			}
+			if acct.ShouldSkipInvalidPoll(now) {
+				results[i].skipped = true
+				a.triggerCodexAutoRelogin(acct, nil, "autoswitch_pool")
+				continue
+			}
+			results[i].polled = true
+			checked++
+			workers <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), codexUsageTimeout)
+				defer cancel()
+				results[i].snap, results[i].reset, results[i].err = a.CodexUsage.FetchUsageWithAutoReset(ctx, store, acct, running && (active || sharesLiveToken))
+				<-workers
+			}()
 		}
-		if !gate.AllowsSeat(acct, now) {
-			results[i].skipped = true
-			continue
-		}
-		if acct.ShouldSkipInvalidPoll(now) {
-			results[i].skipped = true
-			a.triggerCodexAutoRelogin(acct, nil, "autoswitch_pool")
-			continue
-		}
-		checked++
-		active := data.ActiveAccountID != nil && acct.ID == *data.ActiveAccountID
-		sharesLiveToken := liveRefresh != "" && acct.AuthData.RefreshToken == liveRefresh
-		workers <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), codexUsageTimeout)
-			defer cancel()
-			results[i].snap, results[i].reset, results[i].err = a.CodexUsage.FetchUsageWithAutoReset(ctx, store, acct, running && (active || sharesLiveToken))
-			<-workers
-		}()
+		wg.Wait()
 	}
-	wg.Wait()
+	full := a.pooledCodexSweepAt.IsZero() || now.Sub(a.pooledCodexSweepAt) >= pooledCodexSweepInterval
+	runChecks(full)
+	if !full {
+		for i, acct := range data.Accounts {
+			if data.ActiveAccountID != nil && acct.ID == *data.ActiveAccountID && results[i].err == nil && !results[i].skipped && codexSigninQuotaLow(results[i].snap) {
+				full = true
+				runChecks(true)
+				break
+			}
+		}
+	}
+	if full {
+		a.pooledCodexSweepAt = now
+	}
+	for i := range results {
+		if data.Accounts[i].AuthMode == codex.AuthModeChatGPT && !results[i].polled {
+			results[i].skipped = true
+		}
+	}
 
 	redemptions := make([]map[string]string, 0)
 	failures := make([]map[string]string, 0)

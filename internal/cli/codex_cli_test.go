@@ -722,6 +722,18 @@ func TestPooledWatcherMaintainsEverySubscription(t *testing.T) {
 	if strings.Contains(out.String()+stderr.String(), "private-") {
 		t.Fatal("credential details appeared in status output")
 	}
+	clear(seen)
+	app.Now = func() time.Time { return testNow.Add(time.Minute) }
+	app.rotateCodexOnce(false, false, false, true)
+	if len(seen) != 2 || !seen["signed-in"] || !seen["shared-login"] {
+		t.Fatalf("between sweeps checked %v", seen)
+	}
+	clear(seen)
+	app.Now = func() time.Time { return testNow.Add(pooledCodexSweepInterval) }
+	app.rotateCodexOnce(false, false, false, true)
+	if !seen["second"] || !seen["five-hour-only"] {
+		t.Fatalf("full sweep missed idle seats: %v", seen)
+	}
 }
 
 func TestCodexRotatePrioritizesSoonestExpiringResetSeats(t *testing.T) {

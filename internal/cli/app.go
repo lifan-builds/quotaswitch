@@ -29,6 +29,7 @@ var Commit = "dev"
 const Attribution = "Based on QuotaSwitch by lifan-builds (https://github.com/lifan-builds/quotaswitch)"
 
 type App struct {
+	pooledCodexSweepAt  time.Time
 	In                  io.Reader
 	Out                 io.Writer
 	Err                 io.Writer

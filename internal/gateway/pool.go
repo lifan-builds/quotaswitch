@@ -116,6 +116,7 @@ type Pool struct {
 	rateLimitUntil    map[string]time.Time
 	seatPacers        map[string]*codexSeatPacer
 	seatHeadroom      map[string]seatHeadroomEntry
+	seatUsedAt        map[string]time.Time
 	sessionAffinity   map[string]sessionAffinityBinding
 	quotaChecks       map[string]*nativeQuotaCheck
 	projectCache      map[string]string
@@ -556,6 +557,10 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 			p.seatPacers[id] = pacer
 		}
 		pacer.inFlight++
+		if p.seatUsedAt == nil {
+			p.seatUsedAt = make(map[string]time.Time)
+		}
+		p.seatUsedAt[id] = p.now()
 		p.mu.Unlock()
 
 		var once sync.Once
@@ -773,6 +778,30 @@ func sortReadySeats(seats []seatRank, background bool) {
 	})
 }
 
+// codexIdleSampleInterval spaces usage polls of idle seats: a seat that served
+// no request since its last headroom observation cannot have spent quota, and
+// resets expire the entry early via retryAt. Kept under seatHeadroomTTL so the
+// entry never lapses between samples.
+const codexIdleSampleInterval = seatHeadroomTTL - time.Minute
+
+// codexSeatSampleFresh reports whether a healthy, idle seat's headroom is
+// recent enough to skip this minute's usage poll.
+func (p *Pool) codexSeatSampleFresh(acct codex.StoredAccount, now time.Time) bool {
+	if acct.IsAuthInvalid() || p.health.auth(registry.SafeAlias(acct.Name, acct.ID), BackendCodex).State != "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.seatHeadroomEntryLocked(BackendCodex, acct.ID, now)
+	if !ok || e.remainingPct < usage.LowHeadroomPercent || e.checkWeeklyReset || now.Sub(e.updatedAt) >= codexIdleSampleInterval {
+		return false
+	}
+	if pacer := p.seatPacers[acct.ID]; pacer != nil && pacer.inFlight > 0 {
+		return false
+	}
+	return p.seatUsedAt[acct.ID].Before(e.updatedAt)
+}
+
 // SyncSeatHeadroom refreshes cached OAuth headroom across Codex and Antigravity seats.
 func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClient) {
 	if p == nil {
@@ -794,6 +823,9 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 				}
 				seats[acct.ID] = registry.SafeAlias(acct.Name, acct.ID)
 				if ctx.Err() != nil {
+					continue
+				}
+				if p.codexSeatSampleFresh(acct, now) {
 					continue
 				}
 				active := data.ActiveAccountID != nil && *data.ActiveAccountID == acct.ID
