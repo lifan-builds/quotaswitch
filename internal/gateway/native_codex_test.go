@@ -4,6 +4,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -466,5 +467,28 @@ func TestOAuthCompletionMeter(t *testing.T) {
 			t.Fatalf("%+v: %d %+v %s", tc, w.Code, b, w.Body)
 		}
 		epoch = b.OAuthEpoch
+	}
+}
+
+type cancelAfterEvent struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
+
+func (w cancelAfterEvent) Flush() {
+	w.ResponseRecorder.Flush()
+	if strings.HasSuffix(w.Body.String(), "\n\n") {
+		w.cancel()
+	}
+}
+
+func TestOAuthCompletionBeforeUpstreamEOF(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	capture := &statusCaptureWriter{ResponseWriter: cancelAfterEvent{httptest.NewRecorder(), cancel}}
+	resp := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n"))}
+	_, complete, _, err := new(Server).forwardResponsesStream(ctx, capture, resp, CodexCandidate{}, "", "", false, true)
+	if err != context.Canceled || complete || !capture.oauthResponse {
+		t.Fatalf("transport=%v err=%v delivered=%v", complete, err, capture.oauthResponse)
 	}
 }

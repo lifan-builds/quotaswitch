@@ -598,10 +598,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			count := capture != nil && cand.AuthMode == codex.AuthModeChatGPT &&
 				r.Header.Get("X-Quotaswitch-Probe") == "" && r.Header.Get("X-Quotaswitch-Test") == ""
 			if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-				usage, complete, committed, streamErr := s.forwardResponsesStream(r.Context(), w, resp, cand, decision.Tier, candModel, hasNext)
-				if count && complete && streamErr == nil {
-					capture.oauthResponse = true
-				}
+				usage, complete, committed, streamErr := s.forwardResponsesStream(r.Context(), w, resp, cand, decision.Tier, candModel, hasNext, count)
 				return codexResponseOutcome{committed: committed, complete: complete, usage: usage, err: streamErr}
 			}
 			writeCodexResponsesHeaders(w, resp, cand, decision.Tier, candModel)
@@ -672,7 +669,7 @@ func writeCodexResponsesHeaders(w http.ResponseWriter, resp *http.Response, cand
 	w.WriteHeader(resp.StatusCode)
 }
 
-func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string, hasNext bool) (*ChatCompletionUsage, bool, bool, error) {
+func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string, hasNext, count bool) (*ChatCompletionUsage, bool, bool, error) {
 	reader := bufio.NewReader(resp.Body)
 	var usage *ChatCompletionUsage
 	var completed, failed, committed bool
@@ -758,6 +755,11 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 			if err := flushResponse(w); err != nil {
 				return usage, false, committed, errDownstreamWrite
 			}
+		}
+		// A Responses client may close after the terminal SSE event, before
+		// upstream EOF. Meter its flushed event separately from transport cleanup.
+		if count && completed && !failed && len(line) > 0 && len(content) == 0 {
+			w.(*statusCaptureWriter).oauthResponse = true
 		}
 		if ctx.Err() != nil {
 			return usage, false, committed, ctx.Err()
