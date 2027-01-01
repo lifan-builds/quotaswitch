@@ -94,7 +94,7 @@ func TestUsageAndDashConsistencyAcrossDefaultAndModelViews(t *testing.T) {
 	}
 
 	setup, _, errOut := env.app("")
-	if code := setup.Run([]string{"add", "--alias", "fantasychen2016"}); code != 0 {
+	if code := setup.Run([]string{"account", "add", "--alias", "fantasychen2016"}); code != 0 {
 		t.Fatalf("add failed: %s", errOut.String())
 	}
 
@@ -125,9 +125,9 @@ func TestUsageAndDashConsistencyAcrossDefaultAndModelViews(t *testing.T) {
 		want5h    int
 		wantWeek  int
 	}{
-		{"default usage", []string{"usage", "--json"}, "3p", 100, 100},
-		{"explicit gemini-4-neon", []string{"usage", "--model", "gemini-4-neon", "--json"}, "gemini-4", 88, 36},
-		{"explicit claude-opus-5.5", []string{"usage", "--model", "claude-opus-5.5", "--json"}, "3p", 100, 100},
+		{"default usage", []string{"account", "usage", "--json"}, "3p", 100, 100},
+		{"explicit gemini-4-neon", []string{"account", "usage", "--model", "gemini-4-neon", "--json"}, "gemini-4", 88, 36},
+		{"explicit claude-opus-5.5", []string{"account", "usage", "--model", "claude-opus-5.5", "--json"}, "3p", 100, 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app, out := newApp()
@@ -165,7 +165,7 @@ func TestUsageAndDashConsistencyAcrossDefaultAndModelViews(t *testing.T) {
 
 	// Verify dash text & JSON consistency and PrimaryHeadroom propagation.
 	app, out := newApp()
-	if code := app.Run([]string{"dash", "--json"}); code != 0 {
+	if code := app.Run([]string{"quota", "--json"}); code != 0 {
 		t.Fatalf("dash --json exit=%d", code)
 	}
 	var dashDoc struct {
@@ -186,7 +186,7 @@ func TestUsageAndDashConsistencyAcrossDefaultAndModelViews(t *testing.T) {
 	}
 
 	textApp, textOut := newApp()
-	if code := textApp.Run([]string{"dash"}); code != 0 {
+	if code := textApp.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("dash text exit=%d", code)
 	}
 	if !strings.Contains(textOut.String(), "Gemini Models (4)") || !strings.Contains(textOut.String(), "88%") || !strings.Contains(textOut.String(), "36%") {
@@ -372,7 +372,7 @@ func TestUsageDashAndSelectionQuotaStatesBothFamilies(t *testing.T) {
 	t.Run("usage_rendering_stale_and_partial", func(t *testing.T) {
 		env := newTestEnv(t, true)
 		setup, _, _ := env.app("")
-		if code := setup.Run([]string{"add", "--alias", "main"}); code != 0 {
+		if code := setup.Run([]string{"account", "add", "--alias", "main"}); code != 0 {
 			t.Fatalf("add failed")
 		}
 
@@ -383,7 +383,7 @@ func TestUsageDashAndSelectionQuotaStatesBothFamilies(t *testing.T) {
 
 		app, out, _ := env.app("")
 		app.UsageGroups = staticGroupsProvider{groups: staleGroups}
-		if code := app.Run([]string{"usage"}); code != 0 {
+		if code := app.Run([]string{"account", "usage"}); code != 0 {
 			t.Fatalf("usage stale exit=%d", code)
 		}
 		if !strings.Contains(out.String(), "stale ") || !strings.Contains(out.String(), "100%*") {
@@ -392,7 +392,7 @@ func TestUsageDashAndSelectionQuotaStatesBothFamilies(t *testing.T) {
 
 		appJSON, outJSON, _ := env.app("")
 		appJSON.UsageGroups = staticGroupsProvider{groups: staleGroups}
-		if code := appJSON.Run([]string{"usage", "--json"}); code != 0 {
+		if code := appJSON.Run([]string{"account", "usage", "--json"}); code != 0 {
 			t.Fatalf("usage --json stale exit=%d", code)
 		}
 		if !strings.Contains(outJSON.String(), `"stale": true`) {
@@ -405,7 +405,7 @@ func TestUsageDashAndSelectionQuotaStatesBothFamilies(t *testing.T) {
 		partialGroups.Sample = partialSnap.Sample
 		appPart, outPart, _ := env.app("")
 		appPart.UsageGroups = staticGroupsProvider{groups: partialGroups}
-		if code := appPart.Run([]string{"usage"}); code != 0 {
+		if code := appPart.Run([]string{"account", "usage"}); code != 0 {
 			t.Fatalf("usage partial exit=%d", code)
 		}
 		if !strings.Contains(outPart.String(), "5h missing · weekly 100%") {

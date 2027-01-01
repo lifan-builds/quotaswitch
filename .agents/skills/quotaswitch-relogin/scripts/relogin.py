@@ -548,21 +548,28 @@ def load_local_invalid_state(accounts_path, config_home):
 
 
 def quotaswitch_bin():
-    return os.environ.get("QUOTASWITCH_BIN") or shutil.which("quotaswitch") or "/opt/homebrew/bin/quotaswitch"
+    binary = os.environ.get("QUOTASWITCH_BIN") or shutil.which("quotaswitch")
+    if not binary:
+        raise WorkflowError("quotaswitch_unavailable")
+    return binary
 
 
 def fetch_usage_rows(qs_bin=None, env=None, account_query=""):
     exe = qs_bin or quotaswitch_bin()
-    cmd = [exe, "--json", "codex", "usage"]
+    cmd = [exe, "--json", "account", "usage", "--provider", "codex"]
     if str(account_query or "").strip():
         cmd.append(str(account_query).strip())
     else:
         cmd.append("--all")
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False, env=env)
+    if res.returncode:
+        raise WorkflowError("quotaswitch_usage_unavailable")
     try:
-        doc = json.loads(res.stdout)
-        return (doc.get("data") or {}).get("accounts") or []
-    except ValueError:
+        rows = json.loads(res.stdout)["data"]["accounts"]
+        if not isinstance(rows, list):
+            raise WorkflowError("quotaswitch_usage_unavailable")
+        return rows
+    except (ValueError, KeyError, TypeError):
         raise WorkflowError("quotaswitch_usage_unavailable") from None
 
 
@@ -1172,8 +1179,8 @@ def start_staged_codex_login(
 
     cmd = [
         quotaswitch_bin(),
-        "codex",
         "login",
+        "codex",
         "--no-activate",
         "--no-browser",
         "--timeout",
@@ -1491,7 +1498,7 @@ def delegate_cua_login(
 
 def verify_renewed_row(row_id):
     res = subprocess.run(
-        [quotaswitch_bin(), "--json", "codex", "usage", row_id],
+        [quotaswitch_bin(), "--json", "account", "usage", "--provider", "codex", row_id],
         capture_output=True,
         text=True,
         timeout=45,

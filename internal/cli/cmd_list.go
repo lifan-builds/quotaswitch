@@ -14,17 +14,11 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/registry"
 )
 
-func (a *App) cmdList(args []string, codexOnly bool) int {
-	name, provider := "list", "agy"
-	if codexOnly {
-		name, provider = "codex", "codex"
-	}
+func (a *App) cmdList(args []string) int {
+	const name = "account list"
 	fs := a.newFlagSet(name)
-	var live bool
-	if !codexOnly {
-		fs.StringVar(&provider, "provider", provider, "provider to list: agy, codex, or all")
-		fs.BoolVar(&live, "live", false, "interactive live view")
-	}
+	provider := fs.String("provider", "agy", "agy, codex, or all")
+	live := fs.Bool("live", false, "interactive live view")
 	activeOnly := fs.Bool("active", false, "only show the active account")
 	noSync := fs.Bool("no-sync", false, "do not refresh the stored snapshot of the live account")
 	noUsage := fs.Bool("no-usage", false, "do not look up plan and quota")
@@ -34,9 +28,9 @@ func (a *App) cmdList(args []string, codexOnly bool) int {
 	if fs.NArg() > 0 {
 		return a.usageFor(name, "list takes no arguments")
 	}
-	prov := strings.ToLower(strings.TrimSpace(provider))
-	if live && prov != "agy" {
-		return a.usageFor("list", "list --live is currently supported for --provider=agy")
+	prov := strings.ToLower(strings.TrimSpace(*provider))
+	if *live && prov != "agy" {
+		return a.usageFor("account list", "list --live is currently supported for --provider=agy")
 	}
 	switch prov {
 	case "agy":
@@ -45,11 +39,11 @@ func (a *App) cmdList(args []string, codexOnly bool) int {
 	case "all":
 		return a.cmdListAllProviders(*activeOnly, *noSync, *noUsage)
 	default:
-		return a.usageFor("list", "provider must be 'agy', 'codex', or 'all'")
+		return a.usageFor("account list", "provider must be 'agy', 'codex', or 'all'")
 	}
-	if live {
+	if *live {
 		if *activeOnly {
-			return a.usageFor("list", "list --live cannot be combined with --active")
+			return a.usageFor("account list", "list --live cannot be combined with --active")
 		}
 		return a.runLive(liveModeList, &liveState{})
 	}
@@ -60,7 +54,7 @@ func (a *App) cmdList(args []string, codexOnly bool) int {
 func (a *App) listAgy(activeOnly, noSync, noUsage bool) int {
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
 	}
 
 	var currentRaw []byte
@@ -182,11 +176,11 @@ func (a *App) listAgy(activeOnly, noSync, noUsage bool) int {
 			return a.okJSON(map[string]any{"accounts": []accountRow{}, "current": nil})
 		}
 		if activeOnly && len(reg.Accounts) > 0 {
-			fmt.Fprintln(a.Out, "No active account. Run \"quotaswitch switch\" to choose one.")
+			fmt.Fprintln(a.Out, "No active account. Run \"quotaswitch switch agy\" to choose one.")
 			return 0
 		}
 		fmt.Fprintln(a.Out, "No accounts yet.")
-		fmt.Fprintln(a.Out, "Sign in with agy and run \"quotaswitch add\", or run \"quotaswitch login\".")
+		fmt.Fprintln(a.Out, "Sign in with agy and run \"quotaswitch account add\", or run \"quotaswitch login agy\".")
 		return 0
 	}
 
@@ -204,7 +198,7 @@ func (a *App) listAgy(activeOnly, noSync, noUsage bool) int {
 	}
 
 	if currentRow != nil && !currentRow.Stored {
-		fmt.Fprintln(a.Out, a.yellow("The live agy account is not in the registry. Run \"quotaswitch add\" to store it."))
+		fmt.Fprintln(a.Out, a.yellow("The live agy account is not in the registry. Run \"quotaswitch account add\" to store it."))
 		fmt.Fprintln(a.Out)
 	}
 	if proc, ok := a.inspectAgyProcesses(reg); ok && proc.Stale > 0 {
@@ -232,30 +226,48 @@ func timePtr(value time.Time) *time.Time {
 }
 
 func (a *App) cmdAdd(args []string) int {
-	fs := a.newFlagSet("add")
+	fs := a.newFlagSet("account add")
+	provider := fs.String("provider", "agy", "agy or codex")
 	alias := fs.String("alias", "", "short name used by switch/remove queries")
-	target := fs.String("target", "all", "capture target: all, cli, or desktop")
+	target := fs.String("target", "", "capture target: all, cli, or desktop")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("add", "add takes no positional arguments")
+		return a.usageFor("account add", "add takes no positional arguments")
+	}
+	switch *provider {
+	case "agy":
+	case "codex":
+		if *target != "" {
+			return a.usageFor("account add", "--target requires the agy provider")
+		}
+		return a.addCodex(*alias)
+	default:
+		return a.usageFor("account add", "provider must be 'agy' or 'codex'")
+	}
+	switch *target {
+	case "":
+		*target = "all"
+	case "all", "cli", "desktop":
+	default:
+		return a.usageFor("account add", "target must be 'all', 'cli', or 'desktop'")
 	}
 	if *alias != "" {
 		if err := registry.ValidateAlias(*alias); err != nil {
-			return a.usageFor("add", "%s", err)
+			return a.usageFor("account add", "%s", err)
 		}
 	}
 
 	read, err := a.Storage.Read()
 	if errors.Is(err, agy.ErrNoCredentials) {
-		return a.failCode("credential_not_found", "Sign in with `agy` first, or use `quotaswitch login`.", "no agy credentials found")
+		return a.failCode("credential_not_found", "Sign in with `agy` first, or use `quotaswitch login agy`.", "no agy credentials found")
 	}
 	if err != nil {
-		return a.failCode("credential_error", "Run `quotaswitch status` to check keyring and file-mirror access.", "could not read the agy credential")
+		return a.failCode("credential_error", "Run `quotaswitch account status` to check keyring and file-mirror access.", "could not read the agy credential")
 	}
 	if _, err := agy.ParseTokenFile(read.Raw); err != nil {
-		return a.failCode("credential_error", "Sign in with agy again, or use `quotaswitch login`.", "the live agy credential is invalid")
+		return a.failCode("credential_error", "Sign in with agy again, or use `quotaswitch login agy`.", "the live agy credential is invalid")
 	}
 	var capture func(string, func() error) error
 	if *target == "desktop" || *target == "all" {

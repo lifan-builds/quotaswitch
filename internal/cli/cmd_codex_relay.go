@@ -270,7 +270,7 @@ func (a *App) cmdCodexRelayTest(args []string) int {
 	}
 	target, err := codex.Resolve(data, fs.Arg(0))
 	if err != nil {
-		return a.failCode("account_not_found", "Run `quotaswitch codex list` or `quotaswitch codex credits` to view relays.", "%v", err)
+		return a.failCode("account_not_found", "Run `quotaswitch account list --provider codex` or `quotaswitch codex credits` to view relays.", "%v", err)
 	}
 	if !target.IsRelay() {
 		return a.failCode("invalid_account_mode", "Register a relay with `quotaswitch codex add-relay <alias> --base-url <url> --api-key-stdin`.", "account %s is not a configured relay", target.DisplayName())

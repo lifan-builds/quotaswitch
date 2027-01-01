@@ -6,18 +6,18 @@ package cli
 import "fmt"
 
 func (a *App) cmdClean(args []string) int {
-	fs := a.newFlagSet("clean")
+	fs := a.newFlagSet("account clean")
 	dryRun := fs.Bool("dry-run", false, "show what would be removed")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("clean", "clean takes no positional arguments")
+		return a.usageFor("account clean", "clean takes no positional arguments")
 	}
 
 	report, err := a.Store.Clean(*dryRun)
 	if err != nil {
-		return a.failCode("clean_failed", "Run `quotaswitch status` and check permissions.", "could not clean storage")
+		return a.failCode("clean_failed", "Run `quotaswitch account status` and check permissions.", "could not clean storage")
 	}
 	if a.JSON {
 		return a.okJSON(map[string]any{

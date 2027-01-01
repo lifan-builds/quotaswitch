@@ -166,7 +166,7 @@ func TestCLIProbeMatchDowngradeAndBenchmark(t *testing.T) {
 	srvMatch, _ := newProbeFixtureServer(t, "gpt-6.3-astra", "o200k", probe.WireAPIChatCompletions)
 	app, _, out, errOut := newProbeTestApp(t, now)
 	code := app.Run([]string{
-		"--json", "probe",
+		"--json", "ops", "probe",
 		"--base-url", srvMatch.URL + "/v1",
 		"--model", "gpt-6.3-astra",
 		"--tokenizer",
@@ -183,7 +183,7 @@ func TestCLIProbeMatchDowngradeAndBenchmark(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
 		t.Fatalf("unmarshal json: %v\n%s", err, out.String())
 	}
-	if env.Command != "probe" || env.Data.Verdict != probe.VerdictMatch {
+	if env.Command != "ops.probe" || env.Data.Verdict != probe.VerdictMatch {
 		t.Fatalf("unexpected match envelope: %+v", env)
 	}
 	if !strings.Contains(env.Data.BenchmarkMarkdown, "| `gpt-6.3-astra` | `match` |") {
@@ -194,7 +194,7 @@ func TestCLIProbeMatchDowngradeAndBenchmark(t *testing.T) {
 	srvSwap, _ := newProbeFixtureServer(t, "qwen3.8-27b", "qwen3.5", probe.WireAPIChatCompletions)
 	app2, _, out2, errOut2 := newProbeTestApp(t, now)
 	code2 := app2.Run([]string{
-		"--json", "probe",
+		"--json", "ops", "probe",
 		"--base-url", srvSwap.URL + "/v1",
 		"--model", "gpt-6.3-astra",
 		"--tokenizer",
@@ -259,7 +259,7 @@ func TestCLIProbeLockedAccountGuardAndRelayAllowed(t *testing.T) {
 	}
 
 	// Guard 1: Probing the locked Codex OAuth seat must skip with zero network traffic.
-	code := app.Run([]string{"--json", "probe", "--profile", "locked-oauth", "--model", "gpt-6.3-astra"})
+	code := app.Run([]string{"--json", "ops", "probe", "--profile", "locked-oauth", "--model", "gpt-6.3-astra"})
 	if code != 0 {
 		t.Fatalf("locked profile exit=%d want 0 (out=%s err=%s)", code, out.String(), errOut.String())
 	}
@@ -279,7 +279,7 @@ func TestCLIProbeLockedAccountGuardAndRelayAllowed(t *testing.T) {
 	// Guard 2: Direct official OpenAI URL is also guarded while gate is disabled.
 	out.Reset()
 	errOut.Reset()
-	codeDirect := app.Run([]string{"--json", "probe", "--base-url", "https://api.openai.com/v1", "--model", "gpt-6.3-astra"})
+	codeDirect := app.Run([]string{"--json", "ops", "probe", "--base-url", "https://api.openai.com/v1", "--model", "gpt-6.3-astra"})
 	if codeDirect != 0 {
 		t.Fatalf("direct openai guard exit=%d want 0 (err=%s)", codeDirect, errOut.String())
 	}
@@ -296,7 +296,7 @@ func TestCLIProbeLockedAccountGuardAndRelayAllowed(t *testing.T) {
 	// Guard 3: Non-OpenAI local relay profile is still allowed while OAuth gate is disabled.
 	out.Reset()
 	errOut.Reset()
-	codeRelay := app.Run([]string{"--json", "probe", "--profile", "local-relay", "--tokenizer"})
+	codeRelay := app.Run([]string{"--json", "ops", "probe", "--profile", "local-relay", "--tokenizer"})
 	if codeRelay != 0 {
 		t.Fatalf("relay probe exit=%d want 0 (out=%s err=%s)", codeRelay, out.String(), errOut.String())
 	}
@@ -319,7 +319,7 @@ func TestCLIProbeDryRunHelpAndValidation(t *testing.T) {
 	app, _, out, errOut := newProbeTestApp(t, now)
 
 	// --help works cleanly.
-	if code := app.Run([]string{"probe", "--help"}); code != 0 || errOut.Len() != 0 || !strings.Contains(out.String(), "--tokenizer") {
+	if code := app.Run([]string{"ops", "probe", "--help"}); code != 0 || errOut.Len() != 0 || !strings.Contains(out.String(), "--tokenizer") {
 		t.Fatalf("probe --help failed: code=%d err=%s out=%s", code, errOut.String(), out.String())
 	}
 
@@ -327,7 +327,7 @@ func TestCLIProbeDryRunHelpAndValidation(t *testing.T) {
 	srv, hits := newProbeFixtureServer(t, "gpt-6.3-astra", "o200k", probe.WireAPIChatCompletions)
 	out.Reset()
 	errOut.Reset()
-	if code := app.Run([]string{"--json", "probe", "--base-url", srv.URL + "/v1", "--model", "gpt-6.3-astra", "--tokenizer", "--dry-run"}); code != 0 {
+	if code := app.Run([]string{"--json", "ops", "probe", "--base-url", srv.URL + "/v1", "--model", "gpt-6.3-astra", "--tokenizer", "--dry-run"}); code != 0 {
 		t.Fatalf("dry-run failed: code=%d err=%s", code, errOut.String())
 	}
 	if hits.Load() != 0 {
@@ -337,7 +337,7 @@ func TestCLIProbeDryRunHelpAndValidation(t *testing.T) {
 	// Missing --model fails with usage exit code 2.
 	out.Reset()
 	errOut.Reset()
-	if code := app.Run([]string{"probe", "--base-url", srv.URL + "/v1"}); code != 2 {
+	if code := app.Run([]string{"ops", "probe", "--base-url", srv.URL + "/v1"}); code != 2 {
 		t.Fatalf("missing --model exit=%d want 2", code)
 	}
 
@@ -351,7 +351,7 @@ func TestCLIProbeDryRunHelpAndValidation(t *testing.T) {
 
 	out.Reset()
 	errOut.Reset()
-	if code := app.Run([]string{"probe", "--base-url", errSrv.URL + "/v1", "--model", "gpt-6.3-astra", "--api-key", secret, "--rounds", "1", "--samples", "100"}); code != 1 {
+	if code := app.Run([]string{"ops", "probe", "--base-url", errSrv.URL + "/v1", "--model", "gpt-6.3-astra", "--api-key", secret, "--rounds", "1", "--samples", "100"}); code != 1 {
 		t.Fatalf("503 exit=%d want 1", code)
 	}
 	if strings.Contains(errOut.String(), secret) {

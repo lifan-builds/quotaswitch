@@ -8,7 +8,7 @@ New Quotaswitch installations should not depend on retired Codex Switcher's dire
 
 ## Decision
 
-Default new installations to `<os.UserConfigDir()/quotaswitch>/codex/accounts.json` with override precedence `CODEX_SWITCHER_HOME` > `QUOTASWITCH_HOME` > `AGY_AUTH_HOME`. Without overrides, prefer the native file and fall back in place to an existing legacy store when absent—never copy or delete credentials during path resolution. Preserve schema/atomic private writes and add `codex login --no-activate` so renewed identities save without touching live auth (active-seat renewal still requires runtime coordination).
+Default new installations to `<os.UserConfigDir()/quotaswitch>/codex/accounts.json` with override precedence `CODEX_SWITCHER_HOME` > `QUOTASWITCH_HOME` > `AGY_AUTH_HOME`. Without overrides, prefer the native file and fall back in place to an existing legacy store when absent—never copy or delete credentials during path resolution. Preserve schema/atomic private writes and add `login codex --no-activate` so renewed identities save without touching live auth (active-seat renewal still requires runtime coordination).
 
 ## Consequences
 

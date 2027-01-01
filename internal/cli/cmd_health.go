@@ -15,17 +15,17 @@ import (
 )
 
 func (a *App) cmdHealth(args []string) int {
-	fs := a.newFlagSet("health")
+	fs := a.newFlagSet("ops health")
 	listen := fs.String("listen", gateway.DefaultListenAddr, "")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() != 1 {
-		return a.usageFor("health", "expected events or probe")
+		return a.usageFor("ops health", "expected events or probe")
 	}
 	switch fs.Arg(0) {
 	case "events":
-		a.Command = "health.events"
+		a.Command = "ops.health.events"
 		err := gateway.ConsumeHealthEvents(a.Store.Dir, func(events []gateway.HealthEvent) error {
 			if a.JSON {
 				return a.emitJSON(map[string]any{"events": events})
@@ -43,10 +43,10 @@ func (a *App) cmdHealth(args []string) int {
 		}
 		return 0
 	case "probe":
-		a.Command = "health.probe"
+		a.Command = "ops.health.probe"
 		host, _, err := net.SplitHostPort(*listen)
 		if err != nil || !net.ParseIP(host).IsLoopback() {
-			return a.usageFor("health", "expected loopback IP and port")
+			return a.usageFor("ops health", "expected loopback IP and port")
 		}
 		key := os.Getenv("QUOTASWITCH_GATEWAY_API_KEY")
 		if key == "" {
@@ -77,6 +77,6 @@ func (a *App) cmdHealth(args []string) int {
 		fmt.Fprintf(a.Out, "healthz=%t authenticated_routing=%t oauth_candidates=%d health_write_failed=%t\n", healthy, authenticated, routing.OAuthCandidates, routing.HealthWriteFailed)
 		return code
 	default:
-		return a.usageFor("health", "expected events or probe")
+		return a.usageFor("ops health", "expected events or probe")
 	}
 }

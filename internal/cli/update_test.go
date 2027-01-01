@@ -155,11 +155,11 @@ func TestCmdUpdateCheckAndJSON(t *testing.T) {
 	app.UpdateURL = server.URL
 	app.ExecutablePath = func() (string, error) { return fakeBin, nil }
 
-	if code := app.Run([]string{"update", "--check", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "update", "--check", "--json"}); code != 0 {
 		t.Fatalf("exit = %d, stderr = %s", code, errOut.String())
 	}
 	envelope := decodeTestEnvelope(t, out)
-	if envelope.Command != "update" || envelope.Error != nil {
+	if envelope.Command != "ops.update" || envelope.Error != nil {
 		t.Fatalf("envelope = %+v", envelope)
 	}
 	data := updateCheckResult{AutoUpdateEnabled: true}
@@ -179,7 +179,7 @@ func TestCmdUpdateCheckAndJSON(t *testing.T) {
 	app2, out2, errOut2 := env.app("")
 	app2.UpdateURL = server.URL
 	app2.ExecutablePath = func() (string, error) { return fakeBin, nil }
-	if code := app2.Run([]string{"update", "--check"}); code != 0 {
+	if code := app2.Run([]string{"ops", "update", "--check"}); code != 0 {
 		t.Fatalf("text check exit = %d, stderr = %s", code, errOut2.String())
 	}
 	for _, want := range []string{"quotaswitch " + Version, "latest " + nextVer, "install method: standalone", "update available"} {
@@ -219,7 +219,7 @@ func TestCmdUpdateForegroundStandaloneAndHomebrew(t *testing.T) {
 	app.UpdateURL = server.URL + "/latest"
 	app.UpdateReleaseURL = server.URL + "/download"
 	app.ExecutablePath = func() (string, error) { return "/opt/homebrew/bin/quotaswitch", nil }
-	if code := app.Run([]string{"update"}); code != 0 {
+	if code := app.Run([]string{"ops", "update"}); code != 0 {
 		t.Fatalf("homebrew update exit = %d, stderr = %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), homebrewUpdateCmd) {
@@ -233,7 +233,7 @@ func TestCmdUpdateForegroundStandaloneAndHomebrew(t *testing.T) {
 		app2.UpdateURL = server.URL + "/latest"
 		app2.UpdateReleaseURL = server.URL + "/download"
 		app2.ExecutablePath = func() (string, error) { return fakeBin, nil }
-		if code := app2.Run([]string{"update"}); code != 0 {
+		if code := app2.Run([]string{"ops", "update"}); code != 0 {
 			t.Fatalf("standalone update exit = %d, stderr = %s", code, errOut2.String())
 		}
 		if !strings.Contains(out2.String(), "Updated quotaswitch to "+nextVer) {
@@ -351,7 +351,7 @@ func TestOnlyExplicitCommandsCheckForUpdates(t *testing.T) {
 	}))
 	defer server.Close()
 	env := newTestEnv(t, false)
-	for _, args := range [][]string{{"version"}, {"list", "--json"}, {"paths"}, {"status"}} {
+	for _, args := range [][]string{{"version"}, {"account", "list", "--json"}, {"account", "path"}, {"account", "status"}} {
 		app, _, _ := env.app("")
 		app.UpdateURL = server.URL
 		if code := app.Run(args); code != 0 || calls.Load() != 0 {
@@ -360,7 +360,7 @@ func TestOnlyExplicitCommandsCheckForUpdates(t *testing.T) {
 	}
 	app, out, _ := env.app("")
 	app.UpdateURL = server.URL
-	if code := app.Run([]string{"update", "--check", "--json"}); code != 1 || calls.Load() != 1 {
+	if code := app.Run([]string{"ops", "update", "--check", "--json"}); code != 1 || calls.Load() != 1 {
 		t.Fatalf("explicit check exit=%d requests=%d", code, calls.Load())
 	}
 	if got := decodeTestEnvelope(t, out); got.Error == nil || got.Error.Code != "update_check_failed" {

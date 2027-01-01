@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 lifan-builds and contributors, including MIT-licensed agy-auth code by ahmad fikril (THIRD_PARTY_NOTICES.md). QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
 /**
- * Fast, BotGuard-safe batch OAuth ingestion for agy-auth on macOS.
+ * Fast, BotGuard-safe batch OAuth ingestion for QuotaSwitch on macOS.
  *
  * Optimizations:
  * - Single persistent off-screen Chrome instance across the entire batch (no cold-start per account).
@@ -59,7 +59,7 @@ function startAgyLogin(alias, email, redirectUri) {
   return new Promise((resolve, reject) => {
     const child = spawn(
       process.env.QUOTASWITCH_BIN || 'quotaswitch',
-      ['login', '--alias', alias, '--login-hint', email, '--no-activate', '--no-browser'],
+      ['login', 'agy', '--alias', alias, '--login-hint', email, '--no-activate', '--no-browser'],
       {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env, QUOTASWITCH_REDIRECT_URI: redirectUri, QUOTASWITCH_NO_UPDATE_CHECK: '1' },
@@ -106,7 +106,7 @@ if (parsed.length === 0) {
 
 const qsBin = process.env.QUOTASWITCH_BIN || 'quotaswitch';
 const signedInSet = getSignedInChromeEmails();
-const existingOut = FORCE ? '' : execSync(`${qsBin} list --no-usage`, { encoding: 'utf8' });
+const existingOut = FORCE ? '' : execSync(`${qsBin} account list --no-usage`, { encoding: 'utf8' });
 const todo = parsed
   .filter(({ email }) => {
     if (!FORCE && existingOut.includes(`(${email})`)) {

@@ -26,15 +26,10 @@ import (
 )
 
 func TestCodexAllRejectsQueryBeforeStoreAccess(t *testing.T) {
-	env := newTestEnv(t, false)
-	for _, sub := range []string{"usage", "warmup"} {
-		t.Run(sub, func(t *testing.T) {
-			app, _, stderr := env.app("")
-			code := app.Run([]string{"codex", sub, "--all", "work"})
-			if code != 2 || !strings.Contains(stderr.String(), "--all does not take a query") {
-				t.Fatalf("exit = %d, stderr = %q", code, stderr)
-			}
-		})
+	app, _, stderr := newTestEnv(t, false).app("")
+	code := app.Run([]string{"account", "usage", "--provider", "codex", "--all", "work"})
+	if code != 2 || !strings.Contains(stderr.String(), "--all does not take a query") {
+		t.Fatalf("exit = %d, stderr = %q", code, stderr)
 	}
 }
 
@@ -135,7 +130,7 @@ func TestCodexRotateAndMultiProviderRotate(t *testing.T) {
 
 	// Seed Antigravity store so `--provider=all` exercises both providers cleanly.
 	appAdd, _, _ := env.app("")
-	if code := appAdd.Run([]string{"add", "--alias", "agy-one"}); code != 0 {
+	if code := appAdd.Run([]string{"account", "add", "--alias", "agy-one"}); code != 0 {
 		t.Fatalf("agy add failed: %d", code)
 	}
 
@@ -154,7 +149,7 @@ func TestCodexRotateAndMultiProviderRotate(t *testing.T) {
 		},
 	}
 
-	args := []string{"rotate", "--provider=all", "--relaunch"}
+	args := []string{"ops", "rotate", "--provider=all", "--relaunch"}
 	if err := codex.EnableCodexPool(codexStore.CodexHome, gateway.DefaultGatewayURL); err != nil {
 		t.Fatal(err)
 	}
@@ -181,12 +176,12 @@ func TestCodexRotateAndMultiProviderRotate(t *testing.T) {
 		t.Fatalf("unexpected post-rotate state: active=%v out=%s", loaded.ActiveAccountID, out.String())
 	}
 
-	// Verify `quotaswitch list --provider=all` lists both sections.
+	// Verify `quotaswitch account list --provider=all` lists both sections.
 	appList, listOut, listErr := env.app("")
 	appList.CodexStore = codexStore
 	appList.CodexUsage = codexUsage
 	appList.CodexOps = nopOps
-	if code := appList.Run([]string{"list", "--provider=all", "--no-usage"}); code != 0 {
+	if code := appList.Run([]string{"account", "list", "--provider=all", "--no-usage"}); code != 0 {
 		t.Fatalf("list --provider=all failed: %d (%s)", code, listErr.String())
 	}
 	if !strings.Contains(listOut.String(), "Antigravity (agy)") || !strings.Contains(listOut.String(), "OpenAI Codex (codex)") {
@@ -267,7 +262,7 @@ func TestCodexSplitBrainSyncAndResume(t *testing.T) {
 	app.CodexUsage = codexUsage
 	app.CodexOps = ops
 
-	if code := app.Run([]string{"codex", "rotate", "--relaunch"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--provider", "codex", "--relaunch"}); code != 0 {
 		t.Fatalf("codex rotate --relaunch failed: code=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
 	}
 	if !quitCalled || !reopenCalled || !resumedCalled {
@@ -395,7 +390,7 @@ func TestCodexRotateSkipsInvalidRefreshAndPreservesSingleUseToken(t *testing.T) 
 		ResumeRecovery:    func(string, []codex.RecoveryTarget) []string { return nil },
 	}
 
-	if code := app.Run([]string{"codex", "rotate", "--relaunch"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--provider", "codex", "--relaunch"}); code != 0 {
 		t.Fatalf("codex rotate failed: code=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
 	}
 
@@ -470,7 +465,7 @@ func TestCodexListShowsManualResetCredits(t *testing.T) {
 	app, out, errOut := env.app("")
 	app.CodexStore = codexStore
 	app.CodexUsage = codexUsage
-	if code := app.Run([]string{"codex", "list"}); code != 0 {
+	if code := app.Run([]string{"account", "list", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex list failed: code=%d stderr=%s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "RESETS") || !strings.Contains(out.String(), "3 (11-30)") {
@@ -480,7 +475,7 @@ func TestCodexListShowsManualResetCredits(t *testing.T) {
 	appJSON, jsonOut, jsonErr := env.app("")
 	appJSON.CodexStore = codexStore
 	appJSON.CodexUsage = codexUsage
-	if code := appJSON.Run([]string{"--json", "codex", "list"}); code != 0 {
+	if code := appJSON.Run([]string{"--json", "account", "list", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex list --json failed: code=%d stderr=%s", code, jsonErr.String())
 	}
 	if !strings.Contains(jsonOut.String(), `"available_count": 3`) {
@@ -589,7 +584,7 @@ func testCodexActiveWeeklyReset(t *testing.T, stale bool) {
 		},
 	}
 	wantMessage := "Redeemed reset credit on active Codex account ActiveSeat"
-	args := []string{"codex", "rotate", "--relaunch"}
+	args := []string{"ops", "rotate", "--provider", "codex", "--relaunch"}
 	if code := app.Run(args); code != 0 {
 		t.Fatalf("codex rotate failed: code=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
 	}
@@ -697,7 +692,7 @@ func TestPooledWatcherMaintainsEverySubscription(t *testing.T) {
 	app.CodexUsage.UsageURL, app.CodexUsage.ResetCreditsURL = server.URL+"/usage", server.URL+"/resets"
 	app.CodexUsage.Now = func() time.Time { return testNow }
 	app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{DesktopPIDs: []int{42}} }}
-	if code := app.Run([]string{"codex", "rotate", "--relaunch", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--provider", "codex", "--relaunch", "--json"}); code != 0 {
 		t.Fatalf("partial check exited %d: %s", code, stderr)
 	}
 	var report struct {
@@ -818,7 +813,7 @@ func TestCodexRotatePrioritizesSoonestExpiringResetSeats(t *testing.T) {
 		ResumeRecovery:    func(string, []codex.RecoveryTarget) []string { return nil },
 		RestartAppServers: func([]int) int { return 0 },
 	}
-	if code := app.Run([]string{"codex", "rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex rotate failed: code=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
 	}
 	if !strings.Contains(out.String(), "Rotated Codex to Nov30Low") {
@@ -882,7 +877,7 @@ func testCodexBackupReset(t *testing.T, stale bool) {
 	app.CodexUsage.ResetCreditsURL = server.URL + "/resets"
 	app.CodexUsage.Now = func() time.Time { return testNow }
 	app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary { return codex.ProcessSummary{} }}
-	code := app.Run([]string{"codex", "rotate", "--no-auto-continue"})
+	code := app.Run([]string{"ops", "rotate", "--provider", "codex", "--no-auto-continue"})
 	if stale {
 		if code == 0 || !redeemed || !strings.Contains(stderr.String(), "no other Codex account") {
 			t.Fatalf("pending backup reset: exit=%d redeemed=%v stderr=%s stdout=%s", code, redeemed, stderr, out)
@@ -1250,7 +1245,7 @@ func TestCodexRotatePrefersFiveHourLimitedSeatsOverWeeklyOnly(t *testing.T) {
 	// 1. Active is weekly-only (100% weekly); codex rotate switches off weekly-only onto a 5H-limited team seat.
 	// Within the 5H tier with identical reset expiry, TeamA (90% weekly < 95% weekly) drains first.
 	app1, out1, err1 := newCodexApp()
-	if code := app1.Run([]string{"codex", "rotate"}); code != 0 {
+	if code := app1.Run([]string{"ops", "rotate", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex rotate from weekly-only failed: code=%d stderr=%s stdout=%s", code, err1.String(), out1.String())
 	}
 	if !strings.Contains(out1.String(), "Rotated Codex to TeamA") {
@@ -1261,7 +1256,7 @@ func TestCodexRotatePrefersFiveHourLimitedSeatsOverWeeklyOnly(t *testing.T) {
 	teamADepleted = true
 	teamBDepleted = true
 	app2, out2, err2 := newCodexApp()
-	if code := app2.Run([]string{"codex", "rotate"}); code != 0 {
+	if code := app2.Run([]string{"ops", "rotate", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex rotate fallback to weekly-only failed: code=%d stderr=%s stdout=%s", code, err2.String(), out2.String())
 	}
 	if !strings.Contains(out2.String(), "Rotated Codex to ws-4970df") {
@@ -1280,7 +1275,7 @@ func TestCodexLocalInventorySkipsProcessScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for command, want := range map[string]string{"codex list": "codex.list", "list --provider=codex": "list"} {
+	for command, want := range map[string]string{"account list --provider codex": "account.list", "account list --provider=codex": "account.list"} {
 		app, out, stderr := env.app("")
 		app.CodexStore, app.CodexUsage = store, codex.NewUsageClient()
 		app.CodexOps = &codex.ProcessOps{Inspect: func() codex.ProcessSummary {
@@ -1310,7 +1305,7 @@ func TestCombinedReportsRejectBrokenCodexStore(t *testing.T) {
 	for _, command := range []string{"list", "usage"} {
 		app, out, _ := env.app("")
 		app.CodexStore = store
-		if code := app.Run([]string{command, "--provider=all", "--json"}); code != 1 {
+		if code := app.Run([]string{"account", command, "--provider=all", "--json"}); code != 1 {
 			t.Fatalf("%s exit=%d, want failure", command, code)
 		}
 		if doc := decodeTestEnvelope(t, out); doc.Error == nil || doc.Error.Code != "codex_store_error" {

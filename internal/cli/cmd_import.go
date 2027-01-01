@@ -16,7 +16,7 @@ import (
 )
 
 func (a *App) cmdImport(args []string) int {
-	fs := a.newFlagSet("import")
+	fs := a.newFlagSet("account import")
 	alias := fs.String("alias", "", "alias for a single imported file")
 	activate := fs.Bool("activate", false, "activate a single imported file")
 	purge := fs.Bool("purge", false, "rebuild the registry from stored snapshots")
@@ -25,19 +25,19 @@ func (a *App) cmdImport(args []string) int {
 	}
 	if *purge {
 		if *alias != "" || *activate {
-			return a.usageFor("import", "--purge cannot be combined with --alias or --activate")
+			return a.usageFor("account import", "--purge cannot be combined with --alias or --activate")
 		}
 		if fs.NArg() != 0 {
-			return a.usageFor("import", "import --purge does not take a path")
+			return a.usageFor("account import", "import --purge does not take a path")
 		}
 		return a.purgeRegistry()
 	}
 	if fs.NArg() != 1 {
-		return a.usageFor("import", "import takes exactly one file or directory")
+		return a.usageFor("account import", "import takes exactly one file or directory")
 	}
 	if *alias != "" {
 		if err := registry.ValidateAlias(*alias); err != nil {
-			return a.usageFor("import", "%s", err)
+			return a.usageFor("account import", "%s", err)
 		}
 	}
 	path := fs.Arg(0)
@@ -50,7 +50,7 @@ func (a *App) cmdImport(args []string) int {
 	fromDirectory := info.IsDir()
 	if fromDirectory {
 		if *alias != "" || *activate {
-			return a.usageFor("import", "--alias and --activate only work when importing a single file")
+			return a.usageFor("account import", "--alias and --activate only work when importing a single file")
 		}
 		entries, err := os.ReadDir(path)
 		if err != nil {
@@ -307,17 +307,17 @@ func carryAccount(account *registry.Account, old registry.Account) {
 }
 
 func (a *App) cmdExport(args []string) int {
-	fs := a.newFlagSet("export")
+	fs := a.newFlagSet("account export")
 	dir := fs.String("dir", "", "destination directory (default: current directory)")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
 	}
 	if len(reg.Accounts) == 0 {
-		return a.failCode("account_not_found", "Run `quotaswitch add` or `quotaswitch login` first.", "no stored accounts to export")
+		return a.failCode("account_not_found", "Run `quotaswitch account add` or `quotaswitch login agy` first.", "no stored accounts to export")
 	}
 
 	var accounts []registry.Account

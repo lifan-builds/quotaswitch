@@ -9,14 +9,14 @@ Check quota, sign in and switch accounts for [Antigravity](https://antigravity.g
 
 | Task | Antigravity | Codex |
 | --- | --- | --- |
-| See both pools | `quotaswitch dash` | `quotaswitch dash` |
-| Sign in | `quotaswitch login --alias work` | `quotaswitch codex login --alias work` |
-| Save an existing sign-in | `quotaswitch add` | `quotaswitch codex add` |
-| See quota windows | `quotaswitch usage` | `quotaswitch codex usage` |
-| Switch | `quotaswitch switch work` | `quotaswitch codex switch work` |
+| See both pools | `quotaswitch quota` | `quotaswitch quota` |
+| Sign in | `quotaswitch login agy --alias work` | `quotaswitch login codex --alias work` |
+| Save an existing sign-in | `quotaswitch account add` | `quotaswitch account add --provider codex` |
+| See quota windows | `quotaswitch account usage` | `quotaswitch account usage --provider codex` |
+| Switch | `quotaswitch switch agy work` | `quotaswitch switch codex work` |
 | Check the gateway | `quotaswitch gateway status` | `quotaswitch gateway status` |
 
-Run `quotaswitch --help` for the command list or `quotaswitch help gateway` for setup. See the [user guide](docs/user-guide.md) for routing, credentials and [command changes](docs/user-guide.md#command-changes).
+Run `quotaswitch help all` for the command list or `quotaswitch help gateway` for setup. See the [user guide](docs/user-guide.md) for routing, credentials and [command changes](docs/user-guide.md#command-changes).
 
 [Interactive gateway demo](https://clifan.com/quotaswitch/) · [Gemini and Codex routing workflow](https://clifan.com/journal/#codex-quota-worker)
 
@@ -38,7 +38,7 @@ go build -o quotaswitch ./cmd/quotaswitch
 ./quotaswitch list --provider=all
 ```
 
-> You can also alias `agy-auth=quotaswitch` in your shell if migrating from `agy-auth` workflows.
+See the [command migration table](docs/user-guide.md#command-changes) before upgrading scripts and services.
 
 ## Turn Unused Codex Quotas into a Bounded Execution Worker (2-Minute Setup)
 
@@ -49,11 +49,11 @@ Use `codex exec` to run tests, inspect logs or edit an explicit list of files.
 go install github.com/lifan-builds/quotaswitch/cmd/quotaswitch@latest
 
 # 2. Add one or more ChatGPT/Codex subscription seats
-quotaswitch codex login --alias seat1
-quotaswitch codex login --alias seat2 --no-activate
+quotaswitch login codex --alias seat1
+quotaswitch login codex --alias seat2 --no-activate
 
 # 3. Inspect 5H, WEEKLY, and banked manual reset credits (RESETS) across seats
-quotaswitch codex list
+quotaswitch account list --provider codex
 
 # 4. Delegate execution work (strictly READ-ONLY workspace by default, gpt-6.3-astra high)
 quotaswitch codex exec --json "Run the Go test suite and return failing test names"
@@ -64,9 +64,9 @@ quotaswitch codex exec --allow internal/foo.go --json "Add ParseBar(s string) pe
 
 On timeout, `codex exec` exits with code 124 and prints the last available assistant message. For Git edits, stderr lists the files applied to your checkout.
 
-To let QuotaSwitch choose a model, run `quotaswitch prepare-session --auto --work coding --session job-42 --readonly --json` to preview the selection. Coding tries Codex first. Use `--model` to pin a specific model.
+To let QuotaSwitch choose a model, run `quotaswitch ops prepare-session --auto --work coding --session job-42 --readonly --json` to preview the selection. Coding tries Codex first. Use `--model` to pin a specific model.
 
-To adjust effort for a task, preview `quotaswitch prepare-session --auto --category coding_implementation --complexity medium --readonly --json`. Low, medium and high complexity select medium, high and xhigh Codex effort. A category alone defaults to medium complexity. An explicit `--effort` takes priority. Orca receives the Gemini model and effort separately.
+To adjust effort for a task, preview `quotaswitch ops prepare-session --auto --category coding_implementation --complexity medium --readonly --json`. Low, medium and high complexity select medium, high and xhigh Codex effort. A category alone defaults to medium complexity. An explicit `--effort` takes priority. Orca receives the Gemini model and effort separately.
 
 With a fresh `skill-loop export-routing-scores` file, coding, repair and browser work favor Codex. Low-complexity writing and releases favor Hydrogen when it matches or beats Neon. Research and general assistance use the better score. Explicit `--work` eligibility still applies. QuotaSwitch looks for five samples per model at the requested complexity, then uses the weighted category mean. Missing, invalid or older-than-seven-day scores fall back to work preferences. Override `~/.local/state/quotaswitch/routing-scores.json` with `QUOTASWITCH_ROUTING_SCORES`.
 
@@ -78,57 +78,61 @@ The gateway publishes the latest upstream authentication failure or pool-wide he
 
 ```shell
 # Add an account directly through Google OAuth.
-quotaswitch login --alias personal
+quotaswitch login agy --alias personal
 
 # Already signed in with agy? Save that account instead:
-# quotaswitch add --alias personal
+# quotaswitch account add --alias personal
 
 # Add a second account.
-quotaswitch login --alias work
+quotaswitch login agy --alias work
 
 # Inspect and switch.
-quotaswitch list
-quotaswitch switch work
+quotaswitch account list
+quotaswitch switch agy work
 
 # Toggle back to the previous account.
-quotaswitch switch -
+quotaswitch switch agy -
 ```
 
-After switching, restart `agy`; a running session keeps the old credential in memory. By default, `quotaswitch switch` updates both the CLI credential and Antigravity Desktop profile; use `--relaunch` to restart Desktop automatically.
+After switching, restart `agy`; a running session keeps the old credential in memory. By default, `quotaswitch switch agy` updates both the CLI credential and Antigravity Desktop profile; use `--relaunch` to restart Desktop automatically.
 
 ## Commands
 
-Use `quotaswitch list --provider all` to compare accounts. Select one by row number, account ID, alias, email or ID prefix. For local inventory without quota requests or snapshot sync, use `quotaswitch list --provider all --no-usage --no-sync --json`.
+Start with `quotaswitch quota`. Use `quotaswitch login agy` or `quotaswitch login codex` to add an account. Select it with `quotaswitch switch agy work` or `quotaswitch switch codex work`. Check the pool with `quotaswitch gateway status`.
+
+Run `quotaswitch help all` to find advanced commands. Use `quotaswitch help account`, `quotaswitch help ops` or `quotaswitch help codex` for each group.
+
+Use `quotaswitch account list --provider all` to compare accounts. Select one by row number, account ID, alias, email or ID prefix. For local inventory without quota requests or snapshot sync, use `quotaswitch account list --provider all --no-usage --no-sync --json`.
 
 | Task | Command |
 | --- | --- |
-| See live identity and credential health | `quotaswitch status` |
-| Rotate both providers on exhaustion | `quotaswitch rotate --provider all` |
-| Preview an agent launch | `quotaswitch prepare-session --auto --work coding --readonly --json` |
+| See live identity and credential health | `quotaswitch account status` |
+| Rotate both providers on exhaustion | `quotaswitch ops rotate --provider all` |
+| Preview an agent launch | `quotaswitch ops prepare-session --auto --work coding --readonly --json` |
 | Pool subscriptions in Codex | `quotaswitch gateway enable --client codex` |
-| See local service health on macOS | `quotaswitch service status` |
+| See local service health on macOS | `quotaswitch ops service status` |
 
 Add `--json` for [machine-readable output](docs/user-guide.md#json-output) or `--no-color` for plain text.
 
 ## Quota and live views
 
-`quotaswitch list` shows the current plan and the 5-hour/weekly quota groups, including reset times. `quotaswitch usage --all` shows every group for every stored account:
+`quotaswitch account list` shows the current plan and the 5-hour/weekly quota groups, including reset times. `quotaswitch account usage --all` shows every group for every stored account:
 
 ![Quota Groups Comparison](assets/demo-usage.png)
 
 ```shell
-quotaswitch usage --all
+quotaswitch account usage --all
 ```
 
 For an interactive view:
 
 ```shell
-quotaswitch list --live
-quotaswitch switch --live
-quotaswitch remove --live
+quotaswitch account list --live
+quotaswitch switch agy --live
+quotaswitch account remove --live
 ```
 
-In `switch --live`, pressing Enter switches and keeps the view open. The view can also switch automatically when a quota group is exhausted. See the [user guide](docs/user-guide.md#quota-and-live-views) for keys and details.
+In `switch agy --live`, pressing Enter switches and keeps the view open. The view can also switch automatically when a quota group is exhausted. See the [user guide](docs/user-guide.md#quota-and-live-views) for keys and details.
 
 ## Batch Onboarding & Continuous Auto-Switch (macOS)
 
@@ -140,7 +144,7 @@ AGY_LOGIN_PASS='<password>' node scripts/batch-login.mjs user1@gmail.com user2@g
 AGY_LOGIN_PASS='<password>' node scripts/onboard-accounts.mjs
 
 # 3. Check 5-hour and weekly quota across both Antigravity and OpenAI Codex
-quotaswitch list --provider=all
+quotaswitch account list --provider=all
 
 # 4. Install and start the unified background 30s auto-switcher + auto-continue LaunchAgent (--provider=all)
 ./scripts/install-autoswitch-service.sh
@@ -148,11 +152,11 @@ quotaswitch list --provider=all
 
 ## Updates
 
-Run `quotaswitch update --check` to check GitHub Releases and `quotaswitch update` to install or see package-manager instructions. Updates are explicit. Regular commands and background services never check for or install releases.
+Run `quotaswitch ops update --check` to check GitHub Releases and `quotaswitch ops update` to install or see package-manager instructions. Updates are explicit. Regular commands and background services never check for or install releases.
 
 ## Storage and safety
 
-`quotaswitch` uses the same credential storage as `agy` (OS keyring with a file fallback). Account snapshots and active-credential backups are encrypted with AES-256-GCM. `quotaswitch path` prints the storage locations.
+`quotaswitch` uses the same credential storage as `agy` (OS keyring with a file fallback). Account snapshots and active-credential backups are encrypted with AES-256-GCM. `quotaswitch account path` prints the storage locations.
 
 Codex accounts use `os.UserConfigDir()/quotaswitch/codex/accounts.json` (`~/Library/Application Support/quotaswitch/codex/accounts.json` on macOS). An existing `~/.codex-switcher/accounts.json` remains the fallback until a native store is present. Codex JSON contains plaintext tokens with private file permissions; see the [Codex storage and migration guide](docs/user-guide.md#codex-accounts).
 
@@ -162,7 +166,7 @@ See [Security](SECURITY.md) and the [user guide](docs/user-guide.md#storage-and-
 
 ## Requirements
 
-- Antigravity CLI installed. `quotaswitch login` adds accounts directly; it uses the installed CLI to discover the OAuth client. Signing in to `agy` first is only needed for `quotaswitch add` and for running `agy` after a switch.
+- Antigravity CLI installed. `quotaswitch login agy` adds accounts directly; it uses the installed CLI to discover the OAuth client. Signing in to `agy` first is only needed for `quotaswitch account add` and for running `agy` after a switch.
 - Linux, macOS, or Windows. Linux uses a Secret Service provider when available and otherwise falls back to file storage.
 - Go 1.24+ when installing via `go install` or building from source; Node.js 18+ is optional and only used by the Playwright onboarding scripts in `scripts/`.
 

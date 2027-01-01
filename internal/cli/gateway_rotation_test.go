@@ -25,7 +25,7 @@ func TestGatewayRotationPreservesSession(t *testing.T) {
 	}
 	// No registry accounts or usage provider are needed: gateway mode must return
 	// before reading credentials, inspecting the Hub, or restarting processes.
-	if code := app.Run([]string{"rotate", "--json", "--relaunch"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--json", "--relaunch"}); code != 0 {
 		t.Fatalf("exit=%d stderr=%s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -49,7 +49,7 @@ func TestGatewayRotationPreservesSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.JSON = false
-	if code := app.Run([]string{"rotate"}); code == 0 || !strings.Contains(errOut.String(), "no stored accounts") {
+	if code := app.Run([]string{"ops", "rotate"}); code == 0 || !strings.Contains(errOut.String(), "no stored accounts") {
 		t.Fatalf("native rotation did not resume: exit=%d stderr=%s", code, errOut)
 	}
 }
@@ -61,7 +61,7 @@ func TestGatewayRotationAllowsExplicitForce(t *testing.T) {
 	if err := os.WriteFile(app.GatewaySettingsPath, []byte(`{"gateway":{"enabled":true,"url":"http://127.0.0.1:18455"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code := app.Run([]string{"rotate", "--force"}); code == 0 || !strings.Contains(errOut.String(), "no stored accounts") {
+	if code := app.Run([]string{"ops", "rotate", "--force"}); code == 0 || !strings.Contains(errOut.String(), "no stored accounts") {
 		t.Fatalf("explicit rotation was skipped: exit=%d stderr=%s", code, errOut)
 	}
 }

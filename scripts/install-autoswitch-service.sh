@@ -27,6 +27,7 @@ cat > "${PLIST_PATH}" <<EOF
   <key>ProgramArguments</key>
   <array>
     <string>${QS_BIN}</string>
+    <string>ops</string>
     <string>rotate</string>
     <string>--provider=${PROVIDER}</string>
     <string>--watch</string>

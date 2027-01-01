@@ -18,7 +18,7 @@ import (
 )
 
 func (a *App) cmdProbe(args []string) int {
-	fs := a.newFlagSet("probe")
+	fs := a.newFlagSet("ops probe")
 	baseURLFlag := fs.String("base-url", "", "OpenAI-compatible API base URL (e.g. http://127.0.0.1:18455/v1)")
 	profileFlag := fs.String("profile", "", "stored Codex account or relay alias/ID to probe")
 	modelFlag := fs.String("model", "", "claimed model ID to verify")
@@ -47,33 +47,33 @@ func (a *App) cmdProbe(args []string) int {
 
 	profileQuery := strings.TrimSpace(*profileFlag)
 	if fs.NArg() > 1 {
-		return a.usageFor("probe", "probe accepts at most one positional <profile>")
+		return a.usageFor("ops probe", "probe accepts at most one positional <profile>")
 	}
 	if fs.NArg() == 1 {
 		if profileQuery != "" {
-			return a.usageFor("probe", "specify profile either positionally or via --profile, not both")
+			return a.usageFor("ops probe", "specify profile either positionally or via --profile, not both")
 		}
 		profileQuery = strings.TrimSpace(fs.Arg(0))
 	}
 
 	baseURL := strings.TrimSpace(*baseURLFlag)
 	if baseURL == "" && profileQuery == "" {
-		return a.usageFor("probe", "specify --base-url <url> or --profile <alias>")
+		return a.usageFor("ops probe", "specify --base-url <url> or --profile <alias>")
 	}
 	if baseURL != "" && profileQuery != "" {
-		return a.usageFor("probe", "specify either --base-url or --profile, not both")
+		return a.usageFor("ops probe", "specify either --base-url or --profile, not both")
 	}
 	if *refFlag != "" && *refOnlyFlag != "" {
-		return a.usageFor("probe", "specify at most one of --reference or --reference-only")
+		return a.usageFor("ops probe", "specify at most one of --reference or --reference-only")
 	}
 	if *roundsFlag <= 0 {
-		return a.usageFor("probe", "--rounds must be a positive integer")
+		return a.usageFor("ops probe", "--rounds must be a positive integer")
 	}
 	if *samplesFlag < 20 || *samplesFlag > 2000 {
-		return a.usageFor("probe", "--samples must be between 20 and 2000")
+		return a.usageFor("ops probe", "--samples must be between 20 and 2000")
 	}
 	if *tokenizerProbesFlag <= 0 {
-		return a.usageFor("probe", "--tokenizer-probes must be a positive integer")
+		return a.usageFor("ops probe", "--tokenizer-probes must be a positive integer")
 	}
 
 	apiKey, code := a.resolveProbeAPIKey(*apiKeyStdin, *apiKeyEnv, *apiKeyDirect)
@@ -106,7 +106,7 @@ func (a *App) cmdProbe(args []string) int {
 		}
 		acct, err := codex.Resolve(data, profileQuery)
 		if err != nil {
-			return a.failCode("account_not_found", "Run `quotaswitch codex list` to view configured Codex accounts and relays.", "%v", err)
+			return a.failCode("account_not_found", "Run `quotaswitch account list --provider codex` to view configured Codex accounts and relays.", "%v", err)
 		}
 		profileName = acct.DisplayName()
 
@@ -165,7 +165,7 @@ func (a *App) cmdProbe(args []string) int {
 	}
 
 	if claimedModel == "" {
-		return a.usageFor("probe", "--model is required")
+		return a.usageFor("ops probe", "--model is required")
 	}
 	if wireAPI == "" {
 		wireAPI = probe.WireAPIChatCompletions

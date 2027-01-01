@@ -134,7 +134,7 @@ func TestPrepareSessionCodexCredits(t *testing.T) {
 			for _, launch := range []bool{false, true} {
 				app, out, stderr := env.app("")
 				app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
-				args := []string{"prepare-session"}
+				args := []string{"ops", "prepare-session"}
 				if launch {
 					args = append(args, "launch")
 				} else {
@@ -207,7 +207,7 @@ func TestCodexCreditUnavailable(t *testing.T) {
 		}
 		app, out, stderr := env.app("")
 		app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
-		if code := app.Run([]string{"prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "fallback_gemini") {
+		if code := app.Run([]string{"ops", "prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "fallback_gemini") {
 			t.Fatalf("empty pools exit=%d %s %s", code, out, stderr)
 		}
 	})
@@ -226,7 +226,7 @@ func TestCodexCreditUnavailable(t *testing.T) {
 		}
 		app, out, stderr := env.app("")
 		app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
-		if code := app.Run([]string{"prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "fallback_gemini") {
+		if code := app.Run([]string{"ops", "prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "fallback_gemini") {
 			t.Fatalf("safety-floor pool exit=%d %s %s", code, out, stderr)
 		}
 	})
@@ -264,7 +264,7 @@ func TestCodexCreditUnavailable(t *testing.T) {
 		app, out, stderr := env.app("")
 		app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
 		var resp struct{ Data sessionDecision }
-		if code := app.Run([]string{"prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
+		if code := app.Run([]string{"ops", "prepare-session", "--auto", "--work", "coding", "--readonly", "--json"}); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
 			t.Fatalf("skip floor org exit=%d %s %s", code, out, stderr)
 		}
 		if resp.Data.Decision != "fallback_api_credits" || resp.Data.Alias != "promo_later" || resp.Data.CreditUsableUSD == nil || *resp.Data.CreditUsableUSD != 47.0 {
@@ -305,7 +305,7 @@ func TestPrepareSessionAutoWaterfall(t *testing.T) {
 			app, out, stderr := env.app("")
 			app.UsageFull = provider
 			app.CodexStore, app.CodexUsage, app.GatewayListenAddr = setupCodexPoolFixture(t, env, tc.oauthPct, 0)
-			code := app.Run([]string{"prepare-session", "--auto", "--work", tc.work, "--readonly", "--json"})
+			code := app.Run([]string{"ops", "prepare-session", "--auto", "--work", tc.work, "--readonly", "--json"})
 			var resp struct{ Data sessionDecision }
 			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
 				t.Fatalf("decode preview: %v, stderr=%s", err, stderr)
@@ -348,7 +348,7 @@ func TestPrepareSessionGeminiOnlyWorkPausesBeforeLaunch(t *testing.T) {
 			t.Fatalf("unexpected %s launch: %v", work, args)
 			return "", "", 1, nil
 		}
-		code := app.Run([]string{"prepare-session", "launch", "--auto", "--work", work, "--json", "--", "orchestration", "worker-start"})
+		code := app.Run([]string{"ops", "prepare-session", "launch", "--auto", "--work", work, "--json", "--", "orchestration", "worker-start"})
 		var resp struct{ Data sessionDecision }
 		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || code != 1 || resp.Data.Decision != "pause" {
 			t.Fatalf("%s exit=%d err=%v out=%s stderr=%s", work, code, err, out, stderr)
@@ -375,7 +375,7 @@ func TestPrepareSessionAutoLeaseError(t *testing.T) {
 		t.Fatalf("launched despite a broken lease: %v", args)
 		return "", "", 1, nil
 	}
-	code := app.Run([]string{"prepare-session", "launch", "--work", "hard", "--json", "--", "orchestration", "worker-start"})
+	code := app.Run([]string{"ops", "prepare-session", "launch", "--work", "hard", "--json", "--", "orchestration", "worker-start"})
 	doc := decodeTestEnvelope(t, out)
 	if code != 1 || doc.Error == nil || doc.Error.Code != "lease_error" {
 		t.Fatalf("expected lease error, exit=%d out=%s", code, out)
@@ -438,7 +438,7 @@ func TestPrepareSessionAutoEffort(t *testing.T) {
 			}
 
 			opts := []string{"--auto", "--work", tc.work, "--json"}
-			preview := append([]string{"prepare-session", "--readonly"}, opts...)
+			preview := append([]string{"ops", "prepare-session", "--readonly"}, opts...)
 			if tc.effort != "" {
 				preview = append(preview, "--effort", tc.effort)
 			}
@@ -448,7 +448,7 @@ func TestPrepareSessionAutoEffort(t *testing.T) {
 			if code := app.Run(preview); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil || resp.Data.Effort != tc.want {
 				t.Errorf("preview exit=%d effort=%q, want %q, stderr=%s", code, resp.Data.Effort, tc.want, stderr)
 			}
-			launch := append([]string{"prepare-session", "launch"}, opts...)
+			launch := append([]string{"ops", "prepare-session", "launch"}, opts...)
 			orca := []string{"orchestration", "worker-start", "--environment", "local"}
 			if tc.effort != "" {
 				// Exercise both sources of the merged effort.
@@ -497,7 +497,7 @@ func TestPrepareSessionLaunchOrcaRoutingAndNoDuplicateExecution(t *testing.T) {
 	// Default coding work falls back to Gemini when Codex OAuth is exhausted.
 	app1, out1 := newLaunchApp()
 	code := app1.Run([]string{
-		"--json", "prepare-session", "launch", "--session", "job-unique-1", "--",
+		"--json", "ops", "prepare-session", "launch", "--session", "job-unique-1", "--",
 		"orchestration", "worker-start", "--environment", "local", "--worktree", "current", "--spec", "Run smoke check", "--json",
 	})
 	if code != 0 || len(invocations) != 1 {
@@ -511,7 +511,7 @@ func TestPrepareSessionLaunchOrcaRoutingAndNoDuplicateExecution(t *testing.T) {
 	// Repeating launch with the same --session is blocked before spawning a duplicate job.
 	appDup, outDup := newLaunchApp()
 	codeDup := appDup.Run([]string{
-		"--json", "prepare-session", "launch", "--session", "job-unique-1", "--",
+		"--json", "ops", "prepare-session", "launch", "--session", "job-unique-1", "--",
 		"orchestration", "worker-start", "--environment", "local", "--worktree", "current", "--spec", "Run smoke check", "--json",
 	})
 	if codeDup != 1 || len(invocations) != 1 || !strings.Contains(outDup.String(), `"duplicate_session"`) {
@@ -672,7 +672,7 @@ func TestPrepareSessionCodexFiveHourPreferenceAndEffort(t *testing.T) {
 		return `{"ok":true}`, "", 0, nil
 	}
 	if code := appLaunch.Run([]string{
-		"--json", "prepare-session", "launch", "--auto", "--work", "coding", "--session", "coding-launch-1", "--",
+		"--json", "ops", "prepare-session", "launch", "--auto", "--work", "coding", "--session", "coding-launch-1", "--",
 		"orchestration", "worker-start", "--environment", "local", "--worktree", "current", "--spec", "Code task", "--json",
 	}); code != 0 {
 		t.Fatalf("coding launch failed: code=%d out=%s", code, outLaunch.String())
@@ -868,7 +868,7 @@ func TestPrepareSessionLaunchLeadingOrcaExecutableToken(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls [][]string
 			app, out, stderr := newLaunchApp(&calls)
-			argv := append([]string{"prepare-session", "launch", "--auto", "--work", "coding", "--"}, tc.tail...)
+			argv := append([]string{"ops", "prepare-session", "launch", "--auto", "--work", "coding", "--"}, tc.tail...)
 			if code := app.Run(argv); code != 0 {
 				t.Fatalf("Run(%q) exit=%d out=%s stderr=%s", argv, code, out.String(), stderr.String())
 			}
@@ -888,7 +888,7 @@ func TestPrepareSessionLaunchLeadingOrcaExecutableToken(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls [][]string
 			app, out, stderr := newLaunchApp(&calls)
-			argv := append([]string{"prepare-session", "launch", "--auto", "--work", "coding", "--"}, tc.tail...)
+			argv := append([]string{"ops", "prepare-session", "launch", "--auto", "--work", "coding", "--"}, tc.tail...)
 			code := app.Run(argv)
 			if code == 0 {
 				t.Fatalf("Run(%q) unexpectedly succeeded: out=%s stderr=%s", argv, out.String(), stderr.String())

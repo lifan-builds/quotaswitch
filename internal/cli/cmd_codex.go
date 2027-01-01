@@ -38,36 +38,15 @@ func (a *App) cmdCodex(args []string) int {
 	case "help", "-h", "--help":
 		a.printCommandHelp("codex")
 		return 0
-	case "list":
-		a.Command = "codex.list"
-		return a.cmdList(rest, true)
-	case "usage":
-		a.Command = "codex.usage"
-		return a.cmdUsage(rest, true)
-	case "switch":
-		a.Command = "codex.switch"
-		return a.cmdCodexSwitch(rest)
-	case "rotate":
-		a.Command = "codex.rotate"
-		return a.cmdCodexRotate(rest)
 	case "reset":
 		a.Command = "codex.reset"
 		return a.cmdCodexReset(rest)
-	case "add":
-		a.Command = "codex.add"
-		return a.cmdCodexAdd(rest)
 	case "add-relay":
 		a.Command = "codex.add-relay"
 		return a.cmdCodexAddRelay(rest)
 	case "relay-test":
 		a.Command = "codex.relay-test"
 		return a.cmdCodexRelayTest(rest)
-	case "login":
-		a.Command = "codex.login"
-		return a.cmdCodexLogin(rest)
-	case "warmup":
-		a.Command = "codex.warmup"
-		return a.cmdCodexWarmup(rest)
 	case "credits":
 		a.Command = "codex.credits"
 		return a.cmdCodexCredits(rest)
@@ -77,14 +56,11 @@ func (a *App) cmdCodex(args []string) int {
 	case "summary":
 		a.Command = "codex.summary"
 		return a.cmdCodexSummary(rest)
-	case "status":
-		a.Command = "codex.status"
-		return a.cmdCodexStatus(rest)
 	case "gate":
 		a.Command = "codex.gate"
 		return a.cmdCodexGate(rest)
 	default:
-		return a.usageFor("codex", "unknown codex subcommand %q (expected list, usage, credits, summary, exec, switch, rotate, reset, add, add-relay, relay-test, login, warmup, status, or gate)", sub)
+		return a.usageFor("codex", "unknown codex subcommand %q (see quotaswitch help codex)", sub)
 	}
 }
 
@@ -274,7 +250,7 @@ func (a *App) listCodex(activeOnly, noSync, noUsage bool) int {
 
 	if len(rows) == 0 {
 		fmt.Fprintln(a.Out, "No Codex accounts stored.")
-		fmt.Fprintln(a.Out, "Sign in with `codex` and run `quotaswitch codex add`, or run `quotaswitch codex login`.")
+		fmt.Fprintln(a.Out, "Sign in with `codex` and run `quotaswitch account add --provider codex`, or run `quotaswitch login codex`.")
 		return 0
 	}
 	a.renderAccountRows(rows, now)
@@ -295,7 +271,7 @@ func (a *App) usageCodex(all bool, queries []string) int {
 		return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
 	}
 	if len(data.Accounts) == 0 {
-		return a.failCode("account_not_found", "Run `quotaswitch codex add` or `quotaswitch codex login` first.", "no stored Codex accounts")
+		return a.failCode("account_not_found", "Run `quotaswitch account add --provider codex` or `quotaswitch login codex` first.", "no stored Codex accounts")
 	}
 
 	targets := data.Accounts
@@ -304,7 +280,7 @@ func (a *App) usageCodex(all bool, queries []string) int {
 		if len(queries) == 1 {
 			resolved, rErr := codex.Resolve(data, queries[0])
 			if rErr != nil {
-				return a.failCode("account_not_found", "Run `quotaswitch codex list` to view accounts.", "%v", rErr)
+				return a.failCode("account_not_found", "Run `quotaswitch account list --provider codex` to view accounts.", "%v", rErr)
 			}
 			target = resolved
 		} else if data.ActiveAccountID != nil {
@@ -335,22 +311,14 @@ func (a *App) usageCodex(all bool, queries []string) int {
 	return 0
 }
 
-func (a *App) cmdCodexAdd(args []string) int {
-	fs := a.newFlagSet("codex")
-	alias := fs.String("alias", "", "display name for the saved Codex account")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() > 0 {
-		return a.usageFor("codex", "codex add takes no positional arguments")
-	}
+func (a *App) addCodex(alias string) int {
 	store, code := a.requireCodexStore()
 	if code != 0 {
 		return code
 	}
-	acct, added, err := store.AddFromLiveAuth(*alias, a.now())
+	acct, added, err := store.AddFromLiveAuth(alias, a.now())
 	if err != nil {
-		return a.failCode("codex_add_failed", "Sign in with `codex login` or use `quotaswitch codex login`.", "%v", err)
+		return a.failCode("codex_add_failed", "Sign in with `codex login` or use `quotaswitch login codex`.", "%v", err)
 	}
 	if a.JSON {
 		return a.okJSON(map[string]any{
@@ -368,7 +336,7 @@ func (a *App) cmdCodexAdd(args []string) int {
 }
 
 func (a *App) cmdCodexLogin(args []string) int {
-	fs := a.newFlagSet("codex")
+	fs := a.newFlagSet("login codex")
 	alias := fs.String("alias", "", "display name for the Codex account")
 	noBrowser := fs.Bool("no-browser", false, "print the OpenAI authorization URL without opening a browser")
 	noActivate := fs.Bool("no-activate", false, "save the signed-in account without changing the live Codex session")
@@ -377,10 +345,10 @@ func (a *App) cmdCodexLogin(args []string) int {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("codex", "codex login takes no arguments")
+		return a.usageFor("login codex", "login codex takes no arguments")
 	}
 	if *timeout <= 0 {
-		return a.usageFor("codex", "codex login --timeout must be positive")
+		return a.usageFor("login codex", "login codex --timeout must be positive")
 	}
 	store, code := a.requireCodexStore()
 	if code != 0 {
@@ -456,7 +424,7 @@ func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount,
 	}
 	if err := store.CheckSelection(data, sample); err != nil {
 		if errors.Is(err, codex.ErrNotFound) {
-			return nil, &ErrorDoc{Code: "account_not_found", Hint: "Run `quotaswitch codex list` to view stored accounts.", Message: codex.ErrNotFound.Error()}
+			return nil, &ErrorDoc{Code: "account_not_found", Hint: "Run `quotaswitch account list --provider codex` to view stored accounts.", Message: codex.ErrNotFound.Error()}
 		}
 		return nil, &ErrorDoc{Code: "codex_store_error", Message: err.Error()}
 	}
@@ -481,7 +449,7 @@ func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount,
 		})
 		cancel()
 		if rErr != nil {
-			return nil, &ErrorDoc{Code: "token_refresh_failed", Hint: "Run `quotaswitch codex login` to re-authenticate this account.", Message: fmt.Sprintf("could not refresh Codex token for %s: %v", target.DisplayName(), rErr)}
+			return nil, &ErrorDoc{Code: "token_refresh_failed", Hint: "Run `quotaswitch login codex` to re-authenticate this account.", Message: fmt.Sprintf("could not refresh Codex token for %s: %v", target.DisplayName(), rErr)}
 		}
 		target = &refreshed
 	}
@@ -581,7 +549,7 @@ func (a *App) resumeCodexSessions(store *codex.Store, seat codex.StoredAccount, 
 }
 
 func (a *App) cmdCodexSwitch(args []string) int {
-	fs := a.newFlagSet("codex")
+	fs := a.newFlagSet("switch codex")
 	relaunch := fs.Bool("relaunch", false, "gracefully close and reopen Codex Desktop when switching")
 	closeDesktop := fs.Bool("close-desktop", false, "gracefully close running Codex processes before switching")
 	noAutoContinue := fs.Bool("no-auto-continue", false, "do not auto-continue interrupted Codex sessions")
@@ -589,7 +557,7 @@ func (a *App) cmdCodexSwitch(args []string) int {
 		return code
 	}
 	if fs.NArg() != 1 {
-		return a.usageFor("codex", "codex switch requires an account query (or `-` for previous)")
+		return a.usageFor("switch codex", "switch codex requires an account query (or `-` for previous)")
 	}
 
 	store, code := a.requireCodexStore()
@@ -603,7 +571,7 @@ func (a *App) cmdCodexSwitch(args []string) int {
 
 	target, err := codex.Resolve(data, fs.Arg(0))
 	if err != nil {
-		return a.failCode("account_not_found", "Run `quotaswitch codex list` to view stored accounts.", "%v", err)
+		return a.failCode("account_not_found", "Run `quotaswitch account list --provider codex` to view stored accounts.", "%v", err)
 	}
 
 	switchStore := *store
@@ -636,32 +604,6 @@ func (a *App) cmdCodexSwitch(args []string) int {
 		fmt.Fprintf(a.Out, "Auto-continued %d interrupted Codex session(s).\n", len(res.AutoContinued))
 	}
 	return 0
-}
-
-func (a *App) cmdCodexRotate(args []string) int {
-	fs := a.newFlagSet("codex")
-	relaunch := fs.Bool("relaunch", false, "gracefully close and reopen Codex Desktop when rotating")
-	closeDesktop := fs.Bool("close-desktop", false, "gracefully close running Codex processes before rotating")
-	noAutoContinue := fs.Bool("no-auto-continue", false, "do not auto-continue interrupted Codex sessions")
-	force := fs.Bool("force", false, "rotate even if the active Codex account still has remaining quota")
-	watch := fs.Bool("watch", false, "continuously monitor Codex quota and auto-rotate")
-	interval := fs.Duration("interval", 60*time.Second, "poll interval when --watch is enabled")
-	noIgnite := fs.Bool("no-ignite", false, "disable automatic ignition of untouched 100% rolling quota windows during --watch")
-	igniteInterval := fs.Duration("ignite-interval", defaultIgniteInterval, "how often --watch checks Codex seats for untouched 100% windows to ignite")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() > 0 {
-		return a.usageFor("codex", "codex rotate takes no arguments")
-	}
-
-	step := func() int {
-		return a.rotateCodexOnce(*relaunch, *closeDesktop, *force, *noAutoContinue)
-	}
-	if !*watch {
-		return step()
-	}
-	return a.watchRotation("codex", *interval, *igniteInterval, *noIgnite, true, step)
 }
 
 type codexRotateOutcome struct {
@@ -1023,7 +965,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		}
 	}
 	if len(data.Accounts) == 0 {
-		return codexRotateOutcome{ExitCode: a.failCode("account_not_found", "Run `quotaswitch codex add` or `quotaswitch codex login` first.", "no stored Codex accounts")}
+		return codexRotateOutcome{ExitCode: a.failCode("account_not_found", "Run `quotaswitch account add --provider codex` or `quotaswitch login codex` first.", "no stored Codex accounts")}
 	}
 
 	store.RotationSource = data
@@ -1282,7 +1224,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			case rErr != nil:
 				failure = &ErrorDoc{Code: "quota_error", Message: fmt.Sprintf("could not verify the updated quota: %v", rErr)}
 			case !codexResetQuotaAvailable(postSnap):
-				failure = &ErrorDoc{Code: "quota_exhausted", Message: "no other Codex account has verified quota yet after the reset", Hint: "Run `quotaswitch codex usage --all` to inspect reset times."}
+				failure = &ErrorDoc{Code: "quota_exhausted", Message: "no other Codex account has verified quota yet after the reset", Hint: "Run `quotaswitch account usage --provider codex --all` to inspect reset times."}
 			default:
 				res, failure = a.performCodexSwitch(store, *item.seat, relaunch, closeDesktop || relaunch, noAutoContinue)
 			}
@@ -1359,7 +1301,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	}
 
 	if len(ranked) == 0 {
-		return codexRotateOutcome{ExitCode: a.failCode("quota_exhausted", "Run `quotaswitch codex usage --all` to inspect reset times.", "no other Codex account currently has available quota")}
+		return codexRotateOutcome{ExitCode: a.failCode("quota_exhausted", "Run `quotaswitch account usage --provider codex --all` to inspect reset times.", "no other Codex account currently has available quota")}
 	}
 
 	var (
@@ -1440,14 +1382,14 @@ func (a *App) cmdCodexReset(args []string) int {
 		_, _ = store.SyncActiveFromLiveAuth(data, now)
 	}
 	if len(data.Accounts) == 0 {
-		return a.failCode("account_not_found", "Run `quotaswitch codex add` or `quotaswitch codex login` first.", "no stored Codex accounts")
+		return a.failCode("account_not_found", "Run `quotaswitch account add --provider codex` or `quotaswitch login codex` first.", "no stored Codex accounts")
 	}
 
 	var target *codex.StoredAccount
 	if fs.NArg() == 1 {
 		resolved, rErr := codex.Resolve(data, fs.Arg(0))
 		if rErr != nil {
-			return a.failCode("account_not_found", "Run `quotaswitch codex list` to view accounts.", "%v", rErr)
+			return a.failCode("account_not_found", "Run `quotaswitch account list --provider codex` to view accounts.", "%v", rErr)
 		}
 		target = resolved
 	} else if data.ActiveAccountID != nil {
@@ -1459,7 +1401,7 @@ func (a *App) cmdCodexReset(args []string) int {
 		target = &data.Accounts[0]
 	}
 	if target.AuthMode == codex.AuthModeAPIKey {
-		return a.failCode("unsupported_account", "Select a ChatGPT OAuth account from `quotaswitch codex list`.", "%s is an API-key account and has no rate-limit reset credits", target.DisplayName())
+		return a.failCode("unsupported_account", "Select a ChatGPT OAuth account from `quotaswitch account list --provider codex`.", "%s is an API-key account and has no rate-limit reset credits", target.DisplayName())
 	}
 
 	if *clearLock {
@@ -1502,7 +1444,7 @@ func (a *App) cmdCodexReset(args []string) int {
 		}
 	}
 	if creditID == "" && !snap.ResetCredits.HasAvailable(now) {
-		return a.failCode("no_reset_credits", "Run `quotaswitch codex list` to inspect accounts with available reset credits.", "%s has no available rate-limit reset credits", target.DisplayName())
+		return a.failCode("no_reset_credits", "Run `quotaswitch account list --provider codex` to inspect accounts with available reset credits.", "%s has no available rate-limit reset credits", target.DisplayName())
 	}
 
 	if *dryRun {
@@ -1575,100 +1517,7 @@ func (a *App) cmdCodexReset(args []string) int {
 	return 1
 }
 
-func (a *App) cmdCodexWarmup(args []string) int {
-	fs := a.newFlagSet("codex")
-	all := fs.Bool("all", false, "warm up every stored Codex account")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() > 1 {
-		return a.usageFor("codex", "codex warmup accepts at most one query")
-	}
-	if *all && fs.NArg() > 0 {
-		return a.usageFor("codex", "codex warmup --all does not take a query")
-	}
-
-	store, code := a.requireCodexStore()
-	if code != 0 {
-		return code
-	}
-	if a.CodexUsage == nil {
-		return a.failCode("quota_error", "", "Codex quota client is unavailable")
-	}
-	data, err := store.LoadSynced(a.now())
-	if err != nil {
-		return a.failCode("codex_store_error", "", "could not load Codex accounts: %v", err)
-	}
-	if len(data.Accounts) == 0 {
-		return a.failCode("account_not_found", "", "no stored Codex accounts")
-	}
-
-	var targets []codex.StoredAccount
-	if *all {
-		targets = data.Accounts
-	} else if fs.NArg() == 1 {
-		resolved, rErr := codex.Resolve(data, fs.Arg(0))
-		if rErr != nil {
-			return a.failCode("account_not_found", "", "%v", rErr)
-		}
-		targets = []codex.StoredAccount{*resolved}
-	} else if data.ActiveAccountID != nil {
-		resolved, rErr := codex.Resolve(data, *data.ActiveAccountID)
-		if rErr == nil {
-			targets = []codex.StoredAccount{*resolved}
-		}
-	}
-	if len(targets) == 0 {
-		targets = []codex.StoredAccount{data.Accounts[0]}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-
-	activeID := ""
-	if data.ActiveAccountID != nil {
-		activeID = *data.ActiveAccountID
-	}
-	codexRunning := a.codexOps().Inspect().Running()
-
-	var warmed []string
-	var errs []string
-	for _, t := range targets {
-		if wErr := a.CodexUsage.WarmupAccount(ctx, store, t, t.ID == activeID && codexRunning); wErr != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", t.DisplayName(), wErr))
-		} else {
-			warmed = append(warmed, t.DisplayName())
-		}
-	}
-
-	exit := 0
-	if len(warmed) == 0 && len(errs) > 0 {
-		exit = 1
-	}
-	if a.JSON {
-		return a.emitJSONExit(exit, map[string]any{
-			"provider": "codex",
-			"warmed":   warmed,
-			"errors":   errs,
-		})
-	}
-	for _, name := range warmed {
-		fmt.Fprintf(a.Out, "Warmed up Codex account %s.\n", name)
-	}
-	for _, e := range errs {
-		fmt.Fprintf(a.Err, "warning: %s\n", e)
-	}
-	return exit
-}
-
-func (a *App) cmdCodexStatus(args []string) int {
-	fs := a.newFlagSet("codex")
-	if ok, code := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if fs.NArg() > 0 {
-		return a.usageFor("codex", "codex status takes no arguments")
-	}
+func (a *App) statusCodex() int {
 	store, code := a.requireCodexStore()
 	if code != 0 {
 		return code

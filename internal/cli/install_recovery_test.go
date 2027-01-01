@@ -157,27 +157,27 @@ esac
 	}
 	run(2, "gateway", "restart", "--role=autoswitch")
 	if runtime.GOOS != "darwin" {
-		run(0, "service", "restart", "--if-loaded")
-		run(1, "service", "restart")
+		run(0, "ops", "service", "restart", "--if-loaded")
+		run(1, "ops", "service", "restart")
 		return
 	}
 	t.Setenv("UNLOADED", "yes")
-	run(0, "service", "restart", "--if-loaded")
-	run(1, "service", "restart", "--role=gateway")
+	run(0, "ops", "service", "restart", "--if-loaded")
+	run(1, "ops", "service", "restart", "--role=gateway")
 	t.Setenv("UNLOADED", "no")
 	var status struct{ Data serviceReport }
-	if err := json.Unmarshal([]byte(run(0, "service", "status", "--json")), &status); err != nil || status.Data.Loaded != 2 || status.Data.Running != 2 || status.Data.Unhealthy != 0 {
+	if err := json.Unmarshal([]byte(run(0, "ops", "service", "status", "--json")), &status); err != nil || status.Data.Loaded != 2 || status.Data.Running != 2 || status.Data.Unhealthy != 0 {
 		t.Fatalf("status = %+v, err = %v", status, err)
 	}
-	textStatus := run(0, "service", "status")
+	textStatus := run(0, "ops", "service", "status")
 	if !strings.Contains(textStatus, "running (pid 4242)") {
 		t.Fatalf("status text = %q, want running (pid 4242)", textStatus)
 	}
-	run(0, "service", "restart", "--dry-run")
-	run(0, "service", "restart", "--if-loaded", "--binary", "/tmp/staging")
-	run(0, "service", "restart", "--if-loaded", "--binary", "/bin/quotaswitch")
+	run(0, "ops", "service", "restart", "--dry-run")
+	run(0, "ops", "service", "restart", "--if-loaded", "--binary", "/tmp/staging")
+	run(0, "ops", "service", "restart", "--if-loaded", "--binary", "/bin/quotaswitch")
 	t.Setenv("KICK_EXIT", "7")
-	run(7, "service", "restart", "--role=gateway")
+	run(7, "ops", "service", "restart", "--role=gateway")
 	got, err := os.ReadFile(log)
 	prefix := "kickstart -k " + launchctlDomain() + "/"
 	want := prefix + autoswitchLaunchAgentLabel + "\n" + strings.Repeat(prefix+gatewayLaunchAgentLabel+"\n", 2)
@@ -212,7 +212,7 @@ esac
 	}
 
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"service", "status"}); code != 1 {
+	if code := app.Run([]string{"ops", "service", "status"}); code != 1 {
 		t.Fatalf("service status exit = %d, want 1 for EX_CONFIG service; out=%s", code, out)
 	}
 	text := out.String()
@@ -224,7 +224,7 @@ esac
 	}
 
 	appJSON, outJSON, _ := env.app("")
-	if code := appJSON.Run([]string{"service", "status", "--json"}); code != 1 {
+	if code := appJSON.Run([]string{"ops", "service", "status", "--json"}); code != 1 {
 		t.Fatalf("service status --json exit = %d, want 1", code)
 	}
 	var status struct{ Data serviceReport }
@@ -308,7 +308,7 @@ esac
 	}
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"service", "restart", "--role=gateway", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "service", "restart", "--role=gateway", "--json"}); code != 0 {
 		t.Fatalf("service restart exit=%d out=%s err=%s", code, out, errOut)
 	}
 	var rep struct{ Data serviceReport }
@@ -352,7 +352,7 @@ esac
 		t.Fatal(err)
 	}
 	failApp, failOut, failErr := env.app("")
-	if code := failApp.Run([]string{"service", "restart", "--role=gateway", "--json"}); code != 1 {
+	if code := failApp.Run([]string{"ops", "service", "restart", "--role=gateway", "--json"}); code != 1 {
 		t.Fatalf("stuck EX_CONFIG restart exit=%d, want 1; out=%s err=%s", code, failOut, failErr)
 	}
 	var failRep struct{ Data serviceReport }
@@ -372,12 +372,12 @@ func makeAgyACPArgsForSession(sessionID string) string {
 func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 	env := newTestEnv(t, true)
 	seedApp, _, _ := env.app("")
-	if code := seedApp.Run([]string{"add", "--alias", "acct1"}); code != 0 {
+	if code := seedApp.Run([]string{"account", "add", "--alias", "acct1"}); code != 0 {
 		t.Fatal("add acct1 failed")
 	}
 	addSecondAccount(t, env, "acct2@example.com", "sub-2", "ref-2", "acct2")
 	swApp, _, _ := env.app("")
-	if code := swApp.Run([]string{"switch", "acct2"}); code != 0 {
+	if code := swApp.Run([]string{"switch", "agy", "acct2"}); code != 0 {
 		t.Fatal("switch acct2 failed")
 	}
 
@@ -473,7 +473,7 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 	// 1. Default `status` is strictly read-only (recovery OFF by default).
 	defApp, _, _ := env.app("")
 	attachMocks(defApp)
-	if code := defApp.Run([]string{"status"}); code != 0 {
+	if code := defApp.Run([]string{"account", "status"}); code != 0 {
 		t.Fatalf("default status exit=%d", code)
 	}
 	if len(killed) != 0 {
@@ -482,10 +482,10 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 
 	// 2. Flag validation guards (`--dry-run` without `--recover-idle-agy`, `--fix --dry-run`, `rotate --dry-run`).
 	for _, badArgs := range [][]string{
-		{"status", "--dry-run"},
-		{"status", "--fix", "--recover-idle-agy", "--dry-run"},
-		{"rotate", "--dry-run"},
-		{"rotate", "--watch", "--recover-idle-agy", "--dry-run"},
+		{"account", "status", "--dry-run"},
+		{"account", "status", "--fix", "--recover-idle-agy", "--dry-run"},
+		{"ops", "rotate", "--dry-run"},
+		{"ops", "rotate", "--watch", "--recover-idle-agy", "--dry-run"},
 	} {
 		valApp, _, _ := env.app("")
 		attachMocks(valApp)
@@ -497,7 +497,7 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 	// 3. `--recover-idle-agy --dry-run` classifies all 9 stale sessions accurately and kills ZERO processes.
 	dryApp, dryOut, dryErr := env.app("")
 	attachMocks(dryApp)
-	if code := dryApp.Run([]string{"status", "--recover-idle-agy", "--dry-run", "--json"}); code != 0 {
+	if code := dryApp.Run([]string{"account", "status", "--recover-idle-agy", "--dry-run", "--json"}); code != 0 {
 		t.Fatalf("status --recover-idle-agy --dry-run exit=%d err=%s", code, dryErr)
 	}
 	if len(killed) != 0 {
@@ -540,7 +540,7 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 	// 4. Live `status --recover-idle-agy` terminates ONLY confirmed-idle pre-switch PIDs [1001, 1002]!
 	liveApp, liveOut, liveErr := env.app("")
 	attachMocks(liveApp)
-	if code := liveApp.Run([]string{"status", "--recover-idle-agy"}); code != 0 {
+	if code := liveApp.Run([]string{"account", "status", "--recover-idle-agy"}); code != 0 {
 		t.Fatalf("status --recover-idle-agy exit=%d err=%s", code, liveErr)
 	}
 	if !reflect.DeepEqual(killed, []int{1001, 1002}) {
@@ -557,7 +557,7 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 	unavailApp.OrcaExec = func([]string) (string, string, int, error) {
 		return "", "runtime_unavailable", 1, errors.New("exit 1")
 	}
-	if code := unavailApp.Run([]string{"status", "--recover-idle-agy", "--json"}); code != 0 {
+	if code := unavailApp.Run([]string{"account", "status", "--recover-idle-agy", "--json"}); code != 0 {
 		t.Fatalf("status with orca unavailable exit=%d", code)
 	}
 	if len(killed) != 0 {
@@ -593,7 +593,7 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 			},
 		},
 	}
-	if code := rotApp.Run([]string{"rotate", "--target=cli", "--force", "--recover-idle-agy"}); code != 0 {
+	if code := rotApp.Run([]string{"ops", "rotate", "--target=cli", "--force", "--recover-idle-agy"}); code != 0 {
 		t.Fatalf("rotate --recover-idle-agy exit=%d err=%s", code, rotErr)
 	}
 	if !reflect.DeepEqual(killed, []int{1001, 1002}) {
@@ -611,7 +611,7 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 	}
 	rotDryApp, rotDryOut, rotDryErr := env.app("")
 	attachMocks(rotDryApp)
-	if code := rotDryApp.Run([]string{"rotate", "--force", "--recover-idle-agy", "--dry-run", "--json"}); code != 0 {
+	if code := rotDryApp.Run([]string{"ops", "rotate", "--force", "--recover-idle-agy", "--dry-run", "--json"}); code != 0 {
 		t.Fatalf("rotate --recover-idle-agy --dry-run exit=%d err=%s", code, rotDryErr)
 	}
 	if len(killed) != 0 {
@@ -653,7 +653,7 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 		orcaCalls++
 		return orcaJSON, "", 0, nil
 	}
-	if code := callerEnvApp.Run([]string{"status", "--recover-idle-agy", "--json"}); code != 0 {
+	if code := callerEnvApp.Run([]string{"account", "status", "--recover-idle-agy", "--json"}); code != 0 {
 		t.Fatalf("callerEnvApp exit=%d", code)
 	}
 	if !reflect.DeepEqual(killed, []int{1001}) {
@@ -680,7 +680,7 @@ func TestRecoverIdleAgySessionsSafetyInvariants(t *testing.T) {
 	killed = nil
 	swRecApp, _, swRecErr := env.app("")
 	attachMocks(swRecApp)
-	if code := swRecApp.Run([]string{"switch", "acct2", "--target=cli", "--recover-idle-agy"}); code != 0 {
+	if code := swRecApp.Run([]string{"switch", "agy", "acct2", "--target=cli", "--recover-idle-agy"}); code != 0 {
 		t.Fatalf("switch --recover-idle-agy exit=%d err=%s", code, swRecErr)
 	}
 	if !reflect.DeepEqual(killed, []int{1001, 1002}) {

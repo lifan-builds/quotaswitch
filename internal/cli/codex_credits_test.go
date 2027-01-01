@@ -71,14 +71,14 @@ func TestCodexCreditsCLIAndListIntegration(t *testing.T) {
 		t.Fatalf("unexpected codex credits table:\n%s", out2.String())
 	}
 
-	// Verify `quotaswitch list --provider=codex` displays Credits $119.93/$120 without any browser/network calls!
+	// Verify `quotaswitch account list --provider=codex` displays Credits $119.93/$120 without any browser/network calls!
 	app3, out3, err3 := env.app("")
 	app3.CodexStore = codexStore
 	offlineUsage := codex.NewUsageClient()
 	offlineUsage.Now = func() time.Time { return testNow }
 	offlineUsage.OpenAIBaseURL = "http://127.0.0.1:1"
 	app3.CodexUsage = offlineUsage
-	if code := app3.Run([]string{"list", "--provider=codex"}); code != 0 {
+	if code := app3.Run([]string{"account", "list", "--provider=codex"}); code != 0 {
 		t.Fatalf("list --provider=codex exit %d: %s", code, err3.String())
 	}
 	listOut := out3.String()
@@ -177,7 +177,7 @@ func TestCodexRotateFallsBackToEarliestAPIKeyAndReturnsToOAuth(t *testing.T) {
 	app1.CodexStore = codexStore
 	app1.CodexUsage = usageClient
 	app1.CodexOps = idleOps
-	if code := app1.Run([]string{"codex", "rotate"}); code != 0 {
+	if code := app1.Run([]string{"ops", "rotate", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex rotate to api_key failed (%d): %s", code, err1.String())
 	}
 	if !strings.Contains(out1.String(), "api-exp1129") {
@@ -193,7 +193,7 @@ func TestCodexRotateFallsBackToEarliestAPIKeyAndReturnsToOAuth(t *testing.T) {
 	app2.CodexStore = codexStore
 	app2.CodexUsage = usageClient
 	app2.CodexOps = idleOps
-	if code := app2.Run([]string{"codex", "rotate"}); code != 0 {
+	if code := app2.Run([]string{"ops", "rotate", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex rotate while on healthy api_key failed (%d): %s", code, err2.String())
 	}
 	if !strings.Contains(out2.String(), "still has credits") {
@@ -206,7 +206,7 @@ func TestCodexRotateFallsBackToEarliestAPIKeyAndReturnsToOAuth(t *testing.T) {
 	app3.CodexStore = codexStore
 	app3.CodexUsage = usageClient
 	app3.CodexOps = idleOps
-	if code := app3.Run([]string{"codex", "rotate"}); code != 0 {
+	if code := app3.Run([]string{"ops", "rotate", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex rotate back to oauth failed (%d): %s", code, err3.String())
 	}
 	if !strings.Contains(out3.String(), oauthAcct.DisplayName()) {

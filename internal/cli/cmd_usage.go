@@ -20,17 +20,11 @@ import (
 const usageGroupTimeout = 60 * time.Second
 const usageGroupWorkers = 8
 
-func (a *App) cmdUsage(args []string, codexOnly bool) int {
-	name, provider := "usage", "agy"
-	if codexOnly {
-		name, provider = "codex", "codex"
-	}
+func (a *App) cmdUsage(args []string) int {
+	const name = "account usage"
 	fs := a.newFlagSet(name)
-	var model string
-	if !codexOnly {
-		fs.StringVar(&provider, "provider", provider, "provider to inspect: agy, codex, or all")
-		fs.StringVar(&model, "model", "", "Antigravity model to sample")
-	}
+	provider := fs.String("provider", "agy", "agy, codex, or all")
+	model := fs.String("model", "", "Antigravity model to sample")
 	all := fs.Bool("all", false, "show every stored account")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
@@ -41,8 +35,8 @@ func (a *App) cmdUsage(args []string, codexOnly bool) int {
 	if *all && fs.NArg() > 0 {
 		return a.usageFor(name, "usage --all does not take a query")
 	}
-	prov := strings.ToLower(strings.TrimSpace(provider))
-	if model != "" && prov != "agy" {
+	prov := strings.ToLower(strings.TrimSpace(*provider))
+	if *model != "" && prov != "agy" {
 		return a.usageFor(name, "--model requires the agy provider")
 	}
 	switch prov {
@@ -58,7 +52,7 @@ func (a *App) cmdUsage(args []string, codexOnly bool) int {
 		return a.usageFor(name, "provider must be 'agy', 'codex', or 'all'")
 	}
 	if *all {
-		return a.cmdUsageAll(model)
+		return a.cmdUsageAll(*model)
 	}
 
 	reg, err := a.Store.Load()
@@ -72,7 +66,7 @@ func (a *App) cmdUsage(args []string, codexOnly bool) int {
 	if a.UsageGroups == nil {
 		return a.failCode("quota_error", "Try again later.", "quota group provider is unavailable")
 	}
-	ctx, cancel := context.WithTimeout(a.quotaContext(context.Background(), model), usageGroupTimeout)
+	ctx, cancel := context.WithTimeout(a.quotaContext(context.Background(), *model), usageGroupTimeout)
 	defer cancel()
 	groups, err := a.UsageGroups.FetchGroups(ctx, tokenFile)
 	if err != nil {
@@ -153,7 +147,7 @@ func (a *App) cmdUsageAll(model string) int {
 		return a.registryFailure(err, "could not read the account registry")
 	}
 	if len(reg.Accounts) == 0 {
-		return a.failCode("account_not_found", "Run `quotaswitch add` or `quotaswitch login` first.", "no stored accounts")
+		return a.failCode("account_not_found", "Run `quotaswitch account add` or `quotaswitch login agy` first.", "no stored accounts")
 	}
 	activeID := reg.Active
 	if read, err := a.Storage.Read(); err == nil {
@@ -355,11 +349,11 @@ func (a *App) usageTarget(reg *registry.Registry, query string) (*registry.Accou
 		}
 		raw, err := a.Store.LoadToken(selected.ID)
 		if err != nil {
-			return nil, nil, a.failCode("registry_error", "Run `quotaswitch status` to check storage health.", "could not read the stored credential for %s", selected.DisplayName())
+			return nil, nil, a.failCode("registry_error", "Run `quotaswitch account status` to check storage health.", "could not read the stored credential for %s", selected.DisplayName())
 		}
 		tokenFile, err := agy.ParseTokenFile(raw)
 		if err != nil {
-			return nil, nil, a.failCode("credential_error", "Remove and re-add the account, or sign in again with `quotaswitch login`.", "stored credential for %s is unusable", selected.DisplayName())
+			return nil, nil, a.failCode("credential_error", "Remove and re-add the account, or sign in again with `quotaswitch login agy`.", "stored credential for %s is unusable", selected.DisplayName())
 		}
 		return selected, tokenFile, 0
 	}
@@ -368,39 +362,39 @@ func (a *App) usageTarget(reg *registry.Registry, query string) (*registry.Accou
 	if err == nil {
 		tokenFile, parseErr := agy.ParseTokenFile(read.Raw)
 		if parseErr != nil {
-			return nil, nil, a.failCode("credential_error", "Sign in with agy again, or use `quotaswitch login`.", "the live agy credential is invalid")
+			return nil, nil, a.failCode("credential_error", "Sign in with agy again, or use `quotaswitch login agy`.", "the live agy credential is invalid")
 		}
 		matched, _ := reg.Match(read.Raw)
 		return matched, tokenFile, 0
 	}
 	if !errors.Is(err, agy.ErrNoCredentials) {
-		return nil, nil, a.failCode("credential_error", "Run `quotaswitch status` to check keyring and file-mirror access.", "could not read the live agy credential")
+		return nil, nil, a.failCode("credential_error", "Run `quotaswitch account status` to check keyring and file-mirror access.", "could not read the live agy credential")
 	}
 	if reg.Active == "" {
-		return nil, nil, a.failCode("credential_not_found", "Sign in with `agy` first, or use `quotaswitch login`.", "no live or active agy credential")
+		return nil, nil, a.failCode("credential_not_found", "Sign in with `agy` first, or use `quotaswitch login agy`.", "no live or active agy credential")
 	}
 	selected := reg.FindByID(reg.Active)
 	if selected == nil {
-		return nil, nil, a.failCode("credential_not_found", "Run `quotaswitch list` to check the active account.", "the active account is no longer stored")
+		return nil, nil, a.failCode("credential_not_found", "Run `quotaswitch account list` to check the active account.", "the active account is no longer stored")
 	}
 	raw, err := a.Store.LoadToken(selected.ID)
 	if err != nil {
-		return nil, nil, a.failCode("registry_error", "Run `quotaswitch status` to check storage health.", "could not read the stored credential for %s", selected.DisplayName())
+		return nil, nil, a.failCode("registry_error", "Run `quotaswitch account status` to check storage health.", "could not read the stored credential for %s", selected.DisplayName())
 	}
 	tokenFile, err := agy.ParseTokenFile(raw)
 	if err != nil {
-		return nil, nil, a.failCode("credential_error", "Remove and re-add the account, or sign in again with `quotaswitch login`.", "stored credential for %s is unusable", selected.DisplayName())
+		return nil, nil, a.failCode("credential_error", "Remove and re-add the account, or sign in again with `quotaswitch login agy`.", "stored credential for %s is unusable", selected.DisplayName())
 	}
 	return selected, tokenFile, 0
 }
 
 func (a *App) quotaFailure(err error, label string) int {
 	code := "quota_error"
-	hint := "Try again later; `quotaswitch list` still shows the shared quota summary."
+	hint := "Try again later; `quotaswitch account list` still shows the shared quota summary."
 	switch {
 	case errors.Is(err, usage.ErrMissingAuth), errors.Is(err, usage.ErrRefresh), errors.Is(err, usage.ErrAuth):
 		code = "credential_error"
-		hint = "Sign in again with `quotaswitch login`."
+		hint = "Sign in again with `quotaswitch login agy`."
 	case errors.Is(err, usage.ErrForbidden), errors.Is(err, usage.ErrUnsupported):
 		hint = "This account may not expose quota data."
 	}

@@ -177,7 +177,7 @@ func TestCmdIgniteAcrossAgyAndCodexPools(t *testing.T) {
 
 	// Dry run must not invoke upstream igniters.
 	app, out, errOut := makeApp(now)
-	if code := app.Run([]string{"ignite", "--dry-run", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "ignite", "--dry-run", "--json"}); code != 0 {
 		t.Fatalf("dry-run exit=%d err=%s", code, errOut)
 	}
 	if len(fakeAgy.ignited) != 0 || len(codexWarmups) != 0 {
@@ -194,7 +194,7 @@ func TestCmdIgniteAcrossAgyAndCodexPools(t *testing.T) {
 
 	// Live run ignites untouched pools and skips already-ticking, forbidden, and api_key.
 	app, out, errOut = makeApp(now)
-	if code := app.Run([]string{"ignite", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "ignite", "--json"}); code != 0 {
 		t.Fatalf("ignite exit=%d err=%s", code, errOut)
 	}
 	if len(fakeAgy.ignited) != 2 {
@@ -206,7 +206,7 @@ func TestCmdIgniteAcrossAgyAndCodexPools(t *testing.T) {
 
 	// Immediate re-run (within cooldown) must not re-ignite.
 	app, out, errOut = makeApp(now.Add(1 * time.Minute))
-	if code := app.Run([]string{"ignite", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "ignite", "--json"}); code != 0 {
 		t.Fatalf("second ignite exit=%d err=%s", code, errOut)
 	}
 	if len(fakeAgy.ignited) != 2 || len(codexWarmups) != 1 {
@@ -215,7 +215,7 @@ func TestCmdIgniteAcrossAgyAndCodexPools(t *testing.T) {
 
 	// --force bypasses cooldown and already-ticking state.
 	app, out, errOut = makeApp(now.Add(1 * time.Minute))
-	if code := app.Run([]string{"ignite", "--provider=codex", "--force", "idle-ws", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "ignite", "--provider=codex", "--force", "idle-ws", "--json"}); code != 0 {
 		t.Fatalf("force ignite exit=%d err=%s", code, errOut)
 	}
 	if len(codexWarmups) != 2 {
@@ -616,7 +616,7 @@ func TestIgniteScheduledAndSuddenResetCoverageAcrossPools(t *testing.T) {
 			HTTPClient: codexSrv.Client(),
 			Now:        func() time.Time { return at },
 		}
-		if code := app.Run([]string{"ignite", "--json"}); code != 0 {
+		if code := app.Run([]string{"ops", "ignite", "--json"}); code != 0 {
 			t.Fatalf("ignite exit=%d out=%s err=%s", code, out, errOut)
 		}
 		var rep igniteReport

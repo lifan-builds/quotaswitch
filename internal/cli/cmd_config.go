@@ -18,13 +18,13 @@ const (
 )
 
 func (a *App) cmdConfig(args []string) int {
-	fs := a.newFlagSet("config")
+	fs := a.newFlagSet("ops config")
 	interval := fs.Int("interval", defaultLiveIntervalSeconds, "live refresh interval in seconds (5-3600)")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("config", "config takes no positional arguments")
+		return a.usageFor("ops config", "config takes no positional arguments")
 	}
 	reg, err := a.Store.Load()
 	if err != nil {
@@ -39,7 +39,7 @@ func (a *App) cmdConfig(args []string) int {
 		return 0
 	}
 	if *interval < minLiveIntervalSeconds || *interval > maxLiveIntervalSeconds {
-		return a.usageFor("config", "live interval must be between %d and %d seconds", minLiveIntervalSeconds, maxLiveIntervalSeconds)
+		return a.usageFor("ops config", "live interval must be between %d and %d seconds", minLiveIntervalSeconds, maxLiveIntervalSeconds)
 	}
 	if reg.Config == nil {
 		reg.Config = &registry.Config{}

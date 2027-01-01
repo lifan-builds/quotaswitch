@@ -10,12 +10,12 @@ import (
 )
 
 func (a *App) cmdSavings(args []string) int {
-	fs := a.newFlagSet("savings")
+	fs := a.newFlagSet("ops savings")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("savings", "savings takes no positional arguments")
+		return a.usageFor("ops savings", "savings takes no positional arguments")
 	}
 	s, err := gateway.LoadSavings(a.Store.Dir, a.CodexStore, a.now())
 	if err != nil {

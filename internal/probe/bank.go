@@ -165,7 +165,7 @@ func SaveReferenceModel(path string, entry ReferenceModel) error {
 
 	overlay := &Bank{
 		SchemaVersion: 1,
-		Source:        "quotaswitch probe --reference-save",
+		Source:        "quotaswitch ops probe --reference-save",
 		ValueMin:      ValueMin,
 		ValueMax:      ValueMax,
 		Models:        []ReferenceModel{entry},

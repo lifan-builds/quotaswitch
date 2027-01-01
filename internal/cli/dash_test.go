@@ -33,7 +33,7 @@ func newDashEnv(t *testing.T) (*testEnv, *codex.Store) {
 	t.Helper()
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "personal"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "personal"}); code != 0 {
 		t.Fatalf("add failed: %s", errOut)
 	}
 	codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), filepath.Join(env.dir, "codex-home"))
@@ -92,7 +92,7 @@ func TestDashChecksLedgerBeforeColdImport(t *testing.T) {
 						return testNow
 					}
 				}
-				code := app.Run([]string{"dash", "--json"})
+				code := app.Run([]string{"quota", "--json"})
 				doc := decodeTestEnvelope(t, out)
 				if step == 0 {
 					after, err := os.ReadFile(store.AccountsPath())
@@ -145,7 +145,7 @@ func TestCodexRoutingInDashAndStatus(t *testing.T) {
 			if err := store.Save(data); err != nil {
 				t.Fatal(err)
 			}
-			for _, args := range [][]string{{"dash"}, {"gateway", "status", "--listen", addr}} {
+			for _, args := range [][]string{{"quota"}, {"gateway", "status", "--listen", addr}} {
 				app, out, stderr := env.app("")
 				app.CodexStore, app.CodexUsage, app.GatewayListenAddr = store, usage, addr
 				app.Width = 150
@@ -163,7 +163,7 @@ func TestDashJSONContract(t *testing.T) {
 	app.CodexStore = codexStore
 	app.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
 	app.GatewayListenAddr = closedGatewayAddr(t)
-	if code := app.Run([]string{"--json", "dash"}); code != 0 {
+	if code := app.Run([]string{"--json", "quota"}); code != 0 {
 		t.Fatalf("dash exit %d: %s", code, errOut)
 	}
 	var envelope struct {
@@ -174,7 +174,7 @@ func TestDashJSONContract(t *testing.T) {
 		t.Fatalf("decode: %v\n%s", err, out)
 	}
 	d := envelope.Data
-	if envelope.Command != "dash" || len(d.Antigravity) != 1 || !d.Antigravity[0].Active || d.Antigravity[0].Alias != "personal" {
+	if envelope.Command != "quota" || len(d.Antigravity) != 1 || !d.Antigravity[0].Active || d.Antigravity[0].Alias != "personal" {
 		t.Fatalf("unexpected antigravity rows: %s", out)
 	}
 	if len(d.CodexSeats) != 0 || len(d.CreditGrants) != 1 || d.CreditGrants[0].RemainingUSD != 15 {
@@ -196,7 +196,7 @@ func TestDashTextAndWatchRepaint(t *testing.T) {
 	app.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
 	app.GatewayListenAddr = closedAddr
 	app.Width = 100
-	if code := app.Run([]string{"dash"}); code != 0 {
+	if code := app.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("dash exit %d: %s", code, errOut)
 	}
 	text := out.String()
@@ -274,7 +274,7 @@ func TestDashCreditExpiryWarningThresholds(t *testing.T) {
 	app.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
 	app.GatewayListenAddr = closedAddr
 	app.Width = 100
-	if code := app.Run([]string{"dash"}); code != 0 {
+	if code := app.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("dash exit %d: %s", code, errOut)
 	}
 	plain := out.String()
@@ -291,7 +291,7 @@ func TestDashCreditExpiryWarningThresholds(t *testing.T) {
 	// Verify ANSI color highlight on TTY: yellow for <5d (>24h), red for <=24h.
 	out.Reset()
 	app.OutTTY = true
-	if code := app.Run([]string{"dash"}); code != 0 {
+	if code := app.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("tty dash exit %d: %s", code, errOut)
 	}
 	colored := out.String()
@@ -313,7 +313,7 @@ func TestDashCreditExpiryWarningThresholds(t *testing.T) {
 	appRed.GatewayListenAddr = closedAddr
 	appRed.Width = 100
 	appRed.OutTTY = true
-	if code := appRed.Run([]string{"dash"}); code != 0 {
+	if code := appRed.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("red tty dash exit %d: %s", code, errRed)
 	}
 	if !strings.Contains(outRed.String(), "\x1b[1m\x1b[31mWARNING: $15.00 expiring <5d (api-exp in 20h)\x1b[0m\x1b[0m") {
@@ -337,7 +337,7 @@ func TestDashCreditExpiryWarningThresholds(t *testing.T) {
 	appSafe.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
 	appSafe.GatewayListenAddr = closedAddr
 	appSafe.Width = 100
-	if code := appSafe.Run([]string{"dash"}); code != 0 {
+	if code := appSafe.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("safe dash exit %d: %s", code, errSafe)
 	}
 	if strings.Contains(outSafe.String(), "WARNING:") {
@@ -358,7 +358,7 @@ func TestTruncateStyledKeepsEscapesOutOfWidth(t *testing.T) {
 func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
 	env := newTestEnv(t, true)
 	seedApp, _, seedErr := env.app("")
-	if code := seedApp.Run([]string{"add", "--alias", "primary-agy"}); code != 0 {
+	if code := seedApp.Run([]string{"account", "add", "--alias", "primary-agy"}); code != 0 {
 		t.Fatalf("add failed: %s", seedErr)
 	}
 
@@ -410,7 +410,7 @@ func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
 	jsonApp, jsonOut, jsonErr := env.app("")
 	jsonApp.CodexStore = codexStore
 	jsonApp.GatewaySettingsPath = settingsPath
-	if code := jsonApp.Run([]string{"--json", "dash"}); code != 0 {
+	if code := jsonApp.Run([]string{"--json", "quota"}); code != 0 {
 		t.Fatalf("--json dash exit %d: %s", code, jsonErr)
 	}
 	var envDoc struct {
@@ -487,5 +487,21 @@ func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
 		if !strings.Contains(secondFrame, want) {
 			t.Errorf("frame 2 missing %q:\n%s", want, secondFrame)
 		}
+	}
+}
+
+func TestQuotaRejectsCorruptCodexRoster(t *testing.T) {
+	app, out, _ := newTestEnv(t, false).app("")
+	app.GatewayListenAddr = closedGatewayAddr(t)
+	app.CodexStore = codex.NewStore(t.TempDir(), t.TempDir())
+	if err := os.WriteFile(app.CodexStore.AccountsPath(), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code := app.Run([]string{"quota", "--json"}); code != 1 {
+		t.Fatalf("corrupt roster: exit %d", code)
+	}
+	env := decodeTestEnvelope(t, out)
+	if env.Command != "quota" || env.Error == nil || env.Error.Code != "registry_error" {
+		t.Fatalf("wrong failure: %+v", env)
 	}
 }

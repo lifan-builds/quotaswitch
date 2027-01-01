@@ -25,7 +25,7 @@ import (
 )
 
 func (a *App) cmdRotate(args []string) int {
-	fs := a.newFlagSet("rotate")
+	fs := a.newFlagSet("ops rotate")
 	provider := fs.String("provider", "agy", "provider to rotate: agy, codex, or all")
 	target := fs.String("target", "all", "switch target: all, cli, or desktop")
 	group := fs.String("group", "auto", "Antigravity quota group to monitor: auto, gemini, 3p, or any")
@@ -44,38 +44,38 @@ func (a *App) cmdRotate(args []string) int {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("rotate", "rotate does not accept arguments")
+		return a.usageFor("ops rotate", "rotate does not accept arguments")
 	}
 	if *dryRun && !*recoverIdleAgy {
-		return a.usageFor("rotate", "--dry-run requires --recover-idle-agy")
+		return a.usageFor("ops rotate", "--dry-run requires --recover-idle-agy")
 	}
 	if *dryRun && *watch {
-		return a.usageFor("rotate", "--dry-run cannot be combined with --watch")
+		return a.usageFor("ops rotate", "--dry-run cannot be combined with --watch")
 	}
 
 	prov := strings.ToLower(strings.TrimSpace(*provider))
 	switch prov {
 	case "agy", "codex", "all":
 	default:
-		return a.usageFor("rotate", "provider must be 'agy', 'codex', or 'all'")
+		return a.usageFor("ops rotate", "provider must be 'agy', 'codex', or 'all'")
 	}
 
 	tgt := strings.ToLower(strings.TrimSpace(*target))
 	switch tgt {
 	case "all", "cli", "desktop":
 	default:
-		return a.usageFor("rotate", "target must be 'all', 'cli', or 'desktop'")
+		return a.usageFor("ops rotate", "target must be 'all', 'cli', or 'desktop'")
 	}
 
 	grp, grpOK := normalizeRotateGroup(*group)
 	if !grpOK {
-		return a.usageFor("rotate", "group must be 'auto', 'gemini', '3p', or 'any'")
+		return a.usageFor("ops rotate", "group must be 'auto', 'gemini', '3p', or 'any'")
 	}
 
 	if *dryRun {
 		reg, err := a.Store.Load()
 		if err != nil {
-			return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
+			return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
 		}
 		rep := a.recoverIdleAgySessions(reg, true)
 		if a.JSON {
@@ -111,10 +111,10 @@ func (a *App) cmdRotate(args []string) int {
 	if !*watch {
 		return runCycle()
 	}
-	return a.watchRotation(prov, *interval, *igniteInterval, *noIgnite, false, runCycle)
+	return a.watchRotation(prov, *interval, *igniteInterval, *noIgnite, runCycle)
 }
 
-func (a *App) watchRotation(prov string, interval, igniteInterval time.Duration, noIgnite, codexOnly bool, runCycle func() int) int {
+func (a *App) watchRotation(prov string, interval, igniteInterval time.Duration, noIgnite bool, runCycle func() int) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if (prov == "codex" || prov == "all") && (a.CodexStore == nil || !a.CodexStore.OAuthGateDisabled(a.now())) {
@@ -122,14 +122,10 @@ func (a *App) watchRotation(prov string, interval, igniteInterval time.Duration,
 	}
 	title := "quotaswitch"
 	message := "One or more providers have no account with available quota. Sign in or wait for a reset."
-	if codexOnly {
-		title = "quotaswitch (Codex)"
-		message = "No Codex account has available quota. Re-login or wait for a window reset."
-	}
 	var lastIgnite time.Time
 	igniteInterval = max(igniteInterval, 10*time.Second)
 	return a.runWatchLoop(ctx, interval, title, message, func() int {
-		if !codexOnly {
+		if prov != "codex" {
 			a.ensureGatewayWatchHealthy()
 		}
 		code := runCycle()
@@ -313,10 +309,10 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 	}
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
 	}
 	if len(reg.Accounts) == 0 {
-		return a.failCode("account_not_found", "Run `quotaswitch add` or `quotaswitch login` first.", "no stored accounts")
+		return a.failCode("account_not_found", "Run `quotaswitch account add` or `quotaswitch login agy` first.", "no stored accounts")
 	}
 
 	if tgt != "desktop" {
@@ -638,7 +634,7 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 		if resetAcct, resetAt := earliestPriorityReset(rows); !resetAt.IsZero() {
 			msg = fmt.Sprintf("no activated accounts have remaining quota (earliest reset: %s at %s)", resetAcct, resetAt.Local().Format("2006-01-02 15:04"))
 		}
-		return a.failCode("no_candidate_available", "Wait for quota to reset, or run `quotaswitch usage --all` to inspect all accounts.", "%s", msg)
+		return a.failCode("no_candidate_available", "Wait for quota to reset, or run `quotaswitch account usage --all` to inspect all accounts.", "%s", msg)
 	}
 
 	if gatewayManaged && autoFallback {
@@ -652,7 +648,7 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 
 	candidateAccount := reg.FindByID(candidateRow.ID)
 	if candidateAccount == nil {
-		return a.failCode("account_not_found", "Run `quotaswitch list` to check stored accounts.", "candidate account %s not found in registry", candidateRow.ID)
+		return a.failCode("account_not_found", "Run `quotaswitch account list` to check stored accounts.", "candidate account %s not found in registry", candidateRow.ID)
 	}
 
 	var targetModel hubModelSpec

@@ -11,7 +11,7 @@ import (
 
 func TestHelpJSONMatchesText(t *testing.T) {
 	env := newTestEnv(t, false)
-	for _, args := range [][]string{{"version", "--help"}, {"help", "version"}, {"help"}, {"--help"}, {"list", "-h"}} {
+	for _, args := range [][]string{{"version", "--help"}, {"help", "version"}, {"help"}, {"--help"}, {"account", "list", "-h"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			app, plain, errOut := env.app("")
 			if code := app.Run(args); code != 0 || !strings.Contains(plain.String(), "Usage:") || errOut.Len() != 0 {
@@ -22,7 +22,8 @@ func TestHelpJSONMatchesText(t *testing.T) {
 				t.Fatalf("JSON help exit %d, stderr %q", code, errOut)
 			}
 			env := decodeTestEnvelope(t, out)
-			if env.SchemaVersion != 1 || env.Command != canonicalCommand(args[0]) || env.Error != nil {
+			want := map[string]string{"version": "version", "help": "help", "--help": "help", "account": "account.list"}[args[0]]
+			if env.SchemaVersion != 1 || env.Command != want || env.Error != nil {
 				t.Fatalf("unexpected envelope %+v", env)
 			}
 			var data struct{ Help string }
@@ -71,7 +72,7 @@ func TestRejectExtraHelpAndGatewayStatusArguments(t *testing.T) {
 
 func TestGlobalsStopAtDoubleDash(t *testing.T) {
 	app, out, stderr := newTestEnv(t, false).app("")
-	code := app.Run([]string{"clean", "--dry-run", "--", "--json", "--no-color"})
+	code := app.Run([]string{"account", "clean", "--dry-run", "--", "--json", "--no-color"})
 	if code != 2 || app.JSON || app.NoColor || out.Len() != 0 || !strings.Contains(stderr.String(), "clean takes no positional arguments") {
 		t.Fatalf("exit = %d, JSON = %t, NoColor = %t, stdout = %q, stderr = %q", code, app.JSON, app.NoColor, out, stderr)
 	}

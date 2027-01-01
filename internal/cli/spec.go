@@ -10,8 +10,7 @@ type OptionSpec struct {
 
 type CommandSpec struct {
 	Name        string
-	Aliases     []string
-	Group       string
+	run         func(*App, []string) int
 	Summary     string
 	Usage       []string
 	Description string
@@ -22,24 +21,24 @@ type CommandSpec struct {
 
 var commandSpecs = []CommandSpec{
 	{
-		Name:    "dash",
-		Group:   "Start here",
+		Name:    "quota",
+		run:     (*App).cmdDash,
 		Summary: "See both providers, remaining quota and routing",
-		Usage:   []string{"quotaswitch dash [--watch]"},
+		Usage:   []string{"quotaswitch quota [--watch]"},
 		Description: "Show one compact table per pool: Antigravity accounts with 5-hour/weekly quota,\n" +
 			"Codex OAuth seat headroom, API credit grants ordered by expiry with live $/d\n" +
 			"burn rate and depletion forecasts, active primary/background routing targets,\n" +
 			"and the local gateway on 127.0.0.1:18455. --watch repaints in place every\n" +
-			"live refresh interval (`quotaswitch config`); with --json it emits one document per refresh.",
+			"live refresh interval (`quotaswitch ops config`); with --json it emits one document per refresh.",
 		Options:  []OptionSpec{{Flag: "--watch", Description: "Refresh continuously until interrupted"}},
-		Examples: []string{"quotaswitch dash", "quotaswitch dash --watch", "quotaswitch --json dash"},
+		Examples: []string{"quotaswitch quota", "quotaswitch quota --watch", "quotaswitch --json quota"},
 	},
 	{
-		Name:    "login",
-		Group:   "Start here",
+		Name:    "login agy",
+		run:     (*App).cmdLogin,
 		Summary: "Sign in to Antigravity",
 		Usage: []string{
-			"quotaswitch login [--alias <alias>] [--auth-method <method>]",
+			"quotaswitch login agy [--alias <alias>] [--auth-method <method>]",
 			"               [--no-browser] [--via-agy] [--agy <path>]",
 			"               [--no-activate] [--login-hint <email>]",
 		},
@@ -55,15 +54,15 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--via-agy", Description: "Run agy in an isolated login directory; import only on success"},
 			{Flag: "--agy <path>", Description: "agy executable for OAuth client discovery or --via-agy (default: search PATH)"},
 		},
-		Examples: []string{"quotaswitch login --alias work"},
+		Examples: []string{"quotaswitch login agy --alias work"},
 	},
 	{
-		Name:    "switch",
-		Group:   "Start here",
+		Name:    "switch agy",
+		run:     (*App).cmdSwitch,
 		Summary: "Choose an Antigravity account",
-		Usage:   []string{"quotaswitch switch [<query>|-] [--live] [--target <target>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--recover-idle-agy]"},
+		Usage:   []string{"quotaswitch switch agy [<query>|-] [--live] [--target <target>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--recover-idle-agy]"},
 		Description: "Switch the active agy and Antigravity Desktop credentials. Without a query, an interactive picker is\n" +
-			"shown. Queries accept a row number from \"quotaswitch list\", an alias, an exact\n" +
+			"shown. Queries accept a row number from \"quotaswitch account list\", an alias, an exact\n" +
 			"email, an email substring, or an account ID prefix. --live opens a refreshing\n" +
 			"view and switches on Enter. When Antigravity Desktop restarts, conversations\n" +
 			"stopped by quota exhaustion are automatically continued unless --no-auto-continue is passed.",
@@ -77,11 +76,11 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--live", Description: "Interactive live view; select and press Enter to switch"},
 		},
 		Examples: []string{
-			"quotaswitch switch work",
-			"quotaswitch switch work --relaunch",
-			"quotaswitch switch work --target=cli",
-			"quotaswitch switch 2",
-			"quotaswitch switch --live",
+			"quotaswitch switch agy work",
+			"quotaswitch switch agy work --relaunch",
+			"quotaswitch switch agy work --target=cli",
+			"quotaswitch switch agy 2",
+			"quotaswitch switch agy --live",
 		},
 		Notes: []string{
 			"Restart agy after switching; an already-running agy process keeps the old",
@@ -89,59 +88,46 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
+		Name:        "login codex",
+		run:         (*App).cmdCodexLogin,
+		Summary:     "Sign in to Codex",
+		Usage:       []string{"quotaswitch login codex [--alias <name>] [--no-browser] [--no-activate] [--timeout <duration>]"},
+		Description: "Use --no-activate to save a seat without changing the active login.",
+	},
+	{
+		Name:        "switch codex",
+		run:         (*App).cmdCodexSwitch,
+		Summary:     "Choose a Codex account",
+		Usage:       []string{"quotaswitch switch codex <query|-> [--relaunch] [--close-desktop] [--no-auto-continue]"},
+		Description: "Select a stored seat by name or number. Use - for the previous login.",
+	},
+	{
 		Name:    "codex",
-		Group:   "Start here",
-		Summary: "Use codex login, codex switch or codex usage",
+		run:     (*App).cmdCodex,
+		Summary: "Manage seats, credits, relays and bounded execution",
 		Usage: []string{
-			"quotaswitch codex list [--active] [--no-sync] [--no-usage]",
-			"quotaswitch codex usage [<query> | --all]",
 			"quotaswitch codex credits [--sync] [--set <query> --grant <usd> --used <usd> --remaining <usd> --floor <usd> --expires <date> --alias <name> --admin-key-stdin]",
 			"quotaswitch codex summary [--no-usage]",
 			"quotaswitch codex exec [--allow <path>] [-m <model>] [-C <dir>] [--json] [--timeout <duration>] <goal>",
-			"quotaswitch codex switch <query|-> [--relaunch] [--close-desktop] [--no-auto-continue]",
-			"quotaswitch codex rotate [--relaunch] [--close-desktop] [--no-auto-continue] [--force] [--watch] [--interval <duration>]",
 			"quotaswitch codex reset [<query>] [--credit <id>] [--dry-run]",
 			"quotaswitch codex reset --clear [<query>]",
 			"quotaswitch codex gate <status|disable|canary|confirm>",
-			"quotaswitch codex add [--alias <name>]",
 			"quotaswitch codex add-relay <alias> --base-url <url> (--api-key-stdin | --api-key-env <VAR> | --api-key <key>) [--header Name:Value ...] [--wire-api responses|chat_completions] [--models m1,m2] [--grant <usd>] [--floor <usd>] [--expires <date>]",
 			"quotaswitch codex relay-test <alias> [--model <id>] [--timeout <duration>] [--json]",
-			"quotaswitch codex login [--alias <name>] [--no-browser] [--no-activate] [--timeout <duration>]",
-			"quotaswitch codex warmup [<query> | --all]",
-			"quotaswitch codex status",
 		},
-		Description: "Manage OpenAI Codex accounts stored in the Quotaswitch config home's\n" +
-			"codex/accounts.json and ~/.codex/auth.json; `codex status` shows the\n" +
-			"selected paths. Reconciles single-use refresh tokens automatically, fetches\n" +
-			"5-hour and weekly ChatGPT quota windows, automatically redeems soonest-expiring\n" +
-			"rate-limit reset credits when a seat exhausts its weekly quota, restarts IDE\n" +
-			"codex app-server extensions, relaunches Codex Desktop, and auto-continues\n" +
-			"quota-stopped sessions via `codex queue`.\n\n" +
-			"Each seat stores a lightweight local reset lock file to prevent duplicate\n" +
-			"concurrent or same-window redemptions. Use `codex reset --clear <seat>` to\n" +
-			"remove a seat's local lock file offline if you need to force a fresh attempt.",
-		Options: []OptionSpec{
-			{Flag: "--no-activate", Description: "Save a login without changing live auth or the active account"},
-			{Flag: "--clear", Description: "Clear a seat's local weekly reset lock file offline without calling OpenAI"},
-			{Flag: "--relaunch", Description: "Gracefully quit and reopen Codex Desktop when switching/rotating"},
-			{Flag: "--close-desktop", Description: "Gracefully close running Codex processes before switching"},
-			{Flag: "--no-auto-continue", Description: "Do not auto-continue interrupted Codex sessions"},
-			{Flag: "--force", Description: "Rotate even if the active Codex account still has quota"},
-			{Flag: "--watch", Description: "Continuously monitor Codex quota and auto-rotate"},
-		},
+		Description: "Use account list or account usage with --provider codex to inspect seats.\n" +
+			"Use login codex to add a seat and switch codex to activate it.\n" +
+			"Reset redeems a rate-limit credit. Use --dry-run to preview or --clear to remove a local lock.",
 		Examples: []string{
-			"quotaswitch codex list",
-			"quotaswitch codex usage --all",
+			"quotaswitch account list --provider codex",
 			"quotaswitch codex add-relay keyruo --base-url https://keyruo.com/v1 --api-key-stdin --models gpt-5.4",
 			"quotaswitch codex relay-test keyruo --json",
-			"quotaswitch codex switch 2 --relaunch",
-			"quotaswitch codex rotate --relaunch",
-			"quotaswitch rotate --provider=all --watch --interval=30s --relaunch",
+			"quotaswitch ops rotate --provider=all --watch --interval=30s --relaunch",
 		},
 	},
 	{
 		Name:    "gateway",
-		Group:   "Start here",
+		run:     (*App).cmdGateway,
 		Summary: "Pool accounts locally with gateway enable or serve",
 		Usage: []string{
 			"quotaswitch gateway serve [--listen <addr>] [--api-key <key>]",
@@ -175,10 +161,10 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
-		Name:    "list",
-		Group:   "Accounts",
+		Name:    "account list",
+		run:     (*App).cmdList,
 		Summary: "List accounts and quota (--provider agy|codex|all)",
-		Usage:   []string{"quotaswitch list [--provider <agy|codex|all>] [--active] [--no-sync] [--no-usage] [--live]"},
+		Usage:   []string{"quotaswitch account list [--provider <agy|codex|all>] [--active] [--no-sync] [--no-usage] [--live]"},
 		Description: "List stored accounts. The live agy credential is marked with *.\n" +
 			"The active account snapshot is refreshed automatically when agy has rotated\n" +
 			"its tokens; pass --no-sync to keep this command read-only. Plan and shared\n" +
@@ -191,15 +177,15 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--no-usage", Description: "Do not fetch plan and quota data"},
 			{Flag: "--live", Description: "Interactive live view"},
 		},
-		Examples: []string{"quotaswitch list", "quotaswitch list --active", "quotaswitch list --no-usage", "quotaswitch list --live"},
+		Examples: []string{"quotaswitch account list", "quotaswitch account list --active", "quotaswitch account list --no-usage", "quotaswitch account list --live"},
 	},
 	{
-		Name:    "usage",
-		Group:   "Accounts",
+		Name:    "account usage",
+		run:     (*App).cmdUsage,
 		Summary: "Inspect quota windows and model limits",
 		Usage: []string{
-			"quotaswitch usage [<query>] [--model <id>] [--provider <agy|codex|all>]",
-			"quotaswitch usage --all [--model <id>] [--provider <agy|codex|all>]",
+			"quotaswitch account usage [<query>] [--model <id>] [--provider <agy|codex|all>]",
+			"quotaswitch account usage --all [--model <id>] [--provider <agy|codex|all>]",
 		},
 		Description: "Show the same quota groups as `agy /usage`: Gemini Models, Claude and GPT\n" +
 			"models, and any tier-specific group such as Ultra. Each group shows its 5-hour\n" +
@@ -210,36 +196,36 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--provider <name>", Description: "Provider to inspect: agy, codex, or all (default \"agy\")"},
 			{Flag: "--all", Description: "Show every stored account"},
 		},
-		Examples: []string{"quotaswitch usage", "quotaswitch usage work", "quotaswitch usage --all", "quotaswitch usage --provider=all", "quotaswitch usage --json"},
+		Examples: []string{"quotaswitch account usage", "quotaswitch account usage work", "quotaswitch account usage --all", "quotaswitch account usage --provider=all", "quotaswitch account usage --json"},
 	},
 	{
-		Name:    "add",
-		Group:   "Accounts",
-		Summary: "Save the current Antigravity sign-in",
-		Usage:   []string{"quotaswitch add [--alias <alias>] [--target <target>]"},
-		Description: "Save the account currently signed in to agy and Antigravity Desktop. This does not change the active\n" +
-			"account or contact Google. Use \"quotaswitch login\" to add another account.",
+		Name:    "account add",
+		run:     (*App).cmdAdd,
+		Summary: "Save an existing Antigravity or Codex sign-in",
+		Usage:   []string{"quotaswitch account add [--alias <alias>] [--target <target>]", "quotaswitch account add --provider codex [--alias <alias>]"},
+		Description: "Use --provider codex to save the current Codex login.\nDefault: save the account currently signed in to agy and Antigravity Desktop. This does not change the active\n" +
+			"account or contact Google. Use \"quotaswitch login agy\" to add another account.",
 		Options: []OptionSpec{
 			{Flag: "--alias <alias>", Description: "Short name used by switch/remove queries"},
 			{Flag: "--target <target>", Description: "Capture target: all, cli, or desktop (default \"all\")"},
 		},
 	},
 	{
-		Name:    "alias",
-		Group:   "Accounts",
+		Name:    "account alias",
+		run:     (*App).cmdAlias,
 		Summary: "Set or clear an account name",
 		Usage: []string{
-			"quotaswitch alias set <query> <alias>",
-			"quotaswitch alias clear <query>",
+			"quotaswitch account alias set <query> <alias>",
+			"quotaswitch account alias clear <query>",
 		},
 		Description: "Aliases are short, whitespace-free names used by switch and remove.",
-		Examples:    []string{"quotaswitch alias set 2 work", "quotaswitch alias clear work"},
+		Examples:    []string{"quotaswitch account alias set 2 work", "quotaswitch account alias clear work"},
 	},
 	{
-		Name:    "remove",
-		Group:   "Accounts",
+		Name:    "account remove",
+		run:     (*App).cmdRemove,
 		Summary: "Remove stored accounts",
-		Usage:   []string{"quotaswitch remove [<query>...] [--all] [--logout] [--yes] [--live]"},
+		Usage:   []string{"quotaswitch account remove [<query>...] [--all] [--logout] [--yes] [--live]"},
 		Description: "Remove stored account snapshots. Removing an account does not sign agy out\n" +
 			"unless --logout is passed. With no query, an interactive prompt is shown.\n" +
 			"--live opens a checkbox view and removes checked accounts on Enter.",
@@ -249,14 +235,14 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--yes", Description: "Skip the confirmation prompt"},
 			{Flag: "--live", Description: "Interactive live view; Space toggles and Enter removes"},
 		},
-		Examples: []string{"quotaswitch remove work", "quotaswitch remove --all --yes", "quotaswitch remove --live"},
+		Examples: []string{"quotaswitch account remove work", "quotaswitch account remove --all --yes", "quotaswitch account remove --live"},
 	},
 	{
-		Name:    "status",
-		Group:   "Accounts",
+		Name:    "account status",
+		run:     (*App).cmdStatus,
 		Summary: "Check live identity and credential storage",
-		Usage:   []string{"quotaswitch status [--fix] [--recover-idle-agy [--dry-run]]"},
-		Description: "Show the live agy account, token expiry, registry paths, keyring/file/unified-slot\n" +
+		Usage:   []string{"quotaswitch account status [--fix] [--recover-idle-agy [--dry-run]]", "quotaswitch account status --provider codex"},
+		Description: "Use --provider codex for the active Codex seat, store paths and processes.\nDefault: show the live agy account, token expiry, registry paths, keyring/file/unified-slot\n" +
 			"mirror state, running `agy` / Orca `agy acp` processes that predate the last account\n" +
 			"switch. Pass --fix to repair the active keyring/file mirror.\n" +
 			"Pass --recover-idle-agy (or --recover-idle-agy --dry-run) to inspect pre-switch Orca\n" +
@@ -269,22 +255,22 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--dry-run", Description: "Preview --recover-idle-agy targets and skipped sessions without terminating"},
 		},
 		Examples: []string{
-			"quotaswitch status",
-			"quotaswitch status --fix",
-			"quotaswitch status --recover-idle-agy --dry-run",
-			"quotaswitch status --recover-idle-agy",
+			"quotaswitch account status",
+			"quotaswitch account status --fix",
+			"quotaswitch account status --recover-idle-agy --dry-run",
+			"quotaswitch account status --recover-idle-agy",
 		},
 	},
 	{
-		Name:    "prepare-session",
-		Group:   "Automation",
+		Name:    "ops prepare-session",
+		run:     func(a *App, args []string) int { return a.cmdPrepareSession(args, runningAgyCount) },
 		Summary: "Select or launch an agent session",
 		Usage: []string{
-			"quotaswitch prepare-session --model <id> [--session <id>] [--readonly] [--json]",
-			"quotaswitch prepare-session --agent <antigravity|codex> [--model <id>] [--effort <level>] [--work <kind>] [--session <id>] [--readonly] [--json]",
-			"quotaswitch prepare-session --auto [--work <coding|creative|research|coordination|hard>] [--category <name>] [--complexity low|medium|high] [--session <id>] [--readonly] [--json]",
-			"quotaswitch prepare-session launch [--auto | --agent <id> | --model <id>] [--effort <level>] [--work <kind>] [--category <name>] [--complexity low|medium|high] [--session <id>] [--json] -- <orca command...>",
-			"quotaswitch prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]",
+			"quotaswitch ops prepare-session --model <id> [--session <id>] [--readonly] [--json]",
+			"quotaswitch ops prepare-session --agent <antigravity|codex> [--model <id>] [--effort <level>] [--work <kind>] [--session <id>] [--readonly] [--json]",
+			"quotaswitch ops prepare-session --auto [--work <coding|creative|research|coordination|hard>] [--category <name>] [--complexity low|medium|high] [--session <id>] [--readonly] [--json]",
+			"quotaswitch ops prepare-session launch [--auto | --agent <id> | --model <id>] [--effort <level>] [--work <kind>] [--category <name>] [--complexity low|medium|high] [--session <id>] [--json] -- <orca command...>",
+			"quotaswitch ops prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]",
 		},
 		Description: "Codex uses OAuth subscription seats first and falls back to tracked API credits above the safety floor only when OAuth seats are exhausted.\n" +
 			"Hard work tries Gemini (gemini-4-neon high) then Codex (gpt-6.3-astra xhigh).\n" +
@@ -303,10 +289,10 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
-		Name:    "rotate",
-		Group:   "Automation",
+		Name:    "ops rotate",
+		run:     (*App).cmdRotate,
 		Summary: "Switch on exhaustion, optionally with --watch",
-		Usage:   []string{"quotaswitch rotate [--provider <agy|codex|all>] [--target <target>] [--group <auto|gemini|3p|any>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--recover-idle-agy] [--dry-run] [--force] [--watch] [--interval <duration>]"},
+		Usage:   []string{"quotaswitch ops rotate [--provider <agy|codex|all>] [--target <target>] [--group <auto|gemini|3p|any>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--recover-idle-agy] [--dry-run] [--force] [--watch] [--interval <duration>]"},
 		Description: "Check 5-hour and weekly quota across all stored accounts and automatically switch\n" +
 			"to the healthiest account with remaining quota when the active account or active model\n" +
 			"group is exhausted, then auto-continue stopped conversations in Antigravity and/or Codex Desktop.\n" +
@@ -330,10 +316,10 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--dry-run", Description: "With --recover-idle-agy, preview idle pre-switch `agy acp` targets without switching or terminating"},
 		},
 		Examples: []string{
-			"quotaswitch rotate",
-			"quotaswitch rotate --relaunch",
-			"quotaswitch rotate --force",
-			"quotaswitch rotate --target=cli",
+			"quotaswitch ops rotate",
+			"quotaswitch ops rotate --relaunch",
+			"quotaswitch ops rotate --force",
+			"quotaswitch ops rotate --target=cli",
 		},
 		Notes: []string{
 			"Restart agy after switching; an already-running agy process keeps the old",
@@ -341,43 +327,42 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
-		Name:    "ignite",
-		Aliases: []string{"warmup"},
-		Group:   "Automation",
-		Summary: "Start rolling quota windows (alias warmup)",
-		Usage:   []string{"quotaswitch ignite [<query>] [--provider <agy|codex|all>] [--dry-run] [--force]"},
+		Name:    "ops ignite",
+		run:     (*App).cmdIgnite,
+		Summary: "Start rolling quota windows",
+		Usage:   []string{"quotaswitch ops ignite [<query>] [--provider <agy|codex|all>] [--dry-run] [--force]"},
 		Description: "Inspect rolling quota windows across Antigravity (Gemini + Claude/GPT groups)\n" +
 			"and OpenAI Codex OAuth seats. Whenever an eligible pool is at an untouched 100%\n" +
-			"(refresh timer not ticking yet), send a minimal 1-token request to start its\n" +
+			"(refresh timer not ticking yet), send a small request to start its\n" +
 			"5-hour and weekly countdown clocks. API-key credit grants are never touched.\n" +
-			"`quotaswitch rotate --watch` also runs this automatically every 5 minutes.",
+			"`quotaswitch ops rotate --watch` also runs this automatically every 5 minutes.",
 		Options: []OptionSpec{
 			{Flag: "--provider <name>", Description: "Provider pool to ignite: agy, codex, or all (default \"all\")"},
 			{Flag: "--dry-run", Description: "Report untouched 100% windows without sending requests"},
 			{Flag: "--force", Description: "Ignite even when windows are already counting down or in cooldown"},
 		},
 		Examples: []string{
-			"quotaswitch ignite",
-			"quotaswitch ignite --provider=agy",
-			"quotaswitch ignite --dry-run",
-			"quotaswitch ignite clfgame1 --force",
+			"quotaswitch ops ignite",
+			"quotaswitch ops ignite --provider=agy",
+			"quotaswitch ops ignite --dry-run",
+			"quotaswitch ops ignite clfgame1 --force",
 		},
 	},
 	{
-		Name:        "health",
-		Group:       "Automation",
+		Name:        "ops health",
+		run:         (*App).cmdHealth,
 		Summary:     "Read gateway events or probe loopback routing",
-		Usage:       []string{"quotaswitch health events [--json]", "quotaswitch health probe [--listen <addr>] [--json]"},
+		Usage:       []string{"quotaswitch ops health events [--json]", "quotaswitch ops health probe [--listen <addr>] [--json]"},
 		Description: "Events drains unread transitions. Probe checks health and authenticated routing without inference.",
 		Options:     []OptionSpec{{Flag: "--listen <addr>", Description: "Loopback gateway address for probe"}},
 	},
 	{
-		Name:    "service",
-		Group:   "Automation",
+		Name:    "ops service",
+		run:     (*App).cmdService,
 		Summary: "Inspect or restart macOS LaunchAgents",
 		Usage: []string{
-			"quotaswitch service status [--role <all|autoswitch|gateway>]",
-			"quotaswitch service restart [--role <all|autoswitch|gateway>] [--if-loaded] [--binary <path>] [--dry-run]",
+			"quotaswitch ops service status [--role <all|autoswitch|gateway>]",
+			"quotaswitch ops service restart [--role <all|autoswitch|gateway>] [--if-loaded] [--binary <path>] [--dry-run]",
 		},
 		Description: "Inspect or restart loaded macOS LaunchAgents. Use --if-loaded to skip unloaded services and non-macOS hosts.",
 		Options: []OptionSpec{
@@ -387,27 +372,27 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--dry-run", Description: "Preview loaded LaunchAgents that would be kickstarted"},
 		},
 		Examples: []string{
-			"quotaswitch service status",
-			"quotaswitch service restart",
-			"quotaswitch service restart --if-loaded",
-			"quotaswitch service restart --dry-run",
+			"quotaswitch ops service status",
+			"quotaswitch ops service restart",
+			"quotaswitch ops service restart --if-loaded",
+			"quotaswitch ops service restart --dry-run",
 		},
 	},
 	{
-		Name:        "savings",
-		Group:       "Tools",
+		Name:        "ops savings",
+		run:         (*App).cmdSavings,
 		Summary:     "Estimate weekly gateway savings",
-		Usage:       []string{"quotaswitch savings"},
+		Usage:       []string{"quotaswitch ops savings"},
 		Description: "Weekly totals start Monday in local time. Recoveries count completed requests after upstream 429s. Estimates use Codex subscription tokens at API list price plus API cache discounts. Ledger totals include metered spend separately.",
-		Examples:    []string{"quotaswitch savings", "quotaswitch --json savings"},
+		Examples:    []string{"quotaswitch ops savings", "quotaswitch --json ops savings"},
 	},
 	{
-		Name:    "probe",
-		Group:   "Tools",
+		Name:    "ops probe",
+		run:     (*App).cmdProbe,
 		Summary: "Check model quality and tokenizer fingerprints",
 		Usage: []string{
-			"quotaswitch probe --base-url <url> --model <id> [--api-key-env <VAR> | --api-key-stdin | --api-key <key>] [--wire-api chat_completions|responses] [--rounds <n>] [--samples <n>] [--tokenizer] [--reference <path>] [--reference-save <path>] [--benchmark] [--dry-run] [--json]",
-			"quotaswitch probe --profile <alias> [--model <id>] [--rounds <n>] [--samples <n>] [--tokenizer] [--dry-run] [--force] [--json]",
+			"quotaswitch ops probe --base-url <url> --model <id> [--api-key-env <VAR> | --api-key-stdin | --api-key <key>] [--wire-api chat_completions|responses] [--rounds <n>] [--samples <n>] [--tokenizer] [--reference <path>] [--reference-save <path>] [--benchmark] [--dry-run] [--json]",
+			"quotaswitch ops probe --profile <alias> [--model <id>] [--rounds <n>] [--samples <n>] [--tokenizer] [--dry-run] [--force] [--json]",
 		},
 		Description: "Fingerprint an OpenAI-compatible model endpoint or stored QuotaSwitch relay to detect\n" +
 			"silent model downgrades and cross-family swaps (inspired by Ikaleio/dubias).\n" +
@@ -440,29 +425,29 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--timeout <duration>", Description: "Per-request HTTP timeout (default 45s)"},
 		},
 		Examples: []string{
-			"quotaswitch probe --base-url https://relay.example.com/v1 --model gpt-5.4 --api-key-env RELAY_API_KEY --tokenizer --json",
-			"quotaswitch probe --profile keyruo --model gpt-5.4 --dry-run --json",
-			"quotaswitch probe --base-url http://127.0.0.1:18455/v1 --model gpt-6.3-astra --reference-save ./baseline.json --benchmark",
+			"quotaswitch ops probe --base-url https://relay.example.com/v1 --model gpt-5.4 --api-key-env RELAY_API_KEY --tokenizer --json",
+			"quotaswitch ops probe --profile keyruo --model gpt-5.4 --dry-run --json",
+			"quotaswitch ops probe --base-url http://127.0.0.1:18455/v1 --model gpt-6.3-astra --reference-save ./baseline.json --benchmark",
 		},
 	},
 	{
-		Name:    "config",
-		Group:   "Tools",
+		Name:    "ops config",
+		run:     (*App).cmdConfig,
 		Summary: "Show or set the live refresh interval",
-		Usage:   []string{"quotaswitch config [--interval <seconds>]"},
+		Usage:   []string{"quotaswitch ops config [--interval <seconds>]"},
 		Description: "Show the effective live refresh interval, or set it to 5-3600 seconds.\n" +
 			"The setting is stored in registry.json and applies to the live refresh loop,\n" +
-			"dash --watch, and the quota cache.",
+			"quota --watch, and the quota cache.",
 		Options:  []OptionSpec{{Flag: "--interval <seconds>", Description: "Live refresh interval (5-3600)"}},
-		Examples: []string{"quotaswitch config", "quotaswitch config --interval 30"},
+		Examples: []string{"quotaswitch ops config", "quotaswitch ops config --interval 30"},
 	},
 	{
-		Name:    "import",
-		Group:   "Tools",
+		Name:    "account import",
+		run:     (*App).cmdImport,
 		Summary: "Load credentials or rebuild the registry",
 		Usage: []string{
-			"quotaswitch import <file-or-directory> [--alias <alias>] [--activate]",
-			"quotaswitch import --purge",
+			"quotaswitch account import <file-or-directory> [--alias <alias>] [--activate]",
+			"quotaswitch account import --purge",
 		},
 		Description: "Import agy credential JSON files (the same format as\n" +
 			"~/.gemini/antigravity-cli/antigravity-oauth-token). Invalid files are skipped\n" +
@@ -475,101 +460,72 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--activate", Description: "Activate a single imported file"},
 			{Flag: "--purge", Description: "Rebuild the registry from stored account snapshots"},
 		},
-		Examples: []string{"quotaswitch import ./token.json --alias work", "quotaswitch import --purge"},
+		Examples: []string{"quotaswitch account import ./token.json --alias work", "quotaswitch account import --purge"},
 	},
 	{
-		Name:    "export",
-		Group:   "Tools",
+		Name:    "account export",
+		run:     (*App).cmdExport,
 		Summary: "Write credential files to disk",
-		Usage:   []string{"quotaswitch export [--dir <directory>] [<query>...]"},
+		Usage:   []string{"quotaswitch account export [--dir <directory>] [<query>...]"},
 		Description: "Write stored credential JSON files to a directory (default: current directory)\n" +
 			"with 0600 permissions. Export every account when no query is given. Per-file\n" +
 			"results and a summary are printed.",
 		Options: []OptionSpec{
 			{Flag: "--dir <directory>", Description: "Destination directory (default: current directory)"},
 		},
-		Examples: []string{"quotaswitch export --dir ./backup"},
+		Examples: []string{"quotaswitch account export --dir ./backup"},
 	},
 	{
-		Name:        "path",
-		Aliases:     []string{"paths"},
-		Group:       "Tools",
-		Summary:     "Show storage paths (alias paths)",
-		Usage:       []string{"quotaswitch path"},
+		Name:        "account path",
+		run:         (*App).cmdPath,
+		Summary:     "Show storage paths",
+		Usage:       []string{"quotaswitch account path"},
 		Description: "Print the registry, credential file, and keyring locations.",
 	},
 	{
-		Name:    "clean",
-		Group:   "Tools",
+		Name:    "account clean",
+		run:     (*App).cmdClean,
 		Summary: "Prune backups and orphan snapshots",
-		Usage:   []string{"quotaswitch clean [--dry-run]"},
+		Usage:   []string{"quotaswitch account clean [--dry-run]"},
 		Description: "Remove managed backup files beyond retention and snapshot files not\n" +
 			"referenced by the registry. Snapshots are preserved when registry.json is\n" +
 			"missing so the registry can be rebuilt.",
 		Options: []OptionSpec{
 			{Flag: "--dry-run", Description: "Show what would be removed"},
 		},
-		Examples: []string{"quotaswitch clean --dry-run", "quotaswitch clean"},
+		Examples: []string{"quotaswitch account clean --dry-run", "quotaswitch account clean"},
 	},
 	{
-		Name:        "update",
-		Group:       "Tools",
+		Name:        "ops update",
+		run:         (*App).cmdUpdate,
 		Summary:     "Check for or install a release",
-		Usage:       []string{"quotaswitch update", "quotaswitch update --check"},
+		Usage:       []string{"quotaswitch ops update", "quotaswitch ops update --check"},
 		Description: "Check for a newer release of quotaswitch or install it immediately. Standalone\nrelease binaries verify the SHA-256 checksum before atomic replacement. Other\ncommands never check for or install updates in the background.",
 		Options: []OptionSpec{
 			{Flag: "--check", Description: "Check the latest published version without installing"},
 		},
-		Examples: []string{"quotaswitch update", "quotaswitch update --check", "quotaswitch update --check --json"},
+		Examples: []string{"quotaswitch ops update", "quotaswitch ops update --check", "quotaswitch ops update --check --json"},
 	},
 	{
 		Name:        "version",
-		Group:       "Tools",
+		run:         (*App).cmdVersion,
 		Summary:     "Print version and attribution",
 		Usage:       []string{"quotaswitch version", "quotaswitch version --check"},
 		Description: "Print the quotaswitch version. --check queries GitHub Releases for a newer release.",
 		Options:     []OptionSpec{{Flag: "--check", Description: "Check the latest published version"}},
 		Examples:    []string{"quotaswitch version", "quotaswitch version --check"},
 	},
-	{
-		Name:        "help",
-		Group:       "Tools",
-		Summary:     "Show help for a command",
-		Usage:       []string{"quotaswitch help [command]"},
-		Description: "Show top-level help, or help for one command.",
-	},
 }
 
-var specIndex = buildSpecIndex()
+// Build the dispatch index after the method table has been initialized.
+var specIndex = make(map[string]*CommandSpec)
 
-func buildSpecIndex() map[string]int {
-	index := make(map[string]int, len(commandSpecs))
+func init() {
 	for i := range commandSpecs {
-		index[commandSpecs[i].Name] = i
-		for _, alias := range commandSpecs[i].Aliases {
-			index[alias] = i
-		}
+		specIndex[commandSpecs[i].Name] = &commandSpecs[i]
 	}
-	return index
 }
 
 func specForName(name string) *CommandSpec {
-	index, ok := specIndex[name]
-	if !ok {
-		return nil
-	}
-	return &commandSpecs[index]
-}
-
-func canonicalCommand(name string) string {
-	switch name {
-	case "--version", "-v":
-		return "version"
-	case "-h", "--help":
-		return "help"
-	}
-	if spec := specForName(name); spec != nil {
-		return spec.Name
-	}
-	return name
+	return specIndex[name]
 }

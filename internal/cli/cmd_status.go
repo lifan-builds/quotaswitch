@@ -12,7 +12,8 @@ import (
 )
 
 func (a *App) cmdStatus(args []string) int {
-	fs := a.newFlagSet("status")
+	fs := a.newFlagSet("account status")
+	provider := fs.String("provider", "agy", "agy or codex")
 	fix := fs.Bool("fix", false, "repair the active keyring/file mirror")
 	recoverIdleAgy := fs.Bool("recover-idle-agy", false, "gracefully terminate confirmed-idle pre-switch Orca agy acp sessions")
 	dryRun := fs.Bool("dry-run", false, "preview --recover-idle-agy without terminating any process")
@@ -20,18 +21,28 @@ func (a *App) cmdStatus(args []string) int {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("status", "status takes no arguments")
+		return a.usageFor("account status", "status takes no arguments")
+	}
+	switch *provider {
+	case "agy":
+	case "codex":
+		if *fix || *recoverIdleAgy || *dryRun {
+			return a.usageFor("account status", "repair and recovery flags require the agy provider")
+		}
+		return a.statusCodex()
+	default:
+		return a.usageFor("account status", "provider must be 'agy' or 'codex'")
 	}
 	if *dryRun && !*recoverIdleAgy {
-		return a.usageFor("status", "--dry-run requires --recover-idle-agy")
+		return a.usageFor("account status", "--dry-run requires --recover-idle-agy")
 	}
 	if *dryRun && *fix {
-		return a.usageFor("status", "--dry-run cannot be combined with --fix")
+		return a.usageFor("account status", "--dry-run cannot be combined with --fix")
 	}
 
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
 	}
 
 	mirrorHealed := false
@@ -196,13 +207,13 @@ func (a *App) cmdStatus(args []string) int {
 		if matched != nil {
 			fmt.Fprintf(a.Out, "Stored as:  %s\n", matched.Name)
 		} else {
-			fmt.Fprintf(a.Out, "Stored as:  %s\n", a.yellow("not stored (run \"quotaswitch add\")"))
+			fmt.Fprintf(a.Out, "Stored as:  %s\n", a.yellow("not stored (run \"quotaswitch account add\")"))
 		}
 	}
 
 	mirrorText := mirror
 	if mirrorInfo.NeedsHeal {
-		mirrorText = a.yellow(mirror) + " — run `quotaswitch status --fix`"
+		mirrorText = a.yellow(mirror) + " — run `quotaswitch account status --fix`"
 	}
 	fmt.Fprintf(a.Out, "Mirror:     %s\n", mirrorText)
 

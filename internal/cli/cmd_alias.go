@@ -12,30 +12,30 @@ import (
 
 func (a *App) cmdAlias(args []string) int {
 	if len(args) == 0 {
-		return a.usageFor("alias", "alias requires set or clear")
+		return a.usageFor("account alias", "alias requires set or clear")
 	}
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-		return a.printCommandHelp("alias")
+		return a.printCommandHelp("account alias")
 	}
-	fs := a.newFlagSet("alias")
+	fs := a.newFlagSet("account alias")
 	if ok, code := a.parseFlags(fs, args[1:]); !ok {
 		return code
 	}
 	switch args[0] {
 	case "set":
 		if fs.NArg() != 2 {
-			return a.usageFor("alias", "alias set requires a selector and alias")
+			return a.usageFor("account alias", "alias set requires a selector and alias")
 		}
 	case "clear":
 		if fs.NArg() != 1 {
-			return a.usageFor("alias", "alias clear requires a selector")
+			return a.usageFor("account alias", "alias clear requires a selector")
 		}
 	default:
-		return a.usageFor("alias", "unknown alias command %q; use set or clear", args[0])
+		return a.usageFor("account alias", "unknown alias command %q; use set or clear", args[0])
 	}
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
 	}
 	account, code := a.resolveOne(reg, fs.Arg(0), "Select an account", false)
 	if code != 0 {
@@ -45,10 +45,10 @@ func (a *App) cmdAlias(args []string) int {
 	display := account.DisplayName()
 	if args[0] == "clear" {
 		if err := reg.ClearAlias(account.ID); err != nil {
-			return a.failCode("registry_error", "Run `quotaswitch status` to check storage health.", "could not clear the alias")
+			return a.failCode("registry_error", "Run `quotaswitch account status` to check storage health.", "could not clear the alias")
 		}
 	} else if err := reg.SetAlias(account.ID, fs.Arg(1)); err != nil {
-		return a.usageFor("alias", "%s", err)
+		return a.usageFor("account alias", "%s", err)
 	}
 	if err := a.Store.Save(reg); err != nil {
 		return a.registryFailure(err, "could not save the account registry")
@@ -74,7 +74,7 @@ func (a *App) cmdAlias(args []string) int {
 
 func (a *App) resolveFailureWithNumbers(query string, matches []registry.Account, numbers map[string]int) int {
 	if len(matches) == 0 {
-		return a.failCode("account_not_found", "Run `quotaswitch list` to see stored accounts.", "no account matches %q", query)
+		return a.failCode("account_not_found", "Run `quotaswitch account list` to see stored accounts.", "no account matches %q", query)
 	}
 	candidates := make([]Candidate, 0, len(matches))
 	for _, account := range matches {
@@ -111,7 +111,7 @@ func (a *App) resolveOne(reg *registry.Registry, query, title string, withUsage 
 				return nil, 1
 			}
 			if err != nil {
-				return nil, a.failCode("selection_failed", "Run `quotaswitch list` and pass a query instead.", "could not select an account")
+				return nil, a.failCode("selection_failed", "Run `quotaswitch account list` and pass a query instead.", "could not select an account")
 			}
 			return selected, 0
 		}

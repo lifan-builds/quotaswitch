@@ -822,7 +822,7 @@ func (a *App) liveSwitch(row *accountRow, opts switchOptions) string {
 }
 
 func (a *App) liveRemove(ids []string, logout bool) string {
-	args := []string{"remove"}
+	args := []string{"account", "remove"}
 	args = append(args, ids...)
 	if logout {
 		args = append(args, "--logout")

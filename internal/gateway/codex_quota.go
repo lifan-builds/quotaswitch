@@ -172,7 +172,7 @@ type seatSignInError struct {
 }
 
 func (e *seatSignInError) Error() string {
-	return fmt.Sprintf("Codex seat %s needs sign-in (run `quotaswitch codex login`): %v", e.seat, e.err)
+	return fmt.Sprintf("Codex seat %s needs sign-in (run `quotaswitch login codex`): %v", e.seat, e.err)
 }
 
 func (e *seatSignInError) Unwrap() []error { return []error{errQuotaUnavailable, e.err} }
@@ -236,7 +236,7 @@ func (s *Server) writeCodexQuotaError(w http.ResponseWriter, status int, err err
 		parts = append(parts, errNoIncludedQuota.Error())
 	}
 	if needsSignIn {
-		parts = append(parts, fmt.Sprintf("seat %s needs sign-in (run `quotaswitch codex login`)", signIn.seat))
+		parts = append(parts, fmt.Sprintf("seat %s needs sign-in (run `quotaswitch login codex`)", signIn.seat))
 	} else if errors.Is(err, errQuotaUnavailable) {
 		parts = append(parts, errQuotaUnavailable.Error())
 	}

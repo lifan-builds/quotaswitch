@@ -181,7 +181,7 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 	// 1. prepare-session falls back to tier-3 relay when OAuth is exhausted and official API is at $3.00 floor.
 	app, out, stderr := env.app("")
 	app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
-	if code := app.Run([]string{"prepare-session", "--agent", "codex", "--model", "gpt-5.4", "--effort", "high", "--readonly", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "prepare-session", "--agent", "codex", "--model", "gpt-5.4", "--effort", "high", "--readonly", "--json"}); code != 0 {
 		t.Fatalf("prepare-session relay fallback failed exit=%d out=%s err=%s", code, out, stderr)
 	}
 	var resp struct{ Data sessionDecision }
@@ -199,7 +199,7 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 	// 2. prepare-session rejects model disallowed by relay allowlist.
 	appDisallowed, outDisallowed, _ := env.app("")
 	appDisallowed.CodexStore, appDisallowed.CodexUsage, appDisallowed.UsageFull = store, usage, provider
-	if code := appDisallowed.Run([]string{"prepare-session", "--agent", "codex", "--model", "gpt-4o", "--readonly", "--json"}); code == 0 {
+	if code := appDisallowed.Run([]string{"ops", "prepare-session", "--agent", "codex", "--model", "gpt-4o", "--readonly", "--json"}); code == 0 {
 		t.Fatalf("expected disallowed model to fail, got %s", outDisallowed.String())
 	}
 	var disallowedResp struct{ Data sessionDecision }
@@ -222,7 +222,7 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 	}
 	appOfficial, outOfficial, errOfficial := env.app("")
 	appOfficial.CodexStore, appOfficial.CodexUsage, appOfficial.UsageFull = store, usage, provider
-	if code := appOfficial.Run([]string{"prepare-session", "--agent", "codex", "--model", "gpt-5.4", "--readonly", "--json"}); code != 0 {
+	if code := appOfficial.Run([]string{"ops", "prepare-session", "--agent", "codex", "--model", "gpt-5.4", "--readonly", "--json"}); code != 0 {
 		t.Fatalf("prepare-session official API failed: %s %s", outOfficial, errOfficial)
 	}
 	var offResp struct{ Data sessionDecision }
@@ -233,11 +233,11 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 		t.Fatalf("expected official API credits to precede relay, got %+v", offResp.Data)
 	}
 
-	// 4. dash & codex status show strict 3-tier order (Codex OAuth -> API credits -> Relays) and never leak key.
+	// 4. dash & account status --provider codex show strict 3-tier order (Codex OAuth -> API credits -> Relays) and never leak key.
 	appDash, outDash, errDash := env.app("")
 	appDash.CodexStore, appDash.CodexUsage, appDash.GatewayListenAddr = store, usage, addr
 	appDash.Width = 150
-	if code := appDash.Run([]string{"dash"}); code != 0 {
+	if code := appDash.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("dash failed: %s", errDash)
 	}
 	dashText := outDash.String()
@@ -253,10 +253,10 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 
 	appStatus, outStatus, errStatus := env.app("")
 	appStatus.CodexStore = store
-	if code := appStatus.Run([]string{"codex", "status"}); code != 0 {
-		t.Fatalf("codex status failed: %s", errStatus)
+	if code := appStatus.Run([]string{"account", "status", "--provider", "codex"}); code != 0 {
+		t.Fatalf("account status --provider codex failed: %s", errStatus)
 	}
 	if !strings.Contains(outStatus.String(), "1 OAuth -> 1 API-key -> 1 relay") || strings.Contains(outStatus.String(), relayKey) {
-		t.Fatalf("unexpected codex status output:\n%s", outStatus.String())
+		t.Fatalf("unexpected account status --provider codex output:\n%s", outStatus.String())
 	}
 }

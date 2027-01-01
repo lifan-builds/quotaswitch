@@ -127,71 +127,32 @@ func (a *App) Run(args []string) int {
 		return a.printHelp()
 	}
 
-	command := args[0]
-	a.Command = canonicalCommand(command)
-	rest := args[1:]
-	switch a.Command {
-	case "help":
-		if len(rest) > 1 {
-			return a.usageTop("help accepts at most one topic")
+	path, rest := args[0], args[1:]
+	switch path {
+	case "--help", "-h", "help":
+		a.Command = "help"
+		if len(rest) == 0 {
+			return a.printHelp()
 		}
-		if len(rest) > 0 {
-			return a.printCommandHelp(canonicalCommand(rest[0]))
+		return a.printCommandHelp(strings.Join(rest, " "))
+	case "--version", "-v":
+		path = "version"
+	case "account", "ops", "login", "switch":
+		a.Command = path
+		if len(rest) == 0 {
+			return a.usageTop("choose a subcommand with quotaswitch help %s", path)
 		}
-		return a.printHelp()
-	case "version":
-		return a.cmdVersion(rest)
-	case "update":
-		return a.cmdUpdate(rest)
-	case "list":
-		return a.cmdList(rest, false)
-	case "add":
-		return a.cmdAdd(rest)
-	case "login":
-		return a.cmdLogin(rest)
-	case "switch":
-		return a.cmdSwitch(rest)
-	case "prepare-session":
-		return a.cmdPrepareSession(rest, runningAgyCount)
-	case "rotate":
-		return a.cmdRotate(rest)
-	case "ignite":
-		return a.cmdIgnite(rest)
-	case "remove":
-		return a.cmdRemove(rest)
-	case "alias":
-		return a.cmdAlias(rest)
-	case "status":
-		return a.cmdStatus(rest)
-	case "savings":
-		return a.cmdSavings(rest)
-	case "dash":
-		return a.cmdDash(rest)
-	case "import":
-		return a.cmdImport(rest)
-	case "export":
-		return a.cmdExport(rest)
-	case "path":
-		return a.cmdPath(rest)
-	case "clean":
-		return a.cmdClean(rest)
-	case "config":
-		return a.cmdConfig(rest)
-	case "usage":
-		return a.cmdUsage(rest, false)
-	case "codex":
-		return a.cmdCodex(rest)
-	case "health":
-		return a.cmdHealth(rest)
-	case "probe":
-		return a.cmdProbe(rest)
-	case "gateway":
-		return a.cmdGateway(rest)
-	case "service":
-		return a.cmdService(rest)
-	default:
-		return a.usageTop("unknown command %q", command)
+		if rest[0] == "--help" || rest[0] == "-h" {
+			return a.printCommandHelp(path)
+		}
+		path, rest = path+" "+rest[0], rest[1:]
 	}
+	a.Command = strings.ReplaceAll(path, " ", ".")
+	spec := specForName(path)
+	if spec == nil {
+		return a.usageTop("unknown command %q", path)
+	}
+	return spec.run(a, rest)
 }
 
 func (a *App) extractGlobals(args []string) []string {
@@ -280,7 +241,7 @@ func (a *App) registryFailure(err error, action string) int {
 	if errors.Is(err, registry.ErrBackup) {
 		return a.failCode("backup_error", "Check the backup directory permissions.", "could not back up the account registry")
 	}
-	return a.failCode("registry_error", "Run `quotaswitch status` to check storage health.", "%s", action)
+	return a.failCode("registry_error", "Run `quotaswitch account status` to check storage health.", "%s", action)
 }
 
 func (a *App) errorDoc(exit int, doc ErrorDoc) int {

@@ -5,27 +5,37 @@ package cli
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
 func (a *App) printHelp() int {
-	var help strings.Builder
-	fmt.Fprintln(&help, "QuotaSwitch for Antigravity and Codex")
-	fmt.Fprintln(&help, "Usage: quotaswitch <command> [options] [--json] [--no-color]")
-	group := ""
-	for _, spec := range commandSpecs {
-		if spec.Group != group {
-			fmt.Fprintf(&help, "\n%s\n", spec.Group)
-			group = spec.Group
-		}
-		fmt.Fprintf(&help, "  %-15s  %s\n", spec.Name, spec.Summary)
-	}
+	return a.writeHelp(`QuotaSwitch for Antigravity and Codex
+Usage: quotaswitch <command> [options] [--json] [--no-color]
 
-	fmt.Fprintln(&help, "\nRun quotaswitch help <command> for options and examples.")
-	return a.writeHelp(help.String())
+  quota                 See both pools and reset times. Add --watch to refresh.
+  login  agy|codex      Sign in and save an account.
+  switch agy|codex      Choose an account by name or number.
+  gateway               Pool accounts locally. Try gateway status.
+
+Run quotaswitch help all for advanced commands, or help <command> for options.
+`)
 }
 
 func (a *App) printCommandHelp(command string) int {
+	switch command {
+	case "all", "account", "ops", "login", "switch":
+		var menu strings.Builder
+		fmt.Fprintln(&menu, "Usage: quotaswitch <command> --help")
+		for _, name := range slices.Sorted(maps.Keys(specIndex)) {
+			spec := specIndex[name]
+			if command == "all" || strings.HasPrefix(spec.Name, command+" ") {
+				fmt.Fprintf(&menu, "  %-21s %s\n", spec.Name, spec.Summary)
+			}
+		}
+		return a.writeHelp(menu.String())
+	}
 	spec := specForName(command)
 	if spec == nil {
 		return a.usageTop("unknown help topic %q", command)

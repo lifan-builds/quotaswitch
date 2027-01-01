@@ -12,16 +12,10 @@ const arch = process.arch;
 const extension = platform === "win32" ? ".exe" : "";
 const vendor = path.join(__dirname, "..", "vendor");
 
-const candidates = [
-  path.join(vendor, `quotaswitch-${platform}-${arch}${extension}`),
-  path.join(vendor, `quotaswitch-${platform}-${arch === "x64" ? "amd64" : arch}${extension}`),
-  path.join(vendor, `agy-auth-${platform}-${arch}${extension}`),
-];
-const binary = candidates.find((candidate) => fs.existsSync(candidate));
-
-if (!binary) {
+const binary = path.join(vendor, `quotaswitch-${platform}-${arch}${extension}`);
+if (!fs.existsSync(binary)) {
   console.error(`quotaswitch: no prebuilt binary for ${platform}/${arch}.`);
-  console.error(`Expected one of:\n  ${candidates.slice(0, 2).join("\n  ")}`);
+  console.error("Expected " + binary);
   console.error("Install from source with:");
   console.error("  go install github.com/lifan-builds/quotaswitch/cmd/quotaswitch@latest");
   process.exit(1);

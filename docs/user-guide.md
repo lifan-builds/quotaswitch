@@ -7,7 +7,7 @@ This page covers behavior beyond the [README](../README.md): storage, quota view
 `quotaswitch` uses the same credential storage as Antigravity CLI:
 
 - The active credential is written to the OS keyring (`gemini` / `antigravity`) and the file mirror at `~/.gemini/antigravity-cli/antigravity-oauth-token`.
-- Stored accounts live under `~/.config/quotaswitch/`; use `quotaswitch path` to print the exact locations.
+- Stored accounts live under `~/.config/quotaswitch/`; use `quotaswitch account path` to print the exact locations.
 
 ```
 ~/.config/quotaswitch/
@@ -20,63 +20,63 @@ This page covers behavior beyond the [README](../README.md): storage, quota view
 
 `accounts/*.json` and `backups/active-*.json` are encrypted with AES-256-GCM (`quotaswitch-encrypted:v1:`). `encryption.key` is the separate 32-byte key file (`0600`, directory `0700`). Back up `encryption.key` separately; losing it makes the snapshots unrecoverable. Registry backups contain metadata only and remain plaintext.
 
-Before replacing or deleting the live credential, `quotaswitch` snapshots the current value under `backups/` (`0600`, keep 5). `registry.json` is backed up when its contents change. `clean` prunes managed backups beyond retention and snapshots not referenced by the registry; if `registry.json` is missing, snapshots are preserved for rebuild.
+Before replacing or deleting the live credential, `quotaswitch` snapshots the current value under `backups/` (`0600`, keep 5). `registry.json` is backed up when its contents change. `account clean` prunes managed backups beyond retention and snapshots not referenced by the registry; if `registry.json` is missing, snapshots are preserved for rebuild.
 
-`switch` writes the selected snapshot to both the OS keyring and the file fallback, then updates the registry. By default, `switch` also swaps the Antigravity Desktop profile in `~/.config/Antigravity/` (`--target=all`). Pass `--target=cli` or `--target=desktop` to restrict switching to one environment. Use `--relaunch` to gracefully restart running Desktop processes during switch. `agy` refreshes expired access tokens itself with the stored refresh token. Restart `agy` after switching; running sessions keep the old credential.
+`switch agy` writes the selected snapshot to both the OS keyring and the file fallback, then updates the registry. By default, `switch agy` also swaps the Antigravity Desktop profile in `~/.config/Antigravity/` (`--target=all`). Pass `--target=cli` or `--target=desktop` to restrict switching to one environment. Use `--relaunch` to gracefully restart running Desktop processes during switch. `agy` refreshes expired access tokens itself with the stored refresh token. Restart `agy` after switching; running sessions keep the old credential.
 
-`rotate` inspects 5-hour quota across all stored accounts and automatically switches to the healthiest candidate with remaining quota when the active account is exhausted. If the active account is healthy, it reports the remaining quota and exits 0; pass `--force` to rotate unconditionally. It supports `--target=all|cli|desktop`, `--relaunch`, and `--close-desktop`.
+`ops rotate` inspects 5-hour quota across all stored accounts and automatically switches to the healthiest candidate with remaining quota when the active account is exhausted. If the active account is healthy, it reports the remaining quota and exits 0; pass `--force` to rotate unconditionally. It supports `--target=all|cli|desktop`, `--relaunch`, and `--close-desktop`.
 
-`export` decrypts selected snapshots and writes plaintext credential JSON to the destination. Treat exported files as secrets and delete them after use.
+`account export` decrypts selected snapshots and writes plaintext credential JSON to the destination. Treat exported files as secrets and delete them after use.
 
 ## Queries and tables
 
-Queries resolve in this order: row number, exact account ID, exact alias, exact email, account ID prefix, then email/alias/ID substring. An ambiguous query opens a candidate picker in a terminal; non-interactive and `--json` calls return `ambiguous_query` with candidates. `switch -` selects the account that was active before the last switch.
+Queries resolve in this order: row number, exact account ID, exact alias, exact email, account ID prefix, then email/alias/ID substring. An ambiguous query opens a candidate picker in a terminal; non-interactive and `--json` calls return `ambiguous_query` with candidates. `switch agy -` selects the account that was active before the last switch.
 
-Rows are ordered active first, then email. The same `01`-style numbers are used by `list`, pickers, and numeric queries. Same-email accounts share a dim header and only the indented child rows are numbered. Tables adapt to terminal width, truncating the account column and dropping lower-priority columns.
+Rows are ordered active first, then email. The same `01`-style numbers are used by `account list`, pickers, and numeric queries. Same-email accounts share a dim header and only the indented child rows are numbered. Tables adapt to terminal width, truncating the account column and dropping lower-priority columns.
 
-Account tables show `PLAN`, `5H`, `WEEKLY`, `GROUP`, `5H RESET`, and `WEEKLY RESET` when quota data is available. Token expiry, auth method, and last-used date are JSON-only. The `GROUP` column identifies the quota group owning the lower of the displayed `5H`/`WEEKLY` values; `quotaswitch usage` shows every group explicitly.
+Account tables show `PLAN`, `5H`, `WEEKLY`, `GROUP`, `5H RESET`, and `WEEKLY RESET` when quota data is available. Token expiry, auth method, and last-used date are JSON-only. The `GROUP` column identifies the quota group owning the lower of the displayed `5H`/`WEEKLY` values; `quotaswitch account usage` shows every group explicitly.
 
 ## Quota and live views
 
-`list` fetches the current plan and grouped quota summary from the Antigravity Code Assist backend. The quota source uses the project ID cached by `agy`, an `antigravity/cli` User-Agent, and the account's access token; expired access tokens are refreshed in memory through the same OAuth client used by `login`. Results are cached for 60 seconds (or the live interval while a live view is running). Quota failures are non-fatal: the table shows `-` (or cached values marked `*`) and JSON rows carry `usage_error`. Use `list --no-usage` to skip the lookup.
+`account list` fetches the current plan and grouped quota summary from the Antigravity Code Assist backend. The quota source uses the project ID cached by `agy`, an `antigravity/cli` User-Agent, and the account's access token; expired access tokens are refreshed in memory through the same OAuth client used by `login agy`. Results are cached for 60 seconds (or the live interval while a live view is running). Quota failures are non-fatal: the table shows `-` (or cached values marked `*`) and JSON rows carry `usage_error`. Use `account list --no-usage` to skip the lookup.
 
-Use `quotaswitch usage --model gemini-4-neon --json` to sample one pool for the current account. Without `--model`, QuotaSwitch uses the Antigravity selection or defaults to Gemini 4 Neon. The sample labels the model, group, time and provider. Cloud Code is the fallback when AI Code lacks usable windows for that model. A missing window has a null percentage.
+Use `quotaswitch account usage --model gemini-4-neon --json` to sample one pool for the current account. Without `--model`, QuotaSwitch uses the Antigravity selection or defaults to Gemini 4 Neon. The sample labels the model, group, time and provider. Cloud Code is the fallback when AI Code lacks usable windows for that model. A missing window has a null percentage.
 
-Weekly quota below 10% triggers `low_weekly`, matching the session rotation cutoff. At 10% the warning clears. Route new work to another pool when the warning appears. For `model_group_mismatch`, check the model selection and sample again before routing. The gateway records transitions for `quotaswitch health events --json` once per account, group and condition. Reading events acknowledges them.
+Weekly quota below 10% triggers `low_weekly`, matching the session rotation cutoff. At 10% the warning clears. Route new work to another pool when the warning appears. For `model_group_mismatch`, check the model selection and sample again before routing. The gateway records transitions for `quotaswitch ops health events --json` once per account, group and condition. Reading events acknowledges them.
 
-`quotaswitch usage` shows the same grouped quota data as `agy /usage`: `Gemini Models`, `Claude and GPT models`, and any tier-specific group such as Ultra. Each group row has its 5-hour and weekly remaining percentages and reset times. `usage --all` compares every stored account, with a blank line between account blocks; a query selects one account.
+`quotaswitch account usage` shows the same grouped quota data as `agy /usage`: `Gemini Models`, `Claude and GPT models`, and any tier-specific group such as Ultra. Each group row has its 5-hour and weekly remaining percentages and reset times. `account usage --all` compares every stored account, with a blank line between account blocks; a query selects one account.
 
-`list --live`, `switch --live`, and `remove --live` open an interactive view with a 1 Hz repaint and a configurable 5–3600 second refresh (default 60). Arrow/SS3/CSI-u keys, `j`/`k`, PgUp/PgDn, Home/End, and `0-9` row jumps are supported; lone Esc is distinguished from escape sequences. The frame repaints incrementally and reflows on terminal resize.
+`account list --live`, `switch agy --live`, and `account remove --live` open an interactive view with a 1 Hz repaint and a configurable 5–3600 second refresh (default 60). Arrow/SS3/CSI-u keys, `j`/`k`, PgUp/PgDn, Home/End, and `0-9` row jumps are supported; lone Esc is distinguished from escape sequences. The frame repaints incrementally and reflows on terminal resize.
 
-`quotaswitch dash` prints one compact table per pool: Antigravity accounts (5H/weekly and the binding window's reset), Codex OAuth seats with headroom totals, API credit grants ordered by expiry with live `$/d` burn-rate and days-until-expiry depletion/unspent forecasts (highlighted warning banner and row emphasis within 5 days, red within 24h), active `primary` vs `background` routing tier targets (plus live gateway request counters when `:18455` is running), and the local gateway's health. `dash --watch` repaints in place every live refresh interval; `--json dash --watch` emits one envelope per refresh.
+`quotaswitch quota` prints one compact table per pool: Antigravity accounts (5H/weekly and the binding window's reset), Codex OAuth seats with headroom totals, API credit grants ordered by expiry with live `$/d` burn-rate and days-until-expiry depletion/unspent forecasts (highlighted warning banner and row emphasis within 5 days, red within 24h), active `primary` vs `background` routing tier targets (plus live gateway request counters when `:18455` is running), and the local gateway's health. `quota --watch` repaints in place every live refresh interval; `--json dash --watch` emits one envelope per refresh.
 
-`switch --live` switches on Enter and stays open; `remove --live` uses Space to check rows and Enter to remove them. `switch --live` also auto-switches when any fresh named quota group is at 0%, choosing the healthy stored account with the earliest reset. If group data is unavailable, it falls back to the shared summary and model detail. `--live` requires a terminal and cannot be combined with `--json`.
+`switch agy --live` switches on Enter and stays open; `account remove --live` uses Space to check rows and Enter to remove them. `switch agy --live` also auto-switches when any fresh named quota group is at 0%, choosing the healthy stored account with the earliest reset. If group data is unavailable, it falls back to the shared summary and model detail. `--live` requires a terminal and cannot be combined with `--json`.
 
 ## OAuth login
 
-`quotaswitch login` uses the same public OAuth client that Antigravity CLI uses. The client ID and secret are discovered from your installed `agy` binary at runtime; this repository does not embed them. If discovery fails, set `AGY_AUTH_CLIENT_ID` and `AGY_AUTH_CLIENT_SECRET`, or use `--via-agy`. The command prints an authorization URL (and opens a browser when possible), then asks for the authorization code shown at `antigravity.google/oauth-callback`.
+`quotaswitch login agy` uses the same public OAuth client that Antigravity CLI uses. The client ID and secret are discovered from your installed `agy` binary at runtime; this repository does not embed them. If discovery fails, set `AGY_AUTH_CLIENT_ID` and `AGY_AUTH_CLIENT_SECRET`, or use `--via-agy`. The command prints an authorization URL (and opens a browser when possible), then asks for the authorization code shown at `antigravity.google/oauth-callback`.
 
 The flow uses PKCE (`S256`), `access_type=offline`, and `prompt=consent` so Google returns a refresh token. The account is added and activated without deleting the current credential first.
 
 If you prefer to let `agy` handle sign-in:
 
 ```shell
-quotaswitch login --via-agy
+quotaswitch login agy --via-agy
 ```
 
 This saves the current account, runs `agy` in an isolated temporary home with file-based credential storage, and imports the resulting credential only after sign-in succeeds. Your active credential is left untouched if you cancel or sign-in fails.
 
 ## Codex accounts
 
-`quotaswitch codex login` saves and activates the selected OpenAI identity and workspace. Use `quotaswitch codex login --no-activate` to save or renew an inactive account while preserving the live `auth.json` and active selection. Existing matching identities keep their row IDs, aliases, and creation dates. Sign in to the intended workspace when the same email has more than one.
+`quotaswitch login codex` saves and activates the selected OpenAI identity and workspace. Use `quotaswitch login codex --no-activate` to save or renew an inactive account while preserving the live `auth.json` and active selection. Existing matching identities keep their row IDs, aliases, and creation dates. Sign in to the intended workspace when the same email has more than one.
 
 The native store is `os.UserConfigDir()/quotaswitch/codex/accounts.json`: `~/Library/Application Support/quotaswitch/codex/accounts.json` on macOS and `~/.config/quotaswitch/codex/accounts.json` on Linux. `QUOTASWITCH_HOME` (or legacy `AGY_AUTH_HOME`) selects a different config home and isolates Codex storage under its `codex/` directory. Explicit `CODEX_SWITCHER_HOME` overrides that selection for compatibility.
 
-Without an override, an existing `~/.codex-switcher/accounts.json` is used in place until the native store exists. No credentials are automatically copied or deleted. `quotaswitch codex status` prints the selected paths. Codex account and live-auth files contain plaintext OAuth credentials; directories are created with `0700` and writes use `0600` atomic replacement.
+Without an override, an existing `~/.codex-switcher/accounts.json` is used in place until the native store exists. No credentials are automatically copied or deleted. `quotaswitch account status --provider codex` prints the selected paths. Codex account and live-auth files contain plaintext OAuth credentials; directories are created with `0700` and writes use `0600` atomic replacement.
 
-To retire Codex Switcher, quit it and pause any quota watchers, privately back up its account store and the live Codex auth file, then copy the account store to the native path with the same restrictive permissions. Verify the inventory with `quotaswitch codex list --no-sync --no-usage` before restarting the watcher. Keep the original as rollback data until the new setup is verified.
+To retire Codex Switcher, quit it and pause any quota watchers, privately back up its account store and the live Codex auth file, then copy the account store to the native path with the same restrictive permissions. Verify the inventory with `quotaswitch account list --provider codex --no-sync --no-usage` before restarting the watcher. Keep the original as rollback data until the new setup is verified.
 
-For bulk renewal, process inactive accounts first. A running Codex app can keep older active-account tokens in memory, and later live-auth reconciliation can overwrite tokens saved by `--no-activate` for that same identity. Switch away before renewing the active account, or stage its login in isolated storage and coordinate final activation with a normal `quotaswitch codex switch <account> --relaunch`. `--no-activate` does not reload the running app.
+For bulk renewal, process inactive accounts first. A running Codex app can keep older active-account tokens in memory, and later live-auth reconciliation can overwrite tokens saved by `--no-activate` for that same identity. Switch away before renewing the active account, or stage its login in isolated storage and coordinate final activation with a normal `quotaswitch switch codex <account> --relaunch`. `--no-activate` does not reload the running app.
 
 ## Pooling subscriptions in one Codex instance
 
@@ -117,13 +117,13 @@ The `:18455` gateway classifies requests into `primary` (interactive architectur
 
 - **`primary`:** Automatic routing prefers the highest-headroom OAuth seat unless the pooled burn forecast shows unused credits expiring within 14 days. In that case it uses the earliest eligible grants in order, then falls back to OAuth. Primary profiles and Codex-only model names use `gpt-5.4` on API keys.
 - **`background`:** Drains soonest-expiring OpenAI promotional API credits first (`gpt-5.4-mini`, round-robined within a 24h expiry bucket), then automatically falls back to secondary Flash/mini OAuth seats (`gpt-6-astra` / `gemini-3.8-flash-low`) before touching active primary Opus/Pro/Neon seats.
-- Inspect live tier targets and counters via `GET /v1/routing` (or `/healthz`) and `quotaswitch dash`. Every routed response emits `X-Quotaswitch-{Provider,Account,Account-ID,Auth,Tier,Model}`.
+- Inspect live tier targets and counters via `GET /v1/routing` (or `/healthz`) and `quotaswitch quota`. Every routed response emits `X-Quotaswitch-{Provider,Account,Account-ID,Auth,Tier,Model}`.
 
-While the Desktop gateway is enabled, automatic Antigravity rotation preserves your model selection and leaves account failover to the gateway. This prevents the native Claude→Gemini waterfall from replacing GPT selections or restarting Desktop. Codex rotation under `--provider=all` continues until Codex pooling is also enabled. `rotate --force` still explicitly rotates the native account, without choosing a different model. Disabling the gateway restores normal Antigravity rotation on the next watcher cycle.
+While the Desktop gateway is enabled, automatic Antigravity rotation preserves your model selection and leaves account failover to the gateway. This prevents the native Claude→Gemini waterfall from replacing GPT selections or restarting Desktop. Codex rotation under `--provider=all` continues until Codex pooling is also enabled. `ops rotate --force` still explicitly rotates the native account, without choosing a different model. Disabling the gateway restores normal Antigravity rotation on the next watcher cycle.
 
 ```bash
 quotaswitch gateway status    # settings, LaunchAgent, health, pooled account counts
-quotaswitch service restart --role gateway  # restart only the gateway LaunchAgent
+quotaswitch ops service restart --role gateway  # restart only the gateway LaunchAgent
 quotaswitch gateway models    # model IDs and which pool serves each
 quotaswitch gateway disable   # remove settings keys and LaunchAgent
 ```
@@ -132,7 +132,7 @@ On macOS, gateway completions go to `~/Library/Application Support/quotaswitch/g
 
 Authenticated `GET /v1/metrics` returns per-route counts and timing percentiles. `ttfb_p50_ms` and `ttfb_p95_ms` measure first-byte latency. `p50_ms` and `p95_ms` cover the entire request. Counts and the last 256 timing samples per route persist in `gateway_metrics.json` across restarts.
 
-The watcher retries a forbidden ignite request at the next quota reset for that account and group, or after five hours if the reset is unknown. Use `ignite --force` to retry sooner.
+The watcher retries a forbidden ignite request at the next quota reset for that account and group, or after five hours if the reset is unknown. Use `ops ignite --force` to retry sooner.
 
 The standalone `agy` CLI 1.5.3 does not read Desktop's `~/.antigravity/settings.json`. Use its gateway environment overrides to discover and select pooled models (substitute your configured URL/key if changed):
 
@@ -166,17 +166,17 @@ Read `quotaswitch codex summary --json` before dispatch. Under `data.oauth`, `he
 
 ### Prepare or launch a new Orca / ACP session
 
-`quotaswitch prepare-session` handles both explicit model/agent pins and subscription-only Orca worker routing:
+`quotaswitch ops prepare-session` handles both explicit model/agent pins and subscription-only Orca worker routing:
 
 1. **Explicit Antigravity ACP model pin (`--model <id>`):**
-   Run `quotaswitch prepare-session --model gemini-4-neon --session job-42 --readonly --json` to preview. Neon and Carbon use `gemini`, Claude and ACP GPT use `3p`. Both windows must be present and fresh within two minutes. The lower percentage controls selection. Switch from Ultra below 10% to Free at 20% or more. Return to Ultra at 25%. Explicit model pins never fall back across providers or rewrite `--model`. The command checks the shared CLI identity and never restarts Desktop:
+   Run `quotaswitch ops prepare-session --model gemini-4-neon --session job-42 --readonly --json` to preview. Neon and Carbon use `gemini`, Claude and ACP GPT use `3p`. Both windows must be present and fresh within two minutes. The lower percentage controls selection. Switch from Ultra below 10% to Free at 20% or more. Return to Ultra at 25%. Explicit model pins never fall back across providers or rewrite `--model`. The command checks the shared CLI identity and never restarts Desktop:
    - Omit `--readonly` immediately before launching a new process. Queue on a nonzero exit, including missing quota, a changed identity, a busy lease, or a running `agy` process that would require a cross-account switch.
-   - On success start the child and verify its identity against `data.account_alias`. Within 60 seconds run `quotaswitch prepare-session confirm <lease_id> --session job-42 --json` with the returned `data.lease_id`.
-   - If launch fails, run `quotaswitch prepare-session rollback <lease_id> --session job-42 --json` within the same lease. A changed login, running process, expired lease, or different session prevents restoring the previous account.
+   - On success start the child and verify its identity against `data.account_alias`. Within 60 seconds run `quotaswitch ops prepare-session confirm <lease_id> --session job-42 --json` with the returned `data.lease_id`.
+   - If launch fails, run `quotaswitch ops prepare-session rollback <lease_id> --session job-42 --json` within the same lease. A changed login, running process, expired lease, or different session prevents restoring the previous account.
 
 2. **Explicit Codex selection**
 
-   Run `quotaswitch prepare-session --agent codex --readonly --json` to check pooled Codex OAuth. The default model is `gpt-6.3-astra` with `xhigh` effort. QuotaSwitch prefers seats with a five-hour window and falls back to weekly-only seats when needed.
+   Run `quotaswitch ops prepare-session --agent codex --readonly --json` to check pooled Codex OAuth. The default model is `gpt-6.3-astra` with `xhigh` effort. QuotaSwitch prefers seats with a five-hour window and falls back to weekly-only seats when needed.
 
 3. **Automatic selection and launch**
 
@@ -190,12 +190,12 @@ Read `quotaswitch codex summary --json` before dispatch. Under `data.oauth`, `he
 
    ```shell
    # Preview automatic pool selection for hard vs coding vs creative work
-   quotaswitch prepare-session --auto --work hard --readonly --json
-   quotaswitch prepare-session --auto --work coding --readonly --json
-   quotaswitch prepare-session --auto --work creative --readonly --json
+   quotaswitch ops prepare-session --auto --work hard --readonly --json
+   quotaswitch ops prepare-session --auto --work coding --readonly --json
+   quotaswitch ops prepare-session --auto --work creative --readonly --json
 
    # Launch a hard task through Orca
-   quotaswitch prepare-session launch --auto --work hard --session item-123-hard --json -- \
+   quotaswitch ops prepare-session launch --auto --work hard --session item-123-hard --json -- \
      orchestration worker-start --environment local --worktree new-child --name task-hard --spec-file ./spec.md --json
    ```
 
@@ -205,19 +205,19 @@ Use one shared QuotaSwitch home on the host. All launchers must follow the lease
 
 ### Recover idle pre-switch Orca `agy acp` sessions (opt-in)
 
-An already-running `agy acp` process keeps the credential it loaded at startup in memory until that process exits. `quotaswitch status` warns whenever running `agy acp` processes predate the last account switch (`stale_agy` / `stale_agy_pids`).
+An already-running `agy acp` process keeps the credential it loaded at startup in memory until that process exits. `quotaswitch account status` warns whenever running `agy acp` processes predate the last account switch (`stale_agy` / `stale_agy_pids`).
 
 To recycle **only confirmed-idle** pre-switch Orca `agy acp` processes without restarting Orca or disturbing active work:
 
 ```shell
 # Preview which pre-switch agy acp PIDs are confirmed idle vs skipped (zero mutations)
-quotaswitch status --recover-idle-agy --dry-run
+quotaswitch account status --recover-idle-agy --dry-run
 
 # Gracefully terminate confirmed-idle pre-switch Orca agy acp sessions (SIGTERM)
-quotaswitch status --recover-idle-agy
+quotaswitch account status --recover-idle-agy
 
 # Or combine with switch / rotate
-quotaswitch rotate --recover-idle-agy
+quotaswitch ops rotate --recover-idle-agy
 ```
 
 Safety guarantees (strictly opt-in, OFF by default):
@@ -227,55 +227,64 @@ Safety guarantees (strictly opt-in, OFF by default):
 
 ### Refresh background LaunchAgents after upgrades
 
-On macOS, `make install` performs an atomic binary swap in `$(PREFIX)/bin` and automatically runs `quotaswitch service restart --if-loaded --binary $(PREFIX)/bin/quotaswitch` so loaded `com.lfan.quotaswitch-autoswitch` and `com.lfan.quotaswitch-gateway` LaunchAgents are kickstarted onto the new binary:
+On macOS, `make install` performs an atomic binary swap in `$(PREFIX)/bin` and automatically runs `quotaswitch ops service restart --if-loaded --binary $(PREFIX)/bin/quotaswitch` so loaded `com.lfan.quotaswitch-autoswitch` and `com.lfan.quotaswitch-gateway` LaunchAgents are kickstarted onto the new binary:
 
 ```shell
-quotaswitch service status               # inspect loaded LaunchAgents
-quotaswitch service restart --dry-run    # preview loaded LaunchAgents that would be kickstarted
-quotaswitch service restart              # kickstart loaded LaunchAgents
+quotaswitch ops service status               # inspect loaded LaunchAgents
+quotaswitch ops service restart --dry-run    # preview loaded LaunchAgents that would be kickstarted
+quotaswitch ops service restart              # kickstart loaded LaunchAgents
 ```
 
 ### Read local health transitions
 
-Run `quotaswitch health events --json` from one consumer. Successful output acknowledges `data.events` in the local health file. Empty polls return an empty list. Auth failures isolate a seat. The gateway's minute sampler retries once after at least a minute, skips refresh of an active Codex seat in use, and reports `reauth_needed` after rejection. Network errors are separate. Recovery clears the incident. Positive balances emit one reminder in each 7-, 3- and 1-day window, rounding remaining days up.
+Run `quotaswitch ops health events --json` from one consumer. Successful output acknowledges `data.events` in the local health file. Empty polls return an empty list. Auth failures isolate a seat. The gateway's minute sampler retries once after at least a minute, skips refresh of an active Codex seat in use, and reports `reauth_needed` after rejection. Network errors are separate. Recovery clears the incident. Positive balances emit one reminder in each 7-, 3- and 1-day window, rounding remaining days up.
 
-Run `quotaswitch health probe --listen 127.0.0.1:18455 --json` from the host supervisor every minute. For a custom gateway credential inject `QUOTASWITCH_GATEWAY_API_KEY` through the supervisor's secret store. The probe checks `HEAD /healthz` and authenticated `GET /v1/routing` without inference. Inspect `healthz`, `authenticated_routing`, `health_write_failed` and `oauth_candidates` separately. Zero candidates means pause dispatch. Any supervisor restart policy should verify service ownership and require three consecutive liveness failures. The probe itself never restarts a process.
+Run `quotaswitch ops health probe --listen 127.0.0.1:18455 --json` from the host supervisor every minute. For a custom gateway credential inject `QUOTASWITCH_GATEWAY_API_KEY` through the supervisor's secret store. The probe checks `HEAD /healthz` and authenticated `GET /v1/routing` without inference. Inspect `healthz`, `authenticated_routing`, `health_write_failed` and `oauth_candidates` separately. Zero candidates means pause dispatch. Any supervisor restart policy should verify service ownership and require three consecutive liveness failures. The probe itself never restarts a process.
 
 ## Command changes
 
-Existing account files, credentials, aliases and saved live intervals stay in place. Change scripts before upgrading. Removed commands exit with usage code 2.
+Use `quotaswitch --help` for daily tasks. Run `quotaswitch help all` for the full menu, then `quotaswitch help ops rotate` or `quotaswitch account list --help` for details.
 
-| Previous command | Use now |
+Change scripts, automation prompts and service arguments together with the binary. The credential files, current and previous account IDs, aliases and live interval stay in place. To roll back, restore the preceding scripts and service arguments with their matching binary.
+
+| Previous command after `quotaswitch` | Use now |
 | --- | --- |
-| `ls`, `use`, `rm` | `list`, `switch`, `remove` |
-| `codex ls`, `codex use`, `codex credit` | `codex list`, `codex switch`, `codex credits` |
-| `current` | `status`. In JSON check `data.current` for null. A missing sign-in can return success with a null identity. |
-| `alias list` | `list --no-sync --no-usage`. Read `data.accounts[].alias` in JSON. |
-| `config live` | `config` with the same optional `--interval <seconds>` |
-| `gateway setup` | `gateway enable` with the same client and options |
-| `gateway restart` | `service restart --role gateway`. The role matters because `service restart` defaults to all services. |
-| `daemon` | `service` |
-| `codex billing` | Use the provider's billing page for subscription details. `codex credits` still handles API credit limits. |
-| `report-issue` | Use the repository issue page. Review any diagnostics and remove secrets and personal data first. |
+| `dash` | `quota` |
+| `login`, `switch` or `use` | `login agy`, `switch agy` |
+| `codex login`, `codex switch` or `codex use` | `login codex`, `switch codex` |
+| `list` or `ls`, `usage`, `add`, `remove` or `rm`, `alias set/clear`, `status`, `import`, `export`, `clean` | Prefix the long spelling with `account` |
+| `codex list` or `codex ls`, `codex usage` | `account list --provider codex`, `account usage --provider codex` |
+| `current` | `account status`. Check `data.current` even on success. A signed-out user can get exit 0 and null. |
+| `alias list` | `account list --no-sync --no-usage`. Read `data.accounts[].alias`. |
+| `path` or `paths` | `account path` |
+| `rotate`, `ignite` or `warmup`, `prepare-session`, `service` or `daemon`, `health`, `update`, `probe`, `savings` | Prefix the first spelling in each pair with `ops`, e.g. `ops prepare-session launch` |
+| `codex warmup --all` | `ops ignite --provider codex` for eligible OAuth windows only. Preview with `--dry-run`. To target one seat, specify its name. No API-key warmups. JSON lists `data.ignited` and `data.errors`. |
+| `codex add`, `codex status` | `account add --provider codex`, `account status --provider codex`. Codex status exposes `data.active`. |
+| `codex rotate` | `ops rotate --provider codex` |
+| `config` or `config live` | `ops config` with the same optional `--interval <seconds>` |
+| `service status --role rotate` | `ops service status --role autoswitch`. Use that role for restart too. |
+| `gateway setup`, `gateway restart` | `gateway enable`, `ops service restart --role gateway` |
+| `codex credit`, `codex billing` | `codex credits` for API credit limits. See the provider billing page for subscription details. |
+| `report-issue` | Review a sanitized draft and submit manually on the repository issue page. |
 
-`warmup` and `paths` still work as aliases for `ignite` and `path`. Combined JSON reports (`list` and `usage` with `--provider all`) return an error on an unreadable registry or malformed Codex store so automation can distinguish failure from an empty pool.
+Use the `quotaswitch` executable. Removed commands return usage error 2. Combined list and usage reports with `--provider all` fail on unreadable or malformed stores. Treat nonzero exits as failures before reading `data`. For quota decisions also check each row’s `usage_error` and freshness.
 
 ## Updates
 
-Only `update`, `update --check` and `version --check` fetch release metadata from GitHub. The two check commands never install. `update --check --json` reports `auto_update_enabled: false`. Background workers, update locks, and automatic release checks have been removed. Previous opt-out variables and local update caches are unnecessary and can stay in place.
+Only `ops update`, `ops update --check` and `version --check` fetch release metadata from GitHub. The two check commands never install. `ops update --check --json` reports `auto_update_enabled: false`. Background workers, update locks, and automatic release checks have been removed. Previous opt-out variables and local update caches are unnecessary and can stay in place.
 
-`quotaswitch update` installs writable standalone releases on supported Unix systems after verifying the SHA-256 checksum, or invokes npm for writable npm installs. Managed and unsupported installations print manual instructions. Restart long-running instances after an update.
+`quotaswitch ops update` installs writable standalone releases on supported Unix systems after verifying the SHA-256 checksum, or invokes npm for writable npm installs. Managed and unsupported installations print manual instructions. Restart long-running instances after an update.
 
 ## JSON output
 
-`list`, `add`, `login`, `switch`, `rotate`, `remove`, `status`, `usage`, `config`, `import`, `export`, `path`, and `version` support `--json`. Every response is one versioned envelope on stdout; warnings go to stderr.
+Pass `--json` for one versioned envelope on stdout. Warnings go to stderr. With `quota --watch --json`, each refresh prints one envelope.
 
-Example (`quotaswitch list --json`):
+Example (`quotaswitch account list --json`):
 
 ```json
 {
   "schema_version": 1,
-  "command": "list",
+  "command": "account.list",
   "data": {
     "accounts": [
       {
@@ -320,18 +329,18 @@ Usage and operation errors use the same envelope:
 ```json
 {
   "schema_version": 1,
-  "command": "list",
+  "command": "account.list",
   "error": {
     "code": "usage",
     "message": "list takes no arguments",
-    "hint": "Run `quotaswitch list --help` for help and examples."
+    "hint": "Run `quotaswitch account list --help` for help and examples."
   }
 }
 ```
 
-`command` is always the canonical command name, even when an alias is used. `plan` and `usage` are omitted when quota data is unavailable. `usage_error` carries a short stable code (`missing_auth`, `auth`, `forbidden`, `unsupported`, `timeout`, `network`, `invalid_response`, `refresh_failed`, or `http_<status>`); `usage.stale: true` marks cached values retained after a failed refresh. Each `five_hour`/`weekly` window may include a `group` field naming the quota group that supplied the limiting value.
+`command` identifies the operation, for example `account.usage` for either provider. `plan` and `usage` are omitted when quota data is unavailable. `usage_error` carries a short stable code (`missing_auth`, `auth`, `forbidden`, `unsupported`, `timeout`, `network`, `invalid_response`, `refresh_failed`, or `http_<status>`); `usage.stale: true` marks cached values retained after a failed refresh. Each `five_hour`/`weekly` window may include a `group` field naming the quota group that supplied the limiting value.
 
-`usage --json` returns `account`, `email`, `plan`, `updated_at`, `sample` and `groups` under `data`. The `sample` includes `model`, `model_source`, `expected_group`, `sampled_group`, `source`, `sampled_at`, `fallback`, `warnings` and two windows, `five_hour` and `weekly`. Each window includes `status` (`ok` or `missing`), `remaining_percent` and, when present, `bucket_id` and `resets_at`. Both windows share the sample’s group, source and timestamp. Each group has a `name`, `model_group`, `description`, and `buckets`; each bucket has `id`, `name`, `window` (`5h`/`weekly`), `remaining_fraction`, `remaining_percent`, and `reset_time`. `usage --all --json` returns an `accounts` array with the same group data plus `usage_error`. `config live --json` returns `live_interval_seconds`.
+`account usage --json` returns `account`, `email`, `plan`, `updated_at`, `sample` and `groups` under `data`. The `sample` includes `model`, `model_source`, `expected_group`, `sampled_group`, `source`, `sampled_at`, `fallback`, `warnings` and two windows, `five_hour` and `weekly`. Each window includes `status` (`ok` or `missing`), `remaining_percent` and, when present, `bucket_id` and `resets_at`. Both windows share the sample’s group, source and timestamp. Each group has a `name`, `model_group`, `description`, and `buckets`; each bucket has `id`, `name`, `window` (`5h`/`weekly`), `remaining_fraction`, `remaining_percent`, and `reset_time`. `account usage --all --json` returns an `accounts` array with the same group data plus `usage_error`. `ops config --json` returns `live_interval_seconds`.
 
 Stable error codes include `usage`, `account_not_found`, `ambiguous_query`, `previous_not_found`, `credential_not_found`, `credential_error`, `credential_write_failed`, `backup_error`, `registry_error`, `state_uncertain`, `oauth_error`, `quota_error`, `import_failed`, `invalid_credential`, `export_failed`, `clean_failed`, `confirmation_required`, `confirmation_declined`, `selection_failed`, `input_error`, `agy_not_found`, `state_conflict`, `update_check_failed`, and `output_error`.
 
@@ -367,7 +376,7 @@ Usage errors print `error:`, the command's `Usage:` block, and a `hint:` on stde
 - `quotaswitch` is unofficial and can break when Antigravity changes its credential format or OAuth client.
 - Plan and quota display depend on undocumented Code Assist endpoints. If an endpoint or project context changes, the command reports a stable quota error or unavailable row instead of failing the account list; `--no-usage` skips the lookup.
 - Per-model IDs are provider-specific and may change when Antigravity updates its catalog.
-- The direct OAuth flow targets personal Google accounts (`auth_method: consumer`). For enterprise or custom sign-in flows, sign in with `agy` first and use `quotaswitch add`.
+- The direct OAuth flow targets personal Google accounts (`auth_method: consumer`). For enterprise or custom sign-in flows, sign in with `agy` first and use `quotaswitch account add`.
 - Account snapshots and active-credential backups are encrypted with a local key file, not with your OS login keyring. Protect `encryption.key` and back it up separately; losing it makes the snapshots unrecoverable.
 - Exported credential files are intentionally plaintext. Delete them after use.
 - The keyring is protected by your OS login keyring. On Linux, a locked or unresponsive keyring falls back to the file mirror after a short timeout.

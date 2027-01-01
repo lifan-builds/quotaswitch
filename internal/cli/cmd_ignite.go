@@ -50,7 +50,7 @@ type igniteReport struct {
 }
 
 func (a *App) cmdIgnite(args []string) int {
-	fs := a.newFlagSet("ignite")
+	fs := a.newFlagSet("ops ignite")
 	provider := fs.String("provider", "all", "provider pool to ignite: agy, codex, or all")
 	force := fs.Bool("force", false, "ignite even when windows are already ticking or recently ignited")
 	dryRun := fs.Bool("dry-run", false, "report untouched 100% windows without sending requests")
@@ -58,14 +58,14 @@ func (a *App) cmdIgnite(args []string) int {
 		return code
 	}
 	if fs.NArg() > 1 {
-		return a.usageFor("ignite", "ignite accepts at most one account query")
+		return a.usageFor("ops ignite", "ignite accepts at most one account query")
 	}
 
 	prov := strings.ToLower(strings.TrimSpace(*provider))
 	switch prov {
 	case "agy", "codex", "all":
 	default:
-		return a.usageFor("ignite", "provider must be 'agy', 'codex', or 'all'")
+		return a.usageFor("ops ignite", "provider must be 'agy', 'codex', or 'all'")
 	}
 
 	query := ""
@@ -382,7 +382,10 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 		return false
 	}
 	gate, gateStatus := a.CodexStore.OAuthGate(now)
-	if !force && gateStatus == codex.OAuthPoolStatusDisabled {
+	if gateStatus == codex.OAuthPoolStatusDisabled {
+		if force && report.Provider == "codex" {
+			report.Errors = append(report.Errors, igniteItem{Provider: "codex", Group: "Codex", Status: "error", Error: codex.ErrCodexOAuthDisabled.Error()})
+		}
 		return false
 	}
 	data, err := a.CodexStore.Load()
@@ -403,7 +406,7 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 		if rErr != nil {
 			return false
 		}
-		if resolved.AuthMode != codex.AuthModeAPIKey && (force || gate.AllowsSeat(*resolved, now)) {
+		if resolved.AuthMode != codex.AuthModeAPIKey && gate.AllowsSeat(*resolved, now) {
 			targets = []codex.StoredAccount{*resolved}
 		}
 	} else {
@@ -411,7 +414,7 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 			if acct.AuthMode == codex.AuthModeAPIKey {
 				continue
 			}
-			if !force && !gate.AllowsSeat(acct, now) {
+			if !gate.AllowsSeat(acct, now) {
 				continue
 			}
 			targets = append(targets, acct)

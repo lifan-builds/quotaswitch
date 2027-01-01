@@ -220,7 +220,7 @@ type DryRunPlan struct {
 	ReferenceBankModels int    `json:"reference_bank_models"`
 }
 
-// Report is the top-level structured output of `quotaswitch probe`.
+// Report is the top-level structured output of `quotaswitch ops probe`.
 type Report struct {
 	Verdict           string              `json:"verdict"`
 	Confidence        float64             `json:"confidence"`

@@ -13,8 +13,7 @@
     "url": "https://github.com/lifan-builds/quotaswitch/issues"
   },
   "bin": {
-    "quotaswitch": "npm/bin/quotaswitch.js",
-    "agy-auth": "npm/bin/quotaswitch.js"
+    "quotaswitch": "npm/bin/quotaswitch.js"
   },
   "files": [
     "npm/",

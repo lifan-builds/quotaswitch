@@ -39,7 +39,7 @@ func staleAgyWarningText(proc agyProcessSummary) string {
 		return ""
 	}
 	if proc.StaleACP > 0 {
-		return fmt.Sprintf("%d running agy session(s) (%d `agy acp`) predate the last account switch and keep the old account in memory; reload idle Orca sessions (or run `quotaswitch status --recover-idle-agy`) after active turns finish", proc.Stale, proc.StaleACP)
+		return fmt.Sprintf("%d running agy session(s) (%d `agy acp`) predate the last account switch and keep the old account in memory; reload idle Orca sessions (or run `quotaswitch account status --recover-idle-agy`) after active turns finish", proc.Stale, proc.StaleACP)
 	}
 	return fmt.Sprintf("%d running agy process(es) predate the last account switch and keep the old account in memory; restart idle agy sessions", proc.Stale)
 }

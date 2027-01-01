@@ -19,7 +19,7 @@ import (
 )
 
 func (a *App) cmdLogin(args []string) int {
-	fs := a.newFlagSet("login")
+	fs := a.newFlagSet("login agy")
 	alias := fs.String("alias", "", "short name used by switch/remove queries")
 	authMethod := fs.String("auth-method", "consumer", "stored auth_method value")
 	noBrowser := fs.Bool("no-browser", false, "only print the authorization URL")
@@ -31,11 +31,11 @@ func (a *App) cmdLogin(args []string) int {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("login", "login takes no positional arguments")
+		return a.usageFor("login agy", "login takes no positional arguments")
 	}
 	if *alias != "" {
 		if err := registry.ValidateAlias(*alias); err != nil {
-			return a.usageFor("login", "%s", err)
+			return a.usageFor("login agy", "%s", err)
 		}
 	}
 	if *viaAgy {
@@ -136,7 +136,7 @@ func (a *App) loginOAuth(alias, authMethod string, noBrowser, activate bool) int
 
 func (a *App) loginViaAgy(alias, agyPath string) int {
 	if !a.TTY {
-		return a.usageFor("login", "--via-agy requires an interactive terminal; use the default OAuth flow instead")
+		return a.usageFor("login agy", "--via-agy requires an interactive terminal; use the default OAuth flow instead")
 	}
 	if read, err := a.Storage.Read(); err == nil {
 		if result, err := a.Store.Upsert(read.Raw, "", true); err == nil {
@@ -153,7 +153,7 @@ func (a *App) loginViaAgy(alias, agyPath string) int {
 		binary = found
 	}
 	if a.StdinFile == nil || a.StdoutFile == nil || a.StderrFile == nil {
-		return a.usageFor("login", "interactive terminal unavailable for --via-agy")
+		return a.usageFor("login agy", "interactive terminal unavailable for --via-agy")
 	}
 
 	home, err := os.MkdirTemp("", "quotaswitch-login-*")
@@ -180,7 +180,7 @@ func (a *App) loginViaAgy(alias, agyPath string) int {
 		raw, err = os.ReadFile(tokenPath)
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		return a.failCode("credential_not_found", "Your previous active account was not changed. Run `quotaswitch list` to verify it.", "agy did not leave a credential in the isolated login directory")
+		return a.failCode("credential_not_found", "Your previous active account was not changed. Run `quotaswitch account list` to verify it.", "agy did not leave a credential in the isolated login directory")
 	}
 	if err != nil {
 		return a.failCode("credential_error", "Your previous active account was not changed. Check temporary directory permissions.", "could not read the isolated agy credential")
@@ -267,12 +267,12 @@ func (a *App) activateSavedAccount(raw []byte, id string) (agy.WriteReport, int)
 	report := a.Storage.Write(raw)
 	if !report.OK() {
 		if errors.Is(report.Error(), agy.ErrBackup) {
-			return report, a.failCode("backup_error", fmt.Sprintf("The account is saved. Fix backup permissions and run `quotaswitch switch %s`.", id), "could not back up the current agy credential")
+			return report, a.failCode("backup_error", fmt.Sprintf("The account is saved. Fix backup permissions and run `quotaswitch switch agy %s`.", id), "could not back up the current agy credential")
 		}
-		return report, a.failCode("state_uncertain", fmt.Sprintf("Run `quotaswitch switch %s` after fixing credential storage.", id), "the account was saved but its credential could not be activated")
+		return report, a.failCode("state_uncertain", fmt.Sprintf("Run `quotaswitch switch agy %s` after fixing credential storage.", id), "the account was saved but its credential could not be activated")
 	}
 	if err := a.Store.Activate(id); err != nil {
-		return report, a.failCode("state_uncertain", "Run `quotaswitch list` to verify the active account.", "the credential was written but the registry could not be updated")
+		return report, a.failCode("state_uncertain", "Run `quotaswitch account list` to verify the active account.", "the credential was written but the registry could not be updated")
 	}
 	return report, 0
 }

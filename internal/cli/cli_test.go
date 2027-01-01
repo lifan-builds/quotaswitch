@@ -126,7 +126,7 @@ func addSecondAccount(t *testing.T, env *testEnv, email, subject, refresh, alias
 		t.Fatal(err)
 	}
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"import", path, "--alias", alias}); code != 0 {
+	if code := app.Run([]string{"account", "import", path, "--alias", alias}); code != 0 {
 		t.Fatalf("import %s exit = %d, stderr = %s", alias, code, errOut)
 	}
 }
@@ -136,7 +136,7 @@ func TestAllProviderReports(t *testing.T) {
 	for _, command := range []string{"list", "usage"} {
 		app, out, stderr := env.app("")
 		app.CodexStore = store
-		if code := app.Run([]string{command, "--provider=all", "--json"}); code != 0 {
+		if code := app.Run([]string{"account", command, "--provider=all", "--json"}); code != 0 {
 			t.Fatalf("%s exit=%d stderr=%s", command, code, stderr)
 		}
 		doc := decodeTestEnvelope(t, out)
@@ -151,7 +151,7 @@ func TestCLILifecycle(t *testing.T) {
 	env := newTestEnv(t, true)
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "personal"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "personal"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "Added account") {
@@ -159,11 +159,11 @@ func TestCLILifecycle(t *testing.T) {
 	}
 
 	app, out, _ = env.app("")
-	if code := app.Run([]string{"list", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "list", "--json"}); code != 0 {
 		t.Fatalf("list exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
-	if envelope.SchemaVersion != 1 || envelope.Command != "list" || envelope.Error != nil {
+	if envelope.SchemaVersion != 1 || envelope.Command != "account.list" || envelope.Error != nil {
 		t.Fatalf("unexpected list envelope: %+v", envelope)
 	}
 	var listPayload struct {
@@ -184,7 +184,7 @@ func TestCLILifecycle(t *testing.T) {
 	}
 
 	app, _, _ = env.app("")
-	if code := app.Run([]string{"switch", "1"}); code != 0 {
+	if code := app.Run([]string{"switch", "agy", "1"}); code != 0 {
 		t.Fatalf("switch exit = %d", code)
 	}
 	if runtime.GOOS != "windows" {
@@ -198,13 +198,13 @@ func TestCLILifecycle(t *testing.T) {
 	}
 
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"alias", "set", "1", "work"}); code != 0 {
+	if code := app.Run([]string{"account", "alias", "set", "1", "work"}); code != 0 {
 		t.Fatalf("alias exit = %d, stderr = %s", code, errOut)
 	}
 
 	exportDir := filepath.Join(env.dir, "export")
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"export", "--dir", exportDir}); code != 0 {
+	if code := app.Run([]string{"account", "export", "--dir", exportDir}); code != 0 {
 		t.Fatalf("export exit = %d, stderr = %s", code, errOut)
 	}
 	entries, err := os.ReadDir(exportDir)
@@ -218,16 +218,16 @@ func TestCLILifecycle(t *testing.T) {
 
 	// Flags after the positional argument must still parse.
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"import", exported, "--alias", "imported"}); code != 0 {
+	if code := app.Run([]string{"account", "import", exported, "--alias", "imported"}); code != 0 {
 		t.Fatalf("import exit = %d, stderr = %s", code, errOut)
 	}
 
 	app, out, _ = env.app("")
-	if code := app.Run([]string{"--json", "list"}); code != 0 {
+	if code := app.Run([]string{"--json", "account", "list"}); code != 0 {
 		t.Fatalf("list exit = %d", code)
 	}
 	envelope = decodeTestEnvelope(t, out)
-	if envelope.Command != "list" {
+	if envelope.Command != "account.list" {
 		t.Fatalf("command = %q", envelope.Command)
 	}
 	listPayload.Accounts = nil
@@ -239,7 +239,7 @@ func TestCLILifecycle(t *testing.T) {
 	}
 
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"remove", "--all", "--yes", "--logout"}); code != 0 {
+	if code := app.Run([]string{"account", "remove", "--all", "--yes", "--logout"}); code != 0 {
 		t.Fatalf("remove exit = %d, stderr = %s", code, errOut)
 	}
 	if _, err := os.Stat(env.tokenPath); !os.IsNotExist(err) {
@@ -247,7 +247,7 @@ func TestCLILifecycle(t *testing.T) {
 	}
 
 	app, out, _ = env.app("")
-	if code := app.Run([]string{"list"}); code != 0 {
+	if code := app.Run([]string{"account", "list"}); code != 0 {
 		t.Fatalf("list exit = %d", code)
 	}
 	if !strings.Contains(out.String(), "No accounts yet") {
@@ -258,14 +258,14 @@ func TestCLILifecycle(t *testing.T) {
 func TestSwitchPrevious(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
 
 	store := registry.NewStore(env.storeDir)
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"switch", "second", "--json"}); code != 0 {
+	if code := app.Run([]string{"switch", "agy", "second", "--json"}); code != 0 {
 		t.Fatalf("switch exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -288,7 +288,7 @@ func TestSwitchPrevious(t *testing.T) {
 	previousID := reg.Previous
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"switch", "-", "--json"}); code != 0 {
+	if code := app.Run([]string{"switch", "agy", "-", "--json"}); code != 0 {
 		t.Fatalf("switch - exit = %d, stderr = %s", code, errOut)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -310,12 +310,12 @@ func TestSwitchPrevious(t *testing.T) {
 func TestSwitchPreviousMissing(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"switch", "-", "--json"}); code != 1 {
+	if code := app.Run([]string{"switch", "agy", "-", "--json"}); code != 1 {
 		t.Fatalf("switch - exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -327,7 +327,7 @@ func TestSwitchPreviousMissing(t *testing.T) {
 func TestSwitchAmbiguousPicker(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -335,7 +335,7 @@ func TestSwitchAmbiguousPicker(t *testing.T) {
 	app, out, errOut := env.app("2\n")
 	app.TTY = true
 	app.Usage = &testUsageProvider{snapshot: usageSnapshot()}
-	if code := app.Run([]string{"switch", "example.com"}); code != 0 {
+	if code := app.Run([]string{"switch", "agy", "example.com"}); code != 0 {
 		t.Fatalf("switch exit = %d, stderr = %s", code, errOut)
 	}
 	for _, want := range []string{"Select an account to activate", "PLAN", "WEEKLY RESET", "Gemini Models", "01", "02", "Switched to second"} {
@@ -348,7 +348,7 @@ func TestSwitchAmbiguousPicker(t *testing.T) {
 func TestSwitchNoQueryPickerUsage(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -356,7 +356,7 @@ func TestSwitchNoQueryPickerUsage(t *testing.T) {
 	app, out, errOut := env.app("2\n")
 	app.TTY = true
 	app.Usage = &testUsageProvider{snapshot: usageSnapshot()}
-	if code := app.Run([]string{"switch"}); code != 0 {
+	if code := app.Run([]string{"switch", "agy"}); code != 0 {
 		t.Fatalf("switch exit = %d, stderr = %s", code, errOut)
 	}
 	for _, want := range []string{"PLAN", "5H", "WEEKLY", "GROUP", "WEEKLY RESET", "Gemini Models", "Switched to second"} {
@@ -369,13 +369,13 @@ func TestSwitchNoQueryPickerUsage(t *testing.T) {
 func TestSwitchAmbiguousNonTTY(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
 
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"switch", "example.com", "--json"}); code != 1 {
+	if code := app.Run([]string{"switch", "agy", "example.com", "--json"}); code != 1 {
 		t.Fatalf("switch exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -404,7 +404,7 @@ func TestRemovePreservesConcurrentAddDuringPrompt(t *testing.T) {
 	app.In = confirmationReader(func() {
 		addSecondAccount(t, env, "later@example.com", "second", "later", "second")
 	})
-	if code := app.Run([]string{"remove", "--all"}); code != 0 {
+	if code := app.Run([]string{"account", "remove", "--all"}); code != 0 {
 		t.Fatalf("remove failed: %s", stderr)
 	}
 	reg, err := app.Store.Load()
@@ -423,7 +423,7 @@ func TestRemovePreservesSnapshotsOnRegistryFailure(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(app.Store.Backups.Dir, ".snapshots.lock"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if code := app.Run([]string{"remove", "--all", "--yes"}); code == 0 {
+	if code := app.Run([]string{"account", "remove", "--all", "--yes"}); code == 0 {
 		t.Fatal("expected removal to fail")
 	}
 	if got, err := app.Store.LoadToken(result.Account.ID); err != nil || !bytes.Equal(got, env.raw) {
@@ -435,7 +435,7 @@ func TestRemoveLogoutKeepsUnrelatedCredential(t *testing.T) {
 	env := newTestEnv(t, true)
 	addSecondAccount(t, env, "other@example.com", "second", "later", "second")
 	app, _, stderr := env.app("")
-	if code := app.Run([]string{"remove", "second", "--yes", "--logout"}); code != 0 {
+	if code := app.Run([]string{"account", "remove", "second", "--yes", "--logout"}); code != 0 {
 		t.Fatalf("remove failed: %s", stderr)
 	}
 	if got, err := os.ReadFile(env.tokenPath); err != nil || !bytes.Equal(got, env.raw) {
@@ -446,13 +446,13 @@ func TestRemoveLogoutKeepsUnrelatedCredential(t *testing.T) {
 func TestRemoveClearsPrevious(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
 
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"switch", "second", "--json"}); code != 0 {
+	if code := app.Run([]string{"switch", "agy", "second", "--json"}); code != 0 {
 		t.Fatalf("switch exit = %d, stderr = %s", code, errOut)
 	}
 	store := registry.NewStore(env.storeDir)
@@ -465,7 +465,7 @@ func TestRemoveClearsPrevious(t *testing.T) {
 	}
 
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"remove", "first", "--yes", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "remove", "first", "--yes", "--json"}); code != 0 {
 		t.Fatalf("remove exit = %d, stderr = %s", code, errOut)
 	}
 	reg, err = store.Load()
@@ -477,7 +477,7 @@ func TestRemoveClearsPrevious(t *testing.T) {
 	}
 
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"switch", "-", "--json"}); code != 1 {
+	if code := app.Run([]string{"switch", "agy", "-", "--json"}); code != 1 {
 		t.Fatalf("switch - exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -489,7 +489,7 @@ func TestRemoveClearsPrevious(t *testing.T) {
 func TestCLIWithoutCredentials(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 1 {
+	if code := app.Run([]string{"account", "add"}); code != 1 {
 		t.Fatalf("add exit = %d", code)
 	}
 	if !strings.Contains(errOut.String(), "no agy credentials") {
@@ -497,7 +497,7 @@ func TestCLIWithoutCredentials(t *testing.T) {
 	}
 
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"switch"}); code != 1 {
+	if code := app.Run([]string{"switch", "agy"}); code != 1 {
 		t.Fatalf("switch exit = %d", code)
 	}
 	if !strings.Contains(errOut.String(), "no stored accounts") {
@@ -521,7 +521,7 @@ func TestCLIHelpAndUnknown(t *testing.T) {
 	}
 
 	app, out, _ = env.app("")
-	if code := app.Run([]string{"help", "switch"}); code != 0 {
+	if code := app.Run([]string{"help", "switch", "agy"}); code != 0 {
 		t.Fatalf("help switch exit = %d", code)
 	}
 	if !strings.Contains(out.String(), "interactive picker") {
@@ -529,20 +529,31 @@ func TestCLIHelpAndUnknown(t *testing.T) {
 	}
 }
 
-func TestGeneratedHelpListsEverySpec(t *testing.T) {
+func TestDailyAndAdvancedHelp(t *testing.T) {
 	env := newTestEnv(t, false)
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"help"}); code != 0 {
-		t.Fatalf("help exit = %d, stderr = %s", code, errOut)
+	app, out, _ := env.app("")
+	if app.Run(nil) != 0 {
+		t.Fatal("missing help")
 	}
+	var names []string
 	for _, line := range strings.Split(out.String(), "\n") {
 		if len(line) > 80 {
-			t.Errorf("help exceeds 80 columns: %s", line)
+			t.Errorf("overlong help: %s", line)
 		}
+		if strings.HasPrefix(line, "  ") {
+			names = append(names, strings.Fields(line)[0])
+		}
+	}
+	if strings.Join(names, " ") != "quota login switch gateway" {
+		t.Fatalf("daily commands: %v", names)
+	}
+	out.Reset()
+	if app.Run([]string{"help", "all"}) != 0 {
+		t.Fatal("missing advanced help")
 	}
 	for _, spec := range commandSpecs {
 		if !strings.Contains(out.String(), "\n  "+spec.Name+" ") {
-			t.Errorf("help output missing %q", spec.Name)
+			t.Errorf("missing %s", spec.Name)
 		}
 	}
 }
@@ -553,22 +564,22 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 		name string
 		args []string
 	}{
-		{"list extra", []string{"list", "extra"}},
-		{"add extra", []string{"add", "extra"}},
-		{"add invalid alias", []string{"add", "--alias", "1"}},
-		{"login extra", []string{"login", "extra"}},
-		{"login invalid alias", []string{"login", "--alias", "1"}},
-		{"switch two queries", []string{"switch", "one", "two"}},
-		{"remove all plus query", []string{"remove", "--all", "work"}},
-		{"remove missing selector", []string{"remove"}},
-		{"alias missing subcommand", []string{"alias"}},
-		{"alias set missing alias", []string{"alias", "set", "work"}},
-		{"alias list extra", []string{"alias", "list", "extra"}},
-		{"import missing path", []string{"import"}},
-		{"status extra", []string{"status", "extra"}},
-		{"path extra", []string{"path", "extra"}},
+		{"list extra", []string{"account", "list", "extra"}},
+		{"add extra", []string{"account", "add", "extra"}},
+		{"add invalid alias", []string{"account", "add", "--alias", "1"}},
+		{"login extra", []string{"login", "agy", "extra"}},
+		{"login invalid alias", []string{"login", "agy", "--alias", "1"}},
+		{"switch two queries", []string{"switch", "agy", "one", "two"}},
+		{"remove all plus query", []string{"account", "remove", "--all", "work"}},
+		{"remove missing selector", []string{"account", "remove"}},
+		{"alias missing subcommand", []string{"account", "alias"}},
+		{"alias set missing alias", []string{"account", "alias", "set", "work"}},
+		{"alias list extra", []string{"account", "alias", "list", "extra"}},
+		{"import missing path", []string{"account", "import"}},
+		{"status extra", []string{"account", "status", "extra"}},
+		{"path extra", []string{"account", "path", "extra"}},
 		{"version extra", []string{"version", "extra"}},
-		{"unknown flag", []string{"list", "--nope"}},
+		{"unknown flag", []string{"account", "list", "--nope"}},
 		{"unknown command", []string{"unknown-command"}},
 	}
 	for _, tc := range cases {
@@ -589,7 +600,7 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 func TestAliasSubcommandHelp(t *testing.T) {
 	env := newTestEnv(t, false)
 	for _, args := range [][]string{
-		{"alias", "--help"},
+		{"account", "alias", "--help"},
 	} {
 		app, out, errOut := env.app("")
 		if code := app.Run(args); code != 0 {
@@ -631,11 +642,11 @@ func TestJSONEnvelopeVersionAndPath(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"paths", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "path", "--json"}); code != 0 {
 		t.Fatalf("path exit = %d, stderr = %s", code, errOut)
 	}
 	envelope = decodeTestEnvelope(t, out)
-	if envelope.SchemaVersion != 1 || envelope.Command != "path" || envelope.Error != nil {
+	if envelope.SchemaVersion != 1 || envelope.Command != "account.path" || envelope.Error != nil {
 		t.Fatalf("unexpected path envelope: %+v", envelope)
 	}
 	var pathData map[string]any
@@ -659,8 +670,8 @@ func TestJSONUsageErrors(t *testing.T) {
 		args    []string
 		command string
 	}{
-		{"extra positional", []string{"list", "extra", "--json"}, "list"},
-		{"unknown flag", []string{"list", "--json", "--nope"}, "list"},
+		{"extra positional", []string{"account", "list", "extra", "--json"}, "account.list"},
+		{"unknown flag", []string{"account", "list", "--json", "--nope"}, "account.list"},
 		{"unknown command", []string{"unknown-command", "--json"}, "unknown-command"},
 		{"no command", []string{"--json"}, "help"},
 	}
@@ -693,11 +704,11 @@ func TestJSONUsageErrors(t *testing.T) {
 func TestJSONOperationError(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"add", "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "add", "--json"}); code != 1 {
 		t.Fatalf("exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
-	if envelope.SchemaVersion != 1 || envelope.Command != "add" {
+	if envelope.SchemaVersion != 1 || envelope.Command != "account.add" {
 		t.Fatalf("unexpected envelope: %+v", envelope)
 	}
 	if envelope.Error == nil || envelope.Error.Code != "credential_not_found" {
@@ -718,7 +729,7 @@ func TestJSONWarningsStayOnStderr(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, out, errOut := env.app("")
 	app.JSON = true
-	app.Command = "login"
+	app.Command = "login.agy"
 	result := registry.UpsertResult{
 		Created: true,
 		Account: registry.Account{ID: "acct_test", Email: "user@example.com"},
@@ -727,7 +738,7 @@ func TestJSONWarningsStayOnStderr(t *testing.T) {
 		t.Fatalf("finishLogin exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
-	if envelope.Command != "login" {
+	if envelope.Command != "login.agy" {
 		t.Fatalf("command = %q", envelope.Command)
 	}
 	if bytes.Contains(out.Bytes(), []byte(`"warnings"`)) {
@@ -741,7 +752,7 @@ func TestJSONWarningsStayOnStderr(t *testing.T) {
 func TestAliasMessages(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 
@@ -749,10 +760,10 @@ func TestAliasMessages(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"alias", "set", "1", "work"}, "Set alias"},
-		{[]string{"alias", "set", "1", "work"}, "already"},
-		{[]string{"alias", "set", "1", "office"}, "Updated alias"},
-		{[]string{"alias", "clear", "1"}, "Cleared alias"},
+		{[]string{"account", "alias", "set", "1", "work"}, "Set alias"},
+		{[]string{"account", "alias", "set", "1", "work"}, "already"},
+		{[]string{"account", "alias", "set", "1", "office"}, "Updated alias"},
+		{[]string{"account", "alias", "clear", "1"}, "Cleared alias"},
 	}
 	for _, tc := range cases {
 		app, out, errOut := env.app("")
@@ -768,7 +779,7 @@ func TestAliasMessages(t *testing.T) {
 func TestAliasAmbiguousPicker(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -786,7 +797,7 @@ func TestAliasAmbiguousPicker(t *testing.T) {
 
 	app, out, errOut := env.app("1\n")
 	app.TTY = true
-	if code := app.Run([]string{"alias", "set", "example.com", "chosen"}); code != 0 {
+	if code := app.Run([]string{"account", "alias", "set", "example.com", "chosen"}); code != 0 {
 		t.Fatalf("alias exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "Select an account") {
@@ -805,13 +816,13 @@ func TestAliasAmbiguousPicker(t *testing.T) {
 func TestRemoveAtomicResolution(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
 
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"remove", "first", "missing", "--yes", "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "remove", "first", "missing", "--yes", "--json"}); code != 1 {
 		t.Fatalf("remove exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -834,13 +845,13 @@ func TestRemoveAtomicResolution(t *testing.T) {
 func TestRemoveDeduplicatesSelectors(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
 
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"remove", "first", "first", "--yes", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "remove", "first", "first", "--yes", "--json"}); code != 0 {
 		t.Fatalf("remove exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -866,7 +877,7 @@ func TestRemoveDeduplicatesSelectors(t *testing.T) {
 func TestRemoveAmbiguousPicker(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -884,7 +895,7 @@ func TestRemoveAmbiguousPicker(t *testing.T) {
 
 	app, out, errOut := env.app("2\n")
 	app.TTY = true
-	if code := app.Run([]string{"remove", "example.com", "--yes"}); code != 0 {
+	if code := app.Run([]string{"account", "remove", "example.com", "--yes"}); code != 0 {
 		t.Fatalf("remove exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "Select an account to remove") {
@@ -902,7 +913,7 @@ func TestRemoveAmbiguousPicker(t *testing.T) {
 func TestExportAmbiguousPicker(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -910,7 +921,7 @@ func TestExportAmbiguousPicker(t *testing.T) {
 	dir := filepath.Join(env.dir, "export-picker")
 	app, out, errOut := env.app("1\n")
 	app.TTY = true
-	if code := app.Run([]string{"export", "--dir", dir, "example.com"}); code != 0 {
+	if code := app.Run([]string{"account", "export", "--dir", dir, "example.com"}); code != 0 {
 		t.Fatalf("export exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "Select an account to export") {
@@ -940,11 +951,11 @@ func TestCleanJSON(t *testing.T) {
 	}
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"clean", "--dry-run", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "clean", "--dry-run", "--json"}); code != 0 {
 		t.Fatalf("clean exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
-	if envelope.Command != "clean" {
+	if envelope.Command != "account.clean" {
 		t.Fatalf("command = %q", envelope.Command)
 	}
 	var data struct {
@@ -964,7 +975,7 @@ func TestCleanJSON(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"clean", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "clean", "--json"}); code != 0 {
 		t.Fatalf("clean exit = %d, stderr = %s", code, errOut)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -979,7 +990,7 @@ func TestCleanJSON(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"clean", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "clean", "--json"}); code != 0 {
 		t.Fatalf("second clean exit = %d, stderr = %s", code, errOut)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -1014,11 +1025,11 @@ func TestImportReportSkipsInvalidFiles(t *testing.T) {
 	}
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"import", dir, "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "import", dir, "--json"}); code != 0 {
 		t.Fatalf("import exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
-	if envelope.Command != "import" {
+	if envelope.Command != "account.import" {
 		t.Fatalf("command = %q", envelope.Command)
 	}
 	var report importReport
@@ -1053,7 +1064,7 @@ func TestImportReportHuman(t *testing.T) {
 	}
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"import", dir}); code != 0 {
+	if code := app.Run([]string{"account", "import", dir}); code != 0 {
 		t.Fatalf("import exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "imported  good.json") {
@@ -1074,7 +1085,7 @@ func TestImportSingleInvalidFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"import", badPath, "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "import", badPath, "--json"}); code != 1 {
 		t.Fatalf("import exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1094,7 +1105,7 @@ func TestImportActivate(t *testing.T) {
 	env := newTestEnv(t, false)
 	path := writeTestToken(t, env.dir, "new.json", "new@example.com", "subject-new", "refresh-new")
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"import", path, "--activate", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "import", path, "--activate", "--json"}); code != 0 {
 		t.Fatalf("import exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1120,21 +1131,21 @@ func TestImportActivate(t *testing.T) {
 func TestPurgeRebuildsRegistry(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"alias", "set", "second", "work"}); code != 0 {
+	if code := app.Run([]string{"account", "alias", "set", "second", "work"}); code != 0 {
 		t.Fatalf("alias exit = %d, stderr = %s", code, errOut)
 	}
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"switch", "second", "--json"}); code != 0 {
+	if code := app.Run([]string{"switch", "agy", "second", "--json"}); code != 0 {
 		t.Fatalf("switch exit = %d, stderr = %s", code, errOut)
 	}
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"import", "--purge", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "import", "--purge", "--json"}); code != 0 {
 		t.Fatalf("purge exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1165,7 +1176,7 @@ func TestPurgeRebuildsRegistry(t *testing.T) {
 func TestPurgeWithoutRegistry(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -1174,7 +1185,7 @@ func TestPurgeWithoutRegistry(t *testing.T) {
 	}
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"import", "--purge", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "import", "--purge", "--json"}); code != 0 {
 		t.Fatalf("purge exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1197,14 +1208,14 @@ func TestPurgeWithoutRegistry(t *testing.T) {
 func TestExportReport(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
 
 	dir := filepath.Join(env.dir, "export-report")
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"export", "--dir", dir, "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "export", "--dir", dir, "--json"}); code != 0 {
 		t.Fatalf("export exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1235,7 +1246,7 @@ func TestExportReport(t *testing.T) {
 func TestExportSkipsUnreadableCredential(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -1253,7 +1264,7 @@ func TestExportSkipsUnreadableCredential(t *testing.T) {
 
 	dir := filepath.Join(env.dir, "export-skip")
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"export", "--dir", dir, "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "export", "--dir", dir, "--json"}); code != 0 {
 		t.Fatalf("export exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1278,7 +1289,7 @@ func TestExportSkipsUnreadableCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	app, out, _ = env.app("")
-	if code := app.Run([]string{"export", "--dir", filepath.Join(env.dir, "export-skip-all"), "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "export", "--dir", filepath.Join(env.dir, "export-skip-all"), "--json"}); code != 1 {
 		t.Fatalf("all-skipped export exit = %d", code)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -1294,7 +1305,7 @@ func TestExportSkipsUnreadableCredential(t *testing.T) {
 func TestPurgeMalformedRegistry(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -1303,7 +1314,7 @@ func TestPurgeMalformedRegistry(t *testing.T) {
 	}
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"import", "--purge", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "import", "--purge", "--json"}); code != 0 {
 		t.Fatalf("purge exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1329,7 +1340,7 @@ func TestPurgeMalformedRegistry(t *testing.T) {
 func TestListJSONCanonicalOrder(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "aaa@example.com", "subject-aaa", "refresh-aaa", "aaa")
@@ -1337,7 +1348,7 @@ func TestListJSONCanonicalOrder(t *testing.T) {
 	listEmails := func() []accountRow {
 		t.Helper()
 		app, out, errOut := env.app("")
-		if code := app.Run([]string{"list", "--json"}); code != 0 {
+		if code := app.Run([]string{"account", "list", "--json"}); code != 0 {
 			t.Fatalf("list exit = %d, stderr = %s", code, errOut)
 		}
 		envelope := decodeTestEnvelope(t, out)
@@ -1362,7 +1373,7 @@ func TestListJSONCanonicalOrder(t *testing.T) {
 	}
 
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"switch", "aaa", "--json"}); code != 0 {
+	if code := app.Run([]string{"switch", "agy", "aaa", "--json"}); code != 0 {
 		t.Fatalf("switch exit = %d, stderr = %s", code, errOut)
 	}
 	accounts = listEmails()
@@ -1516,9 +1527,9 @@ func makeLiveRows(count int) []accountRow {
 func TestLiveRequiresTTY(t *testing.T) {
 	env := newTestEnv(t, false)
 	for _, args := range [][]string{
-		{"list", "--live"},
-		{"switch", "--live"},
-		{"remove", "--live"},
+		{"account", "list", "--live"},
+		{"switch", "agy", "--live"},
+		{"account", "remove", "--live"},
 	} {
 		app, _, errOut := env.app("")
 		if code := app.Run(args); code != 2 {
@@ -1530,7 +1541,7 @@ func TestLiveRequiresTTY(t *testing.T) {
 	}
 
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"list", "--live", "--json"}); code != 2 {
+	if code := app.Run([]string{"account", "list", "--live", "--json"}); code != 2 {
 		t.Fatalf("json live exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1541,7 +1552,7 @@ func TestLiveRequiresTTY(t *testing.T) {
 
 func TestLiveSwitchRejectsInvalidTarget(t *testing.T) {
 	app, _, errOut := newTestEnv(t, false).app("")
-	if code := app.Run([]string{"switch", "--live", "--target=typo"}); code != 2 {
+	if code := app.Run([]string{"switch", "agy", "--live", "--target=typo"}); code != 2 {
 		t.Fatalf("exit = %d, want 2", code)
 	}
 	if !strings.Contains(errOut.String(), "target must be 'all', 'cli', or 'desktop'") {
@@ -1664,7 +1675,7 @@ func TestLiveTypeahead(t *testing.T) {
 func TestLiveSilentActions(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -1713,8 +1724,8 @@ func TestJSONInteractiveGuards(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"switch without query", []string{"switch", "--json"}, "requires a query"},
-		{"remove without selection", []string{"remove", "--json"}, "requires one or more queries"},
+		{"switch without query", []string{"switch", "agy", "--json"}, "requires a query"},
+		{"remove without selection", []string{"account", "remove", "--json"}, "requires one or more queries"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1737,7 +1748,7 @@ func TestAmbiguousQueryCandidates(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, out, _ := env.app("")
 	app.JSON = true
-	app.Command = "switch"
+	app.Command = "switch.agy"
 	matches := []registry.Account{
 		{ID: "acct_1", Email: "same@example.com", Alias: "one"},
 		{ID: "acct_2", Email: "same@example.com", Alias: "two"},
@@ -1764,7 +1775,7 @@ func TestAccountNotFoundCode(t *testing.T) {
 	env := newTestEnv(t, false)
 
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"switch", "missing", "--json"}); code != 1 {
+	if code := app.Run([]string{"switch", "agy", "missing", "--json"}); code != 1 {
 		t.Fatalf("switch exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1773,7 +1784,7 @@ func TestAccountNotFoundCode(t *testing.T) {
 	}
 
 	app, out, _ = env.app("")
-	if code := app.Run([]string{"remove", "--all", "--yes", "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "remove", "--all", "--yes", "--json"}); code != 1 {
 		t.Fatalf("remove exit = %d", code)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -1793,7 +1804,7 @@ func TestRegistryErrorSanitized(t *testing.T) {
 	}
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"list", "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "list", "--json"}); code != 1 {
 		t.Fatalf("exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1814,7 +1825,7 @@ func TestRegistryErrorSanitized(t *testing.T) {
 func TestImportErrorCode(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"import", filepath.Join(env.dir, "missing.json"), "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "import", filepath.Join(env.dir, "missing.json"), "--json"}); code != 1 {
 		t.Fatalf("exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1829,7 +1840,7 @@ func TestImportErrorCode(t *testing.T) {
 func TestHumanErrorHint(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 1 {
+	if code := app.Run([]string{"account", "add"}); code != 1 {
 		t.Fatalf("exit = %d", code)
 	}
 	if !strings.Contains(errOut.String(), "error: no agy credentials") {
@@ -1843,16 +1854,16 @@ func TestHumanErrorHint(t *testing.T) {
 func TestJSONRemoveSuccess(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"remove", "--all", "--yes", "--logout", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "remove", "--all", "--yes", "--logout", "--json"}); code != 0 {
 		t.Fatalf("remove exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
-	if envelope.Command != "remove" {
+	if envelope.Command != "account.remove" {
 		t.Fatalf("command = %q", envelope.Command)
 	}
 	var data struct {
@@ -1873,12 +1884,12 @@ func TestJSONRemoveSuccess(t *testing.T) {
 func TestConfirmationRequired(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 
 	app, out, _ := env.app("")
-	if code := app.Run([]string{"remove", "1", "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "remove", "1", "--json"}); code != 1 {
 		t.Fatalf("remove exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -1890,13 +1901,13 @@ func TestConfirmationRequired(t *testing.T) {
 func TestConfirmationDeclinedJSON(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 
 	app, out, _ := env.app("n\n")
 	app.TTY = true
-	if code := app.Run([]string{"remove", "1", "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "remove", "1", "--json"}); code != 1 {
 		t.Fatalf("remove exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2001,7 +2012,7 @@ func TestLoginOAuthFlow(t *testing.T) {
 	})
 
 	app, out, errOut := env.app("the-code\n")
-	if code := app.Run([]string{"login", "--no-browser", "--alias", "work"}); code != 0 {
+	if code := app.Run([]string{"login", "agy", "--no-browser", "--alias", "work"}); code != 0 {
 		t.Fatalf("login exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "Added account work (login@example.com)") {
@@ -2031,7 +2042,7 @@ func TestLoginReusesStoredRefreshToken(t *testing.T) {
 	setTestOAuthClient(t)
 	env := newTestEnv(t, true)
 	app, _, _ := env.app("")
-	if code := app.Run([]string{"add", "--alias", "personal"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "personal"}); code != 0 {
 		t.Fatalf("add exit = %d", code)
 	}
 
@@ -2054,7 +2065,7 @@ func TestLoginReusesStoredRefreshToken(t *testing.T) {
 	})
 
 	app, _, errOut := env.app("the-code\n")
-	if code := app.Run([]string{"login", "--no-browser"}); code != 0 {
+	if code := app.Run([]string{"login", "agy", "--no-browser"}); code != 0 {
 		t.Fatalf("login exit = %d, stderr = %s", code, errOut)
 	}
 	raw, err := os.ReadFile(env.tokenPath)
@@ -2120,7 +2131,7 @@ func TestLoginViaAgyImportsIntoRealStorage(t *testing.T) {
 	env := newTestEnv(t, true)
 	script := fakeAgyLogin(t, makeCLIToken(t, "second@example.com", "subject-2", "refresh-2"), 0)
 	app, out, errOut := loginTestApp(t, env)
-	if code := app.Run([]string{"login", "--via-agy", "--agy", script, "--alias", "second", "--json"}); code != 0 {
+	if code := app.Run([]string{"login", "agy", "--via-agy", "--agy", script, "--alias", "second", "--json"}); code != 0 {
 		t.Fatalf("login exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2170,7 +2181,7 @@ func TestLoginViaAgyFailureLeavesActiveUntouched(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			script := fakeAgyLogin(t, nil, test.code)
 			app, out, _ := loginTestApp(t, env)
-			if code := app.Run([]string{"login", "--via-agy", "--agy", script, "--json"}); code != 1 {
+			if code := app.Run([]string{"login", "agy", "--via-agy", "--agy", script, "--json"}); code != 1 {
 				t.Fatalf("login exit = %d", code)
 			}
 			envelope := decodeTestEnvelope(t, out)
@@ -2196,7 +2207,7 @@ func TestLoginViaAgyInvalidTokenLeavesActiveUntouched(t *testing.T) {
 	}
 	script := fakeAgyLogin(t, []byte(`{"token":{}}`), 0)
 	app, out, _ := loginTestApp(t, env)
-	if code := app.Run([]string{"login", "--via-agy", "--agy", script, "--json"}); code != 1 {
+	if code := app.Run([]string{"login", "agy", "--via-agy", "--agy", script, "--json"}); code != 1 {
 		t.Fatalf("login exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2215,14 +2226,14 @@ func TestLoginViaAgyInvalidTokenLeavesActiveUntouched(t *testing.T) {
 func TestListActiveWithoutLiveCredential(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, _ := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d", code)
 	}
 	if err := os.Remove(env.tokenPath); err != nil {
 		t.Fatal(err)
 	}
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"list", "--active"}); code != 0 {
+	if code := app.Run([]string{"account", "list", "--active"}); code != 0 {
 		t.Fatalf("list exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "No active account") {
@@ -2275,14 +2286,14 @@ func usageSnapshot() usage.Snapshot {
 func TestListUsageColumnsAndJSON(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "personal"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "personal"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 
 	app, out, errOut := env.app("")
 	app.Width = 120
 	app.Usage = &testUsageProvider{snapshot: usageSnapshot()}
-	if code := app.Run([]string{"list", "--no-sync"}); code != 0 {
+	if code := app.Run([]string{"account", "list", "--no-sync"}); code != 0 {
 		t.Fatalf("list exit = %d, stderr = %s", code, errOut)
 	}
 	for _, want := range []string{"PLAN", "5H", "WEEKLY", "GROUP", "Gemini Models", "Pro", "75%", "50%"} {
@@ -2296,7 +2307,7 @@ func TestListUsageColumnsAndJSON(t *testing.T) {
 
 	app, out, errOut = env.app("")
 	app.Usage = &testUsageProvider{snapshot: usageSnapshot()}
-	if code := app.Run([]string{"list", "--no-sync", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "list", "--no-sync", "--json"}); code != 0 {
 		t.Fatalf("list json exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2327,7 +2338,7 @@ func TestListUsageColumnsAndJSON(t *testing.T) {
 func TestListNoUsageSkipsProvider(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 
@@ -2335,7 +2346,7 @@ func TestListNoUsageSkipsProvider(t *testing.T) {
 	app, out, errOut := env.app("")
 	app.Width = 120
 	app.Usage = provider
-	if code := app.Run([]string{"list", "--no-sync", "--no-usage"}); code != 0 {
+	if code := app.Run([]string{"account", "list", "--no-sync", "--no-usage"}); code != 0 {
 		t.Fatalf("list exit = %d, stderr = %s", code, errOut)
 	}
 	if provider.callCount() != 0 {
@@ -2349,14 +2360,14 @@ func TestListNoUsageSkipsProvider(t *testing.T) {
 func TestListUsageFailureIsNonFatal(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 
 	snapshot := usage.Snapshot{Plan: "Pro"}
 	app, out, errOut := env.app("")
 	app.Usage = &testUsageProvider{snapshot: snapshot, err: usage.ErrForbidden}
-	if code := app.Run([]string{"list", "--no-sync"}); code != 0 {
+	if code := app.Run([]string{"account", "list", "--no-sync"}); code != 0 {
 		t.Fatalf("list exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "PLAN") || !strings.Contains(out.String(), "Pro") {
@@ -2368,7 +2379,7 @@ func TestListUsageFailureIsNonFatal(t *testing.T) {
 
 	app, out, _ = env.app("")
 	app.Usage = &testUsageProvider{snapshot: snapshot, err: usage.ErrForbidden}
-	if code := app.Run([]string{"list", "--no-sync", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "list", "--no-sync", "--json"}); code != 0 {
 		t.Fatalf("list json exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2526,7 +2537,7 @@ func TestAutoSwitchCandidatePrefersNamedGroups(t *testing.T) {
 func TestMaybeAutoSwitch(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -2653,7 +2664,7 @@ func usageGroups() usage.Groups {
 func TestUsageCommandAll(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
@@ -2662,7 +2673,7 @@ func TestUsageCommandAll(t *testing.T) {
 	app, out, errOut := env.app("")
 	app.Width = 140
 	app.UsageGroups = provider
-	if code := app.Run([]string{"usage", "--all"}); code != 0 {
+	if code := app.Run([]string{"account", "usage", "--all"}); code != 0 {
 		t.Fatalf("usage --all exit = %d, stderr = %s", code, errOut)
 	}
 	for _, want := range []string{"ACCOUNT", "GROUP", "5H", "WEEKLY", "Gemini Models", "Claude and GPT models", "58%", "first", "second"} {
@@ -2686,7 +2697,7 @@ func TestUsageCommandAll(t *testing.T) {
 	provider = &testGroupsProvider{groups: usageGroups()}
 	app, out, errOut = env.app("")
 	app.UsageGroups = provider
-	if code := app.Run([]string{"usage", "--all", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "usage", "--all", "--json"}); code != 0 {
 		t.Fatalf("usage --all json exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2717,7 +2728,7 @@ func TestUsageCommandAllValidation(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, out, _ := env.app("")
 	app.UsageGroups = &testGroupsProvider{groups: usageGroups()}
-	if code := app.Run([]string{"usage", "--all", "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "usage", "--all", "--json"}); code != 1 {
 		t.Fatalf("usage --all exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2726,7 +2737,7 @@ func TestUsageCommandAllValidation(t *testing.T) {
 	}
 
 	app, out, _ = env.app("")
-	if code := app.Run([]string{"usage", "work", "--all", "--json"}); code != 2 {
+	if code := app.Run([]string{"account", "usage", "work", "--all", "--json"}); code != 2 {
 		t.Fatalf("usage --all query exit = %d", code)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -2738,12 +2749,12 @@ func TestUsageCommandAllValidation(t *testing.T) {
 func TestUsageCommandAllFetchFailure(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	app, _, errOut = env.app("")
 	app.UsageGroups = &testGroupsProvider{err: usage.ErrForbidden}
-	if code := app.Run([]string{"usage", "--all"}); code != 0 {
+	if code := app.Run([]string{"account", "usage", "--all"}); code != 0 {
 		t.Fatalf("usage --all exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(errOut.String(), "forbidden") {
@@ -2751,7 +2762,7 @@ func TestUsageCommandAllFetchFailure(t *testing.T) {
 	}
 	app, out, _ := env.app("")
 	app.UsageGroups = &testGroupsProvider{err: usage.ErrForbidden}
-	if code := app.Run([]string{"usage", "--all", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "usage", "--all", "--json"}); code != 0 {
 		t.Fatalf("usage --all json exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2771,7 +2782,7 @@ func TestUsageCommandAllFetchFailure(t *testing.T) {
 func TestUsageCommand(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "personal"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "personal"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 
@@ -2779,7 +2790,7 @@ func TestUsageCommand(t *testing.T) {
 	app, out, errOut := env.app("")
 	app.Width = 100
 	app.UsageGroups = provider
-	if code := app.Run([]string{"usage"}); code != 0 {
+	if code := app.Run([]string{"account", "usage"}); code != 0 {
 		t.Fatalf("usage exit = %d, stderr = %s", code, errOut)
 	}
 	weeklyReset := time.Date(2026, time.October, 24, 2, 39, 46, 0, time.UTC).Local()
@@ -2795,7 +2806,7 @@ func TestUsageCommand(t *testing.T) {
 	provider = &testGroupsProvider{groups: usageGroups()}
 	app, out, errOut = env.app("")
 	app.UsageGroups = provider
-	if code := app.Run([]string{"usage", "personal", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "usage", "personal", "--json"}); code != 0 {
 		t.Fatalf("usage json exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2822,7 +2833,7 @@ func TestUsageCommand(t *testing.T) {
 func TestUsageCommandFallsBackToStoredAccount(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	if err := os.Remove(env.tokenPath); err != nil {
@@ -2831,7 +2842,7 @@ func TestUsageCommandFallsBackToStoredAccount(t *testing.T) {
 	provider := &testGroupsProvider{groups: usageGroups()}
 	app, out, errOut := env.app("")
 	app.UsageGroups = provider
-	if code := app.Run([]string{"usage"}); code != 0 {
+	if code := app.Run([]string{"account", "usage"}); code != 0 {
 		t.Fatalf("usage exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "user@example.com") || provider.callCount() != 1 {
@@ -2843,7 +2854,7 @@ func TestUsageCommandNoCredential(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, out, _ := env.app("")
 	app.UsageGroups = &testGroupsProvider{groups: usageGroups()}
-	if code := app.Run([]string{"usage", "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "usage", "--json"}); code != 1 {
 		t.Fatalf("usage exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2855,12 +2866,12 @@ func TestUsageCommandNoCredential(t *testing.T) {
 func TestUsageCommandFetchFailure(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add"}); code != 0 {
+	if code := app.Run([]string{"account", "add"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	app, out, _ := env.app("")
 	app.UsageGroups = &testGroupsProvider{err: usage.ErrForbidden}
-	if code := app.Run([]string{"usage", "--json"}); code != 1 {
+	if code := app.Run([]string{"account", "usage", "--json"}); code != 1 {
 		t.Fatalf("usage exit = %d", code)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2877,7 +2888,7 @@ func TestConfigLiveInterval(t *testing.T) {
 	store := registry.NewStore(env.storeDir)
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"config", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "config", "--json"}); code != 0 {
 		t.Fatalf("config get exit = %d, stderr = %s", code, errOut)
 	}
 	envelope := decodeTestEnvelope(t, out)
@@ -2892,7 +2903,7 @@ func TestConfigLiveInterval(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"config", "--interval", "15", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "config", "--interval", "15", "--json"}); code != 0 {
 		t.Fatalf("config set exit = %d, stderr = %s", code, errOut)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -2911,7 +2922,7 @@ func TestConfigLiveInterval(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"config"}); code != 0 {
+	if code := app.Run([]string{"ops", "config"}); code != 0 {
 		t.Fatalf("config human exit = %d, stderr = %s", code, errOut)
 	}
 	if !strings.Contains(out.String(), "15s") {
@@ -2923,7 +2934,7 @@ func TestConfigLiveInterval(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"config", "--interval", "4", "--json"}); code != 2 {
+	if code := app.Run([]string{"ops", "config", "--interval", "4", "--json"}); code != 2 {
 		t.Fatalf("invalid interval exit = %d, stderr = %s", code, errOut)
 	}
 	envelope = decodeTestEnvelope(t, out)
@@ -2942,15 +2953,15 @@ func TestConfigLiveInterval(t *testing.T) {
 func TestConfigLiveIntervalSurvivesPurge(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	if code := app.Run([]string{"add", "--alias", "first"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
 		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
 	}
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"config", "--interval", "30"}); code != 0 {
+	if code := app.Run([]string{"ops", "config", "--interval", "30"}); code != 0 {
 		t.Fatalf("config exit = %d, stderr = %s", code, errOut)
 	}
 	app, _, errOut = env.app("")
-	if code := app.Run([]string{"import", "--purge"}); code != 0 {
+	if code := app.Run([]string{"account", "import", "--purge"}); code != 0 {
 		t.Fatalf("purge exit = %d, stderr = %s", code, errOut)
 	}
 	reg, err := registry.NewStore(env.storeDir).Load()
@@ -2965,11 +2976,9 @@ func TestConfigLiveIntervalSurvivesPurge(t *testing.T) {
 func TestEveryCommandHasHelp(t *testing.T) {
 	env := newTestEnv(t, false)
 	for _, spec := range commandSpecs {
-		for _, name := range append([]string{spec.Name}, spec.Aliases...) {
-			app, out, errOut := env.app("")
-			if code := app.Run([]string{name, "--help"}); code != 0 || !strings.Contains(out.String(), "Usage:") || app.Command != spec.Name {
-				t.Errorf("%s --help exit=%d command=%s stderr=%s", name, code, app.Command, errOut)
-			}
+		app, out, errOut := env.app("")
+		if code := app.Run(append(strings.Fields(spec.Name), "--help")); code != 0 || !strings.Contains(out.String(), "Usage:") || app.Command != strings.ReplaceAll(spec.Name, " ", ".") {
+			t.Errorf("%s --help exit=%d command=%s stderr=%s", spec.Name, code, app.Command, errOut)
 		}
 	}
 }
@@ -2984,7 +2993,7 @@ func TestFailedRegistrySaveKeepsPriorDesktopSnapshot(t *testing.T) {
 	if err := os.WriteFile(cookies, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code := app.Run([]string{"add", "--target=desktop"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--target=desktop"}); code != 0 {
 		t.Fatal("first capture failed")
 	}
 	reg, err := app.Store.Load()
@@ -2998,7 +3007,7 @@ func TestFailedRegistrySaveKeepsPriorDesktopSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	app, _, _ = env.app("")
-	if code := app.Run([]string{"add", "--target=desktop", "--alias=update"}); code == 0 {
+	if code := app.Run([]string{"account", "add", "--target=desktop", "--alias=update"}); code == 0 {
 		t.Fatal("expected a registry error")
 	}
 	path := filepath.Join(app.Store.DesktopProfilePath(reg.Active), "Cookies")
@@ -3013,7 +3022,7 @@ func TestFailedDesktopOperationPreservesRegistry(t *testing.T) {
 			env := newTestEnv(t, true)
 			app, _, _ := env.app("")
 			addSecondAccount(t, env, "two@example.com", "two", "two", "two")
-			args := []string{"add", "--target=desktop"}
+			args := []string{"account", "add", "--target=desktop"}
 			switch failure {
 			case "snapshot failure":
 				if err := os.MkdirAll(filepath.Join(app.Desktop.ConfigDir, "Cookies"), 0700); err != nil {
@@ -3036,7 +3045,7 @@ func TestFailedDesktopOperationPreservesRegistry(t *testing.T) {
 				}
 				app.Desktop.Ops.FindProcesses = func() ([]int, error) { return []int{99}, nil }
 				app.Desktop.Ops.KillProcess = func(int) error { return os.ErrPermission }
-				args = []string{"switch", "two", "--target=desktop", "--close-desktop"}
+				args = []string{"switch", "agy", "two", "--target=desktop", "--close-desktop"}
 			}
 			before, err := os.ReadFile(app.Store.Registry)
 			if err != nil {
@@ -3064,7 +3073,7 @@ func TestFailedImportActivationKeepsPriorSelection(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"unified":true,"token":{"refresh_token":"other"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if code := app.Run([]string{"import", path, "--activate"}); code == 0 {
+	if code := app.Run([]string{"account", "import", path, "--activate"}); code == 0 {
 		t.Fatal("reported success")
 	}
 	reg, err := app.Store.Load()
@@ -3078,7 +3087,7 @@ func TestFailedFirstImportDoesNotSelectAccount(t *testing.T) {
 	app, _, _ := env.app("")
 	app.Storage.FilePath = env.dir
 	path := writeTestToken(t, env.dir, "other.json", "other@example.com", "other", "new")
-	if code := app.Run([]string{"import", path, "--activate"}); code == 0 {
+	if code := app.Run([]string{"account", "import", path, "--activate"}); code == 0 {
 		t.Fatal("expected failed activation")
 	}
 	reg, err := app.Store.Load()
@@ -3109,7 +3118,7 @@ func TestSwitchDesktopTargetAndRelaunch(t *testing.T) {
 	// 1. Switch target=desktop only (should restore desktop without mutating CLI token)
 	cliBefore, _ := os.ReadFile(env.tokenPath)
 	app, out, errOut := env.app("")
-	code := app.Run([]string{"switch", "two", "--target=desktop"})
+	code := app.Run([]string{"switch", "agy", "two", "--target=desktop"})
 	if code != 0 {
 		t.Fatalf("switch --target=desktop failed (%d): %s", code, errOut.String())
 	}
@@ -3132,7 +3141,7 @@ func TestSwitchDesktopTargetAndRelaunch(t *testing.T) {
 			return []int{9999}, nil
 		},
 	}
-	code = app.Run([]string{"switch", "two", "--target=desktop"})
+	code = app.Run([]string{"switch", "agy", "two", "--target=desktop"})
 	if code == 0 {
 		t.Fatal("expected switch --target=desktop to fail when desktop is running without --relaunch")
 	}
@@ -3159,7 +3168,7 @@ func TestSwitchDesktopTargetAndRelaunch(t *testing.T) {
 			return nil
 		},
 	}
-	code = app.Run([]string{"switch", "two", "--target=desktop", "--relaunch"})
+	code = app.Run([]string{"switch", "agy", "two", "--target=desktop", "--relaunch"})
 	if code != 0 {
 		t.Fatalf("switch --relaunch failed (%d): %s", code, errOut.String())
 	}
@@ -3172,7 +3181,7 @@ func TestSwitchDesktopTargetAndRelaunch(t *testing.T) {
 
 	// 4. Default target=all switches both CLI and desktop
 	app, out, errOut = env.app("")
-	code = app.Run([]string{"switch", "two"})
+	code = app.Run([]string{"switch", "agy", "two"})
 	if code != 0 {
 		t.Fatalf("switch default failed (%d): %s", code, errOut.String())
 	}
@@ -3192,7 +3201,7 @@ func TestAddCapturesDesktopProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	code := app.Run([]string{"add", "--alias", "captured"})
+	code := app.Run([]string{"account", "add", "--alias", "captured"})
 	if code != 0 {
 		t.Fatalf("add failed (%d): %s", code, errOut.String())
 	}
@@ -3241,7 +3250,7 @@ func TestRotateHealthyActive(t *testing.T) {
 
 	app, out, errOut := env.app("")
 	app.Usage = provider
-	code := app.Run([]string{"rotate"})
+	code := app.Run([]string{"ops", "rotate"})
 	if code != 0 {
 		t.Fatalf("rotate failed with %d: %s", code, errOut.String())
 	}
@@ -3251,7 +3260,7 @@ func TestRotateHealthyActive(t *testing.T) {
 
 	app, out, _ = env.app("")
 	app.Usage = provider
-	code = app.Run([]string{"rotate", "--json"})
+	code = app.Run([]string{"ops", "rotate", "--json"})
 	if code != 0 {
 		t.Fatalf("rotate --json failed with %d", code)
 	}
@@ -3291,7 +3300,7 @@ func TestRotateExhaustedActive(t *testing.T) {
 
 	app, out, errOut := env.app("")
 	app.Usage = provider
-	code := app.Run([]string{"rotate"})
+	code := app.Run([]string{"ops", "rotate"})
 	if code != 0 {
 		t.Fatalf("rotate failed with %d: %s", code, errOut.String())
 	}
@@ -3331,7 +3340,7 @@ func TestRotateForced(t *testing.T) {
 
 	app, out, errOut := env.app("")
 	app.Usage = provider
-	code := app.Run([]string{"rotate", "--force", "--json"})
+	code := app.Run([]string{"ops", "rotate", "--force", "--json"})
 	if code != 0 {
 		t.Fatalf("rotate --force failed with %d: %s", code, errOut.String())
 	}
@@ -3376,7 +3385,7 @@ func TestRotateNoCandidateAvailable(t *testing.T) {
 
 	app, _, errOut := env.app("")
 	app.Usage = provider
-	code := app.Run([]string{"rotate"})
+	code := app.Run([]string{"ops", "rotate"})
 	if code == 0 {
 		t.Fatalf("expected rotate to fail when no accounts have quota")
 	}
@@ -3388,7 +3397,7 @@ func TestRotateNoCandidateAvailable(t *testing.T) {
 func TestRotateNoAccounts(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
-	code := app.Run([]string{"rotate"})
+	code := app.Run([]string{"ops", "rotate"})
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
@@ -3438,7 +3447,7 @@ func TestRotateDesktopTargetAndRelaunch(t *testing.T) {
 		},
 	}
 
-	code := app.Run([]string{"rotate", "--target=desktop", "--relaunch"})
+	code := app.Run([]string{"ops", "rotate", "--target=desktop", "--relaunch"})
 	if code != 0 {
 		t.Fatalf("rotate failed (%d): %s", code, errOut.String())
 	}
@@ -3515,7 +3524,7 @@ func TestRotateClaudeAndArgonPriorityEndToEnd(t *testing.T) {
 	}
 	app, out, errOut := env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate healthy argon exit=%d err=%s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "No rotation needed") || !strings.Contains(out.String(), "Gemini 4 Argon: 75%") {
@@ -3526,7 +3535,7 @@ func TestRotateClaudeAndArgonPriorityEndToEnd(t *testing.T) {
 	prov.byID[r1.Account.ID] = usage.Full{Groups: makePriorityGroups(0, 0, 100)}
 	app, out, errOut = env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate exhausted exit=%d err=%s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Rotated to acct2") {
@@ -3537,7 +3546,7 @@ func TestRotateClaudeAndArgonPriorityEndToEnd(t *testing.T) {
 	prov.byID[r2.Account.ID] = usage.Full{Groups: makePriorityGroups(0, 0, 100)}
 	app, out, errOut = env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate to argon fallback exit=%d err=%s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Rotated to acct3") {
@@ -3571,7 +3580,7 @@ func TestRotateAndLiveSwitchUnactivatedFallbackEndToEnd(t *testing.T) {
 	// manual sign-in) or `broken` (refresh_failed). It reports no candidate instead.
 	app, out, errOut := env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code == 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code == 0 {
 		t.Fatalf("expected rotate to report no candidate, got success: %s", out.String())
 	}
 	if !strings.Contains(errOut.String(), "no activated accounts have remaining quota") {
@@ -3596,7 +3605,7 @@ func TestRotateAndLiveSwitchUnactivatedFallbackEndToEnd(t *testing.T) {
 	// account because Antigravity's language_server rejects it at startup.
 	app, out, errOut = env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate", "--force"}); code == 0 {
+	if code := app.Run([]string{"ops", "rotate", "--force"}); code == 0 {
 		t.Fatalf("expected rotate --force to refuse unactivated account, got success: %s", out.String())
 	}
 	if !strings.Contains(errOut.String(), "no activated accounts have remaining quota") {
@@ -3623,7 +3632,7 @@ func TestRotateLeavesUnactivatedActiveForActivatedAccount(t *testing.T) {
 	}}
 	app, out, errOut := env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate failed (%d): %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Rotated to ready") || !strings.Contains(out.String(), "active account not activated") {
@@ -3647,7 +3656,7 @@ func TestDesktopIDTokenEmailPreservesSubject(t *testing.T) {
 	_ = os.WriteFile(env.tokenPath, desktopRaw, 0o600)
 
 	app, out, errOut := env.app("")
-	if code := app.Run([]string{"add", "--target=cli", "--alias", "desk"}); code != 0 {
+	if code := app.Run([]string{"account", "add", "--target=cli", "--alias", "desk"}); code != 0 {
 		t.Fatalf("add desktop token failed (%d): %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Updated account desk") {
@@ -3681,7 +3690,7 @@ func TestRotateAntiThrashAndTransientErrorGuard(t *testing.T) {
 	}
 	app, out, errOut := env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate on unactivated active failed (%d): %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "not activated in Antigravity") {
@@ -3695,7 +3704,7 @@ func TestRotateAntiThrashAndTransientErrorGuard(t *testing.T) {
 	// 2. With --force, rotate still refuses to move into an unactivated (forbidden) account.
 	app, out, errOut = env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate", "--force"}); code == 0 {
+	if code := app.Run([]string{"ops", "rotate", "--force"}); code == 0 {
 		t.Fatalf("expected rotate --force to refuse unactivated account, got: %s", out.String())
 	}
 
@@ -3704,7 +3713,7 @@ func TestRotateAntiThrashAndTransientErrorGuard(t *testing.T) {
 	prov.byID[r2.Account.ID] = usage.Full{Groups: makePriorityGroups(100, 100, 100)}
 	app, out, errOut = env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate on transient network error failed (%d): %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "failed transiently (network)") {
@@ -3715,7 +3724,7 @@ func TestRotateAntiThrashAndTransientErrorGuard(t *testing.T) {
 	prov.byID[r1.Account.ID] = usage.Full{Err: usage.ErrRefresh}
 	app, out, errOut = env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate on refresh_failed active failed (%d): %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Rotated to fresh2") {
@@ -3724,7 +3733,7 @@ func TestRotateAntiThrashAndTransientErrorGuard(t *testing.T) {
 }
 
 func TestRetiredCommandsFailBeforeDoingWork(t *testing.T) {
-	for _, command := range []string{"ls", "use", "rm", "daemon restart", "current", "alias list", "config live", "report-issue", "codex ls", "codex use", "codex credit", "codex billing", "gateway setup", "gateway restart", "update --background-apply"} {
+	for _, command := range []string{"ls", "use", "rm", "paths", "warmup", "dash", "login --no-browser", "switch work", "list", "codex list", "codex login", "codex add", "codex status", "account status --provider codex --fix", "account add --provider codex --target desktop", "account add --target unknown", "codex warmup --all", "codex usage", "codex rotate", "codex switch work", "prepare-session", "rotate", "health events", "daemon restart", "ops service status --role rotate", "current", "alias list", "config live", "report-issue", "codex ls", "codex use", "codex credit", "codex billing", "gateway setup", "gateway restart", "update --background-apply"} {
 		var out bytes.Buffer
 		app := App{Out: &out, Err: &out}
 		if code := app.Run(append(strings.Fields(command), "--json")); code != 2 {
@@ -3739,7 +3748,7 @@ func TestRetiredCommandsFailBeforeDoingWork(t *testing.T) {
 func TestStatusReadsLiveIdentityBeforeRegistration(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, out, stderr := env.app("")
-	if code := app.Run([]string{"status", "--json"}); code != 0 {
+	if code := app.Run([]string{"account", "status", "--json"}); code != 0 {
 		t.Fatalf("status exit %d: %s", code, stderr)
 	}
 	var data struct{ Current *accountRow }

@@ -25,7 +25,6 @@ const (
 	DefaultResetCreditsURL       = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 	DefaultConsumeResetCreditURL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
 	DefaultWarmupURL             = "https://chatgpt.com/backend-api/codex/responses"
-	DefaultAPIWarmupURL          = "https://api.openai.com/v1/responses"
 	browserUserAgent             = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 	codexCLIUserAgent            = "codex_cli_rs/0.177.1 (Mac OS 26.0; arm64)"
 	codexIgniteResetSlack        = 2 * time.Minute
@@ -273,7 +272,6 @@ type UsageClient struct {
 	ResetCreditsURL       string
 	ConsumeResetCreditURL string
 	WarmupURL             string
-	APIWarmupURL          string
 	OpenAIBaseURL         string
 	OAuth                 OAuthConfig
 	HTTPClient            *http.Client
@@ -286,7 +284,6 @@ func NewUsageClient() *UsageClient {
 		ResetCreditsURL:       DefaultResetCreditsURL,
 		ConsumeResetCreditURL: DefaultConsumeResetCreditURL,
 		WarmupURL:             DefaultWarmupURL,
-		APIWarmupURL:          DefaultAPIWarmupURL,
 		OpenAIBaseURL:         DefaultOpenAIBaseURL,
 		OAuth:                 DefaultOAuthConfig(),
 		HTTPClient:            &http.Client{Timeout: 12 * time.Second},
@@ -972,19 +969,10 @@ func parseWhamUsage(raw []byte, fallbackPlan string, now time.Time) (QuotaSnapsh
 	return snap, nil
 }
 
-func (c *UsageClient) Warmup(ctx context.Context, store *Store, account StoredAccount) error {
-	return c.WarmupAccount(ctx, store, account, false)
-}
-
 func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account StoredAccount, activeRunning bool) error {
 	now := c.now()
-	var endpoint string
-	model := "gpt-6.3-astra"
-	if account.AuthMode == AuthModeAPIKey {
-		model = "gpt-5.4"
-	}
 	bodyMap := map[string]any{
-		"model": model,
+		"model": "gpt-6.3-astra",
 		"input": []map[string]any{
 			{
 				"type": "message",
@@ -997,43 +985,26 @@ func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account S
 		"store": false,
 	}
 
-	if account.AuthMode == AuthModeAPIKey {
-		if account.AuthData.Key == nil || strings.TrimSpace(*account.AuthData.Key) == "" {
-			return usage.ErrMissingAuth
+	if store != nil {
+		if gate, status := store.OAuthGate(now); status == OAuthPoolStatusDisabled || !gate.AllowsSeat(account, now) {
+			return ErrCodexOAuthDisabled
 		}
-		if account.IsRelay() {
-			endpoint = account.RelayEndpoint("/responses")
-			if len(account.AuthData.Models) > 0 {
-				bodyMap["model"] = account.AuthData.Models[0]
-			}
-		} else {
-			endpoint = c.APIWarmupURL
-			if endpoint == "" {
-				endpoint = DefaultAPIWarmupURL
-			}
-		}
-	} else {
-		if store != nil {
-			if gate, status := store.OAuthGate(now); status == OAuthPoolStatusDisabled || !gate.AllowsSeat(account, now) {
-				return ErrCodexOAuthDisabled
-			}
-		}
-		if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
-			if refreshed, err := c.refreshAndPersist(ctx, store, account, false); err == nil {
-				account = *refreshed
-			}
-		}
-		if strings.TrimSpace(account.AuthData.AccessToken) == "" {
-			return usage.ErrMissingAuth
-		}
-		endpoint = c.WarmupURL
-		if endpoint == "" {
-			endpoint = DefaultWarmupURL
-		}
-		bodyMap["instructions"] = "Reply with ok."
-		bodyMap["reasoning"] = map[string]any{"effort": "low"}
-		bodyMap["stream"] = true
 	}
+	if !activeRunning && NeedsRefresh(account.AuthData.IDToken, account.AuthData.AccessToken, now) && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
+		if refreshed, err := c.refreshAndPersist(ctx, store, account, false); err == nil {
+			account = *refreshed
+		}
+	}
+	if strings.TrimSpace(account.AuthData.AccessToken) == "" {
+		return usage.ErrMissingAuth
+	}
+	endpoint := c.WarmupURL
+	if endpoint == "" {
+		endpoint = DefaultWarmupURL
+	}
+	bodyMap["instructions"] = "Reply with ok."
+	bodyMap["reasoning"] = map[string]any{"effort": "low"}
+	bodyMap["stream"] = true
 
 	encoded, err := json.Marshal(bodyMap)
 	if err != nil {
@@ -1041,7 +1012,7 @@ func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account S
 	}
 
 	status, err := c.doWarmupRequest(ctx, endpoint, account, encoded)
-	if status == http.StatusUnauthorized && account.AuthMode != AuthModeAPIKey && !activeRunning && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
+	if status == http.StatusUnauthorized && !activeRunning && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
 		if refreshed, rErr := c.refreshAndPersist(ctx, store, account, true); rErr == nil {
 			account = *refreshed
 			_, err = c.doWarmupRequest(ctx, endpoint, account, encoded)
@@ -1056,21 +1027,10 @@ func (c *UsageClient) doWarmupRequest(ctx context.Context, endpoint string, acco
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if account.AuthMode == AuthModeAPIKey {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(*account.AuthData.Key))
-		if account.IsRelay() {
-			req.Header.Set("User-Agent", codexCLIUserAgent)
-			req.Header.Set("originator", "codex_cli_rs")
-			for k, v := range account.AuthData.ExtraHeaders {
-				req.Header.Set(k, v)
-			}
-		}
-	} else {
-		applyChatGPTHeaders(req, account)
-		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set("originator", "codex_cli_rs")
-		req.Header.Set("User-Agent", codexCLIUserAgent)
-	}
+	applyChatGPTHeaders(req, account)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("originator", "codex_cli_rs")
+	req.Header.Set("User-Agent", codexCLIUserAgent)
 
 	client := c.HTTPClient
 	if client == nil {

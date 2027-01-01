@@ -5,7 +5,7 @@ Non-discoverable external protocol contracts `quotaswitch` relies on (see Go sou
 ## Antigravity CLI Keyring & Fallback
 
 - `agy` uses `github.com/zalando/go-keyring` (`service=gemini`, `user=antigravity`; Linux Secret Service `org.freedesktop.Secret.Generic`, label `Password for 'antigravity' on 'gemini'`; macOS Keychain; Windows Credential Manager).
-- File mirror: `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`. Because `agy` falls back to the file after a keyring timeout, `switch`/`login` write both stores. Linux `go-keyring` `Set` uses `CreateItem(..., replace=true)` in place.
+- File mirror: `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`. Because `agy` falls back to the file after a keyring timeout, `switch agy`/`login agy` write both stores. Linux `go-keyring` `Set` uses `CreateItem(..., replace=true)` in place.
 
 ## Code Assist User-Agent Quirk
 
@@ -21,13 +21,13 @@ printf %s '<client-id>' | sha256sum
 printf %s '<client-secret>' | sha256sum
 ```
 
-Update `antigravityClientIDHash`/`antigravityClientSecretHash` in `internal/oauth/oauth.go` (hashes only) and verify with `quotaswitch login --no-browser` + `go test ./internal/oauth`.
+Update `antigravityClientIDHash`/`antigravityClientSecretHash` in `internal/oauth/oauth.go` (hashes only) and verify with `quotaswitch login agy --no-browser` + `go test ./internal/oauth`.
 
-`login --via-agy` clears `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` in a temp `HOME` so `agy` writes the file mirror instead of mutating the live OS keyring mid-login.
+`login agy --via-agy` clears `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` in a temp `HOME` so `agy` writes the file mirror instead of mutating the live OS keyring mid-login.
 
 ## Antigravity Desktop Sessions & Registry Recovery
 
 - User data: `~/.config/Antigravity/` (Linux), `~/Library/Application Support/Antigravity` (macOS), `%APPDATA%\Antigravity` (Windows).
 - Swapped files: `Cookies`, `Cookies-journal`, `Local Storage/leveldb/`, `app_storage.json`, `Preferences`. Linux Chromium encrypts cookies with a per-user Secret Service key (`application: Antigravity`, `schema: chrome_libsecret_os_crypt_password_v2`), so snapshots decrypt across swaps on the same host.
 - Swapping SQLite/LevelDB while Desktop runs risks WAL corruption; without `--relaunch`, Desktop swaps defer with a warning.
-- `accounts/<id>.json` snapshots are authoritative; rebuild a lost/corrupt `registry.json` via `quotaswitch import --purge`.
+- `accounts/<id>.json` snapshots are authoritative; rebuild a lost/corrupt `registry.json` via `quotaswitch account import --purge`.

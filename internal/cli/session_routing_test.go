@@ -135,7 +135,7 @@ func TestPrepareSessionTelemetry(t *testing.T) {
 				opts = append(opts, "--effort", tc.effort)
 			}
 			var resp struct{ Data sessionDecision }
-			if code := app.Run(append([]string{"prepare-session", "--readonly"}, opts...)); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
+			if code := app.Run(append([]string{"ops", "prepare-session", "--readonly"}, opts...)); code != 0 || json.Unmarshal(out.Bytes(), &resp) != nil {
 				t.Fatal(code, out, stderr)
 			}
 			d := resp.Data
@@ -144,7 +144,7 @@ func TestPrepareSessionTelemetry(t *testing.T) {
 			}
 			var got []string
 			app.OrcaExec = func(args []string) (string, string, int, error) { got = args; return "", "", 0, nil }
-			args := append(append([]string{"prepare-session", "launch"}, opts...), "--", "agent", "launch")
+			args := append(append([]string{"ops", "prepare-session", "launch"}, opts...), "--", "agent", "launch")
 			if code := app.Run(args); code != 0 || !reflect.DeepEqual(got, append([]string{"agent", "launch"}, d.OrcaArgs...)) {
 				t.Fatalf("launch %d %v %s %s", code, got, out, stderr)
 			}
@@ -157,14 +157,14 @@ func TestRoutingPinsAndDefaults(t *testing.T) {
 	app, out, stderr := env.app("")
 	app.UsageFull = provider
 	t.Setenv("QUOTASWITCH_ROUTING_SCORES", filepath.Join(t.TempDir(), "missing"))
-	if code := app.Run([]string{"prepare-session", "--auto", "--complexity", "extreme", "--readonly"}); code != 2 {
+	if code := app.Run([]string{"ops", "prepare-session", "--auto", "--complexity", "extreme", "--readonly"}); code != 2 {
 		t.Fatal(code)
 	}
-	if code := app.Run([]string{"prepare-session", "--auto", "--category", "writing_voice", "--readonly"}); code != 0 || !strings.Contains(out.String(), "complexity=medium effort=high telemetry_used=false reason=scores_missing") {
+	if code := app.Run([]string{"ops", "prepare-session", "--auto", "--category", "writing_voice", "--readonly"}); code != 0 || !strings.Contains(out.String(), "complexity=medium effort=high telemetry_used=false reason=scores_missing") {
 		t.Fatal(code, out, stderr)
 	}
 	out.Reset()
-	if code := app.Run([]string{"prepare-session", "--model", "gemini-4-neon-xhigh", "--category", "writing_voice", "--complexity", "low", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "gemini-4-neon-xhigh") || !strings.Contains(out.String(), "explicit_pin") {
+	if code := app.Run([]string{"ops", "prepare-session", "--model", "gemini-4-neon-xhigh", "--category", "writing_voice", "--complexity", "low", "--readonly", "--json"}); code != 0 || !strings.Contains(out.String(), "gemini-4-neon-xhigh") || !strings.Contains(out.String(), "explicit_pin") {
 		t.Fatal(code, out, stderr)
 	}
 }

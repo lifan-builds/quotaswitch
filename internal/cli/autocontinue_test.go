@@ -202,7 +202,7 @@ func TestSameAccountClaudeToArgonHighAndCrossAccountRotationEndToEnd(t *testing.
 	app, out, errOut := env.app("")
 	app.AntigravityDataDir = agyDir
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate step 1 exit=%d err=%s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "No rotation needed") {
@@ -221,7 +221,7 @@ func TestSameAccountClaudeToArgonHighAndCrossAccountRotationEndToEnd(t *testing.
 	app, out, errOut = env.app("")
 	app.AntigravityDataDir = agyDir
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate step 2 exit=%d err=%s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Switched model to Gemini 4 Argon High on acct1") {
@@ -248,7 +248,7 @@ func TestSameAccountClaudeToArgonHighAndCrossAccountRotationEndToEnd(t *testing.
 	app, out, errOut = env.app("")
 	app.AntigravityDataDir = agyDir
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("rotate step 3 exit=%d err=%s", code, errOut.String())
 	}
 	if strings.Contains(out.String(), "Switched model") || strings.Contains(out.String(), "Auto-continued") {
@@ -275,7 +275,7 @@ func TestSameAccountClaudeToArgonHighAndCrossAccountRotationEndToEnd(t *testing.
 			return nil
 		},
 	}
-	if code := app.Run([]string{"rotate", "--relaunch"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--relaunch"}); code != 0 {
 		t.Fatalf("rotate step 4 exit=%d err=%s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Rotated to acct2") || !strings.Contains(out.String(), "Selected model Claude Sonnet 5.5 High") {
@@ -661,7 +661,7 @@ func TestAutoContinueAfterRotateMockCDPServerEndToEnd(t *testing.T) {
 		},
 	}
 
-	if code := app.Run([]string{"rotate", "--relaunch", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--relaunch", "--json"}); code != 0 {
 		t.Fatalf("rotate --relaunch --json failed (%d): %s", code, errOut.String())
 	}
 
@@ -724,7 +724,7 @@ func TestAutoContinueAfterRotateMockCDPServerEndToEnd(t *testing.T) {
 			return nil
 		},
 	}
-	if code := app2.Run([]string{"switch", "exhausted", "--relaunch", "--no-auto-continue"}); code != 0 {
+	if code := app2.Run([]string{"switch", "agy", "exhausted", "--relaunch", "--no-auto-continue"}); code != 0 {
 		t.Fatalf("switch --no-auto-continue failed (%d): %s", code, errOut2.String())
 	}
 	if strings.Contains(out2.String(), "Auto-continued") {
@@ -785,7 +785,7 @@ func TestRotateHealthyActiveQueriesOnlyActiveAccount(t *testing.T) {
 
 	app, _, errOut := env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate"}); code != 0 {
 		t.Fatalf("healthy rotate failed (%d): %s", code, errOut.String())
 	}
 	if prov.calls[ids[0]] != 1 || len(prov.calls) != 1 {
@@ -797,7 +797,7 @@ func TestRotateHealthyActiveQueriesOnlyActiveAccount(t *testing.T) {
 	prov.byID[ids[0]] = usage.Full{Groups: makePriorityGroups(0, 0, 100)}
 	app, _, errOut = env.app("")
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate", "--no-relaunch"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--no-relaunch"}); code != 0 {
 		t.Fatalf("exhausted rotate failed (%d): %s", code, errOut.String())
 	}
 	for _, id := range ids {
@@ -859,7 +859,7 @@ func TestRotateGemini4CarbonPreservesModelAcrossUltraAndFree(t *testing.T) {
 	app, out, errOut := env.app("")
 	app.AntigravityDataDir = agyDir
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate", "--no-relaunch"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--no-relaunch"}); code != 0 {
 		t.Fatalf("healthy rotate failed (%d): %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Claude: 100%, Gemini 4 Argon: 92%") {
@@ -876,7 +876,7 @@ func TestRotateGemini4CarbonPreservesModelAcrossUltraAndFree(t *testing.T) {
 	app, out, errOut = env.app("")
 	app.AntigravityDataDir = agyDir
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate", "--no-relaunch"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--no-relaunch"}); code != 0 {
 		t.Fatalf("gemini4-exhausted rotate failed (%d): %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Rotated to fantasychen2016") {
@@ -893,7 +893,7 @@ func TestRotateGemini4CarbonPreservesModelAcrossUltraAndFree(t *testing.T) {
 	app, out, errOut = env.app("")
 	app.AntigravityDataDir = agyDir
 	app.UsageFull = prov
-	if code := app.Run([]string{"rotate", "--no-relaunch"}); code != 0 {
+	if code := app.Run([]string{"ops", "rotate", "--no-relaunch"}); code != 0 {
 		t.Fatalf("both-gemini4-exhausted rotate failed (%d): %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "Rotated to clfgame1") {

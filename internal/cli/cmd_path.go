@@ -6,12 +6,12 @@ package cli
 import "fmt"
 
 func (a *App) cmdPath(args []string) int {
-	fs := a.newFlagSet("path")
+	fs := a.newFlagSet("account path")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("path", "path takes no arguments")
+		return a.usageFor("account path", "path takes no arguments")
 	}
 	payload := map[string]any{
 		"registry":          a.Store.Dir,

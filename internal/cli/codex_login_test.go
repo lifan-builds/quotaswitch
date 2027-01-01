@@ -101,7 +101,7 @@ func TestCodexLoginActivation(t *testing.T) {
 			app.CodexUsage.OAuth.Issuer = server.URL
 			out := &codexLoginOutput{t: t}
 			app.Out = out
-			args := []string{"codex", "login", "--no-browser"}
+			args := []string{"login", "codex", "--no-browser"}
 			if noActivate {
 				args = append(args, "--no-activate")
 			}
@@ -145,7 +145,7 @@ func TestCodexLoginTimeoutFlag(t *testing.T) {
 	t.Run("rejects non-positive timeout", func(t *testing.T) {
 		app, _, errOut := env.app("")
 		app.CodexStore = store
-		if code := app.Run([]string{"codex", "login", "--no-browser", "--timeout", "0s"}); code == 0 {
+		if code := app.Run([]string{"login", "codex", "--no-browser", "--timeout", "0s"}); code == 0 {
 			t.Fatal("expected non-zero exit for --timeout 0s")
 		}
 		if !strings.Contains(errOut.String(), "--timeout must be positive") {
@@ -156,7 +156,7 @@ func TestCodexLoginTimeoutFlag(t *testing.T) {
 	t.Run("honors custom timeout", func(t *testing.T) {
 		app, _, errOut := env.app("")
 		app.CodexStore = store
-		if code := app.Run([]string{"codex", "login", "--no-browser", "--timeout", "50ms"}); code == 0 {
+		if code := app.Run([]string{"login", "codex", "--no-browser", "--timeout", "50ms"}); code == 0 {
 			t.Fatal("expected timeout failure")
 		}
 		if !strings.Contains(errOut.String(), "context deadline exceeded") {

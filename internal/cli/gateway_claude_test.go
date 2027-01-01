@@ -151,7 +151,7 @@ func TestSavingsTelemetry(t *testing.T) {
 		t.Helper()
 		a, out, stderr := env.app("")
 		a.CodexStore = store
-		if code := a.Run(append([]string{"savings"}, args...)); code != 0 {
+		if code := a.Run(append([]string{"ops", "savings"}, args...)); code != 0 {
 			t.Fatal(code, stderr)
 		}
 		return out.String()
@@ -181,7 +181,7 @@ func TestSavingsTelemetry(t *testing.T) {
 		write(p, "{")
 		a, _, stderr := env.app("")
 		a.CodexStore = store
-		if a.Run([]string{"savings"}) == 0 || stderr.Len() == 0 {
+		if a.Run([]string{"ops", "savings"}) == 0 || stderr.Len() == 0 {
 			t.Fatal("invalid data ignored", p)
 		}
 		write(p, "{}")

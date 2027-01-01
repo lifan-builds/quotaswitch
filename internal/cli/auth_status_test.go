@@ -69,7 +69,7 @@ func TestCodexAuthStatusVisibilityInListDashAndJSON(t *testing.T) {
 	appOffline, offOut, offErr := env.app("")
 	appOffline.CodexStore = store
 	appOffline.Width = 160
-	if code := appOffline.Run([]string{"--json", "codex", "list", "--no-usage"}); code != 0 {
+	if code := appOffline.Run([]string{"--json", "account", "list", "--provider", "codex", "--no-usage"}); code != 0 {
 		t.Fatalf("codex list --no-usage --json failed: %d %s", code, offErr.String())
 	}
 	var offEnv struct {
@@ -142,7 +142,7 @@ func TestCodexAuthStatusVisibilityInListDashAndJSON(t *testing.T) {
 	appList.CodexStore = store
 	appList.CodexUsage = codexUsage
 	appList.Width = 160
-	if code := appList.Run([]string{"codex", "list"}); code != 0 {
+	if code := appList.Run([]string{"account", "list", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex list failed: %d %s", code, listErr.String())
 	}
 	listText := listOut.String()
@@ -164,7 +164,7 @@ func TestCodexAuthStatusVisibilityInListDashAndJSON(t *testing.T) {
 	appJSON, jsonOut, jsonErr := env.app("")
 	appJSON.CodexStore = store
 	appJSON.CodexUsage = codexUsage
-	if code := appJSON.Run([]string{"--json", "codex", "list"}); code != 0 {
+	if code := appJSON.Run([]string{"--json", "account", "list", "--provider", "codex"}); code != 0 {
 		t.Fatalf("codex list --json failed: %d %s", code, jsonErr.String())
 	}
 	var liveEnv struct {
@@ -203,7 +203,7 @@ func TestCodexAuthStatusVisibilityInListDashAndJSON(t *testing.T) {
 	appDash.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
 	appDash.GatewayListenAddr = closedAddr
 	appDash.Width = 160
-	if code := appDash.Run([]string{"dash"}); code != 0 {
+	if code := appDash.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("dash failed: %d %s", code, dashErr.String())
 	}
 	dashText := dashOut.String()
@@ -225,7 +225,7 @@ func TestCodexAuthStatusVisibilityInListDashAndJSON(t *testing.T) {
 	appDashJSON.CodexUsage = codexUsage
 	appDashJSON.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
 	appDashJSON.GatewayListenAddr = closedAddr
-	if code := appDashJSON.Run([]string{"--json", "dash"}); code != 0 {
+	if code := appDashJSON.Run([]string{"--json", "quota"}); code != 0 {
 		t.Fatalf("dash --json failed: %d %s", code, dashJSONErr.String())
 	}
 	var dashEnv struct {

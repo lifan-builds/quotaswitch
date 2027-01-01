@@ -57,13 +57,13 @@ func (a *App) checkForUpdate() (updateStatus, error) {
 }
 
 func (a *App) cmdUpdate(args []string) int {
-	fs := a.newFlagSet("update")
+	fs := a.newFlagSet("ops update")
 	check := fs.Bool("check", false, "check for updates without installing")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("update", "update takes no arguments")
+		return a.usageFor("ops update", "update takes no arguments")
 	}
 	status, err := a.checkForUpdate()
 	if err != nil {

@@ -406,6 +406,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertTrue(staged.is_alive())
                     self.assertEqual(staged.redirect_uri, "http://localhost:1455/auth/callback")
                     recorded = json.loads(args_log.read_text(encoding="utf-8"))
+                    self.assertEqual(recorded[:4], ["login", "codex", "--no-activate", "--no-browser"])
                     self.assertIn("--timeout", recorded)
                     self.assertIn("600s", recorded)
                 self.assertFalse(staged.is_alive())
@@ -787,6 +788,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(planned["helper_account"]["id"], "a-valid")
         self.assertEqual([r["id"] for r in planned["logged_out"]], ["a-invalid-no-err"])
         self.assertEqual(planned["logged_out"][0]["auth_status"], "invalid")
+
+    def test_usage_contract(self):
+        with patch.object(relogin.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, '{"data":{"accounts":[]}}')
+            self.assertEqual(relogin.fetch_usage_rows("qs"), [])
+            self.assertEqual(run.call_args.args[0], ["qs", "--json", "account", "usage", "--provider", "codex", "--all"])
+            for code, raw in [(0, "{}"), (0, "bad"), (2, '{"error":{"code":"usage"}}')]:
+                run.return_value = subprocess.CompletedProcess([], code, raw)
+                with self.assertRaisesRegex(relogin.WorkflowError, "quotaswitch_usage_unavailable"):
+                    relogin.fetch_usage_rows("qs")
 
     def test_verify_renewed_row_rejects_unhealthy_auth_status(self):
         fake = subprocess.CompletedProcess(

@@ -35,13 +35,13 @@ type dashReport struct {
 }
 
 func (a *App) cmdDash(args []string) int {
-	fs := a.newFlagSet("dash")
+	fs := a.newFlagSet("quota")
 	watch := fs.Bool("watch", false, "redraw the dashboard every live refresh interval")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		return a.usageFor("dash", "dash takes no arguments")
+		return a.usageFor("quota", "quota takes no arguments")
 	}
 	if !*watch {
 		return a.dashOnce(nil)
@@ -64,7 +64,7 @@ func (a *App) cmdDash(args []string) int {
 func (a *App) dashOnce(frame *[]string) int {
 	report, err := a.collectDash()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch status` or `quotaswitch path` to check storage.", "could not build the dashboard: %v", err)
+		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not build the dashboard: %v", err)
 	}
 	if a.JSON {
 		return a.okJSON(report)
@@ -100,7 +100,7 @@ func (a *App) dashOnce(frame *[]string) int {
 func (a *App) collectDash() (dashReport, error) {
 	now := a.now()
 	report := dashReport{UpdatedAt: now.UTC(), CreditGrants: []gateway.AccountCreditStatus{}}
-	var agyErr error
+	var agyErr, codexErr error
 	var codexRows []accountRow
 	var store *codex.Store
 	if a.CodexStore != nil && a.CodexStore.Exists() {
@@ -115,9 +115,12 @@ func (a *App) collectDash() (dashReport, error) {
 	go func() {
 		defer wg.Done()
 		if store != nil {
-			if data, err := store.LoadSynced(now); err == nil {
-				codexRows = a.buildCodexAccountRows(store, data, now, true)
+			data, err := store.LoadSynced(now)
+			if err != nil {
+				codexErr = err
+				return
 			}
+			codexRows = a.buildCodexAccountRows(store, data, now, true)
 		}
 	}()
 	go func() {
@@ -138,6 +141,9 @@ func (a *App) collectDash() (dashReport, error) {
 	wg.Wait()
 	if agyErr != nil {
 		return report, agyErr
+	}
+	if codexErr != nil {
+		return report, codexErr
 	}
 	pool := gateway.NewPool(store, a.Store, a.Storage, nil)
 	pool.Now = a.now
@@ -257,7 +263,7 @@ func (a *App) dashLines(r dashReport) []string {
 		}
 		fmt.Fprintf(&buf, "\n%s\n", line)
 	}
-	fmt.Fprintln(&buf, a.bold("quotaswitch dash")+"  "+a.dim(now.Local().Format("2006-01-02 15:04:05")))
+	fmt.Fprintln(&buf, a.bold("quotaswitch quota")+"  "+a.dim(now.Local().Format("2006-01-02 15:04:05")))
 
 	section("Antigravity", fmt.Sprintf("%d account(s)%s", len(r.Antigravity), activeSuffix(r.Antigravity)))
 	for _, alert := range r.AntigravityAlerts {

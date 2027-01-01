@@ -190,7 +190,7 @@ func (a *App) applyCodexCreditCalibration(
 ) int {
 	target, err := codex.Resolve(data, query)
 	if err != nil {
-		return a.failCode("account_not_found", "Run `quotaswitch codex list` to view stored accounts.", "%v", err)
+		return a.failCode("account_not_found", "Run `quotaswitch account list --provider codex` to view stored accounts.", "%v", err)
 	}
 	if target.AuthMode != codex.AuthModeAPIKey {
 		return a.failCode("invalid_account_mode", "", "account %s uses %s (credits calibration applies to api_key accounts)", target.DisplayName(), target.AuthMode)

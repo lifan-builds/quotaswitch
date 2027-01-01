@@ -17,7 +17,8 @@ Build the local checkout binary and isolate all state directories:
 export QS_EVIDENCE="${TMPDIR:-/tmp}/verify-qs-evidence-$(date +%s)"
 export QS_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/verify-qs-scratch.XXXXXX")"
 mkdir -p "$QS_EVIDENCE" "$QS_SCRATCH/home" "$QS_SCRATCH/qs" "$QS_SCRATCH/codex"
-export DISABLE_AUTOUPDATER=1
+export QUOTASWITCH_STORAGE=file
+unset AGY_AUTH_KEYRING_TEST CODEX_SWITCHER_HOME AGY_AUTH_AGY_TOKEN_FILE
 go build -o "$QS_SCRATCH/quotaswitch" ./cmd/quotaswitch
 ```
 
@@ -29,13 +30,13 @@ Run every CLI and gateway command with `HOME="$QS_SCRATCH/home" QUOTASWITCH_HOME
 HOME="$QS_SCRATCH/home" QUOTASWITCH_HOME="$QS_SCRATCH/qs" CODEX_HOME="$QS_SCRATCH/codex" \
   "$QS_SCRATCH/quotaswitch" version > "$QS_EVIDENCE/version.txt"
 HOME="$QS_SCRATCH/home" QUOTASWITCH_HOME="$QS_SCRATCH/qs" CODEX_HOME="$QS_SCRATCH/codex" \
-  "$QS_SCRATCH/quotaswitch" status --json > "$QS_EVIDENCE/status.json"
+  "$QS_SCRATCH/quotaswitch" account status --json > "$QS_EVIDENCE/status.json"
 ```
 Verify exit code `0`, valid JSON, and `"Based on QuotaSwitch"` attribution in `version.txt`.
 
 ## Drive
 
-- **CLI inventory & paths:** Run `paths --json`, `list --json`, and `codex list --json` in the isolated home and confirm all paths resolve inside `$QS_SCRATCH`.
+- **CLI inventory & paths:** Run `account path --json`, `account list --json`, and `account list --provider codex --json` in the isolated home and confirm all paths resolve inside `$QS_SCRATCH`.
 - **Isolated local gateway:** Start `gateway serve --listen 127.0.0.1:${QS_PORT} --api-key verify-secret` on an ephemeral port (never `18455`), wait for `GET /v1/models` with `Authorization: Bearer verify-secret` to return HTTP `200`, and verify unauthorized requests without the bearer key are rejected (`401`).
 - **Repo verification suite:** Run `make verify` (format, secret scan, contract fixtures, vet, build, tests).
 

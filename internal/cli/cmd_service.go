@@ -305,23 +305,23 @@ type serviceReport struct {
 func (a *App) cmdService(args []string) int {
 	if len(args) == 0 {
 		if a.JSON {
-			return a.usageFor("service", "expected status or restart")
+			return a.usageFor("ops service", "expected status or restart")
 		}
-		return a.printCommandHelp("service")
+		return a.printCommandHelp("ops service")
 	}
 	switch args[0] {
 	case "help", "-h", "--help":
-		return a.printCommandHelp("service")
+		return a.printCommandHelp("ops service")
 	case "status", "restart":
-		a.Command = "service." + args[0]
+		a.Command = "ops.service." + args[0]
 		return a.runService(args[0], args[1:])
 	default:
-		return a.usageFor("service", "expected status or restart")
+		return a.usageFor("ops service", "expected status or restart")
 	}
 }
 
 func (a *App) runService(action string, args []string) int {
-	fs := a.newFlagSet("service")
+	fs := a.newFlagSet("ops service")
 	var role string
 	fs.StringVar(&role, "role", "all", "service role: all, autoswitch, or gateway")
 	var ifLoaded, dryRun bool
@@ -335,14 +335,12 @@ func (a *App) runService(action string, args []string) int {
 		return code
 	}
 	if fs.NArg() != 0 {
-		return a.usageFor("service", "%s takes no positional arguments", action)
+		return a.usageFor("ops service", "%s takes no positional arguments", action)
 	}
 	switch role {
-	case "rotate":
-		role = "autoswitch"
 	case "gateway", "autoswitch", "all":
 	default:
-		return a.usageFor("service", "role must be 'all', 'autoswitch', or 'gateway'")
+		return a.usageFor("ops service", "role must be 'all', 'autoswitch', or 'gateway'")
 	}
 	report := serviceReport{Platform: runtime.GOOS, Supported: runtime.GOOS == "darwin", RoleFilter: role, DryRun: dryRun, Services: []serviceEntryReport{}}
 	if !report.Supported {

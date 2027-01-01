@@ -1,13 +1,13 @@
 # Silent-Downgrade Probe Benchmark Guide
 
-`quotaswitch probe` detects silent model downgrades and cross-family swaps on OpenAI-compatible APIs, relays, and local gateways using two complementary signals (inspired by [Ikaleio/dubias](https://github.com/Ikaleio/dubias)):
+`quotaswitch ops probe` detects silent model downgrades and cross-family swaps on OpenAI-compatible APIs, relays, and local gateways using two complementary signals (inspired by [Ikaleio/dubias](https://github.com/Ikaleio/dubias)):
 
 1. **Random-Integer Distribution Fingerprinting (`1..355`)**: Requests 3 rounds of 300 instinct-picked integers in `1..355`, checks LLM sequence order habits (negative autocorrelation / small-step avoidance) to reject tool-generated RNG outputs, and compares the observed histogram, 16 range buckets, and final-digit frequencies against a built-in 27-model reference bank via Jensen-Shannon divergence, Hellinger distance, and cosine distance.
 2. **Tokenizer Usage Probe (`--tokenizer`)**: Sends an opening baseline, 12 deterministic multilingual probes, and a closing baseline inside a fixed wrapper (`Reply with OK.\n<<<\n...\n>>>`), cancels hidden system-prompt length via `prompt_tokens - baseline_tokens`, and scores the observed deltas against 13 tokenizer families (`o200k`, `cl100k`, `gemma3`, `gemma2`, `deepseek-v3`, `qwen2`, `qwen3.5`, `llama3`, `llama4`, `glm-5`, `kimi`, `minimax`, `tekken`) via Bayesian posterior inference.
 
 ## Safety & Cooldown Guard
 
-`quotaswitch probe` automatically enforces the Codex OAuth pool gate (`codex_oauth_gate.json`):
+`quotaswitch ops probe` automatically enforces the Codex OAuth pool gate (`codex_oauth_gate.json`):
 
 - Probing a locked/disabled Codex OAuth seat (`--profile <seat>`) or direct official OpenAI endpoints (`api.openai.com` / `chatgpt.com`) while the gate is disabled cleanly skips with `verdict: "skipped"`, `guard_blocked: true`, and `requests_sent: 0`.
 - Custom relays (`quotaswitch codex add-relay ...`) and local loopback targets (`http://127.0.0.1:...`) can be audited independently at any time.
@@ -18,7 +18,7 @@
 ### 1. Dry-run preflight (zero network calls)
 
 ```sh
-quotaswitch probe \
+quotaswitch ops probe \
   --base-url https://relay.example.com/v1 \
   --model gpt-5.4 \
   --api-key-env RELAY_API_KEY \
@@ -30,7 +30,7 @@ quotaswitch probe \
 ### 2. Audit a relay or gateway endpoint with Markdown table output
 
 ```sh
-quotaswitch probe \
+quotaswitch ops probe \
   --profile <relay-alias> \
   --model gpt-5.4 \
   --tokenizer \
@@ -40,7 +40,7 @@ quotaswitch probe \
 Or machine-readable JSON for batch benchmark tables:
 
 ```sh
-quotaswitch probe \
+quotaswitch ops probe \
   --base-url https://relay.example.com/v1 \
   --model gpt-6.3-astra \
   --api-key-env RELAY_API_KEY \
@@ -55,14 +55,14 @@ For newly released or custom models not yet in the built-in 27-model bank, captu
 
 ```sh
 # Step 1: Capture baseline from a verified first-party endpoint
-quotaswitch probe \
+quotaswitch ops probe \
   --base-url https://trusted-upstream.example.com/v1 \
   --model my-new-model \
   --api-key-env TRUSTED_KEY \
   --reference-save ./baselines/my-new-model.json
 
 # Step 2: Audit third-party relay against that baseline
-quotaswitch probe \
+quotaswitch ops probe \
   --base-url https://relay.example.com/v1 \
   --model my-new-model \
   --api-key-env RELAY_KEY \
@@ -88,7 +88,7 @@ echo "| --- | --- | --- | ---: | --- | ---: | --- | ---: |"
 
 for entry in "${TARGETS[@]}"; do
   IFS="|" read -r profile model <<< "$entry"
-  out="$(quotaswitch probe --profile "$profile" --model "$model" --tokenizer --json || true)"
+  out="$(quotaswitch ops probe --profile "$profile" --model "$model" --tokenizer --json || true)"
   echo "$out" | jq -r --arg p "$profile" '
     .data |
     "| `\($p)` | `\(.claimed_model)` | `\(.verdict)` | \((.confidence * 1000 | round) / 10)% | `\(.distribution.top_match.model // "-")` | \(.distribution.claimed_score.js_divergence // "-") | `\(.tokenizer.status // "skipped")` (\(.tokenizer.predicted_class // "-")) | \(.requests_sent) |"

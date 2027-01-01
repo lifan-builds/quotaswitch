@@ -83,10 +83,10 @@ func TestCodexGateCLIAndZeroPollingWhenDisabled(t *testing.T) {
 
 	// Verify list, summary, rotate, and ignite make ZERO OpenAI calls while disabled.
 	for _, cmd := range [][]string{
-		{"--json", "codex", "list"},
+		{"--json", "account", "list", "--provider", "codex"},
 		{"--json", "codex", "summary"},
-		{"--json", "codex", "rotate"},
-		{"--json", "ignite", "--provider=codex"},
+		{"--json", "ops", "rotate", "--provider", "codex"},
+		{"--json", "ops", "ignite", "--provider=codex"},
 	} {
 		code, out, errOut = runCLI(cmd...)
 		if code != 0 {
@@ -95,7 +95,7 @@ func TestCodexGateCLIAndZeroPollingWhenDisabled(t *testing.T) {
 	}
 	// Remote OAuth commands (warmup, reset) must also fail closed with ZERO OpenAI calls.
 	for _, cmd := range [][]string{
-		{"--json", "codex", "warmup", "--all"},
+		{"--json", "ops", "ignite", "--provider=codex", "--force"},
 		{"--json", "codex", "reset"},
 	} {
 		code, _, _ = runCLI(cmd...)
@@ -199,16 +199,16 @@ func TestCodexGateCLIFailsClosedOnCorruptedGateFile(t *testing.T) {
 		t.Fatal("gate status succeeded on corrupted gate file, want non-zero")
 	}
 	for _, cmd := range [][]string{
-		{"--json", "codex", "list"},
+		{"--json", "account", "list", "--provider", "codex"},
 		{"--json", "codex", "summary"},
-		{"--json", "codex", "rotate"},
+		{"--json", "ops", "rotate", "--provider", "codex"},
 	} {
 		if code, out, errOut := runCLI(cmd...); code != 0 {
 			t.Fatalf("cmd %v failed (%d): out=%s err=%s", cmd, code, out, errOut)
 		}
 	}
 	for _, cmd := range [][]string{
-		{"--json", "codex", "warmup", "--all"},
+		{"--json", "ops", "ignite", "--provider=codex", "--force"},
 		{"--json", "codex", "reset"},
 	} {
 		if code, _, _ := runCLI(cmd...); code == 0 {
@@ -288,7 +288,7 @@ func TestCodexRotateCanaryModeSkipsNonCanarySeats(t *testing.T) {
 		Err: &errOut,
 		Now: func() time.Time { return now },
 	}
-	code := app.Run([]string{"--json", "codex", "rotate"})
+	code := app.Run([]string{"--json", "ops", "rotate", "--provider", "codex"})
 	if code != 0 {
 		t.Fatalf("canary codex rotate failed (%d): out=%s err=%s", code, out.String(), errOut.String())
 	}

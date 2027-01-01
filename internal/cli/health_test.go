@@ -23,7 +23,7 @@ func TestHealthCLI(t *testing.T) {
 		}
 		t.Setenv("QUOTASWITCH_GATEWAY_API_KEY", key)
 		a, out, _ := env.app("")
-		code := a.Run([]string{"health", "probe", "--listen", strings.TrimPrefix(s.URL, "http://"), "--json"})
+		code := a.Run([]string{"ops", "health", "probe", "--listen", strings.TrimPrefix(s.URL, "http://"), "--json"})
 		var response struct {
 			Data struct {
 				Health        bool `json:"healthz"`
@@ -35,7 +35,7 @@ func TestHealthCLI(t *testing.T) {
 		}
 	}
 	a, out, _ := env.app("")
-	if a.Run([]string{"health", "events", "--json"}) != 0 || !strings.Contains(out.String(), `"events": []`) {
+	if a.Run([]string{"ops", "health", "events", "--json"}) != 0 || !strings.Contains(out.String(), `"events": []`) {
 		t.Fatal("empty inbox")
 	}
 }

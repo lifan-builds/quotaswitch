@@ -64,7 +64,7 @@ func TestLivePTY(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	command := exec.Command(binary, "list", "--live")
+	command := exec.Command(binary, "account", "list", "--live")
 	command.Env = append(os.Environ(),
 		"QUOTASWITCH_HOME="+storeDir,
 		"QUOTASWITCH_STORAGE=file",
@@ -172,7 +172,7 @@ func TestLiveSwitchOptionsPTY(t *testing.T) {
 			if _, err := input.WriteString("\nq\n"); err != nil {
 				t.Fatal(err)
 			}
-			if code := app.Run(append([]string{"switch", "--live"}, tc.flags...)); code != 0 {
+			if code := app.Run(append([]string{"switch", "agy", "--live"}, tc.flags...)); code != 0 {
 				t.Fatalf("exit = %d, stderr = %s", code, errOut)
 			}
 

@@ -264,7 +264,7 @@ func (a *App) sessionResult(d sessionDecision, code int) int {
 }
 
 func (a *App) cmdPrepareSession(args []string, running func() int) int {
-	fs := a.newFlagSet("prepare-session")
+	fs := a.newFlagSet("ops prepare-session")
 	model := fs.String("model", "", "")
 	agentFlag := fs.String("agent", "", "")
 	effortFlag := fs.String("effort", "", "")
@@ -286,7 +286,7 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 		switch *complexity {
 		case "low", "medium", "high":
 		default:
-			return a.usageFor("prepare-session", "complexity must be low, medium, or high")
+			return a.usageFor("ops prepare-session", "complexity must be low, medium, or high")
 		}
 		routing = &SessionRouting{Category: *category, Complexity: *complexity, Reason: "explicit_pin"}
 	}
@@ -300,38 +300,38 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 	switch action {
 	case "confirm", "rollback":
 		if len(pos) != 2 || routing != nil || *readonly || *model != "" || *agentFlag != "" || *effortFlag != "" || *autoFlag || *workFlag != "" {
-			return a.usageFor("prepare-session", "expected confirm or rollback and a lease ID")
+			return a.usageFor("ops prepare-session", "expected confirm or rollback and a lease ID")
 		}
 		return a.finishAgySessionLease(action, pos[1], *session, running)
 	case "launch":
 		if *readonly {
-			return a.usageFor("prepare-session", "prepare-session launch cannot be combined with --readonly")
+			return a.usageFor("ops prepare-session", "prepare-session launch cannot be combined with --readonly")
 		}
 		if len(pos) < 3 || pos[1] != "--" {
-			return a.usageFor("prepare-session", "expected `prepare-session launch [options] -- <orca command...>`")
+			return a.usageFor("ops prepare-session", "expected `quotaswitch ops prepare-session launch [options] -- <orca command...>`")
 		}
 		return a.cmdPrepareSessionLaunch(*autoFlag, *agentFlag, *model, *effortFlag, *workFlag, *session, routing, pos[2:], running)
 	case "":
 	default:
-		return a.usageFor("prepare-session", "expected confirm, rollback, or launch")
+		return a.usageFor("ops prepare-session", "expected confirm, rollback, or launch")
 	}
 
 	agent, ok := normalizeOrcaAgent(*agentFlag)
 	if !ok {
-		return a.usageFor("prepare-session", "agent must be antigravity or codex")
+		return a.usageFor("ops prepare-session", "agent must be antigravity or codex")
 	}
 	work, ok := normalizeWorkKind(routing.workKind(*workFlag))
 	if !ok {
-		return a.usageFor("prepare-session", "work must be coding, creative, research, coordination, or hard")
+		return a.usageFor("ops prepare-session", "work must be coding, creative, research, coordination, or hard")
 	}
 	trimmedModel := strings.TrimSpace(*model)
 	trimmedEffort := strings.ToLower(strings.TrimSpace(*effortFlag))
 
 	if *autoFlag && (agent != "" || trimmedModel != "") {
-		return a.usageFor("prepare-session", "cannot combine --auto with an explicit --agent or --model pin")
+		return a.usageFor("ops prepare-session", "cannot combine --auto with an explicit --agent or --model pin")
 	}
 	if trimmedEffort != "" && trimmedModel == "" && agent == "" && !*autoFlag && routing == nil {
-		return a.usageFor("prepare-session", "--effort requires --model, --agent, or --auto")
+		return a.usageFor("ops prepare-session", "--effort requires --model, --agent, or --auto")
 	}
 
 	if *autoFlag || ((*workFlag != "" || routing != nil) && agent == "" && trimmedModel == "") {
@@ -351,7 +351,7 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 			chosenModel = defaultOrcaCodexModel
 		}
 		if !strings.HasPrefix(strings.ToLower(chosenModel), "gpt-") {
-			return a.usageFor("prepare-session", "codex requires a GPT model ID")
+			return a.usageFor("ops prepare-session", "codex requires a GPT model ID")
 		}
 		d, ok := a.chooseCodexSession(chosenModel, routing.codexEffort(trimmedEffort), "codex_oauth")
 		d.SessionRouting, d.Work = routing, work
@@ -367,7 +367,7 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 	}
 	bucket := sessionBucket(chosenModel)
 	if bucket == "" {
-		return a.usageFor("prepare-session", "specify a Gemini, Claude or GPT model ID or use --auto")
+		return a.usageFor("ops prepare-session", "specify a Gemini, Claude or GPT model ID or use --auto")
 	}
 	if routing != nil && agent == "" {
 		agent = "antigravity"
@@ -882,10 +882,10 @@ func inspectOrcaLaunchArgs(orcaArgs []string) (parsedOrcaLaunchArgs, string) {
 func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effortFlag, workFlag, session string, routing *SessionRouting, orcaArgs []string, running func() int) int {
 	inspected, errMsg := inspectOrcaLaunchArgs(orcaArgs)
 	if errMsg != "" {
-		return a.usageFor("prepare-session", "%s", errMsg)
+		return a.usageFor("ops prepare-session", "%s", errMsg)
 	}
 	if inspected.hasTerminal {
-		return a.usageFor("prepare-session", "prepare-session launch cannot route an existing --terminal target")
+		return a.usageFor("ops prepare-session", "prepare-session launch cannot route an existing --terminal target")
 	}
 
 	mergeOpt := func(aVal, bVal string) (string, bool) {
@@ -901,29 +901,29 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 	}
 	mergedAgentRaw, ok := mergeOpt(agentFlag, inspected.agent)
 	if !ok {
-		return a.usageFor("prepare-session", "conflicting --agent values between prepare-session and Orca arguments")
+		return a.usageFor("ops prepare-session", "conflicting --agent values between prepare-session and Orca arguments")
 	}
 	agent, ok := normalizeOrcaAgent(mergedAgentRaw)
 	if !ok {
-		return a.usageFor("prepare-session", "agent must be antigravity or codex")
+		return a.usageFor("ops prepare-session", "agent must be antigravity or codex")
 	}
 
 	mergedModel, ok := mergeOpt(modelFlag, inspected.model)
 	if !ok {
-		return a.usageFor("prepare-session", "conflicting --model values between prepare-session and Orca arguments")
+		return a.usageFor("ops prepare-session", "conflicting --model values between prepare-session and Orca arguments")
 	}
 	mergedEffort, ok := mergeOpt(effortFlag, inspected.effort)
 	if !ok {
-		return a.usageFor("prepare-session", "conflicting --effort values between prepare-session and Orca arguments")
+		return a.usageFor("ops prepare-session", "conflicting --effort values between prepare-session and Orca arguments")
 	}
 	mergedEffort = strings.ToLower(mergedEffort)
 
 	work, ok := normalizeWorkKind(routing.workKind(workFlag))
 	if !ok {
-		return a.usageFor("prepare-session", "work must be coding, creative, research, coordination, or hard")
+		return a.usageFor("ops prepare-session", "work must be coding, creative, research, coordination, or hard")
 	}
 	if autoFlag && (agent != "" || mergedModel != "") {
-		return a.usageFor("prepare-session", "cannot combine --auto with an explicit --agent or --model pin")
+		return a.usageFor("ops prepare-session", "cannot combine --auto with an explicit --agent or --model pin")
 	}
 
 	// Prevent duplicate job execution for the same session ID before mutating
@@ -949,7 +949,7 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 			chosenModel = defaultOrcaCodexModel
 		}
 		if !strings.HasPrefix(strings.ToLower(chosenModel), "gpt-") {
-			return a.usageFor("prepare-session", "codex requires a GPT model ID")
+			return a.usageFor("ops prepare-session", "codex requires a GPT model ID")
 		}
 		decision, ready = a.chooseCodexSession(chosenModel, routing.codexEffort(mergedEffort), "codex_oauth")
 		decision.Work = work
@@ -960,7 +960,7 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 		}
 		bucket := sessionBucket(chosenModel)
 		if bucket == "" {
-			return a.usageFor("prepare-session", "expected a Gemini, Claude or GPT model ID")
+			return a.usageFor("ops prepare-session", "expected a Gemini, Claude or GPT model ID")
 		}
 		decision, fatal, ready = a.acquireAgySession(bucket, "antigravity", chosenModel, mergedEffort, session, false, false, running)
 	default:

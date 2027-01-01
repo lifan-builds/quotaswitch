@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 lifan-builds and contributors, including MIT-licensed agy-auth code by ahmad fikril (THIRD_PARTY_NOTICES.md). QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
 /**
- * Semi-automated onboarding helper for agy-auth accounts blocked by Google's
+ * Semi-automated onboarding helper for QuotaSwitch accounts blocked by Google's
  * HTTP 403 `VALIDATION_REQUIRED` (`/v3/signin/challenge/iap/qrcode`).
  *
  * For each unactivated account, this script:
@@ -101,7 +101,7 @@ const exportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-onboard-export-'));
 const candidates = [];
 
 try {
-  execFileSync(process.env.QUOTASWITCH_BIN || 'quotaswitch', ['export', '--dir', exportDir], { stdio: 'ignore' });
+  execFileSync(process.env.QUOTASWITCH_BIN || 'quotaswitch', ['account', 'export', '--dir', exportDir], { stdio: 'ignore' });
   for (const f of fs.readdirSync(exportDir).sort()) {
     if (!f.endsWith('.json')) continue;
     const email = f.split('-acct_')[0].toLowerCase();

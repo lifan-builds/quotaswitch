@@ -432,7 +432,7 @@ func TestNativeQuotaSignInExpiredReportsExhaustion(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(body, "quota_exhausted") {
 		t.Fatalf("want 429 quota_exhausted, got %d", rec.Code)
 	}
-	for _, want := range []string{"1 ChatGPT seat is out of included quota", "next reset in 30m (", "account 1 needs sign-in", "quotaswitch codex login"} {
+	for _, want := range []string{"1 ChatGPT seat is out of included quota", "next reset in 30m (", "account 1 needs sign-in", "quotaswitch login codex"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body missing %q", want)
 		}

@@ -137,7 +137,7 @@ func TestDashAndListRenderPerGroupAntigravityQuotasAndHeadroom(t *testing.T) {
 	dashApp.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
 	dashApp.GatewayListenAddr = closedGatewayAddr(t)
 	dashApp.Width = 110
-	if code := dashApp.Run([]string{"dash"}); code != 0 {
+	if code := dashApp.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("dash exit=%d err=%s", code, dashErr)
 	}
 	dashText := dashOut.String()
@@ -151,7 +151,7 @@ func TestDashAndListRenderPerGroupAntigravityQuotasAndHeadroom(t *testing.T) {
 	listApp, listOut, listErr := env.app("")
 	listApp.Usage = prov
 	listApp.Width = 120
-	if code := listApp.Run([]string{"list", "--no-sync"}); code != 0 {
+	if code := listApp.Run([]string{"account", "list", "--no-sync"}); code != 0 {
 		t.Fatalf("list exit=%d err=%s", code, listErr)
 	}
 	listText := listOut.String()
@@ -187,12 +187,12 @@ func TestStaleAgyProcessDetection(t *testing.T) {
 
 	env := newTestEnv(t, true)
 	seedApp, _, _ := env.app("")
-	if code := seedApp.Run([]string{"add", "--alias", "ultra"}); code != 0 {
+	if code := seedApp.Run([]string{"account", "add", "--alias", "ultra"}); code != 0 {
 		t.Fatal("add failed")
 	}
 	addSecondAccount(t, env, "free@example.com", "sub-2", "ref-2", "free")
 	swApp, _, _ := env.app("")
-	if code := swApp.Run([]string{"switch", "free"}); code != 0 {
+	if code := swApp.Run([]string{"switch", "agy", "free"}); code != 0 {
 		t.Fatal("switch failed")
 	}
 
@@ -203,7 +203,7 @@ func TestStaleAgyProcessDetection(t *testing.T) {
 		}
 		return proc
 	}
-	if code := stApp.Run([]string{"status"}); code != 0 {
+	if code := stApp.Run([]string{"account", "status"}); code != 0 {
 		t.Fatalf("status exit=%d err=%s", code, stErr)
 	}
 	for _, want := range []string{"1 predate last account switch", "reload idle Orca sessions"} {
@@ -254,7 +254,7 @@ func TestRotateGroupFlagOrcaACPAwareness(t *testing.T) {
 	app1, out1, err1 := env.app("")
 	app1.AntigravityDataDir = agyDir
 	app1.UsageFull = prov
-	if code := app1.Run([]string{"rotate", "--group=gemini", "--target=cli"}); code != 0 {
+	if code := app1.Run([]string{"ops", "rotate", "--group=gemini", "--target=cli"}); code != 0 {
 		t.Fatalf("rotate --group=gemini exit=%d err=%s", code, err1)
 	}
 	if !strings.Contains(out1.String(), "Rotated to acct2") {
@@ -269,7 +269,7 @@ func TestRotateGroupFlagOrcaACPAwareness(t *testing.T) {
 	app2, out2, err2 := env.app("")
 	app2.AntigravityDataDir = agyDir
 	app2.UsageFull = prov
-	if code := app2.Run([]string{"rotate", "--group=3p", "--target=cli"}); code != 0 {
+	if code := app2.Run([]string{"ops", "rotate", "--group=3p", "--target=cli"}); code != 0 {
 		t.Fatalf("rotate --group=3p exit=%d err=%s", code, err2)
 	}
 	if !strings.Contains(out2.String(), "Rotated to acct1") {
@@ -284,7 +284,7 @@ func TestRotateGroupFlagOrcaACPAwareness(t *testing.T) {
 	app3.InspectAgyProcesses = func(time.Time) agyProcessSummary {
 		return agyProcessSummary{Running: 3, RunningACP: 3, RunningOrca: 3}
 	}
-	if code := app3.Run([]string{"rotate", "--no-relaunch"}); code != 0 {
+	if code := app3.Run([]string{"ops", "rotate", "--no-relaunch"}); code != 0 {
 		t.Fatalf("rotate auto with Orca agy acp exit=%d err=%s", code, err3)
 	}
 	if !strings.Contains(out3.String(), "Rotated to acct2") {
@@ -360,7 +360,7 @@ func TestDashAndListGroupResetsWhenGeminiHasCapacityAndClaudeEmpty(t *testing.T)
 	dashApp.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
 	dashApp.GatewayListenAddr = closedGatewayAddr(t)
 	dashApp.Width = 100
-	if code := dashApp.Run([]string{"dash"}); code != 0 {
+	if code := dashApp.Run([]string{"quota"}); code != 0 {
 		t.Fatalf("dash exit=%d err=%s", code, dashErr)
 	}
 	var dashGemOK, dashClaudeOK bool
@@ -382,7 +382,7 @@ func TestDashAndListGroupResetsWhenGeminiHasCapacityAndClaudeEmpty(t *testing.T)
 	dashJSONApp.CodexStore = codexStore
 	dashJSONApp.GatewaySettingsPath = filepath.Join(env.dir, "settings.json")
 	dashJSONApp.GatewayListenAddr = closedGatewayAddr(t)
-	if code := dashJSONApp.Run([]string{"dash", "--json"}); code != 0 {
+	if code := dashJSONApp.Run([]string{"quota", "--json"}); code != 0 {
 		t.Fatalf("dash --json exit=%d err=%s", code, dashJSONErr)
 	}
 	var dashEnv struct {
@@ -406,7 +406,7 @@ func TestDashAndListGroupResetsWhenGeminiHasCapacityAndClaudeEmpty(t *testing.T)
 	list80App, list80Out, list80Err := env.app("")
 	list80App.Usage = prov
 	list80App.Width = 80
-	if code := list80App.Run([]string{"list", "--no-sync"}); code != 0 {
+	if code := list80App.Run([]string{"account", "list", "--no-sync"}); code != 0 {
 		t.Fatalf("list(80) exit=%d err=%s", code, list80Err)
 	}
 	list80Text := list80Out.String()
@@ -430,7 +430,7 @@ func TestDashAndListGroupResetsWhenGeminiHasCapacityAndClaudeEmpty(t *testing.T)
 	list120App, list120Out, list120Err := env.app("")
 	list120App.Usage = prov
 	list120App.Width = 120
-	if code := list120App.Run([]string{"list", "--no-sync"}); code != 0 {
+	if code := list120App.Run([]string{"account", "list", "--no-sync"}); code != 0 {
 		t.Fatalf("list(120) exit=%d err=%s", code, list120Err)
 	}
 	list120Text := list120Out.String()
@@ -453,7 +453,7 @@ func TestDashAndListGroupResetsWhenGeminiHasCapacityAndClaudeEmpty(t *testing.T)
 	// 5. `list --no-sync --json` preserves per-group remaining quota and reset timestamps.
 	listJSONApp, listJSONOut, listJSONErr := env.app("")
 	listJSONApp.Usage = prov
-	if code := listJSONApp.Run([]string{"list", "--no-sync", "--json"}); code != 0 {
+	if code := listJSONApp.Run([]string{"account", "list", "--no-sync", "--json"}); code != 0 {
 		t.Fatalf("list --json exit=%d err=%s", code, listJSONErr)
 	}
 	var listEnv struct {
@@ -583,14 +583,14 @@ func TestListSyncActiveUnifiedAccountPreservesPlanUsageAndSwitchedAt(t *testing.
 		return summary
 	}
 
-	// Run `quotaswitch list` (default sync ENABLED) twice in a row!
+	// Run `quotaswitch account list` (default sync ENABLED) twice in a row!
 	for run := 1; run <= 2; run++ {
 		app, out, errOut := env.app("")
 		configureSlottedStorage(env, app)
 		app.Usage = usageClient
 		app.InspectAgyProcesses = inspectProcs
 		app.Width = 80
-		if code := app.Run([]string{"list"}); code != 0 {
+		if code := app.Run([]string{"account", "list"}); code != 0 {
 			t.Fatalf("run %d: list exit=%d err=%s", run, code, errOut)
 		}
 		text := out.String()
@@ -619,7 +619,7 @@ func TestListSyncActiveUnifiedAccountPreservesPlanUsageAndSwitchedAt(t *testing.
 	stApp, stOut, stErr := env.app("")
 	configureSlottedStorage(env, stApp)
 	stApp.InspectAgyProcesses = inspectProcs
-	if code := stApp.Run([]string{"status"}); code != 0 {
+	if code := stApp.Run([]string{"account", "status"}); code != 0 {
 		t.Fatalf("status exit=%d err=%s", code, stErr)
 	}
 	if strings.Contains(stOut.String(), "predate") {
@@ -668,7 +668,7 @@ func TestQuotaSampleConsumers(t *testing.T) {
 		}
 		return out.String()
 	}
-	for _, args := range [][]string{{"usage"}, {"usage", "--all"}, {"dash"}, {"list", "--no-sync"}} {
+	for _, args := range [][]string{{"account", "usage"}, {"account", "usage", "--all"}, {"quota"}, {"account", "list", "--no-sync"}} {
 		t.Run(args[0]+strings.Join(args[1:], ""), func(t *testing.T) {
 			text := run(args...)
 			for _, want := range []string{"Gemini 4 Neon (active)", "group gemini-4", "5h 86%", "weekly 5%", "WARNING low_weekly", "aicode.fetchQuotaStatus", testNow.Format(time.RFC3339)} {
@@ -690,15 +690,13 @@ func TestQuotaSampleConsumers(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := doc.Data.Sample
-			switch args[0] {
-			case "list":
-				s = doc.Data.Accounts[0].Usage.Sample
-			case "dash":
+			switch {
+			case args[0] == "quota":
 				s = doc.Data.Antigravity[0].Usage.Sample
-			case "usage":
-				if len(args) > 1 {
-					s = doc.Data.Accounts[0].Sample
-				}
+			case args[1] == "list":
+				s = doc.Data.Accounts[0].Usage.Sample
+			case len(args) > 2:
+				s = doc.Data.Accounts[0].Sample
 			}
 			if s == nil || s.Fallback || s.ModelSource != "active" || s.SampledGroup != "gemini-4" || *s.Weekly.RemainingPercent != 5 || len(s.Warnings) != 1 || s.Warnings[0] != usage.LowWeekly {
 				t.Fatalf("bad sample %+v", s)
@@ -715,7 +713,7 @@ func TestQuotaSampleConsumers(t *testing.T) {
 		var doc struct {
 			Data struct{ Sample json.RawMessage }
 		}
-		if err := json.Unmarshal([]byte(run("usage", "--model", tc.model, "--json")), &doc); err != nil {
+		if err := json.Unmarshal([]byte(run("account", "usage", "--model", tc.model, "--json")), &doc); err != nil {
 			t.Fatal(err)
 		}
 		var compact bytes.Buffer
@@ -735,17 +733,17 @@ func TestQuotaSampleConsumers(t *testing.T) {
 	watch.AntigravityDataDir = env.dir
 	watch.UsageFull = c
 	for range 2 {
-		if code := watch.Run([]string{"rotate", "--target=cli"}); code != 0 {
+		if code := watch.Run([]string{"ops", "rotate", "--target=cli"}); code != 0 {
 			t.Fatalf("rotate exit %d", code)
 		}
 	}
 	if strings.Count(out.String(), "WARNING model_group_mismatch") != 1 || strings.Count(out.String(), "weekly missing") != 2 {
 		t.Fatal(out.String())
 	}
-	if text := run("rotate", "--target=cli", "--json"); !strings.Contains(text, "snapshot_unknown") || !strings.Contains(text, "model_group_mismatch") {
+	if text := run("ops", "rotate", "--target=cli", "--json"); !strings.Contains(text, "snapshot_unknown") || !strings.Contains(text, "model_group_mismatch") {
 		t.Fatalf("rotate accepted the wrong pool: %s", text)
 	}
-	if text := run("usage", "--model", "gemini-4-argon"); !strings.Contains(text, "WARNING model_group_mismatch") || !strings.Contains(text, "weekly missing") || !strings.Contains(text, "(fallback)") {
+	if text := run("account", "usage", "--model", "gemini-4-argon"); !strings.Contains(text, "WARNING model_group_mismatch") || !strings.Contains(text, "weekly missing") || !strings.Contains(text, "(fallback)") {
 		t.Fatal(text)
 	}
 }
