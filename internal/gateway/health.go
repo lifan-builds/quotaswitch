@@ -278,12 +278,12 @@ func (p *Pool) observeCodexSeat(acct codex.StoredAccount, err error, retry bool,
 	}
 	staleCredential := healthClass(err) == "refresh_failed" || codex.IsPermanentAuthError(err)
 	if staleCredential || (retry && errors.Is(err, usage.ErrAuth)) {
-		// A stored refresh token found dead by a proactive refresh (sampler,
-		// expiry-driven token refresh, quota check) is per-seat staleness, e.g.
-		// refresh_token_invalidated after an idle cooldown: isolate and relogin
-		// that seat. Live-request 401s and refreshes forced by them still count
-		// toward the ban-wave breaker.
-		if !staleCredential || !proactiveCodexRefreshSource(source) {
+		// Background checks (sampler re-probes of isolated/invalid seats,
+		// expiry-driven token refresh, quota checks) find per-seat staleness,
+		// e.g. refresh_token_invalidated after an idle cooldown: isolate and
+		// relogin that seat. Only live-request 401s and refreshes forced by
+		// them count toward the ban-wave breaker.
+		if !proactiveCodexRefreshSource(source) {
 			p.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent401, acct.ID, http.StatusUnauthorized, err.Error())
 		}
 		p.health.setCodexTokenHash(alias, codexCredentialHash(acct))

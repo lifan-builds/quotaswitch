@@ -1028,6 +1028,7 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 		for _, acct := range data.Accounts[:2] {
 			pool.observeCodexSeat(acct, stale, true, "gateway_sampler")
 			pool.observeCodexSeat(acct, stale, false, "gateway_token")
+			pool.observeCodexSeat(acct, usage.ErrAuth, true, "gateway_sampler")
 		}
 		if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusFull {
 			t.Fatalf("proactive stale refresh tokens on 2 seats tripped gate to %q, want full", status)
