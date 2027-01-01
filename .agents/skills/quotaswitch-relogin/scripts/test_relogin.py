@@ -907,6 +907,7 @@ class WorkflowTests(unittest.TestCase):
                 return False
 
         cases = [
+            ({"state": "account_disabled"}, "account_disabled"),
             ({"state": "captcha", "url": "https://auth.openai.com/challenge"}, "human_verification_required"),
             ({"state": "google_2fa", "url": "https://accounts.google.com/signin/challenge"}, "google_2fa_required"),
             (

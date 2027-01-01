@@ -55,6 +55,7 @@ DEFAULT_DRIVER_STEP_INTERVAL_SECONDS = 1.5
 DEFAULT_OTP_POST_SUBMIT_GRACE_SECONDS = 15.0
 DEFAULT_LOGIN_TIMEOUT_SECONDS = 600
 HARD_STOP_REASONS = frozenset({
+    "account_disabled",
     "human_verification_required",
     "google_2fa_required",
     "password_required",
@@ -1560,6 +1561,9 @@ def _inspect_relogin_page_js(target_email, workspace_id):
       if (lowerText.includes('codex sign-in complete') || lowerText.includes('you may close this window')) {
         return JSON.stringify({ state: 'callback_complete', url: href });
       }
+      if (host === 'auth.openai.com' && lowerText.includes('you do not have an account because it has been deleted or deactivated')) {
+        return JSON.stringify({ state: 'account_disabled' });
+      }
       const captchaFrame = Array.from(document.querySelectorAll('iframe')).find((f) => {
         const src = String(f.src || '').toLowerCase();
         return vis(f) && (src.includes('turnstile') || src.includes('arkose') || src.includes('hcaptcha') || src.includes('recaptcha') || src.includes('challenge'));
@@ -1859,6 +1863,8 @@ def drive_oauth_login_fmu(
 
         if state == "callback_complete":
             return {"status": "completed", "summary": "oauth callback rendered"}
+        if state == "account_disabled":
+            raise WorkflowError("account_disabled")
         if state == "captcha":
             raise WorkflowError("human_verification_required")
         if state == "google_2fa":
