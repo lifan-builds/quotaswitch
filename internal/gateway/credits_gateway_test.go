@@ -287,8 +287,8 @@ func TestGatewayRequestAuthentication(t *testing.T) {
 
 func TestGatewayUpstreamHeaderTimeout(t *testing.T) {
 	client := NewServer(nil, t.TempDir(), "").HTTPClient
-	transport, ok := client.Transport.(*http.Transport)
-	if !ok || transport == http.DefaultTransport || transport.ResponseHeaderTimeout != 10*time.Minute || client.Timeout != 0 {
+	transport, ok := client.Transport.(modelTransport)
+	if !ok || transport.Transport == http.DefaultTransport || transport.ResponseHeaderTimeout != 10*time.Minute || client.Timeout != 0 {
 		t.Fatalf("client = %+v, want a cloned transport with a 10 minute header timeout and zero client timeout", client)
 	}
 }

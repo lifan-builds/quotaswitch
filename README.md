@@ -35,7 +35,7 @@ Or build from a local checkout:
 git clone https://github.com/lifan-builds/quotaswitch.git
 cd quotaswitch
 go build -o quotaswitch ./cmd/quotaswitch
-./quotaswitch list --provider=all
+./quotaswitch account list --provider=all
 ```
 
 See the [command migration table](docs/user-guide.md#command-changes) before upgrading scripts and services.

@@ -6,6 +6,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,12 +14,14 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/agy"
+	"github.com/lifan-builds/quotaswitch/internal/backup"
 	"github.com/lifan-builds/quotaswitch/internal/gateway"
 	"github.com/lifan-builds/quotaswitch/internal/registry"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
@@ -123,6 +126,8 @@ func (a *App) watchRotation(prov string, interval, igniteInterval time.Duration,
 	title := "quotaswitch"
 	message := "One or more providers have no account with available quota. Sign in or wait for a reset."
 	var lastIgnite time.Time
+	started := a.now().UTC()
+	var cycles uint64
 	igniteInterval = max(igniteInterval, 10*time.Second)
 	return a.runWatchLoop(ctx, interval, title, message, func() int {
 		if prov != "codex" {
@@ -135,6 +140,14 @@ func (a *App) watchRotation(prov string, interval, igniteInterval time.Duration,
 				lastIgnite = now
 				a.runWatchIgnite(prov)
 			}
+		}
+		cycles++
+		raw, err := json.Marshal(map[string]any{"started": started, "cycles": cycles, "quota": usage.RefreshSnapshot()})
+		if err == nil {
+			err = backup.WriteFileAtomic(filepath.Join(a.Store.Dir, "watch_metrics.json"), raw, 0600)
+		}
+		if err != nil {
+			a.warn("could not save watcher metrics: %v", err)
 		}
 		return code
 	})

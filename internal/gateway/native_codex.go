@@ -24,7 +24,13 @@ const nativeCodexPath = codex.NativePoolPath
 
 func (s *Server) handleNativeCodex(dst http.ResponseWriter, r *http.Request) {
 	w := &statusCaptureWriter{ResponseWriter: dst, started: time.Now(), seat: "-"}
+	if r.Method == http.MethodPost && r.URL.Path == nativeCodexPath+"/responses" {
+		r = withTiming(r)
+	}
 	defer func() {
+		if timingFor(r.Context()) != nil {
+			s.phases.finish("native_codex", r, w)
+		}
 		duration := s.finishRoute("native_codex", w)
 		if w.quotaSkips+w.upstream429 > 0 {
 			s.logf("native_codex_quota quota_skips=%d upstream_429=%d final_status=%d", w.quotaSkips, w.upstream429, w.status)

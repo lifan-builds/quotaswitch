@@ -616,7 +616,7 @@ func parseConsumeResetCredit(raw []byte, requestedCreditID string) (*ConsumeRese
 	}, nil
 }
 
-func (c *UsageClient) requestResetCredits(ctx context.Context, account StoredAccount) (*ResetCredits, int, error) {
+func (c *UsageClient) requestResetCredits(ctx context.Context, account StoredAccount) (result *ResetCredits, status int, err error) {
 	endpoint := c.resetCreditsEndpoint()
 	if endpoint == "" {
 		return nil, 0, nil
@@ -631,6 +631,7 @@ func (c *UsageClient) requestResetCredits(ctx context.Context, account StoredAcc
 	if client == nil {
 		client = &http.Client{Timeout: 12 * time.Second}
 	}
+	defer func() { usage.CodexResets.Record(err) }()
 	resp, err := client.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -815,7 +816,7 @@ func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, accou
 	return &refreshed, nil
 }
 
-func (c *UsageClient) requestUsage(ctx context.Context, account StoredAccount, now time.Time) (QuotaSnapshot, int, error) {
+func (c *UsageClient) requestUsage(ctx context.Context, account StoredAccount, now time.Time) (result QuotaSnapshot, status int, err error) {
 	endpoint := c.UsageURL
 	if endpoint == "" {
 		endpoint = DefaultUsageURL
@@ -830,6 +831,7 @@ func (c *UsageClient) requestUsage(ctx context.Context, account StoredAccount, n
 	if client == nil {
 		client = &http.Client{Timeout: 12 * time.Second}
 	}
+	defer func() { usage.CodexUsage.Record(err) }()
 	resp, err := client.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {

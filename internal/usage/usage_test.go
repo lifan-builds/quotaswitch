@@ -82,7 +82,17 @@ func TestFetchPlanAndSummary(t *testing.T) {
 		HTTPClient: server.Client(),
 		Now:        func() time.Time { return usageTestNow },
 	}
-	snapshot, err := client.Fetch(WithModel(t.Context(), "claude-opus", "explicit"), "acct_1", usageTestToken(usageTestNow.Add(time.Hour)))
+	cache := NewCache(client)
+	before := RefreshSnapshot()["agy_summary"]
+	ctx := WithModel(t.Context(), "claude-opus", "explicit")
+	token := usageTestToken(usageTestNow.Add(time.Hour))
+	snapshot, err := cache.Fetch(ctx, "acct_1", token)
+	if _, cacheErr := cache.Fetch(ctx, "acct_1", token); cacheErr != nil {
+		t.Fatal(cacheErr)
+	}
+	if n := RefreshSnapshot()["agy_summary"].Attempts - before.Attempts; n != 1 {
+		t.Fatalf("expected only one outbound summary, got %d", n)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,6 +218,7 @@ func TestFetchFull(t *testing.T) {
 }
 
 func TestFetchFullKeepsDetailWhenSummaryFails(t *testing.T) {
+	before := RefreshSnapshot()
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		switch {
@@ -236,6 +247,10 @@ func TestFetchFullKeepsDetailWhenSummaryFails(t *testing.T) {
 	full, err := client.FetchFull(context.Background(), "acct_1", usageTestToken(usageTestNow.Add(time.Hour)))
 	if err != nil {
 		t.Fatal(err)
+	}
+	after := RefreshSnapshot()
+	if after["agy_summary"].Failed-before["agy_summary"].Failed != 1 || after["agy_detail"].Attempts-before["agy_detail"].Attempts != 1 {
+		t.Fatalf("summary/detail counters %+v -> %+v", before, after)
 	}
 	if !errors.Is(full.Err, ErrForbidden) {
 		t.Errorf("partial error = %v", full.Err)

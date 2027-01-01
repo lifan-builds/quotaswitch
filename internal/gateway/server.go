@@ -34,6 +34,7 @@ type Server struct {
 	HTTPClient    *http.Client
 	Stats         RouterStats
 	Metrics       LocalMetrics
+	phases        phaseMetrics
 	// Logf receives request metadata only, never prompts, tool arguments, or tokens.
 	Logf func(string, ...any)
 	// Sleep optionally overrides backoff waiting (primarily for deterministic tests).
@@ -71,7 +72,7 @@ func NewServer(pool *Pool, codexHome, apiKey string) *Server {
 		CodexHome:   codexHome,
 		APIKey:      apiKey,
 		AgyEndpoint: DefaultAgyEndpoint,
-		HTTPClient:  &http.Client{Transport: transport},
+		HTTPClient:  &http.Client{Transport: modelTransport{transport}},
 	}
 }
 
@@ -121,6 +122,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set(HeaderAuth, "oauth")
 	}
 	switch {
+	case r.Method == http.MethodGet && path == "/v1/metrics/timing":
+		s.serveTiming(w)
 	case r.Method == http.MethodGet && (path == "/v1/metrics" || path == "/metrics"):
 		s.handleMetrics(w, r)
 	case r.Method == http.MethodGet && (path == "/v1/credits" || path == "/credits"):
@@ -148,7 +151,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) observeRoute(route string, w http.ResponseWriter, r *http.Request, fn func(http.ResponseWriter, *http.Request)) {
 	cw := &statusCaptureWriter{ResponseWriter: w, started: time.Now(), anthropic: route == "messages"}
+	if route != "platform_passthrough" {
+		r = withTiming(r)
+	}
 	fn(cw, r)
+	if timingFor(r.Context()) != nil {
+		s.phases.finish(route, r, cw)
+	}
 	s.finishRoute(route, cw)
 }
 

@@ -19,6 +19,8 @@ func (a *App) cmdCodexGate(args []string) int {
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]
 	switch sub {
+	case "-h", "--help":
+		return a.printCommandHelp("codex")
 	case "status":
 		a.Command = "codex.gate.status"
 		return a.cmdCodexGateStatus(rest)

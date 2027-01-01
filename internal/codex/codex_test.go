@@ -20,6 +20,7 @@ import (
 
 	"github.com/lifan-builds/quotaswitch/internal/backup"
 	"github.com/lifan-builds/quotaswitch/internal/filelock"
+	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
 func makeTestIDToken(t *testing.T, email, sub, acctID, plan string, exp time.Time) string {
@@ -452,7 +453,12 @@ func TestUsageRefreshOn401AndWindowParsing(t *testing.T) {
 	client.OAuth.Issuer = oauthSrv.URL
 	client.Now = func() time.Time { return now }
 
+	before := usage.RefreshSnapshot()["codex_usage"]
 	snap, err := client.FetchUsage(context.Background(), store, *acct, false)
+	after := usage.RefreshSnapshot()["codex_usage"]
+	if after.Attempts-before.Attempts != 2 || after.Failed-before.Failed != 1 {
+		t.Fatalf("quota attempts %+v -> %+v", before, after)
+	}
 	if err != nil {
 		t.Fatalf("FetchUsage failed: %v", err)
 	}
@@ -730,7 +736,12 @@ func TestFetchUsageWithResets(t *testing.T) {
 	client.ResetCreditsURL = resetSrv.URL
 	client.Now = func() time.Time { return now }
 
+	before := usage.RefreshSnapshot()["codex_reset_credits"]
 	snap, err := client.FetchUsageWithResets(context.Background(), store, *acct, false)
+	after := usage.RefreshSnapshot()["codex_reset_credits"]
+	if after.Attempts-before.Attempts != 1 || after.Failed-before.Failed != 0 {
+		t.Fatalf("quota attempts %+v -> %+v", before, after)
+	}
 	if err != nil {
 		t.Fatalf("FetchUsageWithResets failed: %v", err)
 	}

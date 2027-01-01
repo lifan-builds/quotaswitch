@@ -299,3 +299,13 @@ func TestCodexRotateCanaryModeSkipsNonCanarySeats(t *testing.T) {
 		t.Fatal("canary seat-2 was not polled during canary rotate")
 	}
 }
+
+func TestGateHelpWithoutStore(t *testing.T) {
+	for _, flag := range []string{"-h", "--help"} {
+		var out, stderr bytes.Buffer
+		a := &App{Out: &out, Err: &stderr}
+		if a.Run([]string{"codex", "gate", flag}) != 0 || !bytes.Contains(out.Bytes(), []byte("quotaswitch codex gate <status|disable|canary|confirm>")) || stderr.Len() != 0 {
+			t.Fatalf("%s: %s", flag, stderr.String())
+		}
+	}
+}

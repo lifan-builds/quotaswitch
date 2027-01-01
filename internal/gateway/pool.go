@@ -512,6 +512,14 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 	if p == nil || id == "" {
 		return func() {}, nil
 	}
+	if t := timingFor(ctx); t != nil {
+		start := time.Now()
+		defer func() {
+			t.slots++
+			t.wait += time.Since(start)
+			t.canceledWait = ctx.Err() != nil
+		}()
+	}
 	pacedOnce := false
 	for {
 		if err := ctx.Err(); err != nil {

@@ -580,7 +580,7 @@ func (c *Client) post(ctx context.Context, method string, body any, accessToken 
 		return ErrNetwork
 	}
 	request.Header.Set("Content-Type", "application/json")
-	return c.do(request, accessToken, out)
+	return c.do(request, method, accessToken, out)
 }
 
 func (c *Client) aicodeEndpoint() string {
@@ -603,10 +603,10 @@ func (c *Client) getAICode(ctx context.Context, method, accessToken string, out 
 	if err != nil {
 		return ErrNetwork
 	}
-	return c.do(request, accessToken, out)
+	return c.do(request, method, accessToken, out)
 }
 
-func (c *Client) do(request *http.Request, accessToken string, out any) error {
+func (c *Client) do(request *http.Request, method, accessToken string, out any) (err error) {
 	request.Header.Set("Authorization", "Bearer "+accessToken)
 	// Unified consumer accounts otherwise get an unwindowed "All Models" response.
 	request.Header.Set("X-Aicode-Account-Track", "consumer")
@@ -618,6 +618,14 @@ func (c *Client) do(request *http.Request, accessToken string, out any) error {
 	client := c.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	switch method {
+	case "fetchQuotaStatus":
+		defer func() { agyStatus.Record(err) }()
+	case "retrieveUserQuotaSummary":
+		defer func() { agySummary.Record(err) }()
+	case "retrieveUserQuota":
+		defer func() { agyDetail.Record(err) }()
 	}
 	response, err := client.Do(request)
 	if err != nil {

@@ -132,6 +132,18 @@ On macOS, gateway completions go to `~/Library/Application Support/quotaswitch/g
 
 Authenticated `GET /v1/metrics` returns per-route counts and timing percentiles. `ttfb_p50_ms` and `ttfb_p95_ms` measure first-byte latency. `p50_ms` and `p95_ms` cover the entire request. Counts and the last 256 timing samples per route persist in `gateway_metrics.json` across restarts.
 
+Authenticated `GET /v1/metrics/timing` reports process-local model timings for native Codex Responses, Responses, Chat Completions and Messages. Catalogue GETs, platform passthrough and requests rejected before reaching the route handler are excluded. Each logical request lands in one outcome. `complete` uses the handler's success signal or a delivered OAuth terminal event. A committed 200 stream without a completion signal is `incomplete`. Cancellation can occur while waiting for a slot, before a response, or during delivery. Errors before upstream dispatch are separate.
+
+| Phase | Measurement |
+| --- | --- |
+| `slot_wait_us` | Sum of Codex OAuth slot acquisition times including pacing and interrupted waits. Other routes may have no slot. |
+| `upstream_first_byte_us` | Sum from each model transport dispatch to the first HTTP response byte, including connection setup and headers. Omitted if any attempt lacks a first byte. |
+| `remaining_us` | From the final attempt's first byte until the handler returns, including decoding and downstream writes. |
+
+Each phase has a lifetime count and nearest-rank p50/p95 in microseconds over its latest 256 observations. Missing phases have no percentiles. Sub-microsecond waits can measure zero. Divide `all_phases` by `requests` for three-phase coverage. `attempts` counts model round trips including failovers and redirects. `retried_requests` counts requests with multiple attempts once. Local preparation, backoff and discarded responses can leave time outside these phases. HTTP first byte may precede the first model event.
+
+The gateway's `quota` and the watcher's `watch_metrics.json` in the state directory count provider reads separately since each process started. The watcher replaces its snapshot after each cycle. Compare snapshots from the same process. A Codex usage or reset-credit read and each Antigravity status, summary or detail read count when the HTTP call returns, including failures and application retries. A cycle can produce zero or multiple calls. Cache hits, skips, auth exchanges, plan lookups, transport-internal retries and other CLI processes are excluded. These counters do not change the persistent completed OAuth response count.
+
 The watcher retries a forbidden ignite request at the next quota reset for that account and group, or after five hours if the reset is unknown. Use `ops ignite --force` to retry sooner.
 
 The standalone `agy` CLI 1.5.3 does not read Desktop's `~/.antigravity/settings.json`. Use its gateway environment overrides to discover and select pooled models (substitute your configured URL/key if changed):
