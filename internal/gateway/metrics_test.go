@@ -78,3 +78,26 @@ func TestMetricsKeepOnlyRecentTimings(t *testing.T) {
 		t.Fatalf("metrics window: %+v", snap)
 	}
 }
+
+func TestResponsesLiteCompletion(t *testing.T) {
+	const done = "event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\r\n\r\n"
+	for _, tc := range []struct {
+		wire string
+		want bool
+	}{
+		{done, true}, {done + done, true},
+		{done[:len(done)-2], false},
+		{"data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}\n\n", false},
+		{"data: {\"type\":\"response.incomplete\"}\n\n" + done, false},
+		{"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"failed\"}}\n\n", false},
+	} {
+		for i := 0; i <= len(tc.wire); i++ {
+			var m liteMeter
+			m.Write([]byte(tc.wire[:i]))
+			m.Write([]byte(tc.wire[i:]))
+			if m.completed != tc.want {
+				t.Fatalf("split %d of %q: got %v", i, tc.wire, m.completed)
+			}
+		}
+	}
+}

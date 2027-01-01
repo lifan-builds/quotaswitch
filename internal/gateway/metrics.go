@@ -399,3 +399,58 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(s.Metrics.Snapshot(&s.Stats))
 }
+
+// liteMeter parses terminal SSE data events across arbitrary transport chunks.
+// It never matches a substring of generated text or persists response data.
+type liteMeter struct {
+	line      []byte
+	terminal  bool
+	completed bool
+	failed    bool
+}
+
+func (m *liteMeter) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 && !m.failed {
+		part, rest, end := bytes.Cut(p, []byte{'\n'})
+		if len(m.line)+len(part) > maxResponseCaptureBytes {
+			m.failed = true
+			break
+		}
+		m.line = append(m.line, part...)
+		if !end {
+			break
+		}
+		line := bytes.TrimSpace(m.line)
+		if len(line) == 0 {
+			if m.terminal {
+				m.completed = true
+			}
+		} else if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			data = bytes.TrimSpace(data)
+			var event struct {
+				Type     string
+				Response struct{ Status string }
+				Error    any
+			}
+			if !bytes.Equal(data, []byte("[DONE]")) {
+				if json.Unmarshal(data, &event) != nil || event.Error != nil {
+					m.failed = true
+				} else {
+					switch event.Type {
+					case "response.completed":
+						m.terminal = event.Response.Status == "" || event.Response.Status == "completed"
+					case "response.incomplete", "response.failed", "error":
+						m.failed = true
+					}
+				}
+			}
+		}
+		m.line = m.line[:0]
+		p = rest
+	}
+	if m.failed {
+		m.completed = false
+	}
+	return n, nil
+}

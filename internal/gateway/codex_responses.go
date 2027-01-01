@@ -602,8 +602,15 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 				return codexResponseOutcome{committed: committed, complete: complete, usage: usage, err: streamErr}
 			}
 			writeCodexResponsesHeaders(w, resp, cand, decision.Tier, candModel)
-			complete, usage, explicit := streamResponsesJSONOutcome(w, resp.Body)
-			if count && explicit {
+			// Native Responses Lite can send SSE without a Content-Type.
+			// Observe only delivered bytes, leaving forwarding and retries unchanged.
+			var meter liteMeter
+			var dst io.Writer = w
+			if count && native && r.Header.Get("X-OpenAI-Internal-Codex-Responses-Lite") != "" {
+				dst = io.MultiWriter(w, &meter)
+			}
+			complete, usage, explicit := streamResponsesJSONOutcome(dst, resp.Body)
+			if count && (explicit || meter.completed) {
 				capture.oauthResponse = true
 			}
 			return codexResponseOutcome{committed: true, complete: complete, usage: usage}
