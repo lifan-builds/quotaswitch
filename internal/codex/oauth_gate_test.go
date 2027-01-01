@@ -449,7 +449,7 @@ func TestOAuthPoolGateConfirmFullVerifiesCanaryTelemetry(t *testing.T) {
 func TestOAuthCircuitBreakerTripsOn429StormAnd401BanWave(t *testing.T) {
 	now := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
 
-	t.Run("429_requires_majority_and_expires_old_events", func(t *testing.T) {
+	t.Run("429_never_trips_while_other_eligible_seats_remain_and_expires_old_events", func(t *testing.T) {
 		dir := t.TempDir()
 		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
 		data := &AccountsStore{}
@@ -463,14 +463,18 @@ func TestOAuthCircuitBreakerTripsOn429StormAnd401BanWave(t *testing.T) {
 			t.Fatal(err)
 		}
 		cb := NewOAuthCircuitBreaker(DefaultOAuthCircuitBreakerConfig())
-		for i, id := range []string{"a", "b", "c", "removed", "d", "e", "f", "b"} {
+		// First 3 seats expire after the 5m window; then 4 of 6 seats (d, e, f, b)
+		// hit 429 — MUST NOT trip a global lock while seats a and c are untouched!
+		// Only when all 6 eligible seats (d, e, f, b, a, c) are hit in-window does it trip.
+		seq := []string{"a", "b", "c", "removed", "d", "e", "f", "b", "a", "c"}
+		for i, id := range seq {
 			at := now.Add(time.Duration(i) * time.Second)
 			if i >= 4 {
-				at = at.Add(DefaultCircuit429Window)
+				at = at.Add(DefaultCircuit429Window + time.Second)
 			}
 			tripped, _, err := cb.Record(store, at, OAuthCircuitEvent429, id, 429, "rate limit")
-			if err != nil || tripped != (i == 7) {
-				t.Fatalf("event %d, seat %s: tripped=%t err=%v", i, id, tripped, err)
+			if err != nil || tripped != (i == len(seq)-1) {
+				t.Fatalf("event %d, seat %s: tripped=%t err=%v (want tripped=%t)", i, id, tripped, err, i == len(seq)-1)
 			}
 		}
 	})
@@ -698,6 +702,45 @@ func TestOAuthCircuitBreakerTripsOn429StormAnd401BanWave(t *testing.T) {
 		loaded2, status2 := store2.OAuthGate(now.Add(80 * time.Hour))
 		if status2 != OAuthPoolStatusDisabled || loaded2.AutoRecover || loaded2.CooldownKind != OAuthCooldownKindBanWave {
 			t.Fatalf("401 ban wave after 80h = (%+v, %q), want disabled without auto-recover", loaded2, status2)
+		}
+	})
+
+	t.Run("clear_quota_reset_gate_only_clears_quota_reset_never_downgrade_or_ban_wave", func(t *testing.T) {
+		dir := t.TempDir()
+		store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+
+		// 1. quota_reset lock clears cleanly.
+		qr := &OAuthPoolGate{}
+		qr.DisableWithPolicy(now, now.Add(4*time.Hour), "429 storm", "", OAuthCooldownKindQuotaReset, true)
+		if err := store.SaveOAuthPoolGate(qr); err != nil {
+			t.Fatal(err)
+		}
+		cleared, ok, err := store.ClearQuotaResetGate(now.Add(time.Minute), "healthy seat available")
+		if err != nil || !ok || cleared == nil || cleared.EffectiveStatus(now.Add(time.Minute)) != OAuthPoolStatusFull {
+			t.Fatalf("ClearQuotaResetGate(quota_reset) = (%+v, %t, %v), want cleared full", cleared, ok, err)
+		}
+
+		// 2. Item 633 downgrade lock is NEVER cleared.
+		dg := &OAuthPoolGate{}
+		dg.Disable(now, now.Add(72*time.Hour), "Item 633 downgrade", "633")
+		if err := store.SaveOAuthPoolGate(dg); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := store.ClearQuotaResetGate(now.Add(time.Minute), "should refuse"); err != nil || ok {
+			t.Fatalf("ClearQuotaResetGate(downgrade) = (%t, %v), want (false, nil)", ok, err)
+		}
+		if _, st := store.OAuthGate(now.Add(time.Minute)); st != OAuthPoolStatusDisabled {
+			t.Fatalf("downgrade lock status = %q, want disabled", st)
+		}
+
+		// 3. 401 ban wave lock is NEVER cleared.
+		bw := &OAuthPoolGate{}
+		bw.DisableWithPolicy(now, now.Add(72*time.Hour), "401 ban wave", "", OAuthCooldownKindBanWave, false)
+		if err := store.SaveOAuthPoolGate(bw); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := store.ClearQuotaResetGate(now.Add(time.Minute), "should refuse"); err != nil || ok {
+			t.Fatalf("ClearQuotaResetGate(ban_wave) = (%t, %v), want (false, nil)", ok, err)
 		}
 	})
 }

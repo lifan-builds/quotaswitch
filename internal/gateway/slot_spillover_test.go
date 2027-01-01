@@ -7,10 +7,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -379,8 +382,9 @@ func TestGateway429StormUsesFiveHourResetAndReportsActiveLoad(t *testing.T) {
 		FiveHour: &codex.Window{RemainingPercent: 0, ResetsAt: &resetAt},
 	}, false)
 
-	// Trigger 429 storm across all 3 seats.
+	// Trigger 429 storm across all 3 seats (each seat benched per seat as in codex_responses.go).
 	for i, seat := range []string{"seat-a", "seat-b", "seat-c"} {
+		pool.MarkCodexBenched(seat, minCodexCapacityBench)
 		tripped, _ := pool.recordCodexOAuthCircuitEventWithReset(codex.OAuthCircuitEvent429, seat, 429, "usage_limit_reached", time.Time{})
 		if tripped != (i == 2) {
 			t.Fatalf("seat %s tripped=%t, want %t", seat, tripped, i == 2)
@@ -395,5 +399,100 @@ func TestGateway429StormUsesFiveHourResetAndReportsActiveLoad(t *testing.T) {
 	}
 	if _, postStatus := store.OAuthGate(resetAt); postStatus != codex.OAuthPoolStatusFull {
 		t.Fatalf("gate did not auto-recover at 5h reset: status=%q", postStatus)
+	}
+}
+
+func TestGateway429StormNeverLocksHealthySeatsAndAutoClearsStaleQuotaResetGate(t *testing.T) {
+	now := time.Date(2027, 1, 1, 23, 17, 0, 0, time.UTC)
+	var seatCalls atomic.Int32
+	tmp := t.TempDir()
+	store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+	// Mirror the real 6-seat incident: seat-1 already quota_exhausted, seats 2..5
+	// hit 429, and seat-6 (xinyiw9596 equivalent) remains healthy with usable quota.
+	var accounts []codex.StoredAccount
+	for i := 1; i <= 6; i++ {
+		id := fmt.Sprintf("seat-%d", i)
+		ws := fmt.Sprintf("ws-%d", i)
+		acct := codex.StoredAccount{
+			ID:       id,
+			Name:     id,
+			AuthMode: codex.AuthModeChatGPT,
+			AuthData: codex.AuthData{AccessToken: "tok-" + id, RefreshToken: "ref-" + id, AccountID: &ws},
+		}
+		if i == 1 {
+			acct.AuthStatus = codex.AuthStatusQuotaExhausted
+		} else {
+			acct.AuthStatus = codex.AuthStatusValid
+		}
+		accounts = append(accounts, acct)
+	}
+	activeID := "seat-6"
+	if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: accounts}); err != nil {
+		t.Fatal(err)
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seatCalls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer tok-seat-6" {
+			t.Errorf("unexpected seat routed: %s", r.Header.Get("Authorization"))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, completedCodexTestStream)
+	}))
+	defer up.Close()
+
+	pool := NewPool(store, nil, nil, nil)
+	pool.Now = func() time.Time { return now }
+	srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+	srv.CodexResponsesURL = up.URL
+
+	// 1. Seats 2..5 hit 429 (4 of 6 seats!). Per-seat bench cools ONLY seats 2..5;
+	// global gate MUST NOT trip while seat-6 still has usable quota.
+	for _, id := range []string{"seat-2", "seat-3", "seat-4", "seat-5"} {
+		srv.coolCodexCandidate(CodexCandidate{ID: id, AuthMode: codex.AuthModeChatGPT}, http.StatusTooManyRequests, errors.New("usage_limit_reached"))
+	}
+	if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusFull {
+		t.Fatalf("4/6 429 storm globally locked pool while seat-6 is healthy: status=%q", status)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set(HeaderAuth, "oauth")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || seatCalls.Load() != 1 {
+		t.Fatalf("healthy seat-6 request after 4/6 429s = (code=%d calls=%d body=%s), want (200, 1)", rec.Code, seatCalls.Load(), rec.Body.String())
+	}
+
+	// 2. Even if a stale quota_reset gate is persisted on disk, Pool auto-clears it
+	// and routes live traffic to seat-6 instead of returning 503.
+	stale := &codex.OAuthPoolGate{}
+	stale.DisableWithPolicy(now, now.Add(4*time.Hour), "stale 429 storm lock", "", codex.OAuthCooldownKindQuotaReset, true)
+	if err := store.SaveOAuthPoolGate(stale); err != nil {
+		t.Fatal(err)
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
+	req2.Header.Set("Authorization", "Bearer gw-secret")
+	req2.Header.Set(HeaderAuth, "oauth")
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || seatCalls.Load() != 2 {
+		t.Fatalf("stale quota_reset gate blocked healthy seat-6: code=%d calls=%d body=%s", rec2.Code, seatCalls.Load(), rec2.Body.String())
+	}
+	if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusFull {
+		t.Fatalf("stale quota_reset gate was not cleared on disk: status=%q", status)
+	}
+
+	// 3. Confirmed Item 633 downgrade 72h lock MUST STILL block ALL seats unconditionally!
+	downgrade := &codex.OAuthPoolGate{}
+	downgrade.Disable(now, now.Add(72*time.Hour), "Item 633 confirmed downgrade", "633")
+	if err := store.SaveOAuthPoolGate(downgrade); err != nil {
+		t.Fatal(err)
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
+	req3.Header.Set("Authorization", "Bearer gw-secret")
+	req3.Header.Set(HeaderAuth, "oauth")
+	rec3 := httptest.NewRecorder()
+	srv.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusServiceUnavailable || seatCalls.Load() != 2 {
+		t.Fatalf("Item 633 downgrade lock must block all seats: code=%d calls=%d body=%s", rec3.Code, seatCalls.Load(), rec3.Body.String())
 	}
 }

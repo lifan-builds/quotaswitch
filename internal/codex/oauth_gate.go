@@ -292,6 +292,19 @@ func (g *OAuthPoolGate) IsDisabled(now time.Time) bool {
 	return g.EffectiveStatus(now) == OAuthPoolStatusDisabled
 }
 
+// IsQuotaResetLock reports whether the gate is a temporary auto-recovering
+// 429/quota-reset pause (never a confirmed Item 633 downgrade lock, 401 ban
+// wave, canary gate, or env-forced disable).
+func (g *OAuthPoolGate) IsQuotaResetLock() bool {
+	if g == nil || envTruthy(envCodexOAuthDisabled) {
+		return false
+	}
+	return strings.ToLower(strings.TrimSpace(g.Status)) == OAuthPoolStatusDisabled &&
+		g.AutoRecover &&
+		strings.ToLower(strings.TrimSpace(g.CooldownKind)) == OAuthCooldownKindQuotaReset &&
+		strings.TrimSpace(g.ItemRef) == ""
+}
+
 // AllowsSeat reports whether a ChatGPT OAuth seat is permitted by the gate.
 func (g *OAuthPoolGate) AllowsSeat(acct StoredAccount, now time.Time) bool {
 	if acct.AuthMode != AuthModeChatGPT {
@@ -670,6 +683,48 @@ func (s *Store) TripOAuthGateWithPolicy(now time.Time, cooldown time.Duration, r
 	return gate, true, nil
 }
 
+// ClearQuotaResetGate atomically restores codex_oauth_gate.json to full status
+// if and only if it currently holds a temporary quota_reset auto-recover lock.
+// Confirmed downgrade locks (Item 633), 401 ban waves, canary gates, corrupt
+// files, and env-forced disables are never cleared.
+func (s *Store) ClearQuotaResetGate(now time.Time, reason string) (*OAuthPoolGate, bool, error) {
+	if s == nil || envTruthy(envCodexOAuthDisabled) {
+		return nil, false, nil
+	}
+	path := s.OAuthGatePath()
+	if path == "" {
+		return nil, false, nil
+	}
+	rt := gateRuntimeFor(path)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
+
+	gate, err := s.LoadOAuthPoolGate()
+	if err != nil || gate == nil || !gate.IsQuotaResetLock() {
+		return gate, false, err
+	}
+	nowUTC := now.UTC()
+	gate.Status = OAuthPoolStatusFull
+	gate.Reason = strings.TrimSpace(reason)
+	gate.CooldownKind = ""
+	gate.AutoRecover = false
+	gate.DisabledAt = nil
+	gate.CooldownUntil = nil
+	gate.UpdatedAt = nowUTC
+	if err := s.saveOAuthPoolGateLocked(gate); err != nil {
+		return nil, false, err
+	}
+	return gate, true, nil
+}
+
 // OAuthCircuitBreakerConfig configures the sliding windows and trip thresholds
 // that automatically disable codex_oauth_gate.json on 429 storms and 401 ban waves.
 type OAuthCircuitBreakerConfig struct {
@@ -768,10 +823,19 @@ func (cb *OAuthCircuitBreaker) Record(store *Store, now time.Time, eventType, se
 
 // RecordWithReset behaves like Record while allowing callers to supply the
 // earliest upcoming 5h seat reset timestamp for 429-storm recovery. Full-pool
-// 429 storms pause OAuth only until nextResetAt (or Cooldown429 when unknown)
-// with auto-recovery enabled, reserving the 72h hard lock for confirmed
-// downgrade locks (Item 633), 401 ban waves, and failed canary checks.
+// 429 storms pause OAuth only when no other eligible seat remains usable, using
+// nextResetAt (or Cooldown429 when unknown) with auto-recovery enabled,
+// reserving the 72h hard lock for confirmed downgrade locks (Item 633), 401
+// ban waves, and failed canary checks.
 func (cb *OAuthCircuitBreaker) RecordWithReset(store *Store, now time.Time, eventType, seatID string, status int, detail string, nextResetAt time.Time) (bool, string, error) {
+	return cb.RecordWithResetAndRemaining(store, now, eventType, seatID, status, detail, nextResetAt, -1)
+}
+
+// RecordWithResetAndRemaining is like RecordWithReset, with otherHealthySeats
+// reporting how many other eligible ChatGPT OAuth seats still have usable quota
+// (negative means infer from store accounts not yet in the 429 window). When
+// otherHealthySeats > 0 in full mode, a 429 storm never trips a global lock.
+func (cb *OAuthCircuitBreaker) RecordWithResetAndRemaining(store *Store, now time.Time, eventType, seatID string, status int, detail string, nextResetAt time.Time, otherHealthySeats int) (bool, string, error) {
 	if cb == nil || store == nil {
 		return false, "", nil
 	}
@@ -799,11 +863,12 @@ func (cb *OAuthCircuitBreaker) RecordWithReset(store *Store, now time.Time, even
 		cb.events429, seats = pruneCircuitEvents(cb.events429, now, cb.cfg.Window429)
 		total, distinct := len(cb.events429), len(seats)
 		// Overlapping requests can all fail on the same rate-limited seats.
-		// Only a broad incident warrants a pool-wide lock. Individual seats
-		// are benched by the gateway independently of this decision.
+		// Individual seats are cooled/benched per seat by the gateway; never
+		// trip a pool-wide lock in full mode while any other eligible seat
+		// still has usable quota.
 		if inCanary {
 			shouldTrip = total >= cb.cfg.Canary429
-		} else if distinct >= cb.cfg.DistinctSeats429 {
+		} else if otherHealthySeats <= 0 && distinct >= cb.cfg.DistinctSeats429 {
 			accounts, err := store.Load()
 			if err != nil {
 				cb.mu.Unlock()
@@ -817,12 +882,21 @@ func (cb *OAuthCircuitBreaker) RecordWithReset(store *Store, now time.Time, even
 				if acct.AuthMode != AuthModeChatGPT || acct.IsAuthInvalid() {
 					continue
 				}
-				eligible++
 				if _, hit := seats[acct.ID]; hit {
+					eligible++
 					distinct++
+					continue
 				}
+				if acct.AuthStatus == AuthStatusQuotaExhausted {
+					continue
+				}
+				eligible++
 			}
-			shouldTrip = distinct >= cb.cfg.DistinctSeats429 && distinct*2 > eligible
+			if otherHealthySeats == 0 {
+				shouldTrip = distinct >= cb.cfg.DistinctSeats429
+			} else {
+				shouldTrip = distinct >= cb.cfg.DistinctSeats429 && distinct >= eligible
+			}
 		}
 		if shouldTrip {
 			reason = fmt.Sprintf("circuit breaker tripped: 429 storm (%d events across %d seats in %s)", total, distinct, cb.cfg.Window429)

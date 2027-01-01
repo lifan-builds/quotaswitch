@@ -431,20 +431,8 @@ func (s *Server) coolCodexCandidateWithAuth(cand CodexCandidate, status int, err
 		}
 	}
 	if cand.AuthMode != codex.AuthModeAPIKey {
-		if status == http.StatusTooManyRequests {
-			var explicitReset time.Time
-			if wait, ok := codexExplicitRetryWait(s.Pool.now(), err); ok && wait > 0 {
-				explicitReset = s.Pool.now().Add(wait)
-			}
-			if tripped, reason := s.Pool.recordCodexOAuthCircuitEventWithReset(codex.OAuthCircuitEvent429, cand.ID, status, err.Error(), explicitReset); tripped {
-				s.logf("codex_oauth_circuit_breaker tripped=true reason=%q", reason)
-			}
-		} else if recordAuthCircuit && status == http.StatusUnauthorized {
-			if tripped, reason := s.Pool.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent401, cand.ID, status, err.Error()); tripped {
-				s.logf("codex_oauth_circuit_breaker tripped=true reason=%q", reason)
-			}
-		}
-		if isCodexCapacityOrRateLimitError(status, err.Error()) {
+		benched := isCodexCapacityOrRateLimitError(status, err.Error())
+		if benched {
 			now := s.Pool.now()
 			benchDur := minCodexCapacityBench
 			if explicitWait, ok := codexExplicitRetryWait(now, err); ok && explicitWait > benchDur {
@@ -458,6 +446,21 @@ func (s *Server) coolCodexCandidateWithAuth(cand CodexCandidate, status int, err
 				}
 				s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, entry)
 			}
+		}
+		if status == http.StatusTooManyRequests {
+			var explicitReset time.Time
+			if wait, ok := codexExplicitRetryWait(s.Pool.now(), err); ok && wait > 0 {
+				explicitReset = s.Pool.now().Add(wait)
+			}
+			if tripped, reason := s.Pool.recordCodexOAuthCircuitEventWithReset(codex.OAuthCircuitEvent429, cand.ID, status, err.Error(), explicitReset); tripped {
+				s.logf("codex_oauth_circuit_breaker tripped=true reason=%q", reason)
+			}
+		} else if recordAuthCircuit && status == http.StatusUnauthorized {
+			if tripped, reason := s.Pool.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent401, cand.ID, status, err.Error()); tripped {
+				s.logf("codex_oauth_circuit_breaker tripped=true reason=%q", reason)
+			}
+		}
+		if benched {
 			// Never retry on the benched seat.
 			return 0, false
 		}

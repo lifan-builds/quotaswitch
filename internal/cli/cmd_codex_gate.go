@@ -33,8 +33,11 @@ func (a *App) cmdCodexGate(args []string) int {
 	case "confirm":
 		a.Command = "codex.gate.confirm"
 		return a.cmdCodexGateConfirm(rest)
+	case "clear":
+		a.Command = "codex.gate.clear"
+		return a.cmdCodexGateClear(rest)
 	default:
-		return a.usageFor("codex", "unknown gate subcommand %q (expected status, disable, canary, or confirm)", sub)
+		return a.usageFor("codex", "unknown gate subcommand %q (expected status, disable, canary, confirm, or clear)", sub)
 	}
 }
 
@@ -201,6 +204,30 @@ func (a *App) cmdCodexGateConfirm(args []string) int {
 	}
 	if err := store.SaveOAuthPoolGate(gate); err != nil {
 		return a.failCode("codex_gate_error", "", "could not save Codex OAuth gate: %v", err)
+	}
+	return a.emitCodexGate(store, gate, now)
+}
+
+func (a *App) cmdCodexGateClear(args []string) int {
+	fs := a.newFlagSet("codex")
+	reason := fs.String("reason", "cleared temporary quota_reset pause", "reason for clearing the quota_reset pause")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	store, code := a.requireCodexStore()
+	if code != 0 {
+		return code
+	}
+	now := a.now()
+	gate, cleared, err := store.ClearQuotaResetGate(now, *reason)
+	if err != nil {
+		return a.failCode("codex_gate_error", "", "could not clear Codex OAuth gate: %v", err)
+	}
+	if !cleared {
+		if gate == nil || gate.EffectiveStatus(now) == codex.OAuthPoolStatusFull {
+			return a.emitCodexGate(store, gate, now)
+		}
+		return a.failCode("codex_gate_blocked", "", "codex gate clear only clears temporary quota_reset pauses; active %q locks require canary + confirm after cooldown", gate.CooldownKind)
 	}
 	return a.emitCodexGate(store, gate, now)
 }

@@ -167,12 +167,64 @@ func (p *Pool) cooldownKey(provider, id string) string {
 }
 
 // CodexOAuthGate returns the persisted Codex OAuth pool gate and effective status.
+// If the persisted gate is only a temporary quota_reset pause while at least
+// one eligible ChatGPT OAuth seat is healthy and usable, the stale quota_reset
+// lock is automatically cleared so healthy seats keep serving traffic. Confirmed
+// downgrade locks (Item 633) and 401 ban waves are never bypassed.
 func (p *Pool) CodexOAuthGate() (*codex.OAuthPoolGate, string) {
 	now := p.now()
 	if p == nil || p.CodexStore == nil {
 		return (*codex.Store)(nil).OAuthGate(now)
 	}
-	return p.CodexStore.OAuthGate(now)
+	gate, status := p.CodexStore.OAuthGate(now)
+	if status == codex.OAuthPoolStatusDisabled && gate != nil && gate.IsQuotaResetLock() && p.countUsableCodexOAuthSeats(now, "") > 0 {
+		if cleared, ok, err := p.CodexStore.ClearQuotaResetGate(now, "auto-cleared stale quota_reset gate: healthy Codex OAuth seat available"); err == nil && ok && cleared != nil {
+			return cleared, codex.OAuthPoolStatusFull
+		}
+		return &codex.OAuthPoolGate{Version: 1, Status: codex.OAuthPoolStatusFull, UpdatedAt: now.UTC()}, codex.OAuthPoolStatusFull
+	}
+	return gate, status
+}
+
+// countUsableCodexOAuthSeats counts stored ChatGPT OAuth seats (excluding
+// excludeID) that are locally eligible and not benched, cooling down,
+// auth-invalid, or known quota-exhausted. Never triggers network calls.
+func (p *Pool) countUsableCodexOAuthSeats(now time.Time, excludeID string) int {
+	if p == nil || p.CodexStore == nil {
+		return 0
+	}
+	data, err := p.CodexStore.Load()
+	if err != nil || data == nil {
+		return 0
+	}
+	excludeID = strings.TrimSpace(excludeID)
+	usable := 0
+	for _, acct := range data.Accounts {
+		if acct.AuthMode != codex.AuthModeChatGPT {
+			continue
+		}
+		if excludeID != "" && acct.ID == excludeID {
+			continue
+		}
+		if acct.IsAuthInvalid() || p.health.auth(registry.SafeAlias(acct.Name, acct.ID), BackendCodex).State != "" {
+			continue
+		}
+		if p.isCodexBenched(acct.ID, now) || p.isCoolingDown(BackendCodex, acct.ID, now) {
+			continue
+		}
+		if e, known := p.codexHeadroom(acct); known {
+			if e.quotaBlocked(true) || e.remainingPct <= CodexSessionReservePct {
+				continue
+			}
+			usable++
+			continue
+		}
+		if acct.AuthStatus == codex.AuthStatusQuotaExhausted {
+			continue
+		}
+		usable++
+	}
+	return usable
 }
 
 // CodexOAuthDisabled reports whether the Codex OAuth pool is disabled (zero seats,
@@ -211,10 +263,12 @@ func (p *Pool) recordCodexOAuthCircuitEventWithReset(eventType, seatID string, s
 	p.mu.Unlock()
 	now := p.now()
 	var nextReset time.Time
+	otherHealthy := -1
 	if eventType == codex.OAuthCircuitEvent429 {
 		nextReset = p.nextCodexFiveHourReset(now, explicitReset)
+		otherHealthy = p.countUsableCodexOAuthSeats(now, seatID)
 	}
-	tripped, reason, _ := cb.RecordWithReset(p.CodexStore, now, eventType, seatID, status, detail, nextReset)
+	tripped, reason, _ := cb.RecordWithResetAndRemaining(p.CodexStore, now, eventType, seatID, status, detail, nextReset, otherHealthy)
 	return tripped, reason
 }
 
