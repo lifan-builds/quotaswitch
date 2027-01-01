@@ -105,8 +105,19 @@ func TestOfficialFloorVsRelayFloor(t *testing.T) {
 		t.Fatalf("official usable at $2.50 remaining = %.2f, want 0", usable)
 	}
 	zero := 0.0
-	if _, err := store.CalibrateCredit(officialAcct, CreditCalibration{SafetyFloorUSD: &zero}, now); err == nil {
-		t.Fatal("expected official account to reject custom safety floor override")
+	entry, err = store.CalibrateCredit(officialAcct, CreditCalibration{SafetyFloorUSD: &zero}, now)
+	if err != nil {
+		t.Fatalf("official account custom $0 floor failed: %v", err)
+	}
+	if floor := entry.EffectiveSafetyFloorUSD(officialAcct); floor != 0 {
+		t.Fatalf("official custom floor = %.2f, want 0.00", floor)
+	}
+	if usable := entry.UsableUSDForAccount(officialAcct, now); usable != 2.50 {
+		t.Fatalf("official usable at $2.50 remaining with $0 floor = %.2f, want 2.50", usable)
+	}
+	neg := -1.0
+	if _, err := store.CalibrateCredit(officialAcct, CreditCalibration{SafetyFloorUSD: &neg}, now); err == nil {
+		t.Fatal("expected negative safety floor to be rejected")
 	}
 
 	relayKey := "relay-fixture-key"

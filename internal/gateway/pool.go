@@ -1399,7 +1399,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 				exhaustedAPICount++
 				continue
 			}
-			usable := entry.UsableUSD(now, acct.SubscriptionExpiresAt) - inFlight[acct.ID]
+			usable := entry.UsableUSDForAccount(acct, now) - inFlight[acct.ID]
 			if usable <= 0 || usable+1e-9 < minReserveUSD {
 				exhaustedAPICount++
 				continue

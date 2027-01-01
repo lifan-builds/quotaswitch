@@ -37,13 +37,19 @@ func TestCodexAddRelayCreditsFloorAndRelayTestCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Official account must reject --floor override.
-	appFloorErr, _, errFloor := env.app("")
-	appFloorErr.CodexStore = codexStore
-	if code := appFloorErr.Run([]string{"codex", "credits", "--set", "official-org", "--grant", "10", "--floor", "0"}); code == 0 {
-		t.Fatal("expected official account to reject --floor override")
-	} else if !strings.Contains(errFloor.String(), "hard $3.00") {
-		t.Fatalf("unexpected official floor error: %s", errFloor.String())
+	// Official account defaults to $3.00 floor, allows explicit --floor 0 override, and rejects negative floors.
+	appFloorZero, outFloorZero, errFloorZero := env.app("")
+	appFloorZero.CodexStore = codexStore
+	if code := appFloorZero.Run([]string{"--json", "codex", "credits", "--set", "official-org", "--grant", "10", "--remaining", "2.50", "--floor", "0"}); code != 0 {
+		t.Fatalf("official --floor 0 failed: code=%d err=%s", code, errFloorZero.String())
+	}
+	if !strings.Contains(outFloorZero.String(), `"safety_floor_usd": 0`) || !strings.Contains(outFloorZero.String(), `"usable_usd": 2.5`) {
+		t.Fatalf("unexpected official --floor 0 output: %s", outFloorZero.String())
+	}
+	appFloorNeg, _, _ := env.app("")
+	appFloorNeg.CodexStore = codexStore
+	if code := appFloorNeg.Run([]string{"codex", "credits", "--set", "official-org", "--floor", "-1"}); code == 0 {
+		t.Fatal("expected negative --floor to be rejected")
 	}
 
 	// Mock relay upstream.

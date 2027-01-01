@@ -22,7 +22,7 @@ func (a *App) cmdCodexCredits(args []string) int {
 	grantStr := fs.String("grant", "", "total promotional credit grant in USD (e.g. 120)")
 	usedStr := fs.String("used", "", "current used USD baseline (e.g. 0.07)")
 	remStr := fs.String("remaining", "", "current remaining USD balance (e.g. 119.93)")
-	floorStr := fs.String("floor", "", "custom stop floor in USD (relays only; official OpenAI API keeps hard $3.00 floor)")
+	floorStr := fs.String("floor", "", "custom stop floor in USD (default $3.00 for official OpenAI API, $0.00 for relays; set 0 for zero-spill grants)")
 	baseURLStr := fs.String("base-url", "", "custom relay base URL (relays only)")
 	wireAPIStr := fs.String("wire-api", "", "relay wire API: responses or chat_completions (relays only)")
 	expiresStr := fs.String("expires", "", "promotional credit expiry date (YYYY-MM-DD or RFC3339)")
@@ -221,9 +221,6 @@ func (a *App) applyCodexCreditCalibration(
 		cal.RemainingUSD = &v
 	}
 	if strings.TrimSpace(floorStr) != "" {
-		if !target.IsRelay() {
-			return a.failCode("invalid_argument", "Official OpenAI API accounts always enforce the hard $3.00 zero-overage safety floor.", "cannot override --floor on official OpenAI API account %s", target.DisplayName())
-		}
 		v, pErr := parseUSDFlag(floorStr)
 		if pErr != nil || v < 0 {
 			return a.failCode("invalid_argument", "", "invalid --floor value %q (expected non-negative USD)", floorStr)

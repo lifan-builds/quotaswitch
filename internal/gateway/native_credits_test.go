@@ -948,3 +948,142 @@ func TestRequestSizedCreditReservationPreventsFloorCrossing(t *testing.T) {
 		t.Fatalf("videos with $3.00 usable: status=%d hits=%d body=%s", videoRec.Code, upstreamHits.Load(), videoRec.Body.String())
 	}
 }
+
+func TestZeroFloorOfficialCreditsAndSubscriptionFirstAutoFallback(t *testing.T) {
+	store := codex.NewStore(t.TempDir(), t.TempDir())
+	now := time.Date(2027, 1, 1, 23, 50, 0, 0, time.UTC)
+	exp29 := time.Date(2027, 1, 29, 0, 0, 0, 0, time.UTC)
+	exp30 := time.Date(2027, 1, 30, 0, 0, 0, 0, time.UTC)
+
+	ws1, ws2 := "ws-oauth-1", "ws-oauth-2"
+	tok1 := makeGatewayTestJWT(t, now.Add(time.Hour))
+	tok2 := makeGatewayTestJWT(t, now.Add(time.Hour))
+	k1, k2, k3 := "sk-org1", "sk-org2", "sk-org3"
+	org1, org2, org3 := "org-1", "org-2", "org-3"
+	active := "oauth-1"
+
+	accounts := []codex.StoredAccount{
+		{ID: "oauth-1", Name: "oauth-1", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{Type: codex.AuthModeChatGPT, AccessToken: tok1, AccountID: &ws1}, CreatedAt: now},
+		{ID: "oauth-2", Name: "oauth-2", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{Type: codex.AuthModeChatGPT, AccessToken: tok2, AccountID: &ws2}, CreatedAt: now},
+		{ID: "api-1", Name: "api-clfgpt3-exp0129", AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Type: codex.AuthModeAPIKey, Key: &k1, AccountID: &org1}, SubscriptionExpiresAt: &exp29, CreatedAt: now},
+		{ID: "api-2", Name: "api-gameoflifan-exp0129", AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Type: codex.AuthModeAPIKey, Key: &k2, AccountID: &org2}, SubscriptionExpiresAt: &exp29, CreatedAt: now},
+		{ID: "api-3", Name: "api-lifanbuilds-exp0130", AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Type: codex.AuthModeAPIKey, Key: &k3, AccountID: &org3}, SubscriptionExpiresAt: &exp30, CreatedAt: now},
+	}
+	if err := store.Save(&codex.AccountsStore{Version: 1, ActiveAccountID: &active, Accounts: accounts}); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	for _, tc := range []struct {
+		acct       codex.StoredAccount
+		grant, rem float64
+	}{
+		{accounts[2], 40, 33.78},
+		{accounts[3], 40, 39.33},
+		{accounts[4], 120, 119.57},
+	} {
+		g, r := tc.grant, tc.rem
+		if _, err := store.CalibrateCredit(tc.acct, codex.CreditCalibration{
+			GrantUSD:       &g,
+			RemainingUSD:   &r,
+			SafetyFloorUSD: &zero,
+			ResetMetered:   true,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pool := NewPool(store, nil, nil, nil)
+	pool.Now = func() time.Time { return now }
+	pool.UpdateCodexSeatHeadroom("oauth-1", 0, true)
+	pool.UpdateCodexSeatHeadroom("oauth-2", 28, true)
+
+	// 1. Credits summary reflects $0.00 safety floor and full $192.68 usable across all 3 orgs.
+	report, err := pool.CreditsSummary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.SafetyFloorUSD != 0 || report.TotalRemainingUSD != 192.68 || report.TotalUsableUSD != 192.68 || report.ActivePoolAccounts != 3 {
+		t.Fatalf("unexpected zero-floor summary: %+v", report)
+	}
+
+	// 2. While oauth-2 has headroom, routing stays strictly subscription-first (OAuth first, API fallback standby).
+	rt, _, _ := pool.RoutingSummary("", nil)
+	if rt.Primary.Account != "oauth-2" || rt.AutopilotState != "oauth_first_credit_fallback" ||
+		rt.CodexCredit == nil || rt.CodexCredit.Account != "api-clfgpt3-exp0129" ||
+		rt.CodexCredit.UsableUSD != 33.78 || rt.CodexCredit.SafetyFloorUSD != 0 {
+		t.Fatalf("unexpected subscription-first routing summary: %+v", rt)
+	}
+
+	var seenAuth []string
+	var seenModels []string
+	var mu sync.Mutex
+	srv := NewServer(pool, store.CodexHome, "test")
+	srv.HTTPClient = &http.Client{Transport: codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+		var body map[string]any
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		seenAuth = append(seenAuth, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if m, _ := body["model"].(string); m != "" {
+			seenModels = append(seenModels, m)
+		}
+		mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(completedCodexTestStream)),
+		}, nil
+	})}
+
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"ping","stream":true}`))
+		req.Header.Set("Authorization", "Bearer test")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Request with healthy oauth-2 MUST hit OAuth only, never API credits.
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("oauth request failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(seenAuth) != 1 || seenAuth[0] != tok2 {
+		t.Fatalf("expected OAuth seat oauth-2 first, got auth=%v", seenAuth)
+	}
+
+	// 3. Once ALL OAuth seats are exhausted, API credits automatically activate in strict expiry-first order on gpt-6.3-astra.
+	pool.UpdateCodexSeatHeadroom("oauth-2", 0, true)
+	cands, err := pool.CodexCandidatesWithMode("", "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var candNames []string
+	for _, c := range cands {
+		candNames = append(candNames, c.Account.Name)
+	}
+	wantOrder := []string{"api-clfgpt3-exp0129", "api-gameoflifan-exp0129", "api-lifanbuilds-exp0130"}
+	if !slices.Equal(candNames, wantOrder) {
+		t.Fatalf("fallback candidate order = %v, want %v", candNames, wantOrder)
+	}
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("auto credit fallback failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(seenAuth) != 2 || seenAuth[1] != k1 || seenModels[1] != DefaultCodexModel {
+		t.Fatalf("expected automatic fallback to %s on %s, got auth=%v models=%v", k1, DefaultCodexModel, seenAuth, seenModels)
+	}
+
+	// 4. With $0 floor, balance below $3.00 (e.g. $1.50) remains spendable until $0.00.
+	remLow := 1.50
+	if _, err := store.CalibrateCredit(accounts[2], codex.CreditCalibration{RemainingUSD: &remLow, SafetyFloorUSD: &zero, ResetMetered: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	if rec := send(); rec.Code != http.StatusOK || len(seenAuth) != 3 || seenAuth[2] != k1 {
+		t.Fatalf("expected $1.50 balance with $0 floor to stay spendable on api-1, status=%d auth=%v", rec.Code, seenAuth)
+	}
+
+	// 5. When an OAuth seat recovers headroom, routing automatically returns to OAuth first.
+	pool.UpdateCodexSeatHeadroom("oauth-1", 50, true)
+	if rec := send(); rec.Code != http.StatusOK || len(seenAuth) != 4 || seenAuth[3] != tok1 {
+		t.Fatalf("expected automatic return to OAuth after recovery, status=%d auth=%v", rec.Code, seenAuth)
+	}
+}

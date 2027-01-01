@@ -411,12 +411,20 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 	var rawTotalBurn float64
 	var rawTotalUsable float64
 	var rawTotalInFlight float64
+	var officialFloorCount int
+	var maxOfficialFloor float64
 	for _, acct := range apiAccts {
 		entry, ok := ledger.Lookup(acct)
 		expired := acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now)
 		used := entry.UsedUSD()
 		rem := entry.RemainingUSD(now, acct.SubscriptionExpiresAt)
 		floor := entry.EffectiveSafetyFloorUSD(acct)
+		if !acct.IsRelay() && !expired && entry.GrantUSD > 0 {
+			if officialFloorCount == 0 || floor > maxOfficialFloor {
+				maxOfficialFloor = floor
+			}
+			officialFloorCount++
+		}
 		reserved := inFlight[acct.ID]
 		usableNoInFlight := entry.UsableUSDForAccount(acct, now)
 		rawUsable := usableNoInFlight - reserved
@@ -550,6 +558,9 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 		}
 	}
 	out.TotalGrantUSD = roundCents(out.TotalGrantUSD)
+	if officialFloorCount > 0 {
+		out.SafetyFloorUSD = roundCents(maxOfficialFloor)
+	}
 	out.TotalUsedUSD = roundCents(out.TotalUsedUSD)
 	out.TotalRemainingUSD = roundCents(out.TotalRemainingUSD)
 	out.TotalUsableUSD = roundCents(rawTotalUsable)

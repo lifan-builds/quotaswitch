@@ -143,17 +143,18 @@ func (e CreditEntry) SafetyFloorUSD() float64 {
 	return CreditSafetyFloorForGrant(e.GrantUSD)
 }
 
-// EffectiveSafetyFloorUSD enforces the hard $3.00 zero-overage floor on official
-// OpenAI API accounts while allowing relays to default to $0 or a configured stop floor.
+// EffectiveSafetyFloorUSD returns the configured stop floor when set,
+// defaulting to CreditSafetyFloorUSD ($3.00) on official OpenAI API accounts
+// and $0.00 on relays.
 func (e CreditEntry) EffectiveSafetyFloorUSD(acct StoredAccount) float64 {
-	if !acct.IsRelay() {
-		return CreditSafetyFloorForGrant(e.GrantUSD)
-	}
 	if e.GrantUSD <= 0 {
 		return 0
 	}
 	if e.CustomSafetyFloorUSD != nil {
 		return math.Min(e.GrantUSD, math.Max(0, *e.CustomSafetyFloorUSD))
+	}
+	if !acct.IsRelay() {
+		return CreditSafetyFloorForGrant(e.GrantUSD)
 	}
 	return 0
 }
@@ -490,11 +491,8 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 		entry.GrantUSD = math.Max(0, *cal.GrantUSD)
 	}
 	if cal.SafetyFloorUSD != nil {
-		if !acct.IsRelay() {
-			return CreditEntry{}, fmt.Errorf("official OpenAI API account %s enforces the hard $%.2f safety floor", acct.DisplayName(), CreditSafetyFloorUSD)
-		}
 		if *cal.SafetyFloorUSD < 0 {
-			return CreditEntry{}, errors.New("relay safety floor must be >= 0")
+			return CreditEntry{}, errors.New("safety floor must be >= 0")
 		}
 		v := *cal.SafetyFloorUSD
 		entry.CustomSafetyFloorUSD = &v
