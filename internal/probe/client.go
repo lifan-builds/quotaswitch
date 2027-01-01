@@ -110,6 +110,9 @@ func (c *Client) Complete(ctx context.Context, model, prompt string, maxTokens i
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if host := req.URL.Hostname(); host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		req.Header.Set("X-Quotaswitch-Probe", "fingerprint")
+	}
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}

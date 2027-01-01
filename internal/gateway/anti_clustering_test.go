@@ -231,6 +231,9 @@ func TestNativeZstdFailoverRotatesPromptCacheKeyAndStripsTurnState(t *testing.T)
 	req.Header.Set("x-codex-window-id", "window-a")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
+	if got := srv.Metrics.routes["native_codex"].OAuthCompleted; got != 1 {
+		t.Fatalf("OAuth completions after failover = %d, want 1", got)
+	}
 
 	if rec.Code != http.StatusOK || len(seen) != 2 {
 		t.Fatalf("status=%d seen=%d body=%s", rec.Code, len(seen), rec.Body.String())
@@ -647,6 +650,9 @@ func TestNativeZstdFailoverToRelayRotatesPromptCacheKeyAndStripsTurnState(t *tes
 	req.Header.Set("x-codex-window-id", "window-a")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
+	if got := srv.Metrics.routes["native_codex"].OAuthCompleted; got != 0 {
+		t.Fatalf("OAuth completions after failover = %d, want 0", got)
+	}
 	if rec.Code != http.StatusOK {
 		t.Fatalf("native zstd failover to relay-resp failed: status=%d body=%s", rec.Code, rec.Body.String())
 	}

@@ -593,12 +593,22 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		native:              native,
 		hadAPIKeyConfigured: decision.Tier == TierBackground && s.Pool.hasMatchingCodexAPIKey(acctFilter, authPref),
 		handleResponse: func(resp *http.Response, cand CodexCandidate, candModel string, hasNext bool) codexResponseOutcome {
+			// Count only explicit final responses, once after successful forwarding.
+			capture, _ := w.(*statusCaptureWriter)
+			count := capture != nil && cand.AuthMode == codex.AuthModeChatGPT &&
+				r.Header.Get("X-Quotaswitch-Probe") == "" && r.Header.Get("X-Quotaswitch-Test") == ""
 			if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 				usage, complete, committed, streamErr := s.forwardResponsesStream(r.Context(), w, resp, cand, decision.Tier, candModel, hasNext)
+				if count && complete && streamErr == nil {
+					capture.oauthResponse = true
+				}
 				return codexResponseOutcome{committed: committed, complete: complete, usage: usage, err: streamErr}
 			}
 			writeCodexResponsesHeaders(w, resp, cand, decision.Tier, candModel)
-			complete, usage := streamResponsesJSONOutcome(w, resp.Body)
+			complete, usage, explicit := streamResponsesJSONOutcome(w, resp.Body)
+			if count && explicit {
+				capture.oauthResponse = true
+			}
 			return codexResponseOutcome{committed: true, complete: complete, usage: usage}
 		},
 	})
@@ -768,18 +778,18 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 	}
 }
 
-func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatCompletionUsage) {
+func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatCompletionUsage, bool) {
 	tee := io.TeeReader(body, w)
 	dec := json.NewDecoder(tee)
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
 		_, _ = io.Copy(io.Discard, tee)
-		return false, nil
+		return false, nil, false
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		_, _ = io.Copy(io.Discard, tee)
-		return false, nil
+		return false, nil, false
 	}
 	var status string
 	var errVal any
@@ -830,9 +840,9 @@ func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatComplet
 	_, _ = io.Copy(io.Discard, tee)
 	usage := parseResponsesUsage(usageVal)
 	if !parseOK {
-		return false, usage
+		return false, usage, false
 	}
-	return errVal == nil && status != "incomplete" && status != "failed", usage
+	return errVal == nil && status != "incomplete" && status != "failed", usage, errVal == nil && status == "completed"
 }
 
 func skipJSONValue(dec *json.Decoder) error {

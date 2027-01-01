@@ -398,3 +398,73 @@ func TestNativeCodexCompletionAndMetricsRestart(t *testing.T) {
 		t.Fatalf("snapshot: %+v", snap)
 	}
 }
+
+func TestOAuthCompletionMeter(t *testing.T) {
+	dir := t.TempDir()
+	store := codex.NewStore(filepath.Join(dir, "accounts"), dir)
+	seat := codex.StoredAccount{ID: "seat1", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "seat-one", RefreshToken: "refresh-one"}}
+	if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{seat}, ActiveAccountID: &seat.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteLiveAuth(seat, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fixtures := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			io.WriteString(w, `{"models":[]}`)
+			return
+		}
+		body := <-fixtures
+		if strings.HasPrefix(body, "data:") {
+			w.Header().Set("Content-Type", "text/event-stream")
+		}
+		io.WriteString(w, body)
+	}))
+	defer upstream.Close()
+	const done = "data: {\"type\":\"response.completed\"}\n\n"
+	var epoch int64
+	for _, tc := range []struct {
+		body, header string
+		want         int64
+	}{
+		{"", "", 0},
+		{"data: {\"type\":\"response.output_text.delta\"}\n\n", "", 0},
+		{"data: {\"type\":\"response.incomplete\"}\n\n", "", 0},
+		{`{"status":"failed"}`, "", 0},
+		{`{}`, "", 0},
+		{done, "X-Quotaswitch-Probe", 0},
+		{done, "X-Quotaswitch-Test", 0},
+		{done, "", 1},
+		{`{"status":"completed"}`, "", 2},
+	} {
+		s := NewServer(NewPool(store, nil, nil, nil), dir, DefaultAPIKey)
+		if err := s.EnableMetrics(dir); err != nil {
+			t.Fatal(err)
+		}
+		s.CodexResponsesURL = upstream.URL + "/responses"
+		s.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer seat-one": availableWeeklyQuota})
+		r := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra"}`))
+		if tc.body == "" {
+			r = httptest.NewRequest(http.MethodGet, nativeCodexPath+"/models", nil)
+		} else {
+			fixtures <- tc.body
+		}
+		r.RemoteAddr = "127.0.0.1:45000"
+		r.Header.Set("Authorization", "Bearer seat-one")
+		if tc.header != "" {
+			r.Header.Set(tc.header, "1")
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		saved, err := readMetrics(s.Metrics.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := saved.Routes["native_codex"]
+		if w.Code != 200 || b.OAuthCompleted != tc.want || (epoch > 0 && epoch != b.OAuthEpoch) || (tc.want > 0 && b.OAuthEpoch == 0) {
+			t.Fatalf("%+v: %d %+v %s", tc, w.Code, b, w.Body)
+		}
+		epoch = b.OAuthEpoch
+	}
+}

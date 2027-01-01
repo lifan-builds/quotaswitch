@@ -21,11 +21,14 @@ import (
 const maxLatencySamples = 256
 
 type routeBucket struct {
-	Total     int64
-	Failed    int64
-	RateLimit int64
-	Latencies []int64
-	TTFB      []int64
+	// A new epoch distinguishes a rebuilt metrics file from a normal restart.
+	OAuthEpoch     int64
+	OAuthCompleted int64
+	Total          int64
+	Failed         int64
+	RateLimit      int64
+	Latencies      []int64
+	TTFB           []int64
 }
 
 type WeeklySavings struct {
@@ -204,6 +207,12 @@ func (m *LocalMetrics) record(route string, statusCode int, duration, ttfb time.
 		m.routes[route] = b
 	}
 	b.Total++
+	if w != nil && w.oauthResponse && statusCode == http.StatusOK {
+		if b.OAuthEpoch == 0 {
+			b.OAuthEpoch = time.Now().UnixNano()
+		}
+		b.OAuthCompleted++
+	}
 	if statusCode >= 400 {
 		b.Failed++
 	}
@@ -335,18 +344,19 @@ func routingCounts(stats *RouterStats) map[string]int64 {
 
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	started      time.Time
-	status       int
-	ttfb         time.Duration
-	seat         string
-	committed    bool
-	quotaSkips   int
-	upstream429  int
-	anthropic    bool
-	complete     bool
-	usage        *ChatCompletionUsage
-	codexModel   string
-	subscription bool
+	started       time.Time
+	status        int
+	ttfb          time.Duration
+	seat          string
+	committed     bool
+	quotaSkips    int
+	upstream429   int
+	anthropic     bool
+	complete      bool
+	usage         *ChatCompletionUsage
+	codexModel    string
+	subscription  bool
+	oauthResponse bool
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
