@@ -135,11 +135,11 @@ func TestNativeCreditRequests(t *testing.T) {
 	}{
 		{"expiring credits never preempt healthy OAuth", 2, availableWeeklyQuota, "gpt-6.3-astra", 0, []string{"test-token-1"}, "gpt-6.3-astra"},
 		{"reserve fallback zstd", 2, nearWeeklyLimit, "gpt-6.3-astra", 0, []string{"fixture-first"}, "gpt-6.3-astra"},
-		{"live exhaustion fallback", 21, exhaustedCodexQuota, "gpt-5.4", 0, []string{"fixture-first"}, "gpt-5.4"},
+		{"live exhaustion fallback", 21, exhaustedCodexQuota, "gpt-fixture", 0, []string{"fixture-first"}, "gpt-6.3-astra"},
 		{"exhausted key failover", 2, exhaustedCodexQuota, "gpt-6.3-astra", 429, []string{"fixture-first", "fixture-later"}, "gpt-6.3-astra"},
-		{"unhealthy key failover", 2, exhaustedCodexQuota, "gpt-5.3-codex", 401, []string{"fixture-first", "fixture-later"}, "gpt-5.4"},
+		{"unhealthy key failover", 2, exhaustedCodexQuota, "gpt-6.3-astra", 401, []string{"fixture-first", "fixture-later"}, "gpt-6.3-astra"},
 		{"OAuth first normal", 21, availableWeeklyQuota, "gpt-6.3-astra", 0, []string{"test-token-1"}, "gpt-6.3-astra"},
-		{"OAuth 429 falls back to API credits", 21, availableWeeklyQuota, "gpt-6.3-astra", 429, []string{"test-token-1", "test-token-2", "fixture-first"}, "gpt-6.3-astra"},
+		{"OAuth 429 falls back to API credits", 21, availableWeeklyQuota, "gpt-fixture", 429, []string{"test-token-1", "test-token-2", "fixture-first"}, "gpt-6.3-astra"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := nativeCreditServer(t, tc.days, tc.quota)
@@ -158,12 +158,15 @@ func TestNativeCreditRequests(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if !bytes.Contains(body, []byte(`"model":"gpt-6.3-astra"`)) || bytes.Count(body, []byte(`"effort":"high"`)) != 2 || bytes.Contains(body, []byte("xhigh")) {
+					t.Fatalf("unlocked wire payload: %s", body)
+				}
 				if strings.HasPrefix(token, "fixture-") {
 					if r.URL.String() != DefaultOpenAIResponsesURL || r.Header.Get("Content-Encoding") != "" || r.Header.Get("ChatGPT-Account-Id") != "" || r.Header.Get("X-Codex-Turn-State") != "" {
 						t.Error("platform used Codex transport")
 					}
 					var fields map[string]json.RawMessage
-					if json.Unmarshal(body, &fields) != nil || string(fields["model"]) != "\""+tc.wantModel+"\"" || fields["service_tier"] != nil || fields["client_metadata"] != nil || string(fields["seed"]) != "9007199254740993" || !bytes.Contains(fields["input"], []byte("additional_tools")) || string(fields["reasoning"]) != `{"effort":"xhigh"}` {
+					if json.Unmarshal(body, &fields) != nil || string(fields["model"]) != "\""+tc.wantModel+"\"" || fields["service_tier"] != nil || fields["client_metadata"] != nil || string(fields["seed"]) != "9007199254740993" || !bytes.Contains(fields["input"], []byte("additional_tools")) || string(fields["reasoning"]) != `{"effort":"high"}` {
 						t.Fatalf("platform body %s", body)
 					}
 					if bytes.Contains(fields["input"], []byte("configuration_update")) != (tc.wantModel == "gpt-6.3-astra") {
@@ -175,7 +178,7 @@ func TestNativeCreditRequests(t *testing.T) {
 						// Cross-seat failover strips Seat A's turn state so it never leaks to Seat B.
 						wantTurnState = ""
 					}
-					if r.URL.String() != DefaultCodexResponsesURL || !bytes.Equal(body, wire) || r.Header.Get("Content-Encoding") != "zstd" || r.Header.Get("X-Codex-Turn-State") != wantTurnState {
+					if r.URL.String() != DefaultCodexResponsesURL || !bytes.Contains(body, []byte(`"client_metadata"`)) || r.Header.Get("Content-Encoding") != "" || r.Header.Get("X-Codex-Turn-State") != wantTurnState {
 						t.Errorf("OAuth request changed on attempt %d: turn_state=%q want %q", len(got), r.Header.Get("X-Codex-Turn-State"), wantTurnState)
 					}
 				}

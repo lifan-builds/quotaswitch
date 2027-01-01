@@ -251,7 +251,7 @@ func (a *App) cmdCodexAddRelay(args []string) int {
 
 func (a *App) cmdCodexRelayTest(args []string) int {
 	fs := a.newFlagSet("codex")
-	modelFlag := fs.String("model", "", "model to probe on /responses (defaults to first allowed model or gpt-5.4)")
+	modelFlag := fs.String("model", "", "model to probe on /responses (defaults to gpt-6.3-astra)")
 	timeoutFlag := fs.Duration("timeout", 20*time.Second, "HTTP probe timeout")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code

@@ -425,12 +425,11 @@ func TestRelay(ctx context.Context, client *http.Client, acct StoredAccount, mod
 	}
 
 	probeModel := strings.TrimSpace(model)
-	if probeModel == "" {
-		if len(acct.AuthData.Models) > 0 {
-			probeModel = acct.AuthData.Models[0]
-		} else {
-			probeModel = "gpt-5.4"
-		}
+	if probeModel == "" || IsGPT(probeModel) {
+		probeModel = GPTModel
+	}
+	if !acct.SupportsModel(probeModel) {
+		return RelayTestResult{}, fmt.Errorf("relay does not allow %s", probeModel)
 	}
 
 	res := RelayTestResult{
@@ -476,7 +475,7 @@ func TestRelay(ctx context.Context, client *http.Client, acct StoredAccount, mod
 	// 2. Probe POST <base_url>/responses
 	responsesURL := acct.RelayEndpoint("/responses")
 	res.ResponsesProbe = RelayProbeStep{URL: responsesURL, Model: probeModel}
-	payload, _ := json.Marshal(map[string]any{
+	bodyMap := map[string]any{
 		"model":        probeModel,
 		"instructions": "Reply with ok.",
 		"input": []map[string]any{
@@ -491,7 +490,11 @@ func TestRelay(ctx context.Context, client *http.Client, acct StoredAccount, mod
 		"max_output_tokens": 16,
 		"stream":            true,
 		"store":             false,
-	})
+	}
+	if probeModel == GPTModel {
+		bodyMap["reasoning"] = map[string]string{"effort": GPTEffort}
+	}
+	payload, _ := json.Marshal(bodyMap)
 	t1 := time.Now()
 	rReq, err := http.NewRequestWithContext(ctx, http.MethodPost, responsesURL, bytes.NewReader(payload))
 	if err != nil {

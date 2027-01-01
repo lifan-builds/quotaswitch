@@ -88,7 +88,7 @@ func TestNativeCodexAuthAndRoutes(t *testing.T) {
 		{"GET", "/responses", "local-access", "[::1]:12", 426},
 		{"GET", "/responses", "local-access", "198.51.100.43:12", 403},
 		{"POST", "/images/generations", "local-access", "127.0.0.1:12", 404},
-		{"POST", "/responses", "local-access", "127.0.0.1:12", 503},
+		{"POST", "/responses", "local-access", "127.0.0.1:12", 400},
 	} {
 		r := httptest.NewRequest(tc.method, nativeCodexPath+tc.path, nil)
 		r.RemoteAddr = tc.remote
@@ -132,7 +132,7 @@ func TestNativeExhaustionStopsAfterSubscriptions(t *testing.T) {
 	s := NewServer(NewPool(store, nil, nil, nil), home, DefaultAPIKey)
 	s.CodexResponsesURL = upstream.URL
 	s.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer seat-one": availableWeeklyQuota, "Bearer seat-two": availableWeeklyQuota})
-	r := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol"}`))
+	r := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra"}`))
 	r.RemoteAddr = "127.0.0.1:45000"
 	r.Header.Set("Authorization", "Bearer seat-one")
 	r.Header.Set("X-Quotaswitch-Auth", "api_key")
@@ -318,7 +318,7 @@ func TestNativeCodexModelsFallsBackWhenActiveSeatLoggedOut(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6.2-astra"}]}`)
+		_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-fixture"},{"slug":"gpt-6.3-astra","default_reasoning_level":"medium"}]}`)
 	}))
 	defer upstream.Close()
 
@@ -330,7 +330,7 @@ func TestNativeCodexModelsFallsBackWhenActiveSeatLoggedOut(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer revoked-token")
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "gpt-6.2-astra") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "gpt-6.3-astra") || strings.Contains(rec.Body.String(), "gpt-fixture") || !strings.Contains(rec.Body.String(), `"default_reasoning_level":"high"`) {
 		t.Fatalf("expected /models fallback to still-logged-in seat, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
@@ -365,19 +365,19 @@ func TestNativeCodexCompletionAndMetricsRestart(t *testing.T) {
 	defer upstream.Close()
 	s.CodexResponsesURL = upstream.URL
 	rec := nativeResetTestRequest(s)
-	if rec.Code != 200 || !rec.Flushed || len(logs) != 1 {
+	if rec.Code != 200 || !rec.Flushed || len(logs) != 3 || !strings.Contains(logs[0], `model="gpt-6.3-astra" effort=high`) || !strings.Contains(logs[1], "model_present=false effort_present=false") {
 		t.Fatalf("status=%d flushed=%t logs=%v", rec.Code, rec.Flushed, logs)
 	}
 	alias := registry.SafeAlias(data.Accounts[0].Name, data.Accounts[0].ID)
 	var ttfb, dur int64
-	if _, err := fmt.Sscanf(logs[0], "native_codex status=200 seat="+alias+" ttfb_ms=%d dur_ms=%d committed=true", &ttfb, &dur); err != nil || dur-ttfb < 30 {
+	if _, err := fmt.Sscanf(logs[2], "native_codex status=200 seat="+alias+" ttfb_ms=%d dur_ms=%d committed=true", &ttfb, &dur); err != nil || dur-ttfb < 30 {
 		t.Fatalf("completion %v: %v", logs, err)
 	}
 	bad := httptest.NewRequest("GET", nativeCodexPath+"/models?secret=private", nil)
 	bad.RemoteAddr = "127.0.0.1:5000"
 	bad.Header.Set("Authorization", "Bearer bad-token")
 	s.ServeHTTP(httptest.NewRecorder(), bad)
-	if len(logs) != 2 || !strings.Contains(logs[1], "status=401 seat=-") || !strings.HasSuffix(logs[1], "committed=false") {
+	if len(logs) != 4 || !strings.Contains(logs[3], "status=401 seat=-") || !strings.HasSuffix(logs[3], "committed=false") {
 		t.Fatalf("failure log: %v", logs)
 	}
 	path := filepath.Join(dir, "gateway_metrics.json")

@@ -80,7 +80,7 @@ func TestSingleWeeklySeatFirst429BenchesImmediatelyWithoutRetryLoop(t *testing.T
 			srv.CodexResponsesURL = upstream.URL
 			srv.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer tok-prolite": availableWeeklyQuota})
 
-			req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
+			req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
 			req.RemoteAddr = "127.0.0.1:5000"
 			req.Header.Set("Authorization", "Bearer tok-prolite")
 			rec := httptest.NewRecorder()
@@ -98,7 +98,7 @@ func TestSingleWeeklySeatFirst429BenchesImmediatelyWithoutRetryLoop(t *testing.T
 			}
 
 			// A follow-up request during the 6h bench must not hit upstream at all.
-			req2 := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
+			req2 := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
 			req2.RemoteAddr = "127.0.0.1:5000"
 			req2.Header.Set("Authorization", "Bearer tok-prolite")
 			rec2 := httptest.NewRecorder()
@@ -153,7 +153,7 @@ func TestSingleSeatHardQuotaExhaustionStillStopsImmediately(t *testing.T) {
 	srv.CodexResponsesURL = upstream.URL
 	srv.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer tok-only": availableWeeklyQuota})
 
-	req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
+	req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
 	req.RemoteAddr = "127.0.0.1:5000"
 	req.Header.Set("Authorization", "Bearer tok-only")
 	rec := httptest.NewRecorder()
@@ -205,7 +205,7 @@ func TestSingleSeatSSE429BenchesImmediatelyWithoutRetry(t *testing.T) {
 	srv.CodexResponsesURL = upstream.URL
 	srv.CodexUsage = nativeTestUsageClient(t, map[string]string{"Bearer tok-sse": availableWeeklyQuota})
 
-	req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
+	req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
 	req.RemoteAddr = "127.0.0.1:5000"
 	req.Header.Set("Authorization", "Bearer tok-sse")
 	rec := httptest.NewRecorder()
@@ -268,7 +268,7 @@ func TestSingleSeatHealthyConcurrencyCappedAtDefaultTwo(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true}`))
+			req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
 			req.RemoteAddr = "127.0.0.1:5000"
 			req.Header.Set("Authorization", "Bearer tok-cap")
 			rec := httptest.NewRecorder()

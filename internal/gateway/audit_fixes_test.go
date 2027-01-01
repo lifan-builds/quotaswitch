@@ -102,27 +102,26 @@ func TestHealthEndpointsRestrictUnauthenticatedDetails(t *testing.T) {
 }
 
 func TestPrimaryAndFastCodexBuiltinCatalog(t *testing.T) {
-	primary, fast := primaryAndFastCodex(BuiltinCodexModelEntries())
-	if primary != "gpt-6.2-sol" || fast != "gpt-6.3-astra" {
-		t.Fatalf("primaryAndFastCodex(builtin) = (%q, %q), want (gpt-6.2-sol, gpt-6.3-astra)", primary, fast)
+	if models := BuiltinCodexModelEntries(); len(models) != 1 || models[0].ModelID != DefaultCodexModel {
+		t.Fatalf("catalog = %+v", models)
 	}
 
 	emptyCodexHome := t.TempDir()
 	pModel, pEffort := codexOAuthModelFor(RouteDecision{Tier: TierPrimary, ProfileModel: true}, emptyCodexHome)
-	if pModel != "gpt-6.2-sol" || pEffort != "medium" {
-		t.Fatalf("primary profile = (%q, %q), want (gpt-6.2-sol, medium)", pModel, pEffort)
+	if pModel != "gpt-6.3-astra" || pEffort != "high" {
+		t.Fatalf("primary profile = (%q, %q), want (gpt-6.3-astra, high)", pModel, pEffort)
 	}
 	bModel, bEffort := codexOAuthModelFor(RouteDecision{Tier: TierBackground, Explicit: true, ProfileModel: true}, emptyCodexHome)
-	if bModel != "gpt-6.3-astra" || bEffort != "low" {
-		t.Fatalf("background profile = (%q, %q), want (gpt-6.3-astra, low)", bModel, bEffort)
+	if bModel != "gpt-6.3-astra" || bEffort != "high" {
+		t.Fatalf("background profile = (%q, %q), want (gpt-6.3-astra, high)", bModel, bEffort)
 	}
-	_, aliasPrim, aliasPrimEff := ResolveModel("gpt-5.4", emptyCodexHome)
-	if aliasPrim != "gpt-6.2-sol" || aliasPrimEff != "medium" {
-		t.Fatalf("ResolveModel(gpt-5.4, builtin) = (%q, %q), want (gpt-6.2-sol, medium)", aliasPrim, aliasPrimEff)
+	_, aliasPrim, aliasPrimEff := ResolveModel("gpt-fixture", emptyCodexHome)
+	if aliasPrim != "gpt-6.3-astra" || aliasPrimEff != "high" {
+		t.Fatalf("ResolveModel(gpt-6.3-astra, builtin) = (%q, %q), want (gpt-6.3-astra, high)", aliasPrim, aliasPrimEff)
 	}
-	_, aliasFast, aliasFastEff := ResolveModel("gpt-5.4-mini", emptyCodexHome)
-	if aliasFast != "gpt-6.3-astra" || aliasFastEff != "low" {
-		t.Fatalf("ResolveModel(gpt-5.4-mini, builtin) = (%q, %q), want (gpt-6.3-astra, low)", aliasFast, aliasFastEff)
+	_, aliasFast, aliasFastEff := ResolveModel("gpt-fixture-mini", emptyCodexHome)
+	if aliasFast != "gpt-6.3-astra" || aliasFastEff != "high" {
+		t.Fatalf("ResolveModel(gpt-fixture-mini, builtin) = (%q, %q), want (gpt-6.3-astra, high)", aliasFast, aliasFastEff)
 	}
 	_, astra63, astra63Eff := ResolveModel("gpt-6.3-astra", emptyCodexHome)
 	if astra63 != "gpt-6.3-astra" || astra63Eff != "high" {
@@ -156,8 +155,8 @@ func TestPrimaryAndFastCodexBuiltinCatalog(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if gotModel != "gpt-6.2-sol" || gotEffort != "medium" {
-		t.Fatalf("quotaswitch/primary sent model=%q effort=%q, want (gpt-6.2-sol, medium)", gotModel, gotEffort)
+	if gotModel != "gpt-6.3-astra" || gotEffort != "high" {
+		t.Fatalf("quotaswitch/primary sent model=%q effort=%q, want (gpt-6.3-astra, high)", gotModel, gotEffort)
 	}
 }
 
@@ -260,7 +259,7 @@ func TestResponsesAPIKeyPreservesStoreAndOAuthEnforcesStreamTrue(t *testing.T) {
 	srv.CodexResponsesURL = upstream.URL
 
 	// Request uses credits_first (tries api-1 first, fails over to oauth-1) with stream:false & previous_response_id.
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","previous_response_id":"resp_prev_99","input":"hi","stream":false}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","previous_response_id":"resp_prev_99","input":"hi","stream":false}`))
 	req.Header.Set(HeaderAuth, "credits_first")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -293,7 +292,7 @@ func TestResponsesStreamFailoverOnServerErrorAndPrematureEOF(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, calls := codexErrorTestServer(t, tc.first, completedCodexTestStream)
-			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true}`))
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
 			req.Header.Set("Authorization", "Bearer test")
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
@@ -317,7 +316,7 @@ func TestResponsesNonStreamingLargeBodyMetersUsage(t *testing.T) {
 	defer up.Close()
 	srv.CodexResponsesURL = up.URL
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"big"}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"big"}`))
 	req.Header.Set("Authorization", "Bearer quotaswitch-local")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -595,8 +594,8 @@ func TestPlanChatRoutesAndBackgroundAuthValidationAndServedModel(t *testing.T) {
 		t.Fatalf("invalid X-Quotaswitch-Auth status = %d, want 400: %s", badAuthRec.Code, badAuthRec.Body.String())
 	}
 
-	// Expired API key must NOT increment PromoFallbackRequests, and downgraded response JSON must report actual served model (gpt-6.3-astra, not gpt-6.2-sol!).
-	bgReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":false,"messages":[{"role":"user","content":"lint"}]}`))
+	// Expired API key must NOT increment PromoFallbackRequests, and downgraded response JSON must report actual served model (gpt-6.3-astra, not gpt-6.3-astra!).
+	bgReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"lint"}]}`))
 	bgReq.Header.Set(HeaderTier, "background")
 	bgRec := httptest.NewRecorder()
 	srv.ServeHTTP(bgRec, bgReq)
@@ -630,7 +629,7 @@ func TestPlanChatRoutesAndBackgroundAuthValidationAndServedModel(t *testing.T) {
 		{HeaderTier: "background", HeaderAuth: "oauth"},
 		{HeaderTier: "background", HeaderAccount: "oauth-1"},
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":false,"messages":[{"role":"user","content":"lint"}]}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"lint"}]}`))
 		for k, v := range hdrs {
 			req.Header.Set(k, v)
 		}
@@ -703,13 +702,13 @@ func TestCreditsSummaryRawBurnAndExpiredBurnAndUnroundedRoutingAlignment(t *test
 	if _, err := store.CalibrateCredit(acct1, codex.CreditCalibration{GrantUSD: &g10, UsedUSD: &uSubCent, ResetMetered: true}, now.Add(-24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordCreditCall(acct1, codex.CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 0.002, Requests: 1}, now.Add(-23*time.Hour)); err != nil {
+	if err := store.RecordCreditCall(acct1, codex.CreditCallDelta{Model: "gpt-fixture-mini", CostUSD: 0.002, Requests: 1}, now.Add(-23*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.CalibrateCredit(acct2, codex.CreditCalibration{GrantUSD: &g10, UsedUSD: &g10, ResetMetered: true}, now.Add(-24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordCreditCall(acct2, codex.CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 0.002, Requests: 1}, now.Add(-23*time.Hour)); err != nil {
+	if err := store.RecordCreditCall(acct2, codex.CreditCallDelta{Model: "gpt-fixture-mini", CostUSD: 0.002, Requests: 1}, now.Add(-23*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -761,7 +760,7 @@ func TestCreditsSummaryRawBurnAndExpiredBurnAndUnroundedRoutingAlignment(t *test
 	if _, err := store.CalibrateCredit(acctRec, codex.CreditCalibration{GrantUSD: &g50, UsedUSD: &zero, ResetMetered: true}, now.Add(-12*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordCreditCall(acctRec, codex.CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 12.0, Requests: 10}, now.Add(-12*time.Hour)); err != nil {
+	if err := store.RecordCreditCall(acctRec, codex.CreditCallDelta{Model: "gpt-fixture-mini", CostUSD: 12.0, Requests: 10}, now.Add(-12*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	rep2, err := pool.CreditsSummary()

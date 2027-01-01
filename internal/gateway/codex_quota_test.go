@@ -381,8 +381,8 @@ func TestNativeExplicitOAuthNeverUsesGrants(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, body := range []string{
 		`{"model":"gpt-6.3-astra","stream":true,"previous_response_id":"prior"}`,
-		`{"model":"gpt-5.4","input":"test","max_output_tokens":16}`,
-		`{"model":"gpt-5.4","input":"test","max_output_tokens":1000000}`,
+		`{"model":"gpt-6.3-astra","input":"test","max_output_tokens":16}`,
+		`{"model":"gpt-6.3-astra","input":"test","max_output_tokens":1000000}`,
 	} {
 		for range 4 {
 			wg.Add(1)

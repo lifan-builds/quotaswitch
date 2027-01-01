@@ -92,6 +92,9 @@ func (a *App) cmdProbe(args []string) int {
 
 	wireAPI := strings.TrimSpace(*wireAPIFlag)
 	claimedModel := strings.TrimSpace(*modelFlag)
+	if codex.IsGPT(claimedModel) {
+		claimedModel = codex.GPTModel
+	}
 	profileName := ""
 
 	now := a.now()
@@ -129,8 +132,11 @@ func (a *App) cmdProbe(args []string) int {
 					extraHeaders[k] = v
 				}
 			}
-			if claimedModel == "" && len(acct.AuthData.Models) > 0 {
-				claimedModel = acct.AuthData.Models[0]
+			if claimedModel == "" {
+				claimedModel = codex.GPTModel
+			}
+			if !acct.SupportsModel(claimedModel) {
+				return a.usageFor("ops probe", "relay does not allow the selected model")
 			}
 		} else if acct.AuthMode == codex.AuthModeAPIKey {
 			if gateStatus == codex.OAuthPoolStatusDisabled && !*forceFlag && !*dryRunFlag {

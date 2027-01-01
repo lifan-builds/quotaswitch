@@ -31,7 +31,7 @@ const (
 	defaultOrcaGeminiModel = gateway.DefaultAgyModel
 	defaultOrcaCodexModel  = gateway.DefaultCodexModel
 	defaultOrcaEffort      = "high"
-	defaultOrcaCodexEffort = "xhigh"
+	defaultOrcaCodexEffort = codex.GPTEffort
 	launchLedgerRetention  = 7 * 24 * time.Hour
 )
 
@@ -345,15 +345,11 @@ func (a *App) cmdPrepareSession(args []string, running func() int) int {
 		return a.sessionResult(d, 0)
 	}
 
-	if agent == "codex" {
-		chosenModel := trimmedModel
-		if chosenModel == "" {
-			chosenModel = defaultOrcaCodexModel
-		}
-		if !strings.HasPrefix(strings.ToLower(chosenModel), "gpt-") {
+	if agent == "codex" || codex.IsGPT(trimmedModel) {
+		if trimmedModel != "" && !codex.IsGPT(trimmedModel) {
 			return a.usageFor("ops prepare-session", "codex requires a GPT model ID")
 		}
-		d, ok := a.chooseCodexSession(chosenModel, routing.codexEffort(trimmedEffort), "codex_oauth")
+		d, ok := a.chooseCodexSession("codex_oauth")
 		d.SessionRouting, d.Work = routing, work
 		if !ok {
 			return a.sessionResult(d, 1)
@@ -562,7 +558,8 @@ func probeCodexRouting(url string) (gateway.RoutingSummary, bool) {
 	return routing, ok
 }
 
-func (a *App) chooseCodexSession(model, effort, successDecision string) (sessionDecision, bool) {
+func (a *App) chooseCodexSession(successDecision string) (sessionDecision, bool) {
+	const model, effort = defaultOrcaCodexModel, defaultOrcaCodexEffort
 	d := sessionDecision{
 		Bucket:   "codex_oauth",
 		Provider: "codex",
@@ -603,10 +600,6 @@ func (a *App) chooseCodexSession(model, effort, successDecision string) (session
 		d.Alias, d.CreditUSD, d.CreditExpiry = credit.Account, &credit.RemainingUSD, credit.ExpiresAt
 		d.CreditUsableUSD, d.CreditFloorUSD = &credit.UsableUSD, &credit.SafetyFloorUSD
 		d.Decision = "fallback_api_credits"
-		d.Model = gateway.RouteDecision{Tier: gateway.TierPrimary, RequestedModel: model}.APIKeyModel()
-		if d.Model != model {
-			d.RequestedModel = model
-		}
 		d.OrcaArgs = orcaArgsForSelection(d.Agent, model, effort)
 		d.Fallback = append(d.Fallback, sessionPoolAttempt{Pool: d.Bucket, Agent: d.Agent, Eligible: true, Available: true})
 		return d, true
@@ -736,12 +729,9 @@ func (a *App) chooseOAuthSeat(d sessionDecision, successDecision string) (sessio
 
 func (a *App) prepareAutoSession(work, effort, session string, routing *SessionRouting, readonly bool, running func() int) (sessionDecision, int, bool) {
 	// Automatic Gemini routing caps effort at high.
-	codexEffort, geminiEffort := routing.codexEffort(""), defaultOrcaEffort
-	switch effort {
-	case "low", "medium", "high":
-		codexEffort, geminiEffort = effort, effort
-	case "xhigh", "max", "ultra", "persistent":
-		codexEffort = effort
+	geminiEffort := defaultOrcaEffort
+	if effort == "low" || effort == "medium" {
+		geminiEffort = effort
 	}
 	gemini := sessionPoolAttempt{Pool: "gemini", Agent: "antigravity", Eligible: true}
 	codexPool := sessionPoolAttempt{Pool: "codex_oauth", Agent: "codex", Eligible: work == "coding" || work == "hard"}
@@ -765,7 +755,7 @@ func (a *App) prepareAutoSession(work, effort, session string, routing *SessionR
 			if i > 0 {
 				decision = "fallback_codex"
 			}
-			d, ready = a.chooseCodexSession(defaultOrcaCodexModel, codexEffort, decision)
+			d, ready = a.chooseCodexSession(decision)
 			if ready && preferHealthy && d.lowHeadroom() {
 				d.Decision = "low_headroom"
 				ready = false
@@ -943,15 +933,11 @@ func (a *App) cmdPrepareSessionLaunch(autoFlag bool, agentFlag, modelFlag, effor
 	var fatal int
 
 	switch {
-	case agent == "codex":
-		chosenModel := mergedModel
-		if chosenModel == "" {
-			chosenModel = defaultOrcaCodexModel
-		}
-		if !strings.HasPrefix(strings.ToLower(chosenModel), "gpt-") {
+	case agent == "codex" || codex.IsGPT(mergedModel):
+		if mergedModel != "" && !codex.IsGPT(mergedModel) {
 			return a.usageFor("ops prepare-session", "codex requires a GPT model ID")
 		}
-		decision, ready = a.chooseCodexSession(chosenModel, routing.codexEffort(mergedEffort), "codex_oauth")
+		decision, ready = a.chooseCodexSession("codex_oauth")
 		decision.Work = work
 	case agent == "antigravity" || mergedModel != "":
 		chosenModel := mergedModel

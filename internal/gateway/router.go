@@ -30,11 +30,11 @@ const (
 	ModelProfilePrimary    = "quotaswitch/primary"
 	ModelProfileBackground = "quotaswitch/background"
 
-	DefaultCodexModel = "gpt-6.3-astra"
+	DefaultCodexModel = codex.GPTModel
 	CreditFallback    = "api_credit_fallback"
 
-	DefaultAPIKeyPrimaryModel    = "gpt-5.4"
-	DefaultAPIKeyBackgroundModel = "gpt-5.4-mini"
+	DefaultAPIKeyPrimaryModel    = DefaultCodexModel
+	DefaultAPIKeyBackgroundModel = DefaultCodexModel
 	DefaultAgyModel              = usage.DefaultModel
 	DefaultAgyPrimaryModel       = DefaultAgyModel + "-high"
 	DefaultAgyFlashModel         = "gemini-3.8-flash-low"
@@ -124,11 +124,6 @@ func isFlashAgyModel(lower string) bool {
 func isAgyFamilyModel(model string) bool {
 	l := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(model), "models/"))
 	return strings.HasPrefix(l, "claude-") || strings.HasPrefix(l, "gemini-") || strings.HasPrefix(l, "gpt-oss-")
-}
-
-func isFastCodexSlug(model string) bool {
-	l := strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(l, "astra") || strings.Contains(l, "terra") || strings.Contains(l, "mini")
 }
 
 func splitCodexEffortSuffix(model string) (base, effort string) {
@@ -247,33 +242,6 @@ func PlanChatRoutes(decision RouteDecision, acctFilter, authPref string) ([]rout
 			AuthPref:   normAuth,
 			Tier:       TierBackground,
 		}}
-		if !pinned && normAuth == "auto" {
-			steps = append(steps, routeStep{
-				Backend:       BackendAgy,
-				AcctFilter:    "",
-				AuthPref:      "oauth",
-				Tier:          TierBackground,
-				PromoFallback: true,
-			})
-		}
-		return steps, nil
-	}
-
-	if decision.ProfileModel {
-		steps := []routeStep{{
-			Backend:    BackendCodex,
-			AcctFilter: acctFilter,
-			AuthPref:   authPref,
-			Tier:       TierPrimary,
-		}}
-		if normAuth == "auto" {
-			steps = append(steps, routeStep{
-				Backend:    BackendAgy,
-				AcctFilter: acctFilter,
-				AuthPref:   "oauth",
-				Tier:       TierPrimary,
-			})
-		}
 		return steps, nil
 	}
 
@@ -295,7 +263,7 @@ func PlanChatRoutes(decision RouteDecision, acctFilter, authPref string) ([]rout
 
 func responseModelFor(reqModel string, d RouteDecision, servedModel string) string {
 	trimmed := strings.TrimSpace(reqModel)
-	if servedModel != "" && (trimmed == "" || d.ProfileModel || (d.Explicit && d.Tier == TierBackground)) {
+	if servedModel != "" && (servedModel == DefaultCodexModel || trimmed == "" || d.ProfileModel || (d.Explicit && d.Tier == TierBackground)) {
 		return servedModel
 	}
 	if trimmed == "" {
@@ -304,79 +272,14 @@ func responseModelFor(reqModel string, d RouteDecision, servedModel string) stri
 	return reqModel
 }
 
-func (d RouteDecision) APIKeyModel() string {
-	if !d.ProfileModel && d.RequestedModel != "" && !isAgyFamilyModel(d.RequestedModel) {
-		base, _ := splitCodexEffortSuffix(d.RequestedModel)
-		lower := strings.ToLower(base)
-		codexOnly := (strings.HasPrefix(lower, "gpt-6") && lower != DefaultCodexModel) || strings.HasPrefix(lower, "gpt-5.6") ||
-			strings.Contains(lower, "-codex") || lower == "codex"
-		if !codexOnly {
-			if d.Tier == TierBackground && d.Explicit && !isCheapOpenAIModel(lower) {
-				return DefaultAPIKeyBackgroundModel
-			}
-			return base
-		}
-	}
-	if d.Tier == TierBackground {
-		return DefaultAPIKeyBackgroundModel
-	}
-	return DefaultAPIKeyPrimaryModel
+func (d RouteDecision) APIKeyModel() string { return DefaultCodexModel }
+
+func relayModelFor(_ RouteDecision, _ string, acct codex.StoredAccount) (string, bool) {
+	return DefaultCodexModel, acct.SupportsModel(DefaultCodexModel)
 }
 
-func relayModelFor(d RouteDecision, requestedModel string, acct codex.StoredAccount) (string, bool) {
-	req := strings.TrimPrefix(strings.TrimSpace(requestedModel), "models/")
-	if req == "" {
-		req = strings.TrimPrefix(strings.TrimSpace(d.RequestedModel), "models/")
-	}
-	if !d.ProfileModel && req != "" && !isAgyFamilyModel(req) {
-		base, _ := splitCodexEffortSuffix(req)
-		if acct.HasModelAllowlist() {
-			if acct.SupportsModel(req) {
-				return req, true
-			}
-			if base != req && acct.SupportsModel(base) {
-				return base, true
-			}
-			return "", false
-		}
-		if d.Tier == TierBackground && d.Explicit && !isCheapOpenAIModel(strings.ToLower(base)) {
-			return DefaultAPIKeyBackgroundModel, true
-		}
-		return base, true
-	}
-	fallbackModel := d.APIKeyModel()
-	if acct.HasModelAllowlist() {
-		if acct.SupportsModel(fallbackModel) {
-			return fallbackModel, true
-		}
-		if d.ProfileModel && len(acct.AuthData.Models) > 0 {
-			return acct.AuthData.Models[0], true
-		}
-		return "", false
-	}
-	return fallbackModel, true
-}
-
-func codexOAuthModelFor(d RouteDecision, codexHome string) (string, string) {
-	entries := LoadCodexModelEntries(codexHome)
-	primaryCodex, fastCodex := primaryAndFastCodex(entries)
-	if d.ProfileModel || d.RequestedModel == "" || isAgyFamilyModel(d.RequestedModel) {
-		if d.Tier == TierBackground {
-			return fastCodex, "low"
-		}
-		return primaryCodex, defaultEffortForModel(primaryCodex)
-	}
-	model := strings.TrimPrefix(strings.TrimSpace(d.RequestedModel), "models/")
-	_, upstream, eff := resolveCodexModel(model, entries, primaryCodex, fastCodex)
-	if d.Tier == TierBackground {
-		if d.Explicit && !isFastCodexSlug(upstream) {
-			return fastCodex, "low"
-		}
-		if eff == "" || d.Explicit {
-			eff = "low"
-		}
-	}
-	return upstream, eff
+func codexOAuthModelFor(_ RouteDecision, _ string) (string, string) {
+	return DefaultCodexModel, codex.GPTEffort
 }
 
 func agyModelFor(d RouteDecision, upstreamModel string) string {
@@ -524,27 +427,6 @@ type RoutingSummary struct {
 	PromoFallbackRequests   int64              `json:"promo_fallback_requests"`
 }
 
-func (p *Pool) preferAgyPrimary(acctFilter, authPref string) bool {
-	if p == nil {
-		return false
-	}
-	normAuth, err := normalizeAuthPref(authPref)
-	if err != nil || normAuth != "auto" {
-		return false
-	}
-	codexCands, _ := p.CodexCandidatesForTier(acctFilter, "oauth", TierPrimary)
-	agyCands, _ := p.AgyCandidatesForTier(acctFilter, TierPrimary)
-	if len(codexCands) == 0 {
-		return len(agyCands) > 0
-	}
-	if len(agyCands) == 0 {
-		return false
-	}
-	c, hasC := p.codexHeadroom(codexCands[0].Account)
-	aPct, hasA := p.SeatHeadroom(BackendAgy, agyCands[0].ID)
-	return hasA && (!hasC || aPct > c.remainingPct)
-}
-
 func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSummary, *CreditsReport, error) {
 	out := RoutingSummary{
 		AutopilotState: "idle",
@@ -568,7 +450,6 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		out.CodexOAuthCooldownUntil = &cu
 	}
 
-	primaryCodex, fastCodex := primaryAndFastCodex(LoadCodexModelEntries(codexHome))
 	codexOAuth, _ := p.CodexCandidatesForTier("", "oauth", TierPrimary)
 	for _, seat := range codexOAuth {
 		// Routing is capacity telemetry. A temporary request cooldown does not
@@ -583,7 +464,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 	p.health.mu.Unlock()
 	agyPrimary, _ := p.AgyCandidatesForTier("", TierPrimary)
 
-	// Determine primary interactive seat target (highest headroom across Codex & Antigravity).
+	// Determine primary interactive seat target (Codex profiles and standalone Antigravity pools).
 	bestCodexPct, hasCodexPct := -1, false
 	if len(codexOAuth) > 0 {
 		if e, ok := p.codexHeadroom(codexOAuth[0].Account); ok {
@@ -598,9 +479,6 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 	}
 
 	chooseAgyPrimary := len(codexOAuth) == 0 && len(agyPrimary) > 0
-	if len(codexOAuth) > 0 && len(agyPrimary) > 0 && hasAgyPct && (!hasCodexPct || bestAgyPct > bestCodexPct) {
-		chooseAgyPrimary = true
-	}
 	switch {
 	case chooseAgyPrimary:
 		detail := "primary seat"
@@ -625,7 +503,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 			Mode:     "oauth_headroom_first",
 			Provider: BackendCodex,
 			Account:  codexOAuth[0].DisplayName,
-			Model:    primaryCodex,
+			Model:    DefaultCodexModel,
 			Detail:   detail,
 		}
 	}
@@ -638,7 +516,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		for i := range credits.Accounts {
 			st := &credits.Accounts[i]
 			if st.IsRelay {
-				if st.spendable(0) {
+				if st.spendable(0) && (CodexRelayTarget{Models: st.Models}).SupportsModel(DefaultCodexModel) {
 					if activeRelay == nil {
 						activeRelay = st
 					}
@@ -704,10 +582,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 		if name == "" {
 			name = st.ID
 		}
-		model := DefaultAPIKeyPrimaryModel
-		if len(st.Models) > 0 {
-			model = st.Models[0]
-		}
+		model := DefaultCodexModel
 		detail := st.BaseURL
 		if st.rawGrantUSD > 0 {
 			detail = fmt.Sprintf("%s · $%.2f usable", st.BaseURL, st.UsableUSD)
@@ -737,7 +612,7 @@ func (p *Pool) RoutingSummary(codexHome string, stats *RouterStats) (RoutingSumm
 			Mode:     "oauth_first",
 			Provider: BackendCodex,
 			Account:  cand.DisplayName,
-			Model:    fastCodex,
+			Model:    DefaultCodexModel,
 			Detail:   detail,
 		}
 	case len(agyPrimary) > 0:

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
 
 const (
@@ -113,7 +115,7 @@ func LoadCodexModelEntries(codexHome string) []ModelEntry {
 				seen := make(map[string]bool, len(cache.Models))
 				for _, m := range cache.Models {
 					slug := strings.TrimSpace(m.Slug)
-					if slug == "" || seen[slug] || strings.EqualFold(m.Visibility, "hide") {
+					if slug != DefaultCodexModel || seen[slug] || strings.EqualFold(m.Visibility, "hide") {
 						continue
 					}
 					seen[slug] = true
@@ -172,121 +174,9 @@ func BuiltinCodexModelEntries() []ModelEntry {
 	mimes := defaultImageMimeTypes()
 	return []ModelEntry{
 		{
-			ModelID:            "gpt-6.3-astra",
+			ModelID:            DefaultCodexModel,
 			DisplayName:        "GPT-6.3-Astra (Codex Pool)",
 			Description:        "Default fast, capable Codex model for execution and coding (272k context)",
-			Provider:           "openai",
-			MaxTokens:          272000,
-			MaxOutputTokens:    65536,
-			SupportsThinking:   boolPtr(true),
-			ThinkingBudget:     32768,
-			SupportedMimeTypes: mimes,
-			SupportsImages:     boolPtr(true),
-			SupportsVideo:      boolPtr(false),
-			SupportsPdf:        boolPtr(false),
-		},
-		{
-			ModelID:            "gpt-6.2-astra",
-			DisplayName:        "GPT-6.2-Astra (Codex Pool)",
-			Description:        "Previous generation fast Codex model for execution and coding (272k context)",
-			Provider:           "openai",
-			MaxTokens:          272000,
-			MaxOutputTokens:    65536,
-			SupportsThinking:   boolPtr(true),
-			ThinkingBudget:     32768,
-			SupportedMimeTypes: mimes,
-			SupportsImages:     boolPtr(true),
-			SupportsVideo:      boolPtr(false),
-			SupportsPdf:        boolPtr(false),
-		},
-		{
-			ModelID:            "gpt-6.2-sol",
-			DisplayName:        "GPT-6.2-Sol (Codex Pool)",
-			Description:        "High-context model for coding and everyday work (500k context)",
-			Provider:           "openai",
-			MaxTokens:          500000,
-			MaxOutputTokens:    65536,
-			SupportsThinking:   boolPtr(true),
-			ThinkingBudget:     32768,
-			SupportedMimeTypes: mimes,
-			SupportsImages:     boolPtr(true),
-			SupportsVideo:      boolPtr(false),
-			SupportsPdf:        boolPtr(false),
-		},
-		{
-			ModelID:            "gpt-6.1-sol",
-			DisplayName:        "GPT-6.1-Sol (Codex Pool)",
-			Description:        "Previous generation workhorse model for coding and everyday work (500k context)",
-			Provider:           "openai",
-			MaxTokens:          500000,
-			MaxOutputTokens:    65536,
-			SupportsThinking:   boolPtr(true),
-			ThinkingBudget:     32768,
-			SupportedMimeTypes: mimes,
-			SupportsImages:     boolPtr(true),
-			SupportsVideo:      boolPtr(false),
-			SupportsPdf:        boolPtr(false),
-		},
-		{
-			ModelID:            "gpt-6.1-terra",
-			DisplayName:        "GPT-6.1 Terra (Codex Pool)",
-			Description:        "Fast, high-context Codex model (500k context)",
-			Provider:           "openai",
-			MaxTokens:          500000,
-			MaxOutputTokens:    65536,
-			SupportsThinking:   boolPtr(true),
-			ThinkingBudget:     32768,
-			SupportedMimeTypes: mimes,
-			SupportsImages:     boolPtr(true),
-			SupportsVideo:      boolPtr(false),
-			SupportsPdf:        boolPtr(false),
-		},
-		{
-			ModelID:            "gpt-6-astra",
-			DisplayName:        "GPT-6-Astra (Codex Pool)",
-			Description:        "Fast subagent and coding model (272k context)",
-			Provider:           "openai",
-			MaxTokens:          272000,
-			MaxOutputTokens:    65536,
-			SupportsThinking:   boolPtr(true),
-			ThinkingBudget:     16384,
-			SupportedMimeTypes: mimes,
-			SupportsImages:     boolPtr(true),
-			SupportsVideo:      boolPtr(false),
-			SupportsPdf:        boolPtr(false),
-		},
-		{
-			ModelID:            "gpt-6-sol",
-			DisplayName:        "GPT-6-Sol (Codex Pool)",
-			Description:        "Frontier coding and reasoning model (272k context)",
-			Provider:           "openai",
-			MaxTokens:          272000,
-			MaxOutputTokens:    65536,
-			SupportsThinking:   boolPtr(true),
-			ThinkingBudget:     32768,
-			SupportedMimeTypes: mimes,
-			SupportsImages:     boolPtr(true),
-			SupportsVideo:      boolPtr(false),
-			SupportsPdf:        boolPtr(false),
-		},
-		{
-			ModelID:            "gpt-6-luna",
-			DisplayName:        "GPT-6-Luna (Codex Pool)",
-			Description:        "Frontier coding model (272k context)",
-			Provider:           "openai",
-			MaxTokens:          272000,
-			MaxOutputTokens:    65536,
-			SupportsThinking:   boolPtr(true),
-			ThinkingBudget:     32768,
-			SupportedMimeTypes: mimes,
-			SupportsImages:     boolPtr(true),
-			SupportsVideo:      boolPtr(false),
-			SupportsPdf:        boolPtr(false),
-		},
-		{
-			ModelID:            "gpt-5.6-sol",
-			DisplayName:        "GPT-5.6-Sol (Codex Pool)",
-			Description:        "GPT-5.6-Sol coding model (272k context)",
 			Provider:           "openai",
 			MaxTokens:          272000,
 			MaxOutputTokens:    65536,
@@ -366,6 +256,9 @@ func CombinedModelEntries(codexHome string) []ModelEntry {
 	seen := make(map[string]bool, len(codexModels)+len(agyModels)+len(routerModels))
 	for _, list := range [][]ModelEntry{codexModels, agyModels, routerModels} {
 		for _, m := range list {
+			if codex.IsGPT(m.ModelID) && m.ModelID != DefaultCodexModel {
+				continue
+			}
 			if !seen[m.ModelID] {
 				seen[m.ModelID] = true
 				out = append(out, m)
@@ -383,80 +276,5 @@ func ResolveModel(modelID, codexHome string) (backend string, upstreamModel stri
 		return BackendAgy, cleaned, ""
 	}
 
-	entries := LoadCodexModelEntries(codexHome)
-	primary, fast := primaryAndFastCodex(entries)
-	return resolveCodexModel(cleaned, entries, primary, fast)
-}
-
-func resolveCodexModel(cleaned string, codexEntries []ModelEntry, primaryCodex, fastCodex string) (backend string, upstreamModel string, effort string) {
-	cleaned, effort = splitCodexEffortSuffix(cleaned)
-	lower := strings.ToLower(cleaned)
-
-	// Standard OpenAI model aliases -> map to user's available Codex models if not directly in cache
-	for i := len(codexEntries) - 1; i >= 0; i-- {
-		exact := codexEntries[i].ModelID
-		if strings.ToLower(exact) == lower {
-			if effort == "" {
-				effort = defaultEffortForModel(exact)
-			}
-			return BackendCodex, exact, effort
-		}
-	}
-
-	switch lower {
-	case "gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.2", "gpt-5.1-codex-max", "gpt-5.1-codex", "gpt-5", "codex", "o3", "o4-mini":
-		if effort == "" {
-			effort = defaultEffortForModel(primaryCodex)
-		}
-		return BackendCodex, primaryCodex, effort
-	case "gpt-5.4-mini", "gpt-5.1-codex-mini", "gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini":
-		if effort == "" {
-			effort = "low"
-		}
-		return BackendCodex, fastCodex, effort
-	}
-
-	if effort == "" {
-		effort = defaultEffortForModel(cleaned)
-	}
-	if cleaned == "" {
-		cleaned = primaryCodex
-	}
-	return BackendCodex, cleaned, effort
-}
-
-func primaryAndFastCodex(entries []ModelEntry) (string, string) {
-	if len(entries) == 0 {
-		return "gpt-6.2-sol", "gpt-6.3-astra"
-	}
-	var primary, fast string
-	for _, e := range entries {
-		isFast := isFastCodexSlug(e.ModelID)
-		if !isFast && primary == "" {
-			primary = e.ModelID
-		}
-		if isFast && fast == "" {
-			fast = e.ModelID
-		}
-		if primary != "" && fast != "" {
-			break
-		}
-	}
-	if primary == "" {
-		primary = entries[0].ModelID
-	}
-	if fast == "" {
-		fast = primary
-	}
-	return primary, fast
-}
-
-func defaultEffortForModel(modelID string) string {
-	if strings.EqualFold(strings.TrimSpace(modelID), "gpt-6.3-astra") {
-		return "high"
-	}
-	if isFastCodexSlug(modelID) {
-		return "low"
-	}
-	return "medium"
+	return BackendCodex, DefaultCodexModel, codex.GPTEffort
 }

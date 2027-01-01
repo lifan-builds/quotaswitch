@@ -223,7 +223,7 @@ func TestCLIProbeLockedAccountGuardAndRelayAllowed(t *testing.T) {
 	app, store, out, errOut := newProbeTestApp(t, now)
 
 	// Persist a ChatGPT OAuth seat and a local mock relay in the isolated store.
-	relaySrv, relayHits := newProbeFixtureServer(t, "gpt-5.4", "o200k", probe.WireAPIResponses)
+	relaySrv, relayHits := newProbeFixtureServer(t, "gpt-6.3-astra", "o200k", probe.WireAPIResponses)
 	key := "sk-relay-local-key"
 	data := &codex.AccountsStore{
 		Version: 1,
@@ -246,7 +246,7 @@ func TestCLIProbeLockedAccountGuardAndRelayAllowed(t *testing.T) {
 		BaseURL: relaySrv.URL + "/v1",
 		APIKey:  &key,
 		WireAPI: codex.WireAPIResponses,
-		Models:  []string{"gpt-5.4"},
+		Models:  []string{"gpt-6.3-astra"},
 	}, now); err != nil {
 		t.Fatalf("UpsertRelay: %v", err)
 	}

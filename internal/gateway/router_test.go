@@ -32,17 +32,17 @@ func TestClassifyRequestAndRouterProfiles(t *testing.T) {
 		wantProf  bool
 		wantError bool
 	}{
-		{name: "default interactive", model: "gpt-6.2-sol", wantTier: TierPrimary},
-		{name: "explicit tier background", model: "gpt-6.2-sol", tierHdr: "background", wantTier: TierBackground, wantExpl: true},
+		{name: "default interactive", model: "gpt-6.3-astra", wantTier: TierPrimary},
+		{name: "explicit tier background", model: "gpt-6.3-astra", tierHdr: "background", wantTier: TierBackground, wantExpl: true},
 		{name: "explicit tier subagent", model: "claude-opus-5-5-high", tierHdr: "subagent", wantTier: TierBackground, wantExpl: true},
 		{name: "explicit tier neon", model: "quotaswitch/auto", tierHdr: "neon", wantTier: TierPrimary, wantExpl: true, wantProf: true},
 		{name: "explicit tier batch", model: "gemini-4-neon-high", tierHdr: "batch", wantTier: TierBackground, wantExpl: true},
 		{name: "explicit tier batch carbon", model: "gemini-4-carbon-high", tierHdr: "batch", wantTier: TierBackground, wantExpl: true},
-		{name: "explicit tier cheap", model: "gpt-5.4", tierHdr: "cheap", wantTier: TierBackground, wantExpl: true},
+		{name: "explicit tier cheap", model: "gpt-6.3-astra", tierHdr: "cheap", wantTier: TierBackground, wantExpl: true},
 		{name: "explicit tier primary overrides task", model: "quotaswitch/background", tierHdr: "primary", taskHdr: "subagent", wantTier: TierPrimary, wantExpl: true, wantProf: true},
-		{name: "task subagent", model: "gpt-6.2-sol", taskHdr: "subagent", wantTier: TierBackground, wantExpl: true},
-		{name: "task summarize", model: "gpt-5.4", taskHdr: "summarize", wantTier: TierBackground, wantExpl: true},
-		{name: "task architect", model: "gpt-5.4-mini", taskHdr: "architect", wantTier: TierPrimary, wantExpl: true},
+		{name: "task subagent", model: "gpt-6.3-astra", taskHdr: "subagent", wantTier: TierBackground, wantExpl: true},
+		{name: "task summarize", model: "gpt-6.3-astra", taskHdr: "summarize", wantTier: TierBackground, wantExpl: true},
+		{name: "task architect", model: "gpt-fixture-mini", taskHdr: "architect", wantTier: TierPrimary, wantExpl: true},
 		{name: "profile quotaswitch/background", model: "quotaswitch/background", wantTier: TierBackground, wantExpl: true, wantProf: true},
 		{name: "profile quotaswitch/subagent", model: "quotaswitch/subagent", wantTier: TierBackground, wantExpl: true, wantProf: true},
 		{name: "profile quotaswitch/batch", model: "quotaswitch/batch", wantTier: TierBackground, wantExpl: true, wantProf: true},
@@ -50,10 +50,10 @@ func TestClassifyRequestAndRouterProfiles(t *testing.T) {
 		{name: "profile quotaswitch/primary", model: "quotaswitch/primary", wantTier: TierPrimary, wantProf: true},
 		{name: "profile quotaswitch/auto default primary", model: "quotaswitch/auto", wantTier: TierPrimary, wantProf: true},
 		{name: "profile quotaswitch/auto with background task", model: "quotaswitch/auto", taskHdr: "batch", wantTier: TierBackground, wantExpl: true, wantProf: true},
-		{name: "implicit gpt-5.4-mini", model: "gpt-5.4-mini", wantTier: TierBackground},
-		{name: "implicit gpt-4o-mini", model: "gpt-4o-mini", wantTier: TierBackground},
+		{name: "implicit gpt-fixture-mini", model: "gpt-fixture-mini", wantTier: TierBackground},
+		{name: "implicit gpt-test-mini", model: "gpt-test-mini", wantTier: TierBackground},
 		{name: "implicit gemini-3.8-flash-low", model: "gemini-3.8-flash-low", wantTier: TierBackground},
-		{name: "invalid tier header", model: "gpt-5.4", tierHdr: "turbo-ultra", wantError: true},
+		{name: "invalid tier header", model: "gpt-6.3-astra", tierHdr: "turbo-ultra", wantError: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,8 +97,8 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	cacheJSON := `{
 		"client_version": "0.167.0",
 		"models": [
-			{"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Primary", "context_window": 500000, "input_modalities": ["text"]},
-			{"slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "description": "Fast subagent", "context_window": 272000, "input_modalities": ["text"]}
+			{"slug": "gpt-fixture", "display_name": "gpt-fixture", "description": "Primary", "context_window": 500000, "input_modalities": ["text"]},
+			{"slug": "gpt-6.3-astra", "display_name": "gpt-6.3-astra", "description": "Fast subagent", "context_window": 272000, "input_modalities": ["text"]}
 		]
 	}`
 	if err := os.WriteFile(filepath.Join(codexHome, "models_cache.json"), []byte(cacheJSON), 0o600); err != nil {
@@ -190,6 +190,10 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 		raw, _ := ioReadAll(r)
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
+		reasoning, _ := body["reasoning"].(map[string]any)
+		if body["model"] != DefaultCodexModel || reasoning["effort"] != "high" || body["reasoning_effort"] != nil {
+			t.Errorf("unexpected wire model/effort: %v/%v", body["model"], reasoning["effort"])
+		}
 
 		mu.Lock()
 		soonEx := soonExhausted
@@ -270,26 +274,26 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	}
 
 	// 1. Invalid X-Quotaswitch-Tier returns 400 invalid_routing_tier.
-	badRec := doReq("/v1/chat/completions", `{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"hi"}]}`, map[string]string{HeaderTier: "invalid-tier"})
+	badRec := doReq("/v1/chat/completions", `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}`, map[string]string{HeaderTier: "invalid-tier"})
 	if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), `"code":"invalid_routing_tier"`) {
 		t.Fatalf("invalid tier status=%d body=%s", badRec.Code, badRec.Body.String())
 	}
 
 	// An explicit OAuth pin still picks the highest-headroom seat.
-	primRec := doReq("/v1/chat/completions", `{"model":"quotaswitch/primary","messages":[{"role":"user","content":"design architecture"}]}`, map[string]string{HeaderAuth: "oauth"})
+	primRec := doReq("/v1/chat/completions", `{"model":"quotaswitch/primary","reasoning_effort":"low","messages":[{"role":"user","content":"design architecture"}]}`, map[string]string{HeaderAuth: "oauth"})
 	if primRec.Code != http.StatusOK {
 		t.Fatalf("primary chat status=%d body=%s", primRec.Code, primRec.Body.String())
 	}
 	if primRec.Header().Get(HeaderAccount) != "codex-secondary" || primRec.Header().Get(HeaderAuth) != "oauth" || primRec.Header().Get(HeaderTier) != TierPrimary {
 		t.Fatalf("primary headers: account=%q auth=%q tier=%q", primRec.Header().Get(HeaderAccount), primRec.Header().Get(HeaderAuth), primRec.Header().Get(HeaderTier))
 	}
-	if lastCodexModel != "gpt-6.2-sol" || lastCodexServiceTier != "priority" {
-		t.Fatalf("primary model=%q service_tier=%q, want gpt-6.2-sol / priority", lastCodexModel, lastCodexServiceTier)
+	if lastCodexModel != "gpt-6.3-astra" || lastCodexServiceTier != "priority" {
+		t.Fatalf("primary model=%q service_tier=%q, want gpt-6.3-astra / priority", lastCodexModel, lastCodexServiceTier)
 	}
 
 	// 2. Strict subscription-first: even with expiring promo credits (48h left), healthy OAuth seats lead for primary AND background!
 	primAutoRec := doReq("/v1/chat/completions", `{"model":"quotaswitch/primary","messages":[{"role":"user","content":"design architecture"}]}`, nil)
-	if primAutoRec.Code != http.StatusOK || primAutoRec.Header().Get(HeaderAccount) != "codex-secondary" || primAutoRec.Header().Get(HeaderAuth) != "oauth" || lastCodexModel != "gpt-6.2-sol" || lastCodexServiceTier != "priority" {
+	if primAutoRec.Code != http.StatusOK || primAutoRec.Header().Get(HeaderAccount) != "codex-secondary" || primAutoRec.Header().Get(HeaderAuth) != "oauth" || lastCodexModel != "gpt-6.3-astra" || lastCodexServiceTier != "priority" {
 		t.Fatalf("strict subscription-first primary: status=%d hdr=%v model=%q tier=%q", primAutoRec.Code, primAutoRec.Header(), lastCodexModel, lastCodexServiceTier)
 	}
 
@@ -308,7 +312,7 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 		t.Fatalf("bgOAuthAgy: status=%d hdr=%v", bgOAuthAgy.Code, bgOAuthAgy.Header())
 	}
 	bgOAuthCodex := doReq("/v1/chat/completions", `{"model":"quotaswitch/background","messages":[{"role":"user","content":"run lint triage"}]}`, nil)
-	if bgOAuthCodex.Code != http.StatusOK || bgOAuthCodex.Header().Get(HeaderAccount) != "codex-secondary" || bgOAuthCodex.Header().Get(HeaderAuth) != "oauth" || bgOAuthCodex.Header().Get(HeaderModel) != "gpt-6-astra" {
+	if bgOAuthCodex.Code != http.StatusOK || bgOAuthCodex.Header().Get(HeaderAccount) != "codex-secondary" || bgOAuthCodex.Header().Get(HeaderAuth) != "oauth" || bgOAuthCodex.Header().Get(HeaderModel) != "gpt-6.3-astra" {
 		t.Fatalf("bgOAuthCodex: status=%d hdr=%v", bgOAuthCodex.Code, bgOAuthCodex.Header())
 	}
 
@@ -317,7 +321,7 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	pool.UpdateSeatHeadroom(BackendCodex, "oauth-secondary", 0)
 
 	bgFallback1 := doReq("/v1/chat/completions", `{"model":"quotaswitch/background","messages":[{"role":"user","content":"triage"}]}`, nil)
-	if bgFallback1.Code != http.StatusOK || bgFallback1.Header().Get("X-Quotaswitch-Account-ID") != "promo-soon" || bgFallback1.Header().Get(HeaderAuth) != "api_key" || lastCodexModel != "gpt-5.4-mini" || lastCodexServiceTier != "" {
+	if bgFallback1.Code != http.StatusOK || bgFallback1.Header().Get("X-Quotaswitch-Account-ID") != "promo-soon" || bgFallback1.Header().Get(HeaderAuth) != "api_key" || lastCodexModel != "gpt-6.3-astra" || lastCodexServiceTier != "" {
 		t.Fatalf("bgFallback1: status=%d hdr=%v model=%q tier=%q", bgFallback1.Code, bgFallback1.Header(), lastCodexModel, lastCodexServiceTier)
 	}
 
@@ -325,7 +329,7 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	mu.Lock()
 	soonExhausted = true
 	mu.Unlock()
-	respRec := doReq("/v1/responses", `{"model":"gpt-6.2-sol","input":"classify item"}`, nil)
+	respRec := doReq("/v1/responses", `{"model":"models/gpt-fixture","reasoning":{"effort":"medium","summary":"auto"},"input":"classify item"}`, nil)
 	if respRec.Code != http.StatusOK {
 		t.Fatalf("primary /v1/responses status=%d body=%s", respRec.Code, respRec.Body.String())
 	}
@@ -333,14 +337,14 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 		t.Fatalf("primary /v1/responses headers: id=%q auth=%q tier=%q", respRec.Header().Get("X-Quotaswitch-Account-ID"), respRec.Header().Get(HeaderAuth), respRec.Header().Get(HeaderTier))
 	}
 
-	// 6. Now promo-later ALSO exhausts -> background Codex falls back to Antigravity Flash OAuth!
+	// 6. When credits also exhaust, fail without switching the GPT request to Gemini.
 	mu.Lock()
 	laterExhausted = true
 	mu.Unlock()
 
 	fbAgyFromBg := doReq("/v1/chat/completions", `{"model":"quotaswitch/background","messages":[{"role":"user","content":"run lint triage"}]}`, nil)
-	if fbAgyFromBg.Code != http.StatusOK || fbAgyFromBg.Header().Get("X-Quotaswitch-Provider") != BackendAgy || fbAgyFromBg.Header().Get(HeaderModel) != DefaultAgyFlashModel {
-		t.Fatalf("fallback to Agy Flash: status=%d hdr=%v", fbAgyFromBg.Code, fbAgyFromBg.Header())
+	if fbAgyFromBg.Code < 400 || fbAgyFromBg.Header().Get("X-Quotaswitch-Provider") == BackendAgy {
+		t.Fatalf("expected visible exhaustion: status=%d hdr=%v", fbAgyFromBg.Code, fbAgyFromBg.Header())
 	}
 
 	// 7. Verify /v1/routing reports strict subscription-first state and counters!
@@ -358,7 +362,7 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	if rt.AutopilotState != "oauth_only" || rt.CodexCredit != nil {
 		t.Fatalf("AutopilotState = %q CodexCredit = %+v, want oauth_only / nil after promo exhaustion", rt.AutopilotState, rt.CodexCredit)
 	}
-	if rt.PrimaryRequests != 4 || rt.BackgroundRequests != 4 || rt.PromoCreditRequests != 2 || rt.PromoFallbackRequests != 2 {
+	if rt.PrimaryRequests != 4 || rt.BackgroundRequests != 3 || rt.PromoCreditRequests != 2 || rt.PromoFallbackRequests != 1 {
 		t.Fatalf("unexpected router stats: %+v", rt)
 	}
 
@@ -374,7 +378,7 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	}
 }
 
-func TestCrossProviderFallbackWhenCodexHasOnlyExhaustedPromoCredits(t *testing.T) {
+func TestExhaustedGPTDoesNotSwitchProvider(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC)
 	exp := now.Add(24 * time.Hour)
@@ -421,14 +425,8 @@ func TestCrossProviderFallbackWhenCodexHasOnlyExhaustedPromoCredits(t *testing.T
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"quotaswitch/background","messages":[{"role":"user","content":"ping"}]}`))
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if rec.Header().Get("X-Quotaswitch-Provider") != BackendAgy || rec.Header().Get(HeaderModel) != DefaultAgyFlashModel {
-		t.Fatalf("expected Antigravity Flash fallback, got provider=%q model=%q", rec.Header().Get("X-Quotaswitch-Provider"), rec.Header().Get(HeaderModel))
-	}
-	if srv.Stats.PromoFallbackRequests.Load() != 1 {
-		t.Fatalf("PromoFallbackRequests = %d, want 1", srv.Stats.PromoFallbackRequests.Load())
+	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "credit_balance_exhausted") || srv.Stats.PromoFallbackRequests.Load() != 0 {
+		t.Fatal(rec.Code, rec.Body.String())
 	}
 }
 
@@ -493,15 +491,14 @@ func TestDefaultAgyPrimaryModelRoutesToNeonHighAndPreservesExplicitCarbonOverrid
 		return rec
 	}
 
-	// Default primary profiles resolve to gemini-4-neon-high (never gemini-4-carbon-high).
-	for _, profile := range []string{ModelProfilePrimary, ModelProfileAuto} {
-		rec := doReq(profile)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%s status=%d body=%s", profile, rec.Code, rec.Body.String())
+	// A non-GPT seat is available, but a GPT request must still fail visibly.
+	for _, profile := range []string{ModelProfilePrimary, ModelProfileAuto, ModelProfileBackground, "gpt-fixture", "qs/primary", "auto"} {
+		if rec := doReq(profile); rec.Code != 503 {
+			t.Fatal(profile, rec.Code)
 		}
-		if got := rec.Header().Get(HeaderModel); got != "gemini-4-neon-high" {
-			t.Fatalf("%s X-Quotaswitch-Model = %q, want gemini-4-neon-high", profile, got)
-		}
+	}
+	if rec := doReq(DefaultAgyPrimaryModel); rec.Code != 200 {
+		t.Fatal(rec.Code)
 	}
 
 	// Explicit caller override for gemini-4-carbon-high continues to pass through cleanly.
@@ -515,7 +512,7 @@ func TestDefaultAgyPrimaryModelRoutesToNeonHighAndPreservesExplicitCarbonOverrid
 
 	mu.Lock()
 	defer mu.Unlock()
-	wantUpstream := []string{"gemini-4-neon-high", "gemini-4-neon-high", "gemini-4-carbon-high"}
+	wantUpstream := []string{"gemini-4-neon-high", "gemini-4-carbon-high"}
 	if len(seenModels) != len(wantUpstream) {
 		t.Fatalf("upstream models = %v, want %v", seenModels, wantUpstream)
 	}

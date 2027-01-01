@@ -92,10 +92,10 @@ func TestPrepareSessionTelemetry(t *testing.T) {
 		codexPct, geminiPct                int
 		model, wantEffort, reason          string
 	}{
-		{"coding_implementation", "low", "", "", 90, 90, astra, "medium", "score="},
+		{"coding_implementation", "low", "", "", 90, 90, astra, "high", "score="},
 		{"coding_implementation", "medium", "", "", 90, 90, astra, "high", "score="},
-		{"coding_implementation", "high", "", "", 90, 90, astra, "xhigh", "score="},
-		{"coding_implementation", "low", "", "xhigh", 90, 90, astra, "xhigh", "score="},
+		{"coding_implementation", "high", "", "", 90, 90, astra, "high", "score="},
+		{"coding_implementation", "low", "", "xhigh", 90, 90, astra, "high", "score="},
 		{"coding_implementation", "medium", "creative", "", 90, 90, neon, "high", "gemini_only_work_policy"},
 		{"debugging_repair", "medium", "hard", "", 90, 90, astra, "high", "score="},
 		{"browser_ui_ops", "medium", "hard", "", 90, 90, astra, "high", "score="},
@@ -104,9 +104,9 @@ func TestPrepareSessionTelemetry(t *testing.T) {
 		{"ops_release", "low", "", "", 90, 90, hydrogen, "high", "baseline="},
 		{"writing_voice", "low", "", "", 90, 90, hydrogen, "high", "baseline="},
 		{"writing_voice", "medium", "", "", 90, 90, neon, "high", "hydrogen_requires_low_complexity"},
-		{"research_analysis", "high", "", "", 90, 90, astra, "xhigh", "score="},
+		{"research_analysis", "high", "", "", 90, 90, astra, "high", "score="},
 		{"general_assistant", "high", "", "", 90, 90, neon, "high", "score="},
-		{"general_assistant", "high", "", "", 90, 8, astra, "xhigh", "low_headroom"},
+		{"general_assistant", "high", "", "", 90, 8, astra, "high", "low_headroom"},
 	} {
 		t.Run(tc.category+"-"+tc.complexity, func(t *testing.T) {
 			astraScore := 95

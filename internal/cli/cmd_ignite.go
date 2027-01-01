@@ -523,7 +523,7 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 				Account:  label,
 				Group:    "Codex",
 				Window:   win,
-				Model:    "gpt-6.2-sol",
+				Model:    codex.GPTModel,
 				Status:   "would_ignite",
 			})
 			continue
@@ -570,7 +570,7 @@ func (a *App) igniteCodexPool(ctx context.Context, query string, force, dryRun b
 			Account:  label,
 			Group:    "Codex",
 			Window:   win,
-			Model:    "gpt-6.2-sol",
+			Model:    codex.GPTModel,
 			Status:   "ignited",
 		})
 	}

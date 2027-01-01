@@ -18,7 +18,7 @@ func TestCodexInterruptedToolHistory(t *testing.T) {
 		{Role: "tool", ToolCallID: "call_complete", Content: "real result"},
 		{Role: "user", Content: "Is it fixed now?"},
 	}}
-	payload := buildCodexResponsesPayload(req, "gpt-6-astra", "low")
+	payload := buildCodexResponsesPayload(req, "gpt-6.3-astra", "low")
 	results := make(map[string]string)
 	for i, raw := range payload.Input {
 		item := raw.(map[string]any)
@@ -46,7 +46,7 @@ func TestCodexEmptyRecordedToolResultIsPreserved(t *testing.T) {
 		{Role: "assistant", ToolCalls: []ChatToolCall{{ID: "call_empty", Function: ChatFunctionCall{Name: "check"}}}},
 		{Role: "tool", ToolCallID: "call_empty", Content: ""},
 	}}
-	payload := buildCodexResponsesPayload(req, "gpt-6-astra", "low")
+	payload := buildCodexResponsesPayload(req, "gpt-6.3-astra", "low")
 	if len(payload.Input) != 2 || payload.Input[1].(map[string]any)["output"] != "" {
 		t.Fatalf("an empty recorded result is valid: %#v", payload.Input)
 	}

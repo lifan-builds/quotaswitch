@@ -50,9 +50,9 @@ func EnableAntigravitySettings(settingsPath, gatewayURL, apiKey, defaultModel, c
 	}
 
 	allModels := CombinedModelEntries(codexHome)
-	primaryCodex, fastCodex := primaryAndFastCodex(LoadCodexModelEntries(codexHome))
-	if strings.TrimSpace(defaultModel) == "" {
-		defaultModel = primaryCodex
+
+	if !isAgyFamilyModel(defaultModel) && !strings.HasPrefix(defaultModel, "quotaswitch/") {
+		defaultModel = DefaultCodexModel
 	}
 
 	rawMap := make(map[string]any)
@@ -74,9 +74,9 @@ func EnableAntigravitySettings(settingsPath, gatewayURL, apiKey, defaultModel, c
 		List:           allModels,
 		DefaultModelID: defaultModel,
 		Tiers: &TieredModelConfig{
-			FlashLite: []string{fastCodex, "gemini-3.8-flash-low"},
-			Flash:     []string{fastCodex, "gemini-3.8-flash-medium"},
-			Pro:       []string{primaryCodex, "claude-opus-5-5-medium", "gemini-4-argon-medium"},
+			FlashLite: []string{DefaultCodexModel, "gemini-3.8-flash-low"},
+			Flash:     []string{DefaultCodexModel, "gemini-3.8-flash-medium"},
+			Pro:       []string{DefaultCodexModel, "claude-opus-5-5-medium", "gemini-4-argon-medium"},
 		},
 	}
 

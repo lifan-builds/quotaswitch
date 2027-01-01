@@ -120,7 +120,7 @@ var commandSpecs = []CommandSpec{
 			"Reset redeems a rate-limit credit. Use --dry-run to preview or --clear to remove a local lock.",
 		Examples: []string{
 			"quotaswitch account list --provider codex",
-			"quotaswitch codex add-relay keyruo --base-url https://keyruo.com/v1 --api-key-stdin --models gpt-5.4",
+			"quotaswitch codex add-relay keyruo --base-url https://keyruo.com/v1 --api-key-stdin --models gpt-6.3-astra",
 			"quotaswitch codex relay-test keyruo --json",
 			"quotaswitch ops rotate --provider=all --watch --interval=30s --relaunch",
 		},
@@ -273,16 +273,16 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch ops prepare-session <confirm|rollback> <lease_id> [--session <id>] [--json]",
 		},
 		Description: "Codex uses OAuth subscription seats first and falls back to tracked API credits above the safety floor only when OAuth seats are exhausted.\n" +
-			"Hard work tries Gemini (gemini-4-neon high) then Codex (gpt-6.3-astra xhigh).\n" +
+			"Hard work tries Gemini (gemini-4-neon high) then Codex (gpt-6.3-astra high).\n" +
 			"Coding tries Codex then Gemini. Creative, research, and coordination use Gemini only.\n" +
 			"Codex keeps Astra on API credits. Launch runs Orca once and manages leases.",
 		Options: []OptionSpec{
 			{Flag: "--model <id>", Description: "Pin a Gemini, Claude, or GPT model"},
 			{Flag: "--agent <id>", Description: "Pin the Orca agent to antigravity or codex"},
-			{Flag: "--effort <level>", Description: "Reasoning effort for Antigravity (default high) or Codex (default xhigh)"},
+			{Flag: "--effort <level>", Description: "Reasoning effort for Antigravity (default high) or Codex (fixed high)"},
 			{Flag: "--auto", Description: "Choose an eligible pool by work type and available quota"},
 			{Flag: "--category <name>", Description: "Use skill-loop scores for a task category, e.g. coding_implementation or writing_voice"},
-			{Flag: "--complexity <level>", Description: "Low, medium (default with category), or high selects medium, high, or xhigh Codex effort"},
+			{Flag: "--complexity <level>", Description: "Low, medium (default with category), or high guides routing with Codex fixed at high"},
 			{Flag: "--work <kind>", Description: "Work routing for --auto: coding (default), creative, research, coordination, or hard"},
 			{Flag: "--session <id>", Description: "Bind the launch lease and single-execution guard to a session"},
 			{Flag: "--readonly", Description: "Preview the selection without switching, reserving a seat, or launching"},
@@ -405,7 +405,7 @@ var commandSpecs = []CommandSpec{
 		Options: []OptionSpec{
 			{Flag: "--base-url <url>", Description: "OpenAI-compatible base URL (e.g. https://relay.example.com/v1)"},
 			{Flag: "--profile <alias>", Description: "Stored Codex relay or account alias/ID to probe"},
-			{Flag: "--model <id>", Description: "Claimed model ID to verify (defaults to first relay model when using --profile)"},
+			{Flag: "--model <id>", Description: "Claimed model ID to verify (defaults to gpt-6.3-astra when using a relay)"},
 			{Flag: "--api-key-env <VAR>", Description: "Read API key from the named environment variable"},
 			{Flag: "--api-key-stdin", Description: "Read API key from stdin"},
 			{Flag: "--api-key <key>", Description: "API key (prefer --api-key-env or --api-key-stdin)"},
@@ -425,8 +425,8 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--timeout <duration>", Description: "Per-request HTTP timeout (default 45s)"},
 		},
 		Examples: []string{
-			"quotaswitch ops probe --base-url https://relay.example.com/v1 --model gpt-5.4 --api-key-env RELAY_API_KEY --tokenizer --json",
-			"quotaswitch ops probe --profile keyruo --model gpt-5.4 --dry-run --json",
+			"quotaswitch ops probe --base-url https://relay.example.com/v1 --model gpt-6.3-astra --api-key-env RELAY_API_KEY --tokenizer --json",
+			"quotaswitch ops probe --profile keyruo --model gpt-6.3-astra --dry-run --json",
 			"quotaswitch ops probe --base-url http://127.0.0.1:18455/v1 --model gpt-6.3-astra --reference-save ./baseline.json --benchmark",
 		},
 	},

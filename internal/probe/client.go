@@ -100,6 +100,14 @@ func (c *Client) Complete(ctx context.Context, model, prompt string, maxTokens i
 		}
 	}
 
+	if codex.IsGPT(model) {
+		body["model"] = codex.GPTModel
+		if c.WireAPI == WireAPIResponses {
+			body["reasoning"] = map[string]string{"effort": codex.GPTEffort}
+		} else {
+			body["reasoning_effort"] = codex.GPTEffort
+		}
+	}
 	rawReq, err := json.Marshal(body)
 	if err != nil {
 		return CompletionResult{}, err

@@ -22,7 +22,7 @@ func TestEnableAndDisableSettingsTightenPermissionsFrom0644(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := EnableAntigravitySettings(settingsPath, DefaultGatewayURL, DefaultAPIKey, "gpt-6.2-astra", codexHome); err != nil {
+	if _, err := EnableAntigravitySettings(settingsPath, DefaultGatewayURL, DefaultAPIKey, "gpt-6.3-astra", codexHome); err != nil {
 		t.Fatal(err)
 	}
 	if runtime.GOOS != "windows" {
@@ -70,7 +70,7 @@ func TestEnableAntigravitySettingsRelativePathDoesNotChmodParentDir(t *testing.T
 	codexHome := filepath.Join(t.TempDir(), "codex-home")
 	t.Chdir(sharedDir)
 
-	if _, err := EnableAntigravitySettings("settings.json", DefaultGatewayURL, DefaultAPIKey, "gpt-6.2-astra", codexHome); err != nil {
+	if _, err := EnableAntigravitySettings("settings.json", DefaultGatewayURL, DefaultAPIKey, "gpt-6.3-astra", codexHome); err != nil {
 		t.Fatal(err)
 	}
 	if runtime.GOOS != "windows" {

@@ -57,6 +57,16 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 		}
 	}
 
+	// Batch files are opaque here. Never enqueue inference whose wire policy cannot be verified.
+	if r.Method == http.MethodPost && strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1"), "/") == "/batches" {
+		var batch struct {
+			Endpoint string `json:"endpoint"`
+		}
+		if json.Unmarshal(bodyBytes, &batch) != nil || (batch.Endpoint != "/v1/embeddings" && batch.Endpoint != "/v1/moderations" && batch.Endpoint != "/v1/images/generations") {
+			writeOpenAIError(w, 400, "unsupported_batch", "GPT batch model and reasoning cannot be verified")
+			return
+		}
+	}
 	acctFilter := r.Header.Get(HeaderAccount)
 	candidates, err := s.Pool.OpenAIAPIKeyCandidates(acctFilter)
 	if err != nil || len(candidates) == 0 {

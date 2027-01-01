@@ -166,7 +166,7 @@ func TestGatewayLiveCreditMeteringAndExhaustionFailover(t *testing.T) {
 	}
 
 	// 1. Chat completion meters tokens onto api-early-exp1129.
-	chatReq := `{"model":"gpt-5.4","messages":[{"role":"user","content":"ping"}]}`
+	chatReq := `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"ping"}]}`
 	rec := request(http.MethodPost, "/v1/chat/completions", chatReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("chat status = %d: %s", rec.Code, rec.Body.String())
@@ -336,7 +336,7 @@ func TestResponsesPassthroughStreamOutcome(t *testing.T) {
 			srv := NewServer(pool, filepath.Join(dir, "codex"), "")
 			srv.CodexResponsesURL = upstream.URL
 
-			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","stream":true}`))
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
 			if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), []byte(tc.body)) || !rec.Flushed {
@@ -445,13 +445,13 @@ func TestGatewayExhaustedAPIKeyPoolReturns429CreditBalanceExhausted(t *testing.T
 		{
 			name:     "chat completions api_key mode",
 			path:     "/v1/chat/completions",
-			body:     `{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`,
+			body:     `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}`,
 			authPref: "api_key",
 		},
 		{
 			name:     "responses credits mode",
 			path:     "/v1/responses",
-			body:     `{"model":"gpt-5.4","input":"hi"}`,
+			body:     `{"model":"gpt-6.3-astra","input":"hi"}`,
 			authPref: "credits",
 		},
 	} {

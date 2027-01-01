@@ -43,7 +43,7 @@ func TestThreeTierPoolOrderAndFloors(t *testing.T) {
 					Type:    codex.AuthModeAPIKey,
 					Key:     &relayZeroKey,
 					BaseURL: "https://relay-zero.example/v1",
-					Models:  []string{"gpt-5.4", "gpt-6.3-astra"},
+					Models:  []string{"gpt-6.3-astra"},
 				},
 				CreatedAt: now,
 			},
@@ -105,7 +105,7 @@ func TestThreeTierPoolOrderAndFloors(t *testing.T) {
 	pool.UpdateCodexSeatHeadroom(oauthID, 80, true)
 
 	// 1. All 3 tiers ready -> OAuth -> Official API -> Relay (relay-floor blocked by custom floor)
-	cands, err := pool.CodexCandidatesForRequest("", "auto", TierPrimary, "gpt-5.4")
+	cands, err := pool.CodexCandidatesForRequest("", "auto", TierPrimary, "gpt-6.3-astra")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestThreeTierPoolOrderAndFloors(t *testing.T) {
 	if _, err := store.CalibrateCredit(data.Accounts[1], codex.CreditCalibration{UsedUSD: &used750, ResetMetered: true}, now); err != nil {
 		t.Fatal(err)
 	}
-	cands, err = pool.CodexCandidatesForRequest("", "auto", TierPrimary, "gpt-5.4")
+	cands, err = pool.CodexCandidatesForRequest("", "auto", TierPrimary, "gpt-6.3-astra")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,8 +190,11 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 		var doc map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&doc)
 		lastRespModel, _ = doc["model"].(string)
+		if doc["reasoning"].(map[string]any)["effort"] != "high" {
+			t.Error("responses effort")
+		}
 
-		if lastRespModel == "trigger-upstream-400" {
+		if doc["input"] == "trigger-upstream-400" {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, `{"error":{"message":"bad payload for `+relayRespKey+`"}}`)
 			return
@@ -216,6 +219,9 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 		var doc map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&doc)
 		lastChatModel, _ = doc["model"].(string)
+		if doc["reasoning_effort"] != "high" {
+			t.Errorf("chat effort = %v", doc["reasoning_effort"])
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"chatcmpl-relay","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"chat-relay-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}}`)
 	}))
@@ -251,7 +257,7 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 		APIKey:       &relayRespKey,
 		ExtraHeaders: map[string]string{"X-Relay-Profile": "codex-v1"},
 		WireAPI:      codex.WireAPIResponses,
-		Models:       []string{"gpt-5.4", "gpt-5.3-codex", "trigger-upstream-400"},
+		Models:       []string{"gpt-6.3-astra"},
 	}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -261,11 +267,14 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 		APIKey:       &relayChatKey,
 		ExtraHeaders: map[string]string{"X-Chat-Relay": "direct"},
 		WireAPI:      codex.WireAPIChatCompletions,
-		Models:       []string{"gpt-4o-custom"},
+		Models:       []string{"gpt-6.3-astra"},
 	}, now); err != nil {
 		t.Fatal(err)
 	}
 
+	if _, _, err := store.UpsertRelay(codex.RelayConfig{Alias: "incompatible", BaseURL: respRelaySrv.URL + "/excluded", APIKey: &relayRespKey, WireAPI: codex.WireAPIResponses, Models: []string{"gpt-fixture"}}, now); err != nil {
+		t.Fatal(err)
+	}
 	pool := NewPool(store, nil, nil, nil)
 	pool.Now = func() time.Time { return now }
 	pool.UpdateCodexSeatHeadroom(oauthAcct.ID, 0, true)
@@ -276,7 +285,7 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 
 	// 1. /quotaswitch/codex/responses (native zstd + Codex headers)
 	t.Run("native codex responses routes to relay with codex headers", func(t *testing.T) {
-		raw := []byte(`{"model":"gpt-5.3-codex","stream":true,"input":[{"type":"message","role":"user","content":"hi"}],"service_tier":"priority","client_metadata":{"x":"y"}}`)
+		raw := []byte(`{"model":"gpt-6.3-astra","stream":true,"input":[{"type":"message","role":"user","content":"hi"}],"service_tier":"priority","client_metadata":{"x":"y"}}`)
 		enc, _ := zstd.NewWriter(nil)
 		wire := enc.EncodeAll(raw, nil)
 		enc.Close()
@@ -293,11 +302,11 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("native responses status=%d body=%s", rec.Code, rec.Body.String())
 		}
-		if rec.Header().Get(HeaderAuth) != "relay" || rec.Header().Get(HeaderAccount) != "keyruo" || rec.Header().Get(HeaderModel) != "gpt-5.3-codex" {
+		if rec.Header().Get(HeaderAuth) != "relay" || rec.Header().Get(HeaderAccount) != "keyruo" || rec.Header().Get(HeaderModel) != "gpt-6.3-astra" {
 			t.Fatalf("unexpected route headers: %v", rec.Header())
 		}
 		if lastRespAuth != "Bearer "+relayRespKey || lastRespUA != "codex_cli_rs/0.180.0 (Mac OS 26.0; arm64)" ||
-			lastRespOrig != "codex_cli_rs" || lastRespExtra != "codex-v1" || lastRespModel != "gpt-5.3-codex" ||
+			lastRespOrig != "codex_cli_rs" || lastRespExtra != "codex-v1" || lastRespModel != "gpt-6.3-astra" ||
 			lastRespTurnState != "turn-abc" || lastRespCE != "" || lastRespChatGPTID != "" {
 			t.Fatalf("unexpected upstream relay headers: auth=%q ua=%q orig=%q extra=%q model=%q turn=%q ce=%q chatgpt=%q",
 				lastRespAuth, lastRespUA, lastRespOrig, lastRespExtra, lastRespModel, lastRespTurnState, lastRespCE, lastRespChatGPTID)
@@ -306,7 +315,7 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 
 	// 2. /v1/responses -> relay with default Codex CLI User-Agent + originator + extra_headers
 	t.Run("v1 responses routes to relay", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"hello","stream":true}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"hello","stream":true}`))
 		req.Header.Set("Authorization", "Bearer gw-test-key")
 		req.Header.Set("User-Agent", "curl/8.7.1")
 		rec := httptest.NewRecorder()
@@ -322,7 +331,8 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 
 	// 3. /v1/chat/completions via wire_api=responses (default translation)
 	t.Run("v1 chat completions via responses relay", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set(HeaderAccount, "keyruo")
 		req.Header.Set("Authorization", "Bearer gw-test-key")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -338,7 +348,8 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 	// 4. /v1/chat/completions via wire_api=chat_completions (direct passthrough respecting allowlist)
 	t.Run("v1 chat completions via chat_completions relay respecting allowlist", func(t *testing.T) {
 		beforeResp := respHits.Load()
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-custom","messages":[{"role":"user","content":"hi"}]}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-fixture","reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set(HeaderAccount, "chat-relay")
 		req.Header.Set("Authorization", "Bearer gw-test-key")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -349,7 +360,7 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 		if respHits.Load() != beforeResp || chatHits.Load() != 1 {
 			t.Fatalf("expected allowlist to skip keyruo and hit chat-relay once: resp=%d chat=%d", respHits.Load()-beforeResp, chatHits.Load())
 		}
-		if lastChatAuth != "Bearer "+relayChatKey || !strings.HasPrefix(lastChatUA, "codex_cli_rs/") || lastChatExtra != "direct" || lastChatModel != "gpt-4o-custom" {
+		if lastChatAuth != "Bearer "+relayChatKey || !strings.HasPrefix(lastChatUA, "codex_cli_rs/") || lastChatExtra != "direct" || lastChatModel != "gpt-6.3-astra" {
 			t.Fatalf("unexpected chat relay upstream: auth=%q ua=%q extra=%q model=%q", lastChatAuth, lastChatUA, lastChatExtra, lastChatModel)
 		}
 	})
@@ -359,6 +370,7 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 		beforeResp := respHits.Load()
 		beforeChat := chatHits.Load()
 		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"o3-disallowed","input":"hi"}`))
+		req.Header.Set(HeaderAccount, "incompatible")
 		req.Header.Set("Authorization", "Bearer gw-test-key")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -373,7 +385,8 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 
 	// 6. Upstream 400 error surfaces cleanly with raw key redacted
 	t.Run("upstream error propagates with key redaction", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"trigger-upstream-400","input":"hi"}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"trigger-upstream-400"}`))
+		req.Header.Set(HeaderAccount, "keyruo")
 		req.Header.Set("Authorization", "Bearer gw-test-key")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)

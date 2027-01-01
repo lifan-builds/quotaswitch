@@ -129,7 +129,7 @@ func TestCodexStickySeatPeakReplay(t *testing.T) {
 			var weeklyCount int
 			totalReqs := tc.teamRequests + tc.spilloverRequests
 			for i := 0; i < totalReqs; i++ {
-				req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"ping","stream":true}`))
+				req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"ping","stream":true}`))
 				req.Header.Set(HeaderAuth, "oauth")
 				rec := httptest.NewRecorder()
 				srv.ServeHTTP(rec, req)
@@ -341,7 +341,7 @@ func TestCodexStickySeatConcurrentRotationPinsOnRateLimitPrelude(t *testing.T) {
 	done1 := make(chan struct{})
 	go func() {
 		defer close(done1)
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"first","stream":true}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"first","stream":true}`))
 		req.Header.Set(HeaderAuth, "oauth")
 		srv.ServeHTTP(rec1, req)
 	}()
@@ -359,7 +359,7 @@ func TestCodexStickySeatConcurrentRotationPinsOnRateLimitPrelude(t *testing.T) {
 	// While request 1 is still streaming on seat-2 (now 99% vs seat-3 at 100%),
 	// request 2 must also land on seat-2 instead of jumping to seat-3.
 	rec2 := httptest.NewRecorder()
-	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"second","stream":true}`))
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"second","stream":true}`))
 	req2.Header.Set(HeaderAuth, "oauth")
 	srv.ServeHTTP(rec2, req2)
 

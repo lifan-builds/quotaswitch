@@ -147,7 +147,7 @@ func TestChatPromptCacheKeyAndSessionHeadersOnWire(t *testing.T) {
 			srv.CodexResponsesURL = upstream.URL
 
 			reqMap := map[string]any{
-				"model":    "gpt-6.2-astra",
+				"model":    "gpt-6.3-astra",
 				"stream":   false,
 				"messages": []map[string]any{{"role": "user", "content": "ping"}},
 			}
@@ -275,7 +275,7 @@ func TestResponsesPromptCacheKeyAndSessionHeadersSurviveRewrite(t *testing.T) {
 			srv.CodexResponsesURL = upstream.URL
 
 			payload := map[string]any{
-				"model": "gpt-6.2-astra",
+				"model": "gpt-6.3-astra",
 				"input": "hello",
 			}
 			if tc.cacheKey != "" {
@@ -483,7 +483,7 @@ func TestConcurrentChat401sAcrossPoolsShareForcedRefresh(t *testing.T) {
 		wg.Add(1)
 		go func(s *Server) {
 			defer wg.Done()
-			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-astra","stream":false,"prompt_cache_key":"k-401","messages":[{"role":"user","content":"hi"}]}`))
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","stream":false,"prompt_cache_key":"k-401","messages":[{"role":"user","content":"hi"}]}`))
 			req.Header.Set("Authorization", "Bearer gw-key")
 			req.Header.Set("session_id", "sess-401-sticky")
 			req.Header.Set("conversation_id", "conv-401-sticky")
@@ -572,7 +572,7 @@ func TestResponsesPreservesLargeInt64Precision(t *testing.T) {
 	defer up.Close()
 	srv.CodexResponsesURL = up.URL
 
-	body := `{"model":"gpt-5.4","seed":9007199254740993,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}],"meta":{"max_i64":9223372036854775807,"min_i64":-9223372036854775808}}]}`
+	body := `{"model":"gpt-6.3-astra","seed":9007199254740993,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}],"meta":{"max_i64":9223372036854775807,"min_i64":-9223372036854775808}}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer quotaswitch-local")
 	rec := httptest.NewRecorder()

@@ -18,12 +18,11 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
-	"github.com/lifan-builds/quotaswitch/internal/gateway"
 )
 
 const (
 	defaultExecModel           = defaultOrcaCodexModel
-	defaultExecReasoningEffort = "high"
+	defaultExecReasoningEffort = codex.GPTEffort
 	maxCodexExecQuotaRetries   = 4
 	codexRotateLockWait        = 15 * time.Second
 	codexRotateLockStale       = 60 * time.Second
@@ -62,7 +61,7 @@ func (a *App) cmdCodexExec(args []string) int {
 	fs.Func("config", "Codex configuration override (repeatable)", addConfig)
 	fs.Func("c", "shorthand for --config", addConfig)
 	rawPrompt := fs.Bool("raw-prompt", false, "pass the goal verbatim as the Codex prompt")
-	model := fs.String("model", "", "optional Codex model override (default: gpt-6.3-astra, or gpt-5.4 on API keys)")
+	model := fs.String("model", "", "Codex model (pinned to gpt-6.3-astra)")
 	modelShort := fs.String("m", "", "shorthand for --model")
 	cd := fs.String("cd", ".", "working directory")
 	cdShort := fs.String("C", "", "shorthand for --cd")
@@ -378,16 +377,7 @@ func liveCodexUsesAPIKey(codexHome string) bool {
 	return strings.TrimSpace(val) != ""
 }
 
-func resolveCodexExecModel(requested string, useAPIKey bool) string {
-	eff := strings.TrimSpace(requested)
-	if useAPIKey {
-		return gateway.RouteDecision{Tier: gateway.TierPrimary, RequestedModel: eff}.APIKeyModel()
-	}
-	if eff != "" {
-		return eff
-	}
-	return defaultExecModel
-}
+func resolveCodexExecModel(_ string, _ bool) string { return defaultExecModel }
 
 func buildCodexExecPrompt(goal string, allowed []string) string {
 	var scopeBlock string
@@ -413,7 +403,6 @@ func buildCodexExecArgs(workDir string, inGit bool, sandbox, model string, useAP
 		"-C", workDir,
 		"-s", sandbox,
 		"-c", `service_tier="fast"`,
-		"-c", fmt.Sprintf(`model_reasoning_effort="%s"`, defaultExecReasoningEffort),
 		"-c", "features.memories=false",
 		"-c", "notify=[]",
 		"-c", `plugins."computer-use@openai-bundled".enabled=false`,
@@ -422,15 +411,15 @@ func buildCodexExecArgs(workDir string, inGit bool, sandbox, model string, useAP
 		"-c", `plugins."unified-computer-use@openai-bundled".enabled=false`,
 		"-c", `plugins."codex-app-tools@openai-bundled".enabled=false`,
 	}
-	if useAPIKey {
-		args = append(args,
-			"-c", fmt.Sprintf(`agents.default_subagent_model="%s"`, gateway.DefaultAPIKeyPrimaryModel),
-			"-c", `agents.default_subagent_reasoning_effort="high"`,
-		)
-	}
 	for _, value := range config {
 		args = append(args, "-c", value)
 	}
+	args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, defaultExecReasoningEffort),
+		"-c", fmt.Sprintf(`model="%s"`, defaultExecModel),
+		"-c", fmt.Sprintf(`review_model="%s"`, defaultExecModel),
+		"-c", `plan_mode_reasoning_effort="high"`,
+		"-c", fmt.Sprintf(`agents.default_subagent_model="%s"`, defaultExecModel),
+		"-c", `agents.default_subagent_reasoning_effort="high"`)
 	args = append(args, "-o", outMsgPath)
 	if !inGit {
 		args = append(args, "--skip-git-repo-check")

@@ -71,54 +71,23 @@ func (s *Server) handleNativeCodex(dst http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Codex sends zstd-compressed Responses JSON. Only the platform copy is
-// rewritten. OAuth retries need the original bytes, encoding and turn headers.
-func nativeAPIRequest(body []byte, encoding string) (payload []byte, requested, model string, err error) {
+func decodeNativeRequest(body []byte, encoding string) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "", "identity":
 	case "zstd":
 		decoder, err := zstd.NewReader(bytes.NewReader(body), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxJSONRequestBytes))
 		if err != nil {
-			return nil, "", "", err
+			return nil, err
 		}
 		defer decoder.Close()
 		body, err = io.ReadAll(io.LimitReader(decoder, maxJSONRequestBytes+1))
 		if err != nil || len(body) > maxJSONRequestBytes {
-			return nil, "", "", errors.New("invalid or oversized compressed Codex request")
+			return nil, errors.New("invalid or oversized compressed Codex request")
 		}
 	default:
-		return nil, "", "", errors.New("unsupported Codex request encoding")
+		return nil, errors.New("unsupported Codex request encoding")
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || json.Unmarshal(fields["model"], &requested) != nil || strings.TrimSpace(requested) == "" {
-		return nil, "", "", errors.New("expected a Codex Responses request with a model")
-	}
-	model = RouteDecision{Tier: TierPrimary, RequestedModel: requested}.APIKeyModel()
-	fields["model"], _ = json.Marshal(model)
-	// The subscription's fast mode does not opt into platform priority pricing.
-	delete(fields, "service_tier")
-	delete(fields, "client_metadata")
-	// GPT-5.4 accepts the current reasoning options at the top level, but
-	// rejects Codex's per-turn configuration updates in the transcript.
-	if strings.HasPrefix(model, "gpt-5.4") && bytes.HasPrefix(fields["input"], []byte("[")) {
-		var input []json.RawMessage
-		if err := json.Unmarshal(fields["input"], &input); err != nil {
-			return nil, "", "", err
-		}
-		kept := input[:0]
-		for _, item := range input {
-			var event struct{ Type string }
-			if json.Unmarshal(item, &event) != nil || event.Type != "configuration_update" {
-				kept = append(kept, item)
-			}
-		}
-		fields["input"], err = json.Marshal(kept)
-		if err != nil {
-			return nil, "", "", err
-		}
-	}
-	payload, err = json.Marshal(fields)
-	return payload, requested, model, err
+	return body, nil
 }
 
 func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request, activeToken string, activeAccountID *string) {
@@ -146,7 +115,7 @@ func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request,
 		if acctID != "" {
 			req.Header.Set("ChatGPT-Account-Id", acctID)
 		}
-		for _, key := range []string{"User-Agent", "Originator", "If-None-Match"} {
+		for _, key := range []string{"User-Agent", "Originator"} {
 			if v := r.Header.Get(key); v != "" {
 				req.Header.Set(key, v)
 			}
@@ -221,7 +190,7 @@ func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request,
 		return
 	}
 	defer resp.Body.Close()
-	for _, key := range []string{"ETag", "Content-Type", "Cache-Control"} {
+	for _, key := range []string{"Content-Type", "Cache-Control"} {
 		if v := resp.Header.Get(key); v != "" {
 			w.Header().Set(key, v)
 		}
@@ -235,6 +204,28 @@ func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request,
 				}
 			}
 		}
+	}
+	if resp.StatusCode == http.StatusOK {
+		var catalog map[string]json.RawMessage
+		var models []map[string]json.RawMessage
+		if json.NewDecoder(io.LimitReader(resp.Body, maxJSONRequestBytes)).Decode(&catalog) != nil || json.Unmarshal(catalog["models"], &models) != nil {
+			writeOpenAIError(w, 502, "models_unavailable", "invalid Codex catalog")
+			return
+		}
+		kept := models[:0]
+		for _, m := range models {
+			var slug string
+			if json.Unmarshal(m["slug"], &slug) != nil || slug != DefaultCodexModel {
+				continue
+			}
+			m["default_reasoning_level"], _ = json.Marshal(codex.GPTEffort)
+			m["supported_reasoning_levels"] = json.RawMessage(`[{"effort":"high","description":"High reasoning effort"}]`)
+			kept = append(kept, m)
+		}
+		catalog["models"], _ = json.Marshal(kept)
+		w.committed = true
+		_ = json.NewEncoder(w).Encode(catalog)
+		return
 	}
 	w.committed = true
 	w.WriteHeader(resp.StatusCode)

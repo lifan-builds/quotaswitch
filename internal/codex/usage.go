@@ -971,10 +971,18 @@ func parseWhamUsage(raw []byte, fallbackPlan string, now time.Time) (QuotaSnapsh
 	return snap, nil
 }
 
+const GPTModel = "gpt-6.3-astra"
+const GPTEffort = "high"
+
+func IsGPT(model string) bool {
+	m := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(model), "models/"))
+	return (strings.HasPrefix(m, "gpt-") && !strings.HasPrefix(m, "gpt-oss-")) || m == "codex" || strings.HasPrefix(m, "codex-") || m == "o3" || m == "o4-mini"
+}
+
 func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account StoredAccount, activeRunning bool) error {
 	now := c.now()
 	bodyMap := map[string]any{
-		"model": "gpt-6.3-astra",
+		"model": GPTModel,
 		"input": []map[string]any{
 			{
 				"type": "message",
@@ -1005,7 +1013,7 @@ func (c *UsageClient) WarmupAccount(ctx context.Context, store *Store, account S
 		endpoint = DefaultWarmupURL
 	}
 	bodyMap["instructions"] = "Reply with ok."
-	bodyMap["reasoning"] = map[string]any{"effort": "low"}
+	bodyMap["reasoning"] = map[string]any{"effort": GPTEffort}
 	bodyMap["stream"] = true
 
 	encoded, err := json.Marshal(bodyMap)

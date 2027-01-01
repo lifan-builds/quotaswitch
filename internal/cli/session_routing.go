@@ -43,21 +43,6 @@ func (r *SessionRouting) workKind(work string) string {
 	return "coding"
 }
 
-func (r *SessionRouting) codexEffort(pin string) string {
-	if pin != "" {
-		return pin
-	}
-	if r != nil {
-		switch r.Complexity {
-		case "low":
-			return "medium"
-		case "medium":
-			return "high"
-		}
-	}
-	return defaultOrcaCodexEffort
-}
-
 func (d sessionDecision) lowHeadroom() bool {
 	return d.Five != nil && *d.Five < usage.LowHeadroomPercent || d.Weekly != nil && *d.Weekly < usage.LowHeadroomPercent
 }

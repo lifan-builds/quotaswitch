@@ -112,7 +112,7 @@ func TestStrictSessionAffinitySticky24to48hAndFailoverRotation(t *testing.T) {
 
 	sendTurn := func(sid, cid, pck string) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(map[string]any{
-			"model":            "gpt-6.2-astra",
+			"model":            "gpt-6.3-astra",
 			"stream":           true,
 			"prompt_cache_key": pck,
 			"input":            "turn",
@@ -219,7 +219,7 @@ func TestNativeZstdFailoverRotatesPromptCacheKeyAndStripsTurnState(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire := enc.EncodeAll([]byte(`{"model":"gpt-6.2-sol","stream":true,"prompt_cache_key":"native-pck-seat-a"}`), nil)
+	wire := enc.EncodeAll([]byte(`{"model":"gpt-6.3-astra","stream":true,"prompt_cache_key":"native-pck-seat-a"}`), nil)
 	enc.Close()
 
 	req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", bytes.NewReader(wire))
@@ -286,7 +286,7 @@ func TestHardPerSeatConcurrencyCapEnforcedEvenWithMultipleSeats(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+					req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
 					req.Header.Set("Authorization", "Bearer gw-secret")
 					req.Header.Set(HeaderAuth, "oauth")
 					rec := httptest.NewRecorder()
@@ -359,7 +359,7 @@ func TestImmediate6hBenchOnFirstCapacityOverloadedOr429(t *testing.T) {
 			pool.UpdateCodexSeatHeadroom("seat-a", 90, true)
 			pool.UpdateCodexSeatHeadroom("seat-b", 70, true)
 
-			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
 			req.Header.Set("Authorization", "Bearer gw-secret")
 			req.Header.Set(HeaderAuth, "oauth")
 			rec := httptest.NewRecorder()
@@ -513,9 +513,9 @@ func TestZeroOpenAITrafficAndPollingWhenCodexOAuthDisabled(t *testing.T) {
 		method, path, auth, body string
 	}{
 		{http.MethodGet, nativeCodexPath + "/models", "Bearer " + acct.AuthData.AccessToken, ""},
-		{http.MethodPost, nativeCodexPath + "/responses", "Bearer " + acct.AuthData.AccessToken, `{"model":"gpt-6.2-sol","stream":true}`},
-		{http.MethodPost, "/v1/responses", "Bearer gw-secret", `{"model":"gpt-6.2-sol","stream":true}`},
-		{http.MethodPost, "/v1/chat/completions", "Bearer gw-secret", `{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"hi"}]}`},
+		{http.MethodPost, nativeCodexPath + "/responses", "Bearer " + acct.AuthData.AccessToken, `{"model":"gpt-6.3-astra","stream":true}`},
+		{http.MethodPost, "/v1/responses", "Bearer gw-secret", `{"model":"gpt-6.3-astra","stream":true}`},
+		{http.MethodPost, "/v1/chat/completions", "Bearer gw-secret", `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}`},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		req.RemoteAddr = "127.0.0.1:5000"
@@ -611,13 +611,13 @@ func TestNativeZstdFailoverToRelayRotatesPromptCacheKeyAndStripsTurnState(t *tes
 			ID:       "relay-resp",
 			Name:     "relay-resp",
 			AuthMode: codex.AuthModeAPIKey,
-			AuthData: codex.AuthData{Key: &relayKey, BaseURL: relayUp.URL + "/v1", WireAPI: codex.WireAPIResponses, Models: []string{"gpt-5.4"}},
+			AuthData: codex.AuthData{Key: &relayKey, BaseURL: relayUp.URL + "/v1", WireAPI: codex.WireAPIResponses, Models: []string{"gpt-6.3-astra"}},
 		},
 		{
 			ID:       "relay-chat",
 			Name:     "relay-chat",
 			AuthMode: codex.AuthModeAPIKey,
-			AuthData: codex.AuthData{Key: &relayKey, BaseURL: relayUp.URL + "/v1", WireAPI: codex.WireAPIChatCompletions, Models: []string{"gpt-5.4"}},
+			AuthData: codex.AuthData{Key: &relayKey, BaseURL: relayUp.URL + "/v1", WireAPI: codex.WireAPIChatCompletions, Models: []string{"gpt-6.3-astra"}},
 		},
 	}
 	if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: accounts}); err != nil {
@@ -638,7 +638,7 @@ func TestNativeZstdFailoverToRelayRotatesPromptCacheKeyAndStripsTurnState(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire := enc.EncodeAll([]byte(`{"model":"gpt-5.4","stream":true,"prompt_cache_key":"native-pck-seat-a"}`), nil)
+	wire := enc.EncodeAll([]byte(`{"model":"gpt-6.3-astra","stream":true,"prompt_cache_key":"native-pck-seat-a"}`), nil)
 	enc.Close()
 
 	req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", bytes.NewReader(wire))
@@ -659,7 +659,7 @@ func TestNativeZstdFailoverToRelayRotatesPromptCacheKeyAndStripsTurnState(t *tes
 
 	// 2. Chat Completions failover to relay-chat strips turn headers and rotates session_id + prompt_cache_key.
 	pool.MarkCooldown(BackendCodex, "relay-resp", time.Hour)
-	chatReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","prompt_cache_key":"native-pck-seat-a","messages":[{"role":"user","content":"hi"}]}`))
+	chatReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","prompt_cache_key":"native-pck-seat-a","messages":[{"role":"user","content":"hi"}]}`))
 	chatReq.Header.Set("Authorization", "Bearer gw-secret")
 	chatReq.Header.Set("session-id", "native-sess-a")
 	chatReq.Header.Set("x-codex-turn-state", "turn-state-a")
@@ -712,7 +712,7 @@ func TestSessionAffinityYieldsWhenBoundSeatHitsReserve(t *testing.T) {
 	pool.UpdateCodexSeatHeadroom("seat-b", 70, true)
 
 	send := func() *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"prompt_cache_key":"pck-reserve-1","input":"hi"}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"prompt_cache_key":"pck-reserve-1","input":"hi"}`))
 		req.Header.Set("Authorization", "Bearer gw-secret")
 		req.Header.Set(HeaderAuth, "oauth")
 		req.Header.Set("session_id", "sess-reserve-1")
@@ -752,7 +752,7 @@ func TestNativeModelsCanaryModeNeverUsesNonCanaryActiveToken(t *testing.T) {
 	srv, _, store := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
 		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6.2-sol"}]}`)
+		_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6.3-astra"}]}`)
 	})
 	// Active live auth is seat-a (tok-a), but canary gate strictly allows ONLY seat-b.
 	gate := &codex.OAuthPoolGate{}
@@ -843,7 +843,7 @@ func TestPoolStateAtomicPersistenceAndReloadAcrossRestart(t *testing.T) {
 
 	sendTurn := func(srv *Server, sid, pck string) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(map[string]any{
-			"model":            "gpt-6.2-astra",
+			"model":            "gpt-6.3-astra",
 			"stream":           true,
 			"prompt_cache_key": pck,
 			"input":            "turn",
@@ -986,7 +986,7 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 				t.Fatalf("seat %s bench until %v", id, until)
 			}
 		}
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
 		req.Header.Set("Authorization", "Bearer gw-secret")
 		req.Header.Set(HeaderAuth, "oauth")
 		rec := httptest.NewRecorder()
@@ -1005,7 +1005,7 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 			_, _ = io.WriteString(w, `{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}`)
 		})
 
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
 		req.Header.Set("Authorization", "Bearer gw-secret")
 		req.Header.Set(HeaderAuth, "oauth")
 		rec := httptest.NewRecorder()
@@ -1016,7 +1016,7 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 			t.Fatalf("after 429 storm gate = (%+v, %q), want disabled trip_count=1", gate, status)
 		}
 		beforeCalls := calls.Load()
-		req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
 		req2.Header.Set("Authorization", "Bearer gw-secret")
 		req2.Header.Set(HeaderAuth, "oauth")
 		rec2 := httptest.NewRecorder()
@@ -1042,7 +1042,7 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 			_, _ = io.WriteString(w, `{"error":{"code":"token_revoked","message":"unauthorized"}}`)
 		})
 
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
 		req.Header.Set("Authorization", "Bearer gw-secret")
 		req.Header.Set(HeaderAuth, "oauth")
 		rec := httptest.NewRecorder()
@@ -1097,7 +1097,7 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 		}
 
 		now = now.Add(15 * time.Minute)
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-astra","stream":true,"input":"hi"}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
 		req.Header.Set("Authorization", "Bearer gw-secret")
 		req.Header.Set(HeaderAuth, "oauth")
 		rec := httptest.NewRecorder()

@@ -205,17 +205,7 @@ func buildCodexResponsesPayload(req ChatCompletionRequest, upstreamModel, defaul
 		}
 	}
 
-	effort := strings.TrimSpace(req.ReasoningEffort)
-	if effort == "" {
-		effort = defaultEffort
-	}
-	var reasoning *codexReasoning
-	if effort != "" && effort != "none" {
-		reasoning = &codexReasoning{
-			Effort:  effort,
-			Summary: "auto",
-		}
-	}
+	reasoning := &codexReasoning{Effort: codex.GPTEffort, Summary: "auto"}
 
 	var textCfg map[string]any
 	if rfMap, ok := req.ResponseFormat.(map[string]any); ok {
@@ -349,7 +339,7 @@ func (s *Server) tryCodexChatCompletions(
 				}
 			}
 			if w.anthropic {
-				out := messagesResponse{w: w, model: req.Model, stream: req.Stream}
+				out := messagesResponse{w: w, model: candModel, stream: req.Stream}
 				return out.codex(resp.Body, onHeadroom)
 			}
 			var committed bool
@@ -370,13 +360,25 @@ func (s *Server) tryCodexChatCompletions(
 			if w.anthropic {
 				relayReq := req
 				relayReq.Model = candModel
+				relayReq.ReasoningEffort = codex.GPTEffort
 				var err error
 				body, err = json.Marshal(relayReq)
 				if err != nil {
 					return nil, 0, err
 				}
 			} else {
-				body = replaceJSONModel(rawChatBody, candModel)
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(rawChatBody, &fields); err != nil {
+					return nil, 0, err
+				}
+				fields["model"], _ = json.Marshal(candModel)
+				fields["reasoning_effort"], _ = json.Marshal(codex.GPTEffort)
+				delete(fields, "reasoning")
+				var err error
+				body, err = json.Marshal(fields)
+				if err != nil {
+					return nil, 0, err
+				}
 			}
 			if sessionOv.rotated && sessionOv.promptCacheKey != "" {
 				body, _ = rewritePromptCacheKey(body, "", sessionOv.promptCacheKey)
@@ -386,7 +388,7 @@ func (s *Server) tryCodexChatCompletions(
 		handleRelayChatResponse: func(resp *http.Response, cand CodexCandidate, candModel string) codexResponseOutcome {
 			if w.anthropic {
 				setQuotaswitchRouteHeaders(w, BackendCodex, cand.DisplayName, cand.Account.Name, "relay", decision.Tier, candModel)
-				out := messagesResponse{w: w, model: req.Model, stream: req.Stream}
+				out := messagesResponse{w: w, model: candModel, stream: req.Stream}
 				return out.relay(resp)
 			}
 			return forwardRelayChatCompletionsResponse(r.Context(), w, resp, cand, decision.Tier, candModel)

@@ -255,7 +255,7 @@ data: {"type":"response.completed","response":{"usage":{"input_tokens":200000,"i
 		t.Fatal(rec.Code, rec.Body.String())
 	}
 	report, err := LoadSavings(dir, store, time.Now())
-	if err != nil || report.Avoided != 1 || report.LedgerInput != 200000 || report.LedgerCached != 100000 || report.SubscriptionUSD != 0 || report.CacheDiscountUSD < 0.0562 || report.CacheDiscountUSD > 0.0563 || report.MeteredUSD <= 0 {
+	if err != nil || report.Avoided != 1 || report.LedgerInput != 200000 || report.LedgerCached != 100000 || report.SubscriptionUSD != 0 || report.CacheDiscountUSD < 0.7599 || report.CacheDiscountUSD > 0.7601 || report.MeteredUSD <= 0 {
 		t.Fatalf("%+v %v", report, err)
 	}
 }

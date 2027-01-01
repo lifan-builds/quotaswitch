@@ -115,9 +115,9 @@ func TestPrepareSessionCodexCredits(t *testing.T) {
 		{"exhausted fallback", 0, 21 * 24 * time.Hour, "", "high", "gpt-6.3-astra", "fallback_api_credits"},
 		{"reserve fallback", 1, 21 * 24 * time.Hour, "", "high", "gpt-6.3-astra", "fallback_api_credits"},
 		{"explicit Astra exhausted OAuth", 0, 21 * 24 * time.Hour, "gpt-6.3-astra", "xhigh", "gpt-6.3-astra", "fallback_api_credits"},
-		{"explicit platform model with healthy OAuth stays OAuth", 88, 48 * time.Hour, "gpt-5.4", "medium", "gpt-5.4", "codex_oauth"},
-		{"explicit platform model exhausted OAuth falls back", 0, 48 * time.Hour, "gpt-5.4", "medium", "gpt-5.4", "fallback_api_credits"},
-		{"mapped pin exhausted OAuth falls back", 0, 48 * time.Hour, "gpt-5.3-codex", "high", "gpt-5.4", "fallback_api_credits"},
+		{"explicit platform model with healthy OAuth stays OAuth", 88, 48 * time.Hour, "gpt-fixture", "medium", "gpt-6.3-astra", "codex_oauth"},
+		{"explicit platform model exhausted OAuth falls back", 0, 48 * time.Hour, "gpt-fixture", "medium", "gpt-6.3-astra", "fallback_api_credits"},
+		{"mapped pin exhausted OAuth falls back", 0, 48 * time.Hour, "gpt-fixture-alt", "high", "gpt-6.3-astra", "fallback_api_credits"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, provider := sessionFixture(t)
@@ -159,12 +159,8 @@ func TestPrepareSessionCodexCredits(t *testing.T) {
 					t.Fatalf("%v exit=%d %s %s", args, code, out, stderr)
 				}
 				d := resp.Data
-				launchModel := tc.model
-				if launchModel == "" {
-					launchModel = "gpt-6.3-astra"
-				}
-				wantArgs := []string{"--agent", "codex", "--model", launchModel, "--effort", tc.effort}
-				if d.Decision != tc.decision || d.Work != "coding" || d.Model != tc.wantModel || d.Effort != tc.effort || !reflect.DeepEqual(d.OrcaArgs, wantArgs) || d.Lease != "" {
+				wantArgs := []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high"}
+				if d.Decision != tc.decision || d.Work != "coding" || d.Model != tc.wantModel || d.Effort != "high" || !reflect.DeepEqual(d.OrcaArgs, wantArgs) || d.Lease != "" {
 					t.Fatalf("unexpected decision %+v", d)
 				}
 				if launch && (len(calls) != 1 || !reflect.DeepEqual(calls[0], append([]string{"orchestration", "worker-start"}, wantArgs...))) || !launch && len(calls) > 0 {
@@ -178,9 +174,6 @@ func TestPrepareSessionCodexCredits(t *testing.T) {
 				}
 				if d.Alias != "promo_org" || d.Bucket != "codex_api_credits" || d.Provider != "openai-api-key" || d.CreditUSD == nil || *d.CreditUSD != 9.55 || d.CreditUsableUSD == nil || *d.CreditUsableUSD != 6.55 || d.CreditFloorUSD == nil || *d.CreditFloorUSD != codex.CreditSafetyFloorUSD || d.CreditExpiry == nil || !d.CreditExpiry.Equal(expires) || d.Five != nil || d.Weekly != nil || d.ResetAt != nil {
 					t.Fatalf("wrong account or quota %+v", d)
-				}
-				if tc.wantModel != launchModel && d.RequestedModel != launchModel {
-					t.Fatalf("missing pin mapping %+v", d)
 				}
 				wantTrace := []sessionPoolAttempt{
 					{Pool: "codex_oauth", Agent: "codex", Eligible: true, Reason: "codex_exhausted"},
@@ -323,7 +316,7 @@ func TestPrepareSessionAutoWaterfall(t *testing.T) {
 			want := tc.trace[len(tc.trace)-1]
 			providerID, model, effort := "agy", "gemini-4-neon", "high"
 			if want == oauth {
-				providerID, model, effort = "codex", "gpt-6.3-astra", "xhigh"
+				providerID, model, effort = "codex", "gpt-6.3-astra", "high"
 			}
 			args := []string{"--agent", want.Agent, "--model", model, "--effort", effort}
 			if code != 0 || d.Provider != providerID || d.Agent != want.Agent || d.Bucket != want.Pool || d.Model != model || d.Effort != effort || !reflect.DeepEqual(d.OrcaArgs, args) {
@@ -411,14 +404,14 @@ func TestPrepareSessionAutoEffort(t *testing.T) {
 		agent, model, want  string
 	}{
 		{"coding", "coding", "high", 90, 90, "codex", "gpt-6.3-astra", "high"},
-		{"astra max", "coding", "max", 90, 90, "codex", "gpt-6.3-astra", "max"},
-		{"default", "coding", "", 90, 90, "codex", "gpt-6.3-astra", "xhigh"},
-		{"codex fallback", "hard", "low", 90, 0, "codex", "gpt-6.3-astra", "low"},
+		{"astra max", "coding", "max", 90, 90, "codex", "gpt-6.3-astra", "high"},
+		{"default", "coding", "", 90, 90, "codex", "gpt-6.3-astra", "high"},
+		{"codex fallback", "hard", "low", 90, 0, "codex", "gpt-6.3-astra", "high"},
 		{"gemini fallback", "coding", "medium", 0, 90, "antigravity", "gemini-4-neon", "medium"},
-		{"gemini maximum", "coding", "xhigh", 0, 90, "antigravity", "gemini-4-neon", "high"},
+		{"gemini maximum", "coding", "high", 0, 90, "antigravity", "gemini-4-neon", "high"},
 		{"gemini first", "research", "low", 90, 90, "antigravity", "gemini-4-neon", "low"},
 		{"hard default", "hard", "", 90, 90, "antigravity", "gemini-4-neon", "high"},
-		{"hard fallback", "hard", "", 90, 0, "codex", "gpt-6.3-astra", "xhigh"},
+		{"hard fallback", "hard", "", 90, 0, "codex", "gpt-6.3-astra", "high"},
 		{"creative default", "creative", "", 90, 90, "antigravity", "gemini-4-neon", "high"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -654,17 +647,17 @@ func TestPrepareSessionCodexFiveHourPreferenceAndEffort(t *testing.T) {
 	if err := json.Unmarshal([]byte(out1.String()), &resp1); err != nil {
 		t.Fatal(err)
 	}
-	if resp1.Data.Decision != "primary_codex" || resp1.Data.Alias != "team-high" || resp1.Data.Agent != "codex" || resp1.Data.Model != "gpt-6.3-astra" || resp1.Data.Effort != "xhigh" {
-		t.Fatalf("expected team-high codex gpt-6.3-astra xhigh, got %+v", resp1.Data)
+	if resp1.Data.Decision != "primary_codex" || resp1.Data.Alias != "team-high" || resp1.Data.Agent != "codex" || resp1.Data.Model != "gpt-6.3-astra" || resp1.Data.Effort != "high" {
+		t.Fatalf("expected team-high codex gpt-6.3-astra high, got %+v", resp1.Data)
 	}
 	if resp1.Data.Five == nil || *resp1.Data.Five != 88 || resp1.Data.Weekly == nil || *resp1.Data.Weekly != 95 {
 		t.Fatalf("unexpected quota windows: five=%v weekly=%v", resp1.Data.Five, resp1.Data.Weekly)
 	}
-	if !reflect.DeepEqual(resp1.Data.OrcaArgs, []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"}) {
+	if !reflect.DeepEqual(resp1.Data.OrcaArgs, []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high"}) {
 		t.Fatalf("unexpected orca_args: %+v", resp1.Data.OrcaArgs)
 	}
 
-	// 2. prepare-session launch passes --agent codex --model gpt-6.3-astra --effort xhigh.
+	// 2. prepare-session launch passes --agent codex --model gpt-6.3-astra --effort high.
 	var launchedArgs []string
 	appLaunch, outLaunch := newApp()
 	appLaunch.OrcaExec = func(args []string) (string, string, int, error) {
@@ -677,12 +670,12 @@ func TestPrepareSessionCodexFiveHourPreferenceAndEffort(t *testing.T) {
 	}); code != 0 {
 		t.Fatalf("coding launch failed: code=%d out=%s", code, outLaunch.String())
 	}
-	wantLaunch := []string{"orchestration", "worker-start", "--environment", "local", "--worktree", "current", "--spec", "Code task", "--json", "--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"}
+	wantLaunch := []string{"orchestration", "worker-start", "--environment", "local", "--worktree", "current", "--spec", "Code task", "--json", "--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high"}
 	if !reflect.DeepEqual(launchedArgs, wantLaunch) {
 		t.Fatalf("launch argv:\n got: %v\nwant: %v", launchedArgs, wantLaunch)
 	}
 
-	// 3. Explicit --agent codex defaults to xhigh and respects explicit --effort pin.
+	// 3. Explicit --agent codex defaults to high and normalizes explicit --effort pins.
 	appExp, outExp := newApp()
 	if code := appExp.cmdPrepareSession([]string{"--agent", "codex", "--readonly"}, func() int { return 0 }); code != 0 {
 		t.Fatalf("explicit codex failed: code=%d out=%s", code, outExp.String())
@@ -693,8 +686,8 @@ func TestPrepareSessionCodexFiveHourPreferenceAndEffort(t *testing.T) {
 	if err := json.Unmarshal([]byte(outExp.String()), &respExp); err != nil {
 		t.Fatal(err)
 	}
-	if respExp.Data.Effort != "xhigh" || respExp.Data.Alias != "team-high" {
-		t.Fatalf("explicit codex expected team-high xhigh, got %+v", respExp.Data)
+	if respExp.Data.Effort != "high" || respExp.Data.Alias != "team-high" {
+		t.Fatalf("explicit codex expected team-high high, got %+v", respExp.Data)
 	}
 
 	appPin, outPin := newApp()
@@ -707,8 +700,8 @@ func TestPrepareSessionCodexFiveHourPreferenceAndEffort(t *testing.T) {
 	if err := json.Unmarshal([]byte(outPin.String()), &respPin); err != nil {
 		t.Fatal(err)
 	}
-	if respPin.Data.Effort != "medium" || !reflect.DeepEqual(respPin.Data.OrcaArgs, []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "medium"}) {
-		t.Fatalf("explicit codex effort pin not preserved: %+v", respPin.Data)
+	if respPin.Data.Effort != "high" || !reflect.DeepEqual(respPin.Data.OrcaArgs, []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high"}) {
+		t.Fatalf("explicit codex effort pin not normalized: %+v", respPin.Data)
 	}
 
 	// 4. When all 5H seats are depleted (<=1% reserve), cleanly fall back to weekly-only ws-4970df.
@@ -724,7 +717,7 @@ func TestPrepareSessionCodexFiveHourPreferenceAndEffort(t *testing.T) {
 	if err := json.Unmarshal([]byte(outFallbackWeekly.String()), &respWeekly); err != nil {
 		t.Fatal(err)
 	}
-	if respWeekly.Data.Decision != "primary_codex" || respWeekly.Data.Alias != "ws-4970df" || respWeekly.Data.Five != nil || respWeekly.Data.Weekly == nil || *respWeekly.Data.Weekly != 100 || respWeekly.Data.Effort != "xhigh" {
+	if respWeekly.Data.Decision != "primary_codex" || respWeekly.Data.Alias != "ws-4970df" || respWeekly.Data.Five != nil || respWeekly.Data.Weekly == nil || *respWeekly.Data.Weekly != 100 || respWeekly.Data.Effort != "high" {
 		t.Fatalf("expected fallback to weekly-only ws-4970df with nil five_hour_pct, got %+v", respWeekly.Data)
 	}
 
@@ -837,7 +830,7 @@ func TestPrepareSessionLaunchLeadingOrcaExecutableToken(t *testing.T) {
 		return app, out, stderr
 	}
 
-	routedFlags := []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"}
+	routedFlags := []string{"--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high"}
 
 	for _, tc := range []struct {
 		name     string

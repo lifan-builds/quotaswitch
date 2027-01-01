@@ -369,10 +369,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	if decision.ProfileModel && !(decision.Tier == TierBackground && decision.Explicit) && len(steps) >= 2 && s.Pool.preferAgyPrimary(acctFilter, authPref) {
-		steps[0], steps[1] = steps[1], steps[0]
-	}
-
 	codexModel, codexEffort := codexOAuthModelFor(decision, s.CodexHome)
 	agyModel := agyModelFor(decision, decision.RequestedModel)
 	if req.Model == "" && len(steps) == 1 && steps[0].Backend == BackendCodex {

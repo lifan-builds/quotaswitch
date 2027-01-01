@@ -68,7 +68,7 @@ func codexErrorTestServer(t *testing.T, first, second string) (*Server, *atomic.
 }
 
 func codexErrorTestRequest(srv *Server, stream bool) *httptest.ResponseRecorder {
-	body := fmt.Sprintf(`{"model":"gpt-6.1-sol","stream":%t,"messages":[{"role":"user","content":"hello"}]}`, stream)
+	body := fmt.Sprintf(`{"model":"gpt-6.3-astra","stream":%t,"messages":[{"role":"user","content":"hello"}]}`, stream)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer test")
@@ -131,7 +131,7 @@ func TestResponsesQuotaFailoverStopsAtFirstOutput(t *testing.T) {
 	}
 }
 
-func TestNativeResponsesPreservesCodexWireRequest(t *testing.T) {
+func TestNativeResponsesPinsPolicyAndPreservesHeaders(t *testing.T) {
 	compressed, err := hex.DecodeString("28b52ffd04581101007b226d6f64656c223a226770742d74657374222c2273747265616d223a747275657d04dd8210")
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +157,7 @@ func TestNativeResponsesPreservesCodexWireRequest(t *testing.T) {
 		srv.HTTPClient.Transport = codexEndpointTransport(func(up *http.Request) (*http.Response, error) {
 			calls++
 			got, err := io.ReadAll(up.Body)
-			if err != nil || !bytes.Equal(got, body) {
+			if err != nil || string(got) != `{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"stream":true}` || up.Header.Get("Content-Encoding") != "" {
 				t.Fatalf("request body changed on candidate %d", calls)
 			}
 			if up.Header.Get("Authorization") != fmt.Sprintf("Bearer test-token-%d", calls) {
@@ -358,7 +358,7 @@ func TestCodexOAuthUnsupportedModel(t *testing.T) {
 				body := fmt.Sprintf(`{"error":{"code":%q,"message":"Model unavailable for this account"}}`, tc.code)
 				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"gpt-6.1-sol","messages":[{"role":"user","content":"hello"}],"input":"hello"}`))
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hello"}],"input":"hello"}`))
 			req.Header.Set("Authorization", "Bearer test")
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
@@ -414,19 +414,19 @@ func TestCodexForwardsMaxOutputTokens(t *testing.T) {
 	}{
 		{
 			name:      "max_tokens forwarded",
-			reqBody:   `{"model":"gpt-6.1-sol","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}`,
+			reqBody:   `{"model":"gpt-6.3-astra","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}`,
 			wantField: true,
 			wantVal:   256,
 		},
 		{
 			name:      "max_completion_tokens takes precedence over max_tokens",
-			reqBody:   `{"model":"gpt-6.1-sol","max_tokens":128,"max_completion_tokens":512,"messages":[{"role":"user","content":"hi"}]}`,
+			reqBody:   `{"model":"gpt-6.3-astra","max_tokens":128,"max_completion_tokens":512,"messages":[{"role":"user","content":"hi"}]}`,
 			wantField: true,
 			wantVal:   512,
 		},
 		{
 			name:      "omitted when unset",
-			reqBody:   `{"model":"gpt-6.1-sol","messages":[{"role":"user","content":"hi"}]}`,
+			reqBody:   `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}`,
 			wantField: false,
 		},
 	} {

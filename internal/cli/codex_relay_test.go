@@ -61,7 +61,7 @@ func TestCodexAddRelayCreditsFloorAndRelayTestCLI(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/models":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"gpt-5.4"}]}`)
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"gpt-6.3-astra"}]}`)
 		case "/v1/responses":
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\"}}\n\n")
@@ -79,7 +79,7 @@ func TestCodexAddRelayCreditsFloorAndRelayTestCLI(t *testing.T) {
 		"--base-url", relaySrv.URL + "/v1",
 		"--api-key-stdin",
 		"--header", "X-Custom-Tag: orca",
-		"--models", "gpt-5.4,gpt-5.4-mini",
+		"--models", "gpt-6.3-astra,gpt-fixture-mini",
 		"--grant", "10",
 		"--used", "9.50",
 	}); code != 0 {
@@ -119,7 +119,7 @@ func TestCodexAddRelayCreditsFloorAndRelayTestCLI(t *testing.T) {
 	appProbe, outProbe, errProbe := env.app("")
 	appProbe.CodexStore = codexStore
 	appProbe.CodexUsage = usageClient
-	if code := appProbe.Run([]string{"--json", "codex", "relay-test", "keyruo", "--model", "gpt-5.4"}); code != 0 {
+	if code := appProbe.Run([]string{"--json", "codex", "relay-test", "keyruo", "--model", "gpt-6.3-astra"}); code != 0 {
 		t.Fatalf("relay-test failed exit=%d stderr=%s stdout=%s", code, errProbe.String(), outProbe.String())
 	}
 	if strings.Contains(outProbe.String(), relaySecret) {
@@ -173,7 +173,7 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 		Alias:   "binzzz",
 		BaseURL: "https://api.binzzz.xyz/v1",
 		APIKey:  &relayKey,
-		Models:  []string{"gpt-5.4", "gpt-6.3-astra"},
+		Models:  []string{"gpt-6.3-astra"},
 	}, testNow); err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 	// 1. prepare-session falls back to tier-3 relay when OAuth is exhausted and official API is at $3.00 floor.
 	app, out, stderr := env.app("")
 	app.CodexStore, app.CodexUsage, app.UsageFull = store, usage, provider
-	if code := app.Run([]string{"ops", "prepare-session", "--agent", "codex", "--model", "gpt-5.4", "--effort", "high", "--readonly", "--json"}); code != 0 {
+	if code := app.Run([]string{"ops", "prepare-session", "--agent", "codex", "--model", "gpt-6.3-astra", "--effort", "high", "--readonly", "--json"}); code != 0 {
 		t.Fatalf("prepare-session relay fallback failed exit=%d out=%s err=%s", code, out, stderr)
 	}
 	var resp struct{ Data sessionDecision }
@@ -189,7 +189,7 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 		t.Fatalf("decode: %v\n%s", err, out)
 	}
 	d := resp.Data
-	if d.Decision != "fallback_relay" || d.Bucket != "codex_relay" || d.Provider != "codex-relay" || d.Alias != "binzzz" || d.RelayBaseURL != "https://api.binzzz.xyz/v1" || d.Model != "gpt-5.4" {
+	if d.Decision != "fallback_relay" || d.Bucket != "codex_relay" || d.Provider != "codex-relay" || d.Alias != "binzzz" || d.RelayBaseURL != "https://api.binzzz.xyz/v1" || d.Model != "gpt-6.3-astra" {
 		t.Fatalf("unexpected relay prepare-session decision: %+v", d)
 	}
 	if strings.Contains(out.String(), relayKey) {
@@ -197,16 +197,24 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 	}
 
 	// 2. prepare-session rejects model disallowed by relay allowlist.
+	updateRelay := func(model string) {
+		t.Helper()
+		if _, _, err := store.UpsertRelay(codex.RelayConfig{Alias: "binzzz", BaseURL: "https://api.binzzz.xyz/v1", APIKey: &relayKey, Models: []string{model}}, testNow); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateRelay("gpt-fixture")
 	appDisallowed, outDisallowed, _ := env.app("")
 	appDisallowed.CodexStore, appDisallowed.CodexUsage, appDisallowed.UsageFull = store, usage, provider
-	if code := appDisallowed.Run([]string{"ops", "prepare-session", "--agent", "codex", "--model", "gpt-4o", "--readonly", "--json"}); code == 0 {
+	if code := appDisallowed.Run([]string{"ops", "prepare-session", "--agent", "codex", "--model", "gpt-6.3-astra", "--readonly", "--json"}); code == 0 {
 		t.Fatalf("expected disallowed model to fail, got %s", outDisallowed.String())
 	}
 	var disallowedResp struct{ Data sessionDecision }
-	if err := json.Unmarshal(outDisallowed.Bytes(), &disallowedResp); err != nil || disallowedResp.Data.Decision != "relay_model_unsupported" {
-		t.Fatalf("expected relay_model_unsupported, got %s", outDisallowed.String())
+	if err := json.Unmarshal(outDisallowed.Bytes(), &disallowedResp); err != nil || disallowedResp.Data.Decision != "codex_exhausted" {
+		t.Fatalf("expected codex_exhausted, got %s", outDisallowed.String())
 	}
 
+	updateRelay(codex.GPTModel)
 	// 3. When official API credits are above the $3.00 floor, official API MUST precede the relay!
 	grant20 := 20.0
 	zero := 0.0
@@ -222,7 +230,7 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 	}
 	appOfficial, outOfficial, errOfficial := env.app("")
 	appOfficial.CodexStore, appOfficial.CodexUsage, appOfficial.UsageFull = store, usage, provider
-	if code := appOfficial.Run([]string{"ops", "prepare-session", "--agent", "codex", "--model", "gpt-5.4", "--readonly", "--json"}); code != 0 {
+	if code := appOfficial.Run([]string{"ops", "prepare-session", "--agent", "codex", "--model", "gpt-6.3-astra", "--readonly", "--json"}); code != 0 {
 		t.Fatalf("prepare-session official API failed: %s %s", outOfficial, errOfficial)
 	}
 	var offResp struct{ Data sessionDecision }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -120,8 +121,6 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				candModel = relayModel
 				if cfg.relayChatRequest != nil && cand.Account.RelayWireAPI() == codex.WireAPIChatCompletions {
 					useRelayChat = true
-				} else if candModel != "" && candModel != cfg.apiModel {
-					rawBody = replaceJSONModel(rawBody, candModel)
 				}
 			}
 			var ok bool
@@ -146,7 +145,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				return false, false, 0, nil
 			}
 			if cfg.native && cand.AuthMode == codex.AuthModeChatGPT {
-				if status, err := s.verifyNativeCodexQuota(ctx, cand, cfg.apiModel != ""); err != nil {
+				if status, err := s.verifyNativeCodexQuota(ctx, cand, len(cfg.apiBody) > 0); err != nil {
 					if requestCanceled(ctx, err) {
 						return true, true, 0, ctx.Err()
 					}
@@ -205,7 +204,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					resp, status, doErr = s.doCodexResponsesRequestWithSession(r, cand, seatBody, sessionOv)
 				}
 				if cfg.logAttempt {
-					s.logf("attempt model=%q tier=%s candidate=%d status=%d payload_bytes=%d", candModel, cfg.decision.Tier, i+1, status, len(seatBody))
+					s.logf("attempt model=%q effort=%s tier=%s candidate=%d status=%d payload_bytes=%d", candModel, codex.GPTEffort, cfg.decision.Tier, i+1, status, len(seatBody))
 				}
 				if cand.AuthMode == codex.AuthModeChatGPT && healthClass(doErr) == "refresh_failed" {
 					releaseSlot()
@@ -380,23 +379,6 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	return false, lastStatus, lastErr
 }
 
-func replaceJSONModel(rawBody []byte, model string) []byte {
-	var fields map[string]json.RawMessage
-	if len(rawBody) == 0 || json.Unmarshal(rawBody, &fields) != nil || fields == nil {
-		return rawBody
-	}
-	encoded, err := json.Marshal(model)
-	if err != nil {
-		return rawBody
-	}
-	fields["model"] = encoded
-	updated, err := json.Marshal(fields)
-	if err != nil {
-		return rawBody
-	}
-	return updated
-}
-
 func (s *Server) isTransientCodexRateLimit(cand CodexCandidate, status int, err error) (time.Duration, bool) {
 	if cand.AuthMode == codex.AuthModeAPIKey || status != http.StatusTooManyRequests || err == nil {
 		return 0, false
@@ -504,44 +486,42 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
-	var oauthModel, apiModel, requestedModel string
-	var hasModelField bool
-	var rawMap map[string]json.RawMessage
-	decision := RouteDecision{Tier: TierPrimary}
-	oauthBodyBytes := bodyBytes
-	apiBodyBytes := bodyBytes
 	native := strings.HasPrefix(r.URL.Path, nativeCodexPath+"/")
-
+	if native {
+		decoded, err := decodeNativeRequest(bodyBytes, r.Header.Get("Content-Encoding"))
+		if err != nil {
+			writeOpenAIError(w, 400, "invalid_request_error", err.Error())
+			return
+		}
+		bodyBytes = decoded
+		r.Header.Del("Content-Encoding")
+	}
+	var fields map[string]json.RawMessage
+	var requestedModel string
+	if json.Unmarshal(bodyBytes, &fields) != nil || fields == nil {
+		writeOpenAIError(w, 400, "invalid_request_error", "expected a JSON object")
+		return
+	}
+	if raw, ok := fields["model"]; ok && json.Unmarshal(raw, &requestedModel) != nil {
+		writeOpenAIError(w, 400, "invalid_request_error", "expected a model string")
+		return
+	}
+	decision := RouteDecision{Tier: TierPrimary}
 	if !native {
-		var rawInputModel string
-		if json.Unmarshal(bodyBytes, &rawMap) != nil {
-			rawMap = nil
-		} else {
-			if rawMap == nil {
-				writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "expected a JSON object")
-				return
-			}
-			if rawModel, exists := rawMap["model"]; exists {
-				var m *string
-				if json.Unmarshal(rawModel, &m) == nil && m != nil {
-					rawInputModel = *m
-					requestedModel = *m
-					hasModelField = true
-				}
-			}
-		}
-		var cErr error
-		decision, cErr = ClassifyRequest(rawInputModel, r.Header.Get(HeaderTier), r.Header.Get(HeaderTask))
-		if cErr != nil {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_routing_tier", cErr.Error())
+		var err error
+		decision, err = ClassifyRequest(requestedModel, r.Header.Get(HeaderTier), r.Header.Get(HeaderTask))
+		if err != nil {
+			writeOpenAIError(w, 400, "invalid_routing_tier", err.Error())
 			return
 		}
-		if _, authErr := normalizeAuthPref(r.Header.Get(HeaderAuth)); authErr != nil {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", authErr.Error())
+		if _, err = normalizeAuthPref(r.Header.Get(HeaderAuth)); err != nil {
+			writeOpenAIError(w, 400, "invalid_request_error", err.Error())
 			return
 		}
-		oauthModel, _ = codexOAuthModelFor(decision, s.CodexHome)
-		apiModel = decision.APIKeyModel()
+	}
+	if err := pinResponses(fields); err != nil {
+		writeOpenAIError(w, 400, "invalid_request_error", err.Error())
+		return
 	}
 	if s.Pool == nil {
 		writeCodexPoolError(w, 0, errors.New("Codex account store is not configured"))
@@ -567,30 +547,22 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		}
 		return
 	}
-	if native {
-		if _, useAPI := candidateModes(candidates); useAPI {
-			apiBodyBytes, oauthModel, apiModel, err = nativeAPIRequest(bodyBytes, r.Header.Get("Content-Encoding"))
-			if err != nil {
-				writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-				return
-			}
-			requestedModel = oauthModel
-			hasModelField = true
-		}
-	} else if rawMap != nil {
-		apiBodyBytes, oauthBodyBytes = prepareResponsesBodies(rawMap, bodyBytes, decision, hasModelField, apiModel, oauthModel, candidates)
+	oauthBodyBytes, apiBodyBytes, err := responsesBodies(fields, native, decision, candidates)
+	if err != nil {
+		writeOpenAIError(w, 400, "invalid_request_error", err.Error())
+		return
 	}
-
 	handled, lastStatus, lastErr := s.runCodexCandidateLoop(w, r, codexCandidateLoopConfig{
 		candidates:          candidates,
 		decision:            decision,
 		requestedModel:      requestedModel,
 		oauthBody:           oauthBodyBytes,
 		apiBody:             apiBodyBytes,
-		oauthModel:          oauthModel,
-		apiModel:            apiModel,
-		meterAPIModel:       hasModelField,
+		oauthModel:          DefaultCodexModel,
+		apiModel:            DefaultCodexModel,
+		meterAPIModel:       true,
 		native:              native,
+		logAttempt:          true,
 		hadAPIKeyConfigured: decision.Tier == TierBackground && s.Pool.hasMatchingCodexAPIKey(acctFilter, authPref),
 		handleResponse: func(resp *http.Response, cand CodexCandidate, candModel string, hasNext bool) codexResponseOutcome {
 			// Count only explicit final responses, once after successful forwarding.
@@ -621,46 +593,85 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 	}
 }
 
-func prepareResponsesBodies(rawMap map[string]json.RawMessage, origBody []byte, decision RouteDecision, hasModelField bool, apiModel, oauthModel string, candidates []CodexCandidate) (apiBody, oauthBody []byte) {
+// Apply policy at the wire boundary. Keep opaque fields and numeric IDs intact.
+func pinReasoning(fields map[string]json.RawMessage) error {
+	var reasoning map[string]json.RawMessage
+	if raw, ok := fields["reasoning"]; ok && json.Unmarshal(raw, &reasoning) != nil {
+		return errors.New("expected a reasoning object")
+	}
+	if reasoning == nil {
+		reasoning = make(map[string]json.RawMessage)
+	}
+	reasoning["effort"], _ = json.Marshal(codex.GPTEffort)
+	fields["reasoning"], _ = json.Marshal(reasoning)
+	delete(fields, "reasoning_effort")
+	return nil
+}
+
+func pinResponses(fields map[string]json.RawMessage) error {
+	fields["model"], _ = json.Marshal(DefaultCodexModel)
+	if err := pinReasoning(fields); err != nil {
+		return err
+	}
+	if !bytes.HasPrefix(fields["input"], []byte("[")) || !bytes.Contains(fields["input"], []byte("configuration_update")) && !bytes.Contains(fields["input"], []byte(`\u`)) {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(fields["input"], &items); err != nil {
+		return err
+	}
+	changed := false
+	for i, item := range items {
+		var update map[string]json.RawMessage
+		var kind string
+		if json.Unmarshal(item, &update) != nil || json.Unmarshal(update["type"], &kind) != nil || kind != "configuration_update" {
+			continue
+		}
+		if _, ok := update["model"]; ok {
+			update["model"] = fields["model"]
+		}
+		if err := pinReasoning(update); err != nil {
+			return err
+		}
+		items[i], _ = json.Marshal(update)
+		changed = true
+	}
+	if changed {
+		fields["input"], _ = json.Marshal(items)
+	}
+	return nil
+}
+
+func responsesBodies(fields map[string]json.RawMessage, native bool, decision RouteDecision, candidates []CodexCandidate) (oauthBody, apiBody []byte, err error) {
 	useOAuth, useAPI := candidateModes(candidates)
-	apiBody = origBody
-	if useAPI && hasModelField {
-		if encoded, err := json.Marshal(apiModel); err == nil {
-			rawMap["model"] = encoded
+	if useAPI {
+		platform := maps.Clone(fields)
+		if native {
+			delete(platform, "service_tier")
+			delete(platform, "client_metadata")
 		}
-		if updatedAPI, err := json.Marshal(rawMap); err == nil {
-			apiBody = updatedAPI
+		apiBody, err = json.Marshal(platform)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
-
 	if !useOAuth {
-		return apiBody, nil
+		return nil, apiBody, nil
 	}
-	if _, hasStore := rawMap["store"]; !hasStore {
-		rawMap["store"] = json.RawMessage("false")
-	}
-	if _, hasInst := rawMap["instructions"]; !hasInst {
-		if encoded, err := json.Marshal(defaultDirectInstructions); err == nil {
-			rawMap["instructions"] = encoded
+	if !native {
+		if _, ok := fields["store"]; !ok {
+			fields["store"] = json.RawMessage("false")
 		}
-	}
-	if hasModelField {
-		if encoded, err := json.Marshal(oauthModel); err == nil {
-			rawMap["model"] = encoded
+		if _, ok := fields["instructions"]; !ok {
+			fields["instructions"], _ = json.Marshal(defaultDirectInstructions)
 		}
-	}
-	if decision.Tier == TierPrimary {
-		if _, hasTier := rawMap["service_tier"]; !hasTier {
-			rawMap["service_tier"] = json.RawMessage(`"priority"`)
+		if _, ok := fields["service_tier"]; !ok && decision.Tier == TierPrimary {
+			fields["service_tier"] = json.RawMessage(`"priority"`)
 		}
+		fields["stream"] = json.RawMessage("true")
 	}
-	rawMap["stream"] = json.RawMessage("true")
-
-	oauthBody = origBody
-	if updatedOAuth, err := json.Marshal(rawMap); err == nil {
-		oauthBody = updatedOAuth
-	}
-	return apiBody, oauthBody
+	oauthBody, err = json.Marshal(fields)
+	return
 }
 
 func writeCodexResponsesHeaders(w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string) {
@@ -733,6 +744,8 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 				completed = true
 				response, _ := event["response"].(map[string]any)
 				usage = parseResponsesUsage(response["usage"])
+				reasoning, _ := response["reasoning"].(map[string]any)
+				s.logf("response.completed astra=%t high=%t model_present=%t effort_present=%t", response["model"] == DefaultCodexModel, reasoning["effort"] == codex.GPTEffort, response["model"] != nil, reasoning["effort"] != nil)
 			}
 		}
 		if !committed {

@@ -67,8 +67,8 @@ func TestRelayValidationBoundaries(t *testing.T) {
 		t.Fatal("expected invalid wire_api error")
 	}
 
-	models, err := NormalizeRelayModels([]string{"gpt-5.4, gpt-5.4-mini", "GPT-5.4"})
-	if err != nil || len(models) != 2 || models[0] != "gpt-5.4" || models[1] != "gpt-5.4-mini" {
+	models, err := NormalizeRelayModels([]string{"gpt-6.3-astra, gpt-fixture-mini", "GPT-6.3-ASTRA"})
+	if err != nil || len(models) != 2 || models[0] != "gpt-6.3-astra" || models[1] != "gpt-fixture-mini" {
 		t.Fatalf("NormalizeRelayModels = %v, %v", models, err)
 	}
 	if _, err := NormalizeRelayModels([]string{"bad model name"}); err == nil {
@@ -115,7 +115,7 @@ func TestOfficialFloorVsRelayFloor(t *testing.T) {
 		BaseURL:      "https://keyruo.com/v1",
 		APIKey:       &relayKey,
 		ExtraHeaders: map[string]string{"X-Client": "quotaswitch"},
-		Models:       []string{"gpt-5.4", "gpt-5.4-mini"},
+		Models:       []string{"gpt-6.3-astra", "gpt-fixture-mini"},
 	}, now)
 	if err != nil || !added || !relayAcct.IsRelay() {
 		t.Fatalf("UpsertRelay failed: acct=%+v added=%v err=%v", relayAcct, added, err)
@@ -160,7 +160,7 @@ func TestRelayProbeHeadersAndRedaction(t *testing.T) {
 				sawModelsUA = strings.HasPrefix(r.Header.Get("User-Agent"), "codex_cli_rs/")
 				sawModelsExtra = r.Header.Get("X-Relay-Zone") == "us-west"
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"gpt-5.4"},{"id":"gpt-5.4-mini"}]}`)
+				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"gpt-6.3-astra"},{"id":"gpt-fixture-mini"}]}`)
 			case "/v1/responses":
 				sawRespAuth = r.Header.Get("Authorization") == "Bearer "+secretKey
 				sawRespUA = strings.HasPrefix(r.Header.Get("User-Agent"), "codex_cli_rs/")
@@ -186,14 +186,14 @@ func TestRelayProbeHeadersAndRedaction(t *testing.T) {
 				Key:          &secretKey,
 				BaseURL:      srv.URL + "/v1",
 				ExtraHeaders: map[string]string{"X-Relay-Zone": "us-west"},
-				Models:       []string{"gpt-5.4"},
+				Models:       []string{"gpt-6.3-astra"},
 			},
 		}
 		res, err := TestRelay(context.Background(), srv.Client(), acct, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !res.OK || !res.ModelsProbe.OK || !res.ResponsesProbe.OK || res.ModelsProbe.ModelCount != 2 || sawModel != "gpt-5.4" {
+		if !res.OK || !res.ModelsProbe.OK || !res.ResponsesProbe.OK || res.ModelsProbe.ModelCount != 2 || sawModel != "gpt-6.3-astra" {
 			t.Fatalf("unexpected probe result: %+v (model=%q)", res, sawModel)
 		}
 		if !sawModelsAuth || !sawModelsUA || !sawModelsExtra || !sawRespAuth || !sawRespUA || !sawRespOrig || !sawRespExtra {
@@ -222,7 +222,7 @@ func TestRelayProbeHeadersAndRedaction(t *testing.T) {
 				BaseURL: srv.URL + "/v1",
 			},
 		}
-		res, err := TestRelay(context.Background(), srv.Client(), acct, "gpt-5.4")
+		res, err := TestRelay(context.Background(), srv.Client(), acct, "gpt-6.3-astra")
 		if err != nil {
 			t.Fatal(err)
 		}

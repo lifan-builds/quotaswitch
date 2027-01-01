@@ -30,8 +30,8 @@ func TestResolveModelAndCatalog(t *testing.T) {
 	cacheJSON := `{
 		"client_version": "0.167.0",
 		"models": [
-			{"slug": "gpt-6.1-sol", "display_name": "gpt-6.1-sol", "description": "Frontier model", "context_window": 500000, "input_modalities": ["text", "image"]},
-			{"slug": "gpt-6-astra", "display_name": "gpt-6-astra", "description": "Fast model", "context_window": 272000, "input_modalities": ["text", "image"]}
+			{"slug": "gpt-fixture", "display_name": "gpt-fixture", "description": "Frontier model", "context_window": 500000, "input_modalities": ["text", "image"]},
+			{"slug": "gpt-6.3-astra", "display_name": "gpt-6.3-astra", "description": "Fast model", "context_window": 272000, "input_modalities": ["text", "image"]}
 		]
 	}`
 	if err := os.WriteFile(filepath.Join(tmp, "models_cache.json"), []byte(cacheJSON), 0o600); err != nil {
@@ -43,35 +43,19 @@ func TestResolveModelAndCatalog(t *testing.T) {
 		t.Fatalf("expected combined entries >= 6, got %d", len(entries))
 	}
 
-	backend, upstream, effort := ResolveModel("gpt-6.1-sol-high", tmp)
-	if backend != BackendCodex || upstream != "gpt-6.1-sol" || effort != "high" {
-		t.Fatalf("unexpected ResolveModel for gpt-6.1-sol-high: backend=%q upstream=%q effort=%q", backend, upstream, effort)
+	for _, pin := range []string{"gpt-fixture-high", "gpt-fixture-max", "gpt-fixture-xhigh", "gpt-fixture-mini", "models/fixture", "codex", ""} {
+		backend, upstream, effort := ResolveModel(pin, tmp)
+		if backend != BackendCodex || upstream != DefaultCodexModel || effort != "high" {
+			t.Fatalf("pin %q: %s/%s/%s", pin, backend, upstream, effort)
+		}
 	}
-
-	backend, upstream, effort = ResolveModel("gpt-6-astra-max", tmp)
-	if backend != BackendCodex || upstream != "gpt-6-astra" || effort != "max" {
-		t.Fatalf("unexpected ResolveModel for gpt-6-astra-max: backend=%q upstream=%q effort=%q", backend, upstream, effort)
+	for _, effort := range []string{"max", "xhigh", "low", "none", ""} {
+		req := buildCodexResponsesPayload(ChatCompletionRequest{ReasoningEffort: effort}, DefaultCodexModel, "")
+		if req.Reasoning == nil || req.Reasoning.Effort != "high" {
+			t.Fatalf("effort %q: %+v", effort, req.Reasoning)
+		}
 	}
-
-	backend, upstream, effort = ResolveModel("gpt-6-astra-xhigh", tmp)
-	if backend != BackendCodex || upstream != "gpt-6-astra" || effort != "xhigh" {
-		t.Fatalf("unexpected ResolveModel for gpt-6-astra-xhigh: backend=%q upstream=%q effort=%q", backend, upstream, effort)
-	}
-
-	reqMax := buildCodexResponsesPayload(ChatCompletionRequest{Model: "gpt-6-astra", ReasoningEffort: "max"}, "gpt-6-astra", "")
-	if reqMax.Reasoning == nil || reqMax.Reasoning.Effort != "max" {
-		t.Fatalf("expected max reasoning effort preserved, got %+v", reqMax.Reasoning)
-	}
-	reqXHigh := buildCodexResponsesPayload(ChatCompletionRequest{Model: "gpt-6-astra", ReasoningEffort: "xhigh"}, "gpt-6-astra", "")
-	if reqXHigh.Reasoning == nil || reqXHigh.Reasoning.Effort != "xhigh" {
-		t.Fatalf("expected xhigh reasoning effort preserved, got %+v", reqXHigh.Reasoning)
-	}
-
-	backend, upstream, _ = ResolveModel("gpt-5.4", tmp)
-	if backend != BackendCodex || upstream != "gpt-6.1-sol" {
-		t.Fatalf("expected gpt-5.4 alias to resolve to gpt-6.1-sol, got backend=%q upstream=%q", backend, upstream)
-	}
-
+	var backend, upstream string
 	backend, upstream, _ = ResolveModel("claude-opus-4-6-thinking", tmp)
 	if backend != BackendAgy || upstream != "claude-opus-4-6-thinking" {
 		t.Fatalf("expected claude-opus-4-6-thinking to resolve to agy backend, got backend=%q upstream=%q", backend, upstream)
@@ -82,14 +66,14 @@ func TestEnableAndDisableAntigravitySettings(t *testing.T) {
 	tmp := t.TempDir()
 	settingsPath := filepath.Join(tmp, ".antigravity", "settings.json")
 
-	cfg, err := EnableAntigravitySettings(settingsPath, "http://127.0.0.1:18455", "test-key", "gpt-6.1-sol", tmp)
+	cfg, err := EnableAntigravitySettings(settingsPath, "http://127.0.0.1:18455", "test-key", "gpt-6.3-astra", tmp)
 	if err != nil {
 		t.Fatalf("EnableAntigravitySettings failed: %v", err)
 	}
 	if cfg.Gateway == nil || !cfg.Gateway.Enabled || cfg.Gateway.WireProtocol != "openai" {
 		t.Fatalf("unexpected gateway config: %+v", cfg.Gateway)
 	}
-	if cfg.Models == nil || cfg.Models.DefaultModelID != "gpt-6.1-sol" || len(cfg.Models.List) == 0 {
+	if cfg.Models == nil || cfg.Models.DefaultModelID != "gpt-6.3-astra" || len(cfg.Models.List) == 0 {
 		t.Fatalf("unexpected models config: %+v", cfg.Models)
 	}
 
@@ -162,7 +146,7 @@ func TestCodexChatCompletionsFailoverAndStreaming(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprintln(w, `data: {"type":"response.created","response":{"id":"resp_test_123"}}`)
 		_, _ = fmt.Fprintln(w, `data: {"type":"response.reasoning_summary_text.delta","delta":"Thinking step..."}`)
-		_, _ = fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"Hello from GPT-6.1-Sol!"}`)
+		_, _ = fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"Hello from gpt-6.3-astra!"}`)
 		_, _ = fmt.Fprintln(w, `data: {"type":"response.output_item.added","item":{"id":"fc_1","call_id":"call_abc","type":"function_call","name":"run_cmd"}}`)
 		_, _ = fmt.Fprintln(w, `data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"cmd\":\"ls\"}"}`)
 		_, _ = fmt.Fprintln(w, `data: {"type":"response.completed","response":{"id":"resp_test_123","usage":{"input_tokens":12,"output_tokens":8,"total_tokens":20}}}`)
@@ -174,7 +158,7 @@ func TestCodexChatCompletionsFailoverAndStreaming(t *testing.T) {
 	srv.CodexResponsesURL = upstream.URL
 
 	// 1. Test streaming request with failover from acc-1 (429) -> acc-2 (200)
-	reqBody := `{"model":"gpt-6.1-sol","stream":true,"messages":[{"role":"system","content":"Be concise"},{"role":"user","content":"Hi"}]}`
+	reqBody := `{"model":"gpt-6.3-astra","stream":true,"messages":[{"role":"system","content":"Be concise"},{"role":"user","content":"Hi"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
 	req.Header.Set("Authorization", "Bearer test-key")
 	rec := httptest.NewRecorder()
@@ -207,7 +191,7 @@ func TestCodexChatCompletionsFailoverAndStreaming(t *testing.T) {
 			t.Fatalf("every chunk must have len(choices) >= 1 for language_server compatibility, got 0 in %s", payload)
 		}
 		d := chunk.Choices[0].Delta
-		if strings.Contains(d.Content, "Hello from GPT-6.1-Sol!") {
+		if strings.Contains(d.Content, "Hello from gpt-6.3-astra!") {
 			sawText = true
 		}
 		if strings.Contains(d.ReasoningContent, "Thinking step...") {
@@ -453,7 +437,7 @@ func TestPlatformJobCreateFailover(t *testing.T) {
 					}
 					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 				})
-				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"endpoint":"/v1/embeddings"}`))
 				req.Header.Set("X-API-Key", srv.APIKey)
 				rec := httptest.NewRecorder()
 				srv.ServeHTTP(rec, req)
@@ -589,7 +573,7 @@ func TestOpenAIPlatformPassthroughAndPinning(t *testing.T) {
 	}
 
 	// 2. /v1/batches with X-Quotaswitch-Account pinning routes directly to api-later
-	batchReq := httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(`{"input_file_id":"file_1","endpoint":"/v1/responses","completion_window":"24h"}`))
+	batchReq := httptest.NewRequest(http.MethodPost, "/v1/batches", strings.NewReader(`{"input_file_id":"file_1","endpoint":"/v1/embeddings","completion_window":"24h"}`))
 	batchReq.Header.Set("Authorization", "Bearer quotaswitch-local")
 	batchReq.Header.Set("Content-Type", "application/json")
 	batchReq.Header.Set("X-Quotaswitch-Account", "api-later")
@@ -605,8 +589,8 @@ func TestOpenAIPlatformPassthroughAndPinning(t *testing.T) {
 
 func TestGatewayCancellationDoesNotFailOver(t *testing.T) {
 	for _, route := range []struct{ name, path, model string }{
-		{"codex chat", "/v1/chat/completions", "gpt-6.1-sol"},
-		{"codex responses", "/v1/responses", "gpt-6.1-sol"},
+		{"codex chat", "/v1/chat/completions", "gpt-6.3-astra"},
+		{"codex responses", "/v1/responses", "gpt-6.3-astra"},
 		{"antigravity chat", "/v1/chat/completions", "gemini-3-flash"},
 		{"platform", "/v1/embeddings", "text-embedding-3-small"},
 	} {
@@ -664,10 +648,10 @@ func TestGatewayDownstreamDisconnectStopsResponse(t *testing.T) {
 		name, path, model, upstream string
 		stream, failFlush           bool
 	}{
-		{"codex chat write", "/v1/chat/completions", "gpt-6.1-sol", completedCodexTestStream, true, false},
-		{"codex chat flush", "/v1/chat/completions", "gpt-6.1-sol", completedCodexTestStream, true, true},
-		{"codex collected write", "/v1/chat/completions", "gpt-6.1-sol", completedCodexTestStream, false, false},
-		{"codex responses flush", "/v1/responses", "gpt-6.1-sol", completedCodexTestStream, true, true},
+		{"codex chat write", "/v1/chat/completions", "gpt-6.3-astra", completedCodexTestStream, true, false},
+		{"codex chat flush", "/v1/chat/completions", "gpt-6.3-astra", completedCodexTestStream, true, true},
+		{"codex collected write", "/v1/chat/completions", "gpt-6.3-astra", completedCodexTestStream, false, false},
+		{"codex responses flush", "/v1/responses", "gpt-6.3-astra", completedCodexTestStream, true, true},
 		{"antigravity chat write", "/v1/chat/completions", "gemini-3-flash", agyReply, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -802,7 +786,7 @@ func TestCodexGatewayUsesFastTierAndRedeemsResetOnQuotaError(t *testing.T) {
 	srv.CodexUsage.UsageURL = whamSrv.URL
 	srv.CodexUsage.ResetCreditsURL = resetSrv.URL
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-astra","stream":false,"messages":[{"role":"user","content":"ping"}]}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"ping"}]}`))
 	req.Header.Set("Authorization", "Bearer test-key")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -900,7 +884,7 @@ func TestCodexGatewaySkipsResetWhenOnlyFiveHourExhausted(t *testing.T) {
 	srv.CodexUsage.UsageURL = whamSrv.URL
 	srv.CodexUsage.ResetCreditsURL = resetSrv.URL
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-astra","stream":false,"messages":[{"role":"user","content":"ping"}]}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"ping"}]}`))
 	req.Header.Set("Authorization", "Bearer test-key")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -913,5 +897,16 @@ func TestCodexGatewaySkipsResetWhenOnlyFiveHourExhausted(t *testing.T) {
 	}
 	if atomic.LoadInt32(&calls) != 2 || !strings.Contains(rec.Body.String(), "ok from backup") {
 		t.Fatalf("expected failover to backup seat, calls=%d body=%s", calls, rec.Body.String())
+	}
+}
+
+func TestOpaqueGPTBatchRejected(t *testing.T) {
+	s := platformTestServer(t)
+	r := httptest.NewRequest("POST", "/v1/batches", strings.NewReader(`{"endpoint":"/v1/responses"}`))
+	r.Header.Set("X-API-Key", s.APIKey)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "unsupported_batch") {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }

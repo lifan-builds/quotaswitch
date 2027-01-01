@@ -27,11 +27,11 @@ func TestResolveCodexExecModel(t *testing.T) {
 	if got := resolveCodexExecModel("gpt-6.3-astra", true); got != "gpt-6.3-astra" {
 		t.Fatalf("API-key Astra pin = %q", got)
 	}
-	if got := resolveCodexExecModel("", true); got != "gpt-5.4" {
-		t.Fatalf("API-key default = %q, want gpt-5.4", got)
+	if got := resolveCodexExecModel("", true); got != "gpt-6.3-astra" {
+		t.Fatalf("API-key default = %q, want gpt-6.3-astra", got)
 	}
-	if got := resolveCodexExecModel("gpt-5.4-mini", true); got != "gpt-5.4-mini" {
-		t.Fatalf("explicit API-key model = %q, want gpt-5.4-mini", got)
+	if got := resolveCodexExecModel("gpt-fixture", true); got != "gpt-6.3-astra" {
+		t.Fatalf("explicit API-key model = %q, want gpt-6.3-astra", got)
 	}
 }
 
@@ -280,7 +280,7 @@ printf 'forbidden\n' > forbidden.txt
 		wantModel string
 	}{
 		{name: "argument", args: []string{prompt}, wantModel: "gpt-6.3-astra"},
-		{name: "stdin", stdin: prompt, apiKey: "test-api-key", wantModel: "gpt-5.4"},
+		{name: "stdin", stdin: prompt, apiKey: "test-api-key", wantModel: "gpt-6.3-astra"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo, runGit := newCodexExecRepo(t)
@@ -602,8 +602,8 @@ func TestBuildCodexExecArgsEnablesFastModeAndDisablesOverhead(t *testing.T) {
 			t.Errorf("buildCodexExecArgs missing %q in %v", want, args)
 		}
 	}
-	if slices.Index(args, `model_reasoning_effort="high"`) > slices.Index(args, `model_reasoning_effort="low"`) {
-		t.Errorf("caller reasoning override must come after default high effort: %v", args)
+	if slices.Index(args, `model_reasoning_effort="high"`) < slices.Index(args, `model_reasoning_effort="low"`) {
+		t.Errorf("policy must follow caller overrides: %v", args)
 	}
 }
 
