@@ -1252,7 +1252,11 @@ func (p *Pool) EnsureCodexToken(ctx context.Context, cand *CodexCandidate, force
 	}
 	defer func() {
 		if result != nil {
-			p.observeCodexSeat(cand.Account, result, false, "gateway_token")
+			source := "gateway_token"
+			if force {
+				source = "gateway_token_after_401"
+			}
+			p.observeCodexSeat(cand.Account, result, false, source)
 		}
 	}()
 	now := p.now()

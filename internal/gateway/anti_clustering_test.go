@@ -1017,6 +1017,29 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 		}
 	})
 
+	t.Run("proactive_stale_refresh_tokens_do_not_trip_but_forced_do", func(t *testing.T) {
+		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
+		_, pool, store := setupThreeSeat(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {})
+		data, err := store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale := &codex.RefreshError{Code: "refresh_token_invalidated", Status: http.StatusUnauthorized}
+		for _, acct := range data.Accounts[:2] {
+			pool.observeCodexSeat(acct, stale, true, "gateway_sampler")
+			pool.observeCodexSeat(acct, stale, false, "gateway_token")
+		}
+		if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusFull {
+			t.Fatalf("proactive stale refresh tokens on 2 seats tripped gate to %q, want full", status)
+		}
+		for _, acct := range data.Accounts[:2] {
+			pool.observeCodexSeat(acct, stale, false, "gateway_token_after_401")
+		}
+		if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusDisabled {
+			t.Fatalf("forced refresh 401s on 2 seats left gate %q, want disabled", status)
+		}
+	})
+
 	t.Run("gateway_canary_success_records_telemetry_for_confirm_full", func(t *testing.T) {
 		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
 		srv, _, store := setupThreeSeat(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {

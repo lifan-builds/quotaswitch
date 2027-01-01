@@ -276,13 +276,29 @@ func (p *Pool) observeCodexSeat(acct codex.StoredAccount, err error, retry bool,
 	if acct.AuthMode != codex.AuthModeChatGPT {
 		return
 	}
-	if healthClass(err) == "refresh_failed" || codex.IsPermanentAuthError(err) || (retry && errors.Is(err, usage.ErrAuth)) {
-		p.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent401, acct.ID, http.StatusUnauthorized, err.Error())
+	staleCredential := healthClass(err) == "refresh_failed" || codex.IsPermanentAuthError(err)
+	if staleCredential || (retry && errors.Is(err, usage.ErrAuth)) {
+		// A stored refresh token found dead by a proactive refresh (sampler,
+		// expiry-driven token refresh, quota check) is per-seat staleness, e.g.
+		// refresh_token_invalidated after an idle cooldown: isolate and relogin
+		// that seat. Live-request 401s and refreshes forced by them still count
+		// toward the ban-wave breaker.
+		if !staleCredential || !proactiveCodexRefreshSource(source) {
+			p.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent401, acct.ID, http.StatusUnauthorized, err.Error())
+		}
 		p.health.setCodexTokenHash(alias, codexCredentialHash(acct))
 		if retry || codex.IsPermanentAuthError(err) || acct.IsAuthInvalid() {
 			p.triggerCodexAutoRelogin(acct, err, source)
 		}
 	}
+}
+
+func proactiveCodexRefreshSource(source string) bool {
+	switch source {
+	case "gateway_sampler", "gateway_token", "gateway_quota":
+		return true
+	}
+	return false
 }
 
 // Retry only from the minute sampler. Never let queued requests bypass
