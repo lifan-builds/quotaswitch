@@ -426,6 +426,7 @@ type liteMeter struct {
 	line        []byte
 	terminal    bool
 	completed   bool
+	cancelled   bool
 	failed      bool
 	sawOutput   bool
 	outputBytes int
@@ -490,6 +491,17 @@ func (m *liteMeter) Write(p []byte) (int, error) {
 						m.usage = u
 					}
 					m.terminal = status == "" || status == "completed"
+				case kind == "response.cancelled", kind == "response.canceled":
+					m.cancelled = true
+					if response, ok := event["response"].(map[string]any); ok {
+						if u := parseResponsesUsage(response["usage"]); u != nil {
+							m.usage = u
+						}
+					} else if event["usage"] != nil {
+						if u := parseResponsesUsage(event["usage"]); u != nil {
+							m.usage = u
+						}
+					}
 				}
 			}
 		}

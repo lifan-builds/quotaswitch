@@ -27,6 +27,7 @@ var errCodexPreludeEOF = errors.New("Codex stream ended before response.complete
 type codexResponseOutcome struct {
 	committed   bool
 	complete    bool
+	cancelled   bool
 	sawOutput   bool
 	outputBytes int
 	usage       *ChatCompletionUsage
@@ -425,7 +426,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					if cfg.meterAPIModel {
 						meterModel = candModel
 					}
-					s.settleAPIKeyTurn(creditRes, cand.Account, meterModel, outcome.usage, outcome.sawOutput, len(seatBody), outcome.outputBytes, true)
+					s.settleAPIKeyTurn(creditRes, cand.Account, meterModel, outcome.usage, outcome.sawOutput, len(seatBody), outcome.outputBytes, !outcome.cancelled)
 				}
 				return true, true, http.StatusOK, nil
 			}
@@ -855,7 +856,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			if count && (explicit || meter.completed) {
 				capture.oauthResponse = true
 			}
-			return codexResponseOutcome{committed: true, complete: complete, sawOutput: sawOutput, outputBytes: outputBytes, usage: usage}
+			return codexResponseOutcome{committed: true, complete: complete, cancelled: meter.cancelled, sawOutput: sawOutput, outputBytes: outputBytes, usage: usage}
 		},
 	})
 	if !handled && (!native || !s.writeCodexQuotaError(w, lastStatus, lastErr)) {
@@ -1096,7 +1097,7 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 func (s *Server) forwardResponsesStreamOutcome(ctx context.Context, w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string, hasNext, count bool) codexResponseOutcome {
 	reader := bufio.NewReader(resp.Body)
 	var usage *ChatCompletionUsage
-	var completed, failed, committed, sawOutput bool
+	var completed, cancelled, failed, committed, sawOutput bool
 	var outputBytes int
 	var name string
 	var prelude bytes.Buffer
@@ -1104,6 +1105,7 @@ func (s *Server) forwardResponsesStreamOutcome(ctx context.Context, w http.Respo
 		return codexResponseOutcome{
 			committed:   committed,
 			complete:    complete,
+			cancelled:   cancelled,
 			sawOutput:   sawOutput,
 			outputBytes: outputBytes,
 			usage:       usage,
@@ -1169,10 +1171,17 @@ func (s *Server) forwardResponsesStreamOutcome(ctx context.Context, w http.Respo
 				usage = parseResponsesUsage(response["usage"])
 				reasoning, _ := response["reasoning"].(map[string]any)
 				s.logf("response.completed astra=%t high=%t model_present=%t effort_present=%t", response["model"] == DefaultCodexModel, reasoning["effort"] == codex.GPTEffort, response["model"] != nil, reasoning["effort"] != nil)
+			case eventType == "response.cancelled", eventType == "response.canceled":
+				cancelled = true
+				if response, ok := event["response"].(map[string]any); ok {
+					usage = parseResponsesUsage(response["usage"])
+				} else if event["usage"] != nil {
+					usage = parseResponsesUsage(event["usage"])
+				}
 			}
 		}
 		if !committed {
-			if hasNext && readErr != nil && !completed {
+			if hasNext && readErr != nil && !completed && !cancelled {
 				if readErr == io.EOF && !failed {
 					return codexResponseOutcome{sawOutput: sawOutput, outputBytes: outputBytes, err: errCodexPreludeEOF}
 				}
@@ -1312,7 +1321,7 @@ func streamResponsesJSONDetailed(w io.Writer, body io.Reader) (bool, *ChatComple
 			"usage":  usageVal,
 		}, "response.failed")
 	}
-	return errVal == nil && status != "incomplete" && status != "failed", usage, errVal == nil && status == "completed", sawOutput, outputBytes, jsonFailure
+	return errVal == nil && status != "incomplete" && status != "failed" && status != "cancelled" && status != "canceled", usage, errVal == nil && status == "completed", sawOutput, outputBytes, jsonFailure
 }
 
 func skipJSONValue(dec *json.Decoder) error {

@@ -2673,3 +2673,329 @@ func TestDeltaReview741MultiItemTerminalAndMixedFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestEdgeReview741SSEStreamReconciliation(t *testing.T) {
+	first := `{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"alpha"}]}`
+	second := `{"type":"message","id":"msg_2","content":[{"type":"output_text","text":"beta"}]}`
+	anonFirst := `{"type":"message","content":[{"type":"output_text","text":"alpha"}]}`
+	anonSecond := `{"type":"message","content":[{"type":"output_text","text":"beta"}]}`
+	same1 := `{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"same"}]}`
+	same2 := `{"type":"message","id":"msg_2","content":[{"type":"output_text","text":"same"}]}`
+
+	cases := []struct {
+		name      string
+		preFrames []string
+		terminal  string
+		wantText  string
+	}{
+		{
+			name:      "identified",
+			preFrames: []string{`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"alpha"}`},
+			terminal:  first + "," + second,
+			wantText:  "alphabeta",
+		},
+		{
+			name:      "indexedLateID",
+			preFrames: []string{`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"alpha"}`},
+			terminal:  first + "," + second,
+			wantText:  "alphabeta",
+		},
+		{
+			name:      "anonymousIndexed",
+			preFrames: []string{`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"alpha"}`},
+			terminal:  anonFirst + "," + anonSecond,
+			wantText:  "alphabeta",
+		},
+		{
+			name:      "multiPartMessage",
+			preFrames: []string{`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"alpha"}`},
+			terminal:  `{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"alpha"},{"type":"output_text","text":"beta"}]}`,
+			wantText:  "alphabeta",
+		},
+		{
+			name:      "doneAnonThenTerminalIDs",
+			preFrames: []string{`{"type":"response.output_item.done","output_index":0,"item":` + anonFirst + `}`},
+			terminal:  first + "," + second,
+			wantText:  "alphabeta",
+		},
+		{
+			name:      "identicalDistinctItems",
+			preFrames: []string{`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"same"}`},
+			terminal:  same1 + "," + same2,
+			wantText:  "samesame",
+		},
+		{
+			name:      "identicalDistinctParts",
+			preFrames: []string{`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"same"}`},
+			terminal:  `{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"same"},{"type":"output_text","text":"same"}]}`,
+			wantText:  "samesame",
+		},
+		{
+			name: "partialTextSuffixNoReplay",
+			preFrames: []string{
+				`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hel"}`,
+				`{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"hello"}`,
+			},
+			terminal: `{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"hello"}]}`,
+			wantText: "hello",
+		},
+		{
+			name:      "divergentSnapshotNoReplay",
+			preFrames: []string{`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hel"}`},
+			terminal:  `{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"world"}]}`,
+			wantText:  "hel",
+		},
+	}
+
+	for _, stream := range []bool{true, false} {
+		modeName := "collected"
+		if stream {
+			modeName = "stream"
+		}
+		for _, tc := range cases {
+			t.Run(modeName+"/"+tc.name, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				d, err := s.Pool.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := *d.ByID("first")
+				floor := 9.00
+				if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+					t.Fatal(err)
+				}
+				frames := append(append([]string{}, tc.preFrames...),
+					`{"type":"response.completed","response":{"output":[`+tc.terminal+`],"usage":{"input_tokens":10,"output_tokens":5}}}`)
+				sse := "data: " + strings.Join(frames, "\n\ndata: ") + "\n\n"
+				s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, nil
+				})
+				reqBody := `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":false}`
+				if stream {
+					reqBody = `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":true}`
+				}
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+				req.Header.Set("Authorization", "Bearer "+s.APIKey)
+				req.Header.Set(HeaderAccount, a.Name)
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+				}
+				var gotText string
+				if !stream {
+					var resp ChatCompletionResponse
+					if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+						t.Fatalf("decode collected response: %v body=%s", err, rec.Body.String())
+					}
+					if len(resp.Choices) > 0 && resp.Choices[0].Message.Content != nil {
+						gotText = *resp.Choices[0].Message.Content
+					}
+				} else {
+					var sb strings.Builder
+					for _, line := range strings.Split(rec.Body.String(), "\n") {
+						line = strings.TrimSpace(line)
+						if !strings.HasPrefix(line, "data:") || strings.HasSuffix(line, "[DONE]") {
+							continue
+						}
+						var ch ChatCompletionChunk
+						if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &ch); err != nil {
+							t.Fatalf("decode chunk: %v", err)
+						}
+						for _, c := range ch.Choices {
+							sb.WriteString(c.Delta.Content)
+						}
+					}
+					gotText = sb.String()
+				}
+				if gotText != tc.wantText {
+					t.Fatalf("gotText=%q, want %q", gotText, tc.wantText)
+				}
+			})
+		}
+	}
+}
+
+func TestEdgeReview741ToolArgumentSuffixReconciliation(t *testing.T) {
+	added := `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","name":"one","call_id":"call_1","arguments":""}}`
+	part1 := `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"x\":"}`
+	part2 := `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"123}"}`
+	argsDone := `{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"x\":123}"}`
+	divergentDone := `{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"y\":999}"}`
+	terminal := `{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc_1","name":"one","call_id":"call_1","arguments":"{\"x\":123}"},{"type":"function_call","id":"fc_2","name":"two","call_id":"call_2","arguments":"{}"}],"usage":{"input_tokens":10,"output_tokens":20}}}`
+
+	cases := []struct {
+		name      string
+		frames    []string
+		wantArgs1 string
+		wantJSON1 bool
+	}{
+		{"complete", []string{added, part1, part2, argsDone, terminal}, `{"x":123}`, true},
+		{"partialViaDone", []string{added, part1, argsDone, terminal}, `{"x":123}`, true},
+		{"partialViaTerminalOnly", []string{added, part1, terminal}, `{"x":123}`, true},
+		{"terminalOnly", []string{added, argsDone, terminal}, `{"x":123}`, true},
+		{"divergentNoReplay", []string{added, part1, divergentDone, terminal}, `{"x":123}`, true},
+	}
+
+	for _, stream := range []bool{true, false} {
+		modeName := "collected"
+		if stream {
+			modeName = "stream"
+		}
+		for _, tc := range cases {
+			t.Run(modeName+"/"+tc.name, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				d, err := s.Pool.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := *d.ByID("first")
+				floor := 9.00
+				if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+					t.Fatal(err)
+				}
+				sse := "data: " + strings.Join(tc.frames, "\n\ndata: ") + "\n\n"
+				s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, nil
+				})
+				reqBody := `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":false}`
+				if stream {
+					reqBody = `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":true}`
+				}
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+				req.Header.Set("Authorization", "Bearer "+s.APIKey)
+				req.Header.Set(HeaderAccount, a.Name)
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+				}
+				var args1, args2 string
+				var id1, id2 string
+				if !stream {
+					var resp ChatCompletionResponse
+					if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+						t.Fatal(err)
+					}
+					if len(resp.Choices) == 0 || len(resp.Choices[0].Message.ToolCalls) != 2 {
+						t.Fatalf("unexpected tool calls: %s", rec.Body.String())
+					}
+					id1 = resp.Choices[0].Message.ToolCalls[0].ID
+					args1 = resp.Choices[0].Message.ToolCalls[0].Function.Arguments
+					id2 = resp.Choices[0].Message.ToolCalls[1].ID
+					args2 = resp.Choices[0].Message.ToolCalls[1].Function.Arguments
+				} else {
+					byIdx := map[int]*ChatToolCall{}
+					for _, line := range strings.Split(rec.Body.String(), "\n") {
+						line = strings.TrimSpace(line)
+						if !strings.HasPrefix(line, "data:") || strings.HasSuffix(line, "[DONE]") {
+							continue
+						}
+						var ch ChatCompletionChunk
+						if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &ch); err != nil {
+							t.Fatal(err)
+						}
+						for _, c := range ch.Choices {
+							for _, tc := range c.Delta.ToolCalls {
+								idx := 0
+								if tc.Index != nil {
+									idx = *tc.Index
+								}
+								acc := byIdx[idx]
+								if acc == nil {
+									acc = &ChatToolCall{}
+									byIdx[idx] = acc
+								}
+								acc.ID += tc.ID
+								acc.Function.Arguments += tc.Function.Arguments
+							}
+						}
+					}
+					if len(byIdx) != 2 {
+						t.Fatalf("expected 2 streamed tool calls, got %d: %s", len(byIdx), rec.Body.String())
+					}
+					id1, args1 = byIdx[0].ID, byIdx[0].Function.Arguments
+					id2, args2 = byIdx[1].ID, byIdx[1].Function.Arguments
+				}
+				if id1 != "call_1" || id2 != "call_2" || args1 != tc.wantArgs1 || args2 != "{}" {
+					t.Fatalf("got (id1=%q args1=%q, id2=%q args2=%q), want (call_1 %q, call_2 {})", id1, args1, id2, args2, tc.wantArgs1)
+				}
+				if tc.wantJSON1 {
+					var parsed map[string]any
+					if err := json.Unmarshal([]byte(args1), &parsed); err != nil {
+						t.Fatalf("invalid tool JSON %q: %v", args1, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestEdgeReview741HTTPCancelledSettlement(t *testing.T) {
+	cases := []struct {
+		name     string
+		output   bool
+		usage    string
+		wantReq  int64
+		wantCost float64
+		wantHold bool
+	}{
+		{"cancelNoOutput", false, `{"input_tokens":30000,"output_tokens":0,"total_tokens":30000}`, 1, 0.24, false},
+		{"deriveCancel", true, `{"output_tokens":100,"total_tokens":30100}`, 1, 0.244, false},
+		{"partialCancelHold", true, `{"output_tokens":100}`, 1, 0, true},
+		{"emptyCancelRelease", false, `null`, 0, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := nativeCreditServer(t, 7, availableWeeklyQuota)
+			s.Pool.UpdateCodexSeatHeadroom("acc-1", 0, true)
+			s.Pool.UpdateCodexSeatHeadroom("acc-2", 0, true)
+			d, err := s.Pool.CodexStore.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := *d.ByID("first")
+			floor := 9.00
+			if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				var frames []string
+				if tc.output {
+					frames = append(frames, `{"type":"response.output_text.delta","response_id":"resp_1","delta":"hello"}`)
+				}
+				frames = append(frames, `{"type":"response.cancelled","response":{"id":"resp_1","status":"cancelled","usage":`+tc.usage+`}}`)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + strings.Join(frames, "\n\ndata: ") + "\n\n"))}, nil
+			})
+			body := `{"model":"gpt-6.3-astra","input":"` + strings.Repeat(" a", 30000) + `"}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+s.APIKey)
+			req.Header.Set(HeaderAccount, a.Name)
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "response.cancelled") {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("cancelled turn retried: calls=%d, want 1", calls.Load())
+			}
+			ledger, held, err := s.Pool.snapshotCreditState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _ := ledger.Lookup(a)
+			if e.Requests != tc.wantReq {
+				t.Fatalf("requests=%d, want %d", e.Requests, tc.wantReq)
+			}
+			if tc.wantHold {
+				if math.Abs((e.MeteredUSD+held[a.ID])-0.50) > 1e-6 {
+					t.Fatalf("expected hold totaling 0.50, got metered=%.6f held=%.6f", e.MeteredUSD, held[a.ID])
+				}
+			} else if math.Abs(e.MeteredUSD-tc.wantCost) > 1e-6 || held[a.ID] != 0 {
+				t.Fatalf("got metered=%.6f held=%.6f, want cost=%.6f held=0", e.MeteredUSD, held[a.ID], tc.wantCost)
+			}
+		})
+	}
+}

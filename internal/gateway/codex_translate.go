@@ -277,57 +277,283 @@ type codexSSECallbacks struct {
 	onHeadroom  func(remainingPct int)
 }
 
+type sseMessageState struct {
+	id          string
+	outputIndex int
+	parts       map[int]string
+}
+
+type sseToolState struct {
+	idx         int
+	itemID      string
+	callID      string
+	outputIndex int
+	argsEmitted string
+}
+
+func optionalNonNegativeInt(m map[string]any, key string) int {
+	if v, ok := parseNonNegativeIntField(m, key); ok {
+		return v
+	}
+	return -1
+}
+
+// verifiedMissingSuffix returns the missing suffix of snapshot that strictly
+// extends emitted. If snapshot does not extend emitted, it returns ("", false)
+// so done/terminal reconciliation never replays or produces malformed output.
+func verifiedMissingSuffix(emitted, snapshot string) (string, bool) {
+	if snapshot == "" {
+		return "", false
+	}
+	if emitted == "" {
+		return snapshot, true
+	}
+	if strings.HasPrefix(snapshot, emitted) {
+		suffix := snapshot[len(emitted):]
+		return suffix, suffix != ""
+	}
+	return "", false
+}
+
+func canAdoptUnkeyedMessage(u *sseMessageState, item map[string]any) bool {
+	if u == nil {
+		return false
+	}
+	contentArr, ok := item["content"].([]any)
+	if !ok {
+		return len(u.parts) == 0
+	}
+	for ci, emitted := range u.parts {
+		if emitted == "" {
+			continue
+		}
+		if ci < 0 || ci >= len(contentArr) {
+			return false
+		}
+		pMap, ok := contentArr[ci].(map[string]any)
+		if !ok {
+			return false
+		}
+		txt, _ := pMap["text"].(string)
+		if !strings.HasPrefix(txt, emitted) {
+			return false
+		}
+	}
+	return true
+}
+
+func canAdoptUnkeyedTool(u *sseToolState, args string) bool {
+	if u == nil {
+		return false
+	}
+	if u.argsEmitted == "" {
+		return true
+	}
+	return strings.HasPrefix(args, u.argsEmitted)
+}
+
 func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (respID, finishReason string, usage *ChatCompletionUsage, err error) {
 	respID = initialID
-	sawAnyTextDelta := false
-	sawAnonymousTextDelta := false
-	sawAnonymousDoneMessage := false
-	textEmittedByItemID := make(map[string]bool)
-	nextToolIdx := 0
-	toolIdxByItemID := make(map[string]int)
-	toolIdxByCallID := make(map[string]int)
-	argsEmittedByIdx := make(map[int]bool)
 
-	emitMessageContent := func(item map[string]any) (bool, error) {
-		emitted := false
-		contentArr, ok := item["content"].([]any)
-		if !ok {
-			return false, nil
+	msgByID := make(map[string]*sseMessageState)
+	msgByOutputIdx := make(map[int]*sseMessageState)
+	var currentUnkeyedMsg *sseMessageState
+	var unkeyedMsgs []*sseMessageState
+
+	nextToolIdx := 0
+	toolByItemID := make(map[string]*sseToolState)
+	toolByCallID := make(map[string]*sseToolState)
+	toolByOutputIdx := make(map[int]*sseToolState)
+	var unkeyedTools []*sseToolState
+
+	bindMessage := func(m *sseMessageState, itemID string, outputIdx int) {
+		if itemID != "" {
+			if m.id == "" {
+				m.id = itemID
+			}
+			msgByID[itemID] = m
 		}
-		for _, rawPart := range contentArr {
-			if pMap, ok := rawPart.(map[string]any); ok {
-				if txt, ok := pMap["text"].(string); ok && txt != "" {
-					emitted = true
-					if err := cb.onText(respID, txt); err != nil {
-						return emitted, err
-					}
+		if outputIdx >= 0 {
+			if m.outputIndex < 0 {
+				m.outputIndex = outputIdx
+			}
+			msgByOutputIdx[outputIdx] = m
+		}
+	}
+
+	findOrCreateMessage := func(itemID string, outputIdx int, adoptItem map[string]any, finalizeUnkeyed bool) *sseMessageState {
+		var byID, byOut *sseMessageState
+		if itemID != "" {
+			byID = msgByID[itemID]
+		}
+		if outputIdx >= 0 {
+			byOut = msgByOutputIdx[outputIdx]
+		}
+		if byID != nil && byOut != nil && byID != byOut {
+			// Merge late-correlated anonymous output_index state into the ID state.
+			for ci, txt := range byOut.parts {
+				if txt != "" && byID.parts[ci] == "" {
+					byID.parts[ci] = txt
+				}
+			}
+			bindMessage(byID, itemID, outputIdx)
+			return byID
+		}
+		if byID != nil {
+			bindMessage(byID, itemID, outputIdx)
+			return byID
+		}
+		if byOut != nil {
+			bindMessage(byOut, itemID, outputIdx)
+			return byOut
+		}
+		if itemID == "" && outputIdx < 0 {
+			if currentUnkeyedMsg == nil {
+				currentUnkeyedMsg = &sseMessageState{outputIndex: -1, parts: make(map[int]string)}
+			}
+			m := currentUnkeyedMsg
+			if finalizeUnkeyed {
+				unkeyedMsgs = append(unkeyedMsgs, m)
+				currentUnkeyedMsg = nil
+			}
+			return m
+		}
+		if adoptItem != nil {
+			if currentUnkeyedMsg != nil && canAdoptUnkeyedMessage(currentUnkeyedMsg, adoptItem) {
+				u := currentUnkeyedMsg
+				currentUnkeyedMsg = nil
+				bindMessage(u, itemID, outputIdx)
+				return u
+			}
+			for i, u := range unkeyedMsgs {
+				if canAdoptUnkeyedMessage(u, adoptItem) {
+					unkeyedMsgs = append(unkeyedMsgs[:i], unkeyedMsgs[i+1:]...)
+					bindMessage(u, itemID, outputIdx)
+					return u
 				}
 			}
 		}
-		return emitted, nil
+		m := &sseMessageState{id: itemID, outputIndex: outputIdx, parts: make(map[int]string)}
+		bindMessage(m, itemID, outputIdx)
+		return m
 	}
 
-	lookupToolIdx := func(itemID, callID string) (int, bool) {
+	reconcileMessagePart := func(m *sseMessageState, contentIdx int, snapshot string) error {
+		if contentIdx < 0 {
+			contentIdx = 0
+		}
+		if suffix, ok := verifiedMissingSuffix(m.parts[contentIdx], snapshot); ok {
+			m.parts[contentIdx] += suffix
+			return cb.onText(respID, suffix)
+		}
+		return nil
+	}
+
+	reconcileMessageItem := func(m *sseMessageState, item map[string]any) error {
+		contentArr, ok := item["content"].([]any)
+		if !ok {
+			return nil
+		}
+		for ci, rawPart := range contentArr {
+			pMap, ok := rawPart.(map[string]any)
+			if !ok {
+				continue
+			}
+			txt, _ := pMap["text"].(string)
+			if txt == "" {
+				continue
+			}
+			if err := reconcileMessagePart(m, ci, txt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	bindTool := func(t *sseToolState, itemID, callID string, outputIdx int) {
 		if itemID != "" {
-			if idx, ok := toolIdxByItemID[itemID]; ok {
-				return idx, true
+			if t.itemID == "" {
+				t.itemID = itemID
+			}
+			toolByItemID[itemID] = t
+		}
+		if callID != "" {
+			if t.callID == "" {
+				t.callID = callID
+			}
+			toolByCallID[callID] = t
+		}
+		if outputIdx >= 0 {
+			if t.outputIndex < 0 {
+				t.outputIndex = outputIdx
+			}
+			toolByOutputIdx[outputIdx] = t
+		}
+	}
+
+	lookupTool := func(itemID, callID string, outputIdx int) *sseToolState {
+		if itemID != "" {
+			if t := toolByItemID[itemID]; t != nil {
+				bindTool(t, itemID, callID, outputIdx)
+				return t
 			}
 		}
 		if callID != "" {
-			if idx, ok := toolIdxByCallID[callID]; ok {
-				return idx, true
+			if t := toolByCallID[callID]; t != nil {
+				bindTool(t, itemID, callID, outputIdx)
+				return t
 			}
 		}
-		return 0, false
+		if outputIdx >= 0 {
+			if t := toolByOutputIdx[outputIdx]; t != nil {
+				bindTool(t, itemID, callID, outputIdx)
+				return t
+			}
+		}
+		return nil
 	}
 
-	recordToolIdx := func(itemID, callID string, idx int) {
-		if itemID != "" {
-			toolIdxByItemID[itemID] = idx
+	reconcileToolArgs := func(t *sseToolState, snapshot string) error {
+		if suffix, ok := verifiedMissingSuffix(t.argsEmitted, snapshot); ok {
+			t.argsEmitted += suffix
+			return cb.onToolArgs(respID, t.idx, suffix)
 		}
-		if callID != "" {
-			toolIdxByCallID[callID] = idx
+		return nil
+	}
+
+	ensureTool := func(itemID, callID, name string, outputIdx int, argsSnapshot string, allowAdopt bool) (*sseToolState, bool, error) {
+		effectiveCallID := callID
+		if effectiveCallID == "" {
+			effectiveCallID = itemID
 		}
+		if t := lookupTool(itemID, effectiveCallID, outputIdx); t != nil {
+			return t, false, nil
+		}
+		if allowAdopt {
+			for i, u := range unkeyedTools {
+				if canAdoptUnkeyedTool(u, argsSnapshot) {
+					unkeyedTools = append(unkeyedTools[:i], unkeyedTools[i+1:]...)
+					bindTool(u, itemID, effectiveCallID, outputIdx)
+					return u, false, nil
+				}
+			}
+		}
+		idx := nextToolIdx
+		nextToolIdx++
+		t := &sseToolState{
+			idx:         idx,
+			itemID:      itemID,
+			callID:      effectiveCallID,
+			outputIndex: outputIdx,
+		}
+		bindTool(t, itemID, effectiveCallID, outputIdx)
+		if itemID == "" && effectiveCallID == "" && outputIdx < 0 {
+			unkeyedTools = append(unkeyedTools, t)
+		}
+		if err := cb.onToolAdd(respID, idx, normalizeCallID(effectiveCallID), name); err != nil {
+			return nil, false, err
+		}
+		return t, true, nil
 	}
 
 	scanner := bufio.NewScanner(body)
@@ -363,14 +589,58 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 			}
 		case "response.output_text.delta":
 			if d, ok := ev["delta"].(string); ok && d != "" {
-				sawAnyTextDelta = true
-				if itemID, _ := ev["item_id"].(string); itemID != "" {
-					textEmittedByItemID[itemID] = true
-				} else {
-					sawAnonymousTextDelta = true
+				itemID, _ := ev["item_id"].(string)
+				outputIdx := optionalNonNegativeInt(ev, "output_index")
+				contentIdx := optionalNonNegativeInt(ev, "content_index")
+				if contentIdx < 0 {
+					contentIdx = 0
 				}
+				m := findOrCreateMessage(itemID, outputIdx, nil, false)
+				m.parts[contentIdx] += d
 				if err := cb.onText(respID, d); err != nil {
 					return respID, "", nil, err
+				}
+			}
+		case "response.output_text.done":
+			if txt, ok := ev["text"].(string); ok && txt != "" {
+				itemID, _ := ev["item_id"].(string)
+				outputIdx := optionalNonNegativeInt(ev, "output_index")
+				contentIdx := optionalNonNegativeInt(ev, "content_index")
+				if contentIdx < 0 {
+					contentIdx = 0
+				}
+				if (itemID != "" || outputIdx >= 0) && msgByID[itemID] == nil && msgByOutputIdx[outputIdx] == nil && currentUnkeyedMsg != nil {
+					if em := currentUnkeyedMsg.parts[contentIdx]; em != "" && strings.HasPrefix(txt, em) {
+						u := currentUnkeyedMsg
+						currentUnkeyedMsg = nil
+						bindMessage(u, itemID, outputIdx)
+					}
+				}
+				m := findOrCreateMessage(itemID, outputIdx, nil, false)
+				if err := reconcileMessagePart(m, contentIdx, txt); err != nil {
+					return respID, "", nil, err
+				}
+			}
+		case "response.content_part.done":
+			if part, ok := ev["part"].(map[string]any); ok {
+				if txt, ok := part["text"].(string); ok && txt != "" {
+					itemID, _ := ev["item_id"].(string)
+					outputIdx := optionalNonNegativeInt(ev, "output_index")
+					contentIdx := optionalNonNegativeInt(ev, "content_index")
+					if contentIdx < 0 {
+						contentIdx = 0
+					}
+					if (itemID != "" || outputIdx >= 0) && msgByID[itemID] == nil && msgByOutputIdx[outputIdx] == nil && currentUnkeyedMsg != nil {
+						if em := currentUnkeyedMsg.parts[contentIdx]; em != "" && strings.HasPrefix(txt, em) {
+							u := currentUnkeyedMsg
+							currentUnkeyedMsg = nil
+							bindMessage(u, itemID, outputIdx)
+						}
+					}
+					m := findOrCreateMessage(itemID, outputIdx, nil, false)
+					if err := reconcileMessagePart(m, contentIdx, txt); err != nil {
+						return respID, "", nil, err
+					}
 				}
 			}
 		case "response.output_item.added":
@@ -378,18 +648,19 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 			if !ok {
 				continue
 			}
-			if itemType, _ := item["type"].(string); itemType == "function_call" {
+			outputIdx := optionalNonNegativeInt(ev, "output_index")
+			switch itemType, _ := item["type"].(string); itemType {
+			case "function_call":
 				itemID, _ := item["id"].(string)
 				callID, _ := item["call_id"].(string)
-				if callID == "" {
-					callID = itemID
-				}
 				name, _ := item["name"].(string)
-				idx := nextToolIdx
-				nextToolIdx++
-				recordToolIdx(itemID, callID, idx)
-				if err := cb.onToolAdd(respID, idx, normalizeCallID(callID), name); err != nil {
+				if _, _, err := ensureTool(itemID, callID, name, outputIdx, "", false); err != nil {
 					return respID, "", nil, err
+				}
+			case "message":
+				itemID, _ := item["id"].(string)
+				if itemID != "" || outputIdx >= 0 {
+					_ = findOrCreateMessage(itemID, outputIdx, nil, false)
 				}
 			}
 		case "response.function_call_arguments.delta":
@@ -398,12 +669,29 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 				continue
 			}
 			itemID, _ := ev["item_id"].(string)
-			idx, ok := toolIdxByItemID[itemID]
-			if !ok {
+			callID, _ := ev["call_id"].(string)
+			outputIdx := optionalNonNegativeInt(ev, "output_index")
+			t := lookupTool(itemID, callID, outputIdx)
+			if t == nil {
 				continue
 			}
-			argsEmittedByIdx[idx] = true
-			if err := cb.onToolArgs(respID, idx, d); err != nil {
+			t.argsEmitted += d
+			if err := cb.onToolArgs(respID, t.idx, d); err != nil {
+				return respID, "", nil, err
+			}
+		case "response.function_call_arguments.done":
+			args, _ := ev["arguments"].(string)
+			if args == "" {
+				continue
+			}
+			itemID, _ := ev["item_id"].(string)
+			callID, _ := ev["call_id"].(string)
+			outputIdx := optionalNonNegativeInt(ev, "output_index")
+			t := lookupTool(itemID, callID, outputIdx)
+			if t == nil {
+				continue
+			}
+			if err := reconcileToolArgs(t, args); err != nil {
 				return respID, "", nil, err
 			}
 		case "response.output_item.done":
@@ -411,130 +699,96 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 			if !ok {
 				continue
 			}
-			itemType, _ := item["type"].(string)
-			if itemType == "function_call" {
+			outputIdx := optionalNonNegativeInt(ev, "output_index")
+			switch itemType, _ := item["type"].(string); itemType {
+			case "function_call":
 				itemID, _ := item["id"].(string)
 				callID, _ := item["call_id"].(string)
-				if callID == "" {
-					callID = itemID
-				}
+				name, _ := item["name"].(string)
 				args, _ := item["arguments"].(string)
-				if idx, ok := lookupToolIdx(itemID, callID); ok {
-					if args != "" && !argsEmittedByIdx[idx] {
-						argsEmittedByIdx[idx] = true
-						if err := cb.onToolArgs(respID, idx, args); err != nil {
-							return respID, "", nil, err
-						}
-					}
-				} else {
-					name, _ := item["name"].(string)
-					idx := nextToolIdx
-					nextToolIdx++
-					recordToolIdx(itemID, callID, idx)
-					if err := cb.onToolAdd(respID, idx, normalizeCallID(callID), name); err != nil {
-						return respID, "", nil, err
-					}
-					if args != "" {
-						argsEmittedByIdx[idx] = true
-						if err := cb.onToolArgs(respID, idx, args); err != nil {
-							return respID, "", nil, err
-						}
-					}
+				t, _, err := ensureTool(itemID, callID, name, outputIdx, args, true)
+				if err != nil {
+					return respID, "", nil, err
 				}
-			} else if itemType == "message" {
+				if err := reconcileToolArgs(t, args); err != nil {
+					return respID, "", nil, err
+				}
+			case "message":
 				itemID, _ := item["id"].(string)
-				if itemID != "" {
-					if !textEmittedByItemID[itemID] && !sawAnonymousTextDelta {
-						emitted, err := emitMessageContent(item)
-						if err != nil {
-							return respID, "", nil, err
+				var m *sseMessageState
+				if itemID == "" && outputIdx < 0 {
+					if currentUnkeyedMsg != nil && canAdoptUnkeyedMessage(currentUnkeyedMsg, item) {
+						m = currentUnkeyedMsg
+						currentUnkeyedMsg = nil
+					} else {
+						if currentUnkeyedMsg != nil {
+							unkeyedMsgs = append(unkeyedMsgs, currentUnkeyedMsg)
+							currentUnkeyedMsg = nil
 						}
-						if emitted {
-							textEmittedByItemID[itemID] = true
-						}
+						m = &sseMessageState{outputIndex: -1, parts: make(map[int]string)}
 					}
-				} else if !sawAnyTextDelta {
-					emitted, err := emitMessageContent(item)
-					if err != nil {
-						return respID, "", nil, err
-					}
-					if emitted {
-						sawAnonymousDoneMessage = true
-					}
+					unkeyedMsgs = append(unkeyedMsgs, m)
+				} else {
+					m = findOrCreateMessage(itemID, outputIdx, item, false)
+				}
+				if err := reconcileMessageItem(m, item); err != nil {
+					return respID, "", nil, err
 				}
 			}
+		case "response.cancelled", "response.canceled":
+			var u *ChatCompletionUsage
+			if respObj, ok := ev["response"].(map[string]any); ok {
+				u = parseResponsesUsage(respObj["usage"])
+			} else if ev["usage"] != nil {
+				u = parseResponsesUsage(ev["usage"])
+			}
+			return respID, "", u, &codexFailure{
+				status:    http.StatusRequestTimeout,
+				retryable: false,
+				benign:    true,
+				usage:     u,
+				message:   "Codex response cancelled",
+			}
 		case "response.completed", "response.incomplete":
+			if currentUnkeyedMsg != nil {
+				unkeyedMsgs = append(unkeyedMsgs, currentUnkeyedMsg)
+				currentUnkeyedMsg = nil
+			}
 			finish := "stop"
 			if evType == "response.incomplete" {
 				finish = "length"
 			} else if nextToolIdx > 0 {
 				finish = "tool_calls"
 			}
-			hadPreTerminalAnonymousText := sawAnyTextDelta || sawAnonymousDoneMessage
-			hadPreTerminalTools := nextToolIdx > 0
 			var u *ChatCompletionUsage
 			if respObj, ok := ev["response"].(map[string]any); ok {
 				if outputArr, ok := respObj["output"].([]any); ok {
-					for _, rawItem := range outputArr {
+					for oi, rawItem := range outputArr {
 						item, ok := rawItem.(map[string]any)
 						if !ok {
 							continue
 						}
-						itemType, _ := item["type"].(string)
-						switch itemType {
+						switch itemType, _ := item["type"].(string); itemType {
 						case "message":
 							itemID, _ := item["id"].(string)
-							if itemID != "" {
-								if textEmittedByItemID[itemID] || sawAnonymousTextDelta {
-									continue
-								}
-								emitted, err := emitMessageContent(item)
-								if err != nil {
-									return respID, "", nil, err
-								}
-								if emitted {
-									textEmittedByItemID[itemID] = true
-								}
-							} else if !hadPreTerminalAnonymousText {
-								if _, err := emitMessageContent(item); err != nil {
-									return respID, "", nil, err
-								}
+							m := findOrCreateMessage(itemID, oi, item, false)
+							if err := reconcileMessageItem(m, item); err != nil {
+								return respID, "", nil, err
 							}
 						case "function_call":
 							itemID, _ := item["id"].(string)
 							callID, _ := item["call_id"].(string)
-							effectiveCallID := callID
-							if effectiveCallID == "" {
-								effectiveCallID = itemID
-							}
-							args, _ := item["arguments"].(string)
-							if idx, ok := lookupToolIdx(itemID, effectiveCallID); ok {
-								if args != "" && !argsEmittedByIdx[idx] {
-									argsEmittedByIdx[idx] = true
-									if err := cb.onToolArgs(respID, idx, args); err != nil {
-										return respID, "", nil, err
-									}
-								}
-								continue
-							}
-							if itemID == "" && callID == "" && hadPreTerminalTools {
-								continue
-							}
 							name, _ := item["name"].(string)
-							idx := nextToolIdx
-							nextToolIdx++
-							recordToolIdx(itemID, effectiveCallID, idx)
-							if err := cb.onToolAdd(respID, idx, normalizeCallID(effectiveCallID), name); err != nil {
+							args, _ := item["arguments"].(string)
+							t, added, err := ensureTool(itemID, callID, name, oi, args, true)
+							if err != nil {
 								return respID, "", nil, err
 							}
-							if args != "" {
-								argsEmittedByIdx[idx] = true
-								if err := cb.onToolArgs(respID, idx, args); err != nil {
-									return respID, "", nil, err
-								}
-							}
-							if evType == "response.completed" {
+							if added && evType == "response.completed" {
 								finish = "tool_calls"
+							}
+							if err := reconcileToolArgs(t, args); err != nil {
+								return respID, "", nil, err
 							}
 						}
 					}
