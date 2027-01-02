@@ -24,7 +24,15 @@ const (
 )
 
 func (a StoredAccount) IsRelay() bool {
-	return a.AuthMode == AuthModeAPIKey && strings.TrimSpace(a.AuthData.BaseURL) != ""
+	if a.AuthMode != AuthModeAPIKey {
+		return false
+	}
+	raw := strings.TrimSpace(a.AuthData.BaseURL)
+	if raw == "" {
+		return false
+	}
+	_, err := NormalizeRelayBaseURL(raw)
+	return err == nil
 }
 
 func (a StoredAccount) RelayBaseURL() string {
@@ -95,7 +103,7 @@ func NormalizeRelayBaseURL(raw string) (string, error) {
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("relay base_url must use http or https (got %q)", u.Scheme)
 	}
-	host := strings.TrimSpace(u.Hostname())
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" || strings.TrimSpace(u.Host) == "" {
 		return "", errors.New("relay base_url must include a host")
 	}
@@ -105,7 +113,8 @@ func NormalizeRelayBaseURL(raw string) (string, error) {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("relay base_url must not contain query parameters or fragments")
 	}
-	if strings.EqualFold(host, "api.openai.com") || strings.EqualFold(host, "chatgpt.com") {
+	if host == "api.openai.com" || host == "chatgpt.com" ||
+		strings.HasSuffix(host, ".openai.com") || strings.HasSuffix(host, ".chatgpt.com") {
 		return "", fmt.Errorf("official OpenAI host %q must use a standard api_key account, not a relay", host)
 	}
 	u.Scheme = scheme

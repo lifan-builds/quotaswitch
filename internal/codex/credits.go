@@ -6,6 +6,9 @@ package codex
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,27 +71,28 @@ type CreditLedger struct {
 }
 
 type CreditEntry struct {
-	AccountID            string     `json:"account_id"`
-	Alias                string     `json:"alias,omitempty"`
-	GrantUSD             float64    `json:"grant_usd"`
-	CustomSafetyFloorUSD *float64   `json:"safety_floor_usd,omitempty"`
-	BaselineUsedUSD      float64    `json:"baseline_used_usd"`
-	MeteredUSD           float64    `json:"metered_usd"`
-	FirstMeteredUnix     int64      `json:"first_metered_unix,omitempty"`
-	Requests             int64      `json:"requests"`
-	InputTokens          int64      `json:"input_tokens"`
-	CachedTokens         int64      `json:"cached_tokens"`
-	OutputTokens         int64      `json:"output_tokens"`
-	EmbeddingTokens      int64      `json:"embedding_tokens,omitempty"`
-	Images               int64      `json:"images,omitempty"`
-	AudioChars           int64      `json:"audio_chars,omitempty"`
-	Exhausted            bool       `json:"exhausted,omitempty"`
-	CardOnFile           bool       `json:"card_on_file,omitempty"`
-	NoCardVerified       bool       `json:"no_card_verified,omitempty"`
-	NoCardVerifiedAt     *time.Time `json:"no_card_verified_at,omitempty"`
-	LastModel            string     `json:"last_model,omitempty"`
-	LastSyncedAt         *time.Time `json:"last_synced_at,omitempty"`
-	UpdatedAt            time.Time  `json:"updated_at"`
+	AccountID              string     `json:"account_id"`
+	Alias                  string     `json:"alias,omitempty"`
+	GrantUSD               float64    `json:"grant_usd"`
+	CustomSafetyFloorUSD   *float64   `json:"safety_floor_usd,omitempty"`
+	BaselineUsedUSD        float64    `json:"baseline_used_usd"`
+	MeteredUSD             float64    `json:"metered_usd"`
+	FirstMeteredUnix       int64      `json:"first_metered_unix,omitempty"`
+	Requests               int64      `json:"requests"`
+	InputTokens            int64      `json:"input_tokens"`
+	CachedTokens           int64      `json:"cached_tokens"`
+	OutputTokens           int64      `json:"output_tokens"`
+	EmbeddingTokens        int64      `json:"embedding_tokens,omitempty"`
+	Images                 int64      `json:"images,omitempty"`
+	AudioChars             int64      `json:"audio_chars,omitempty"`
+	Exhausted              bool       `json:"exhausted,omitempty"`
+	CardOnFile             bool       `json:"card_on_file,omitempty"`
+	NoCardVerified         bool       `json:"no_card_verified,omitempty"`
+	NoCardVerifiedAt       *time.Time `json:"no_card_verified_at,omitempty"`
+	NoCardVerifiedIdentity string     `json:"no_card_verified_identity,omitempty"`
+	LastModel              string     `json:"last_model,omitempty"`
+	LastSyncedAt           *time.Time `json:"last_synced_at,omitempty"`
+	UpdatedAt              time.Time  `json:"updated_at"`
 }
 
 type CreditCallDelta struct {
@@ -115,15 +119,78 @@ type CreditCalibration struct {
 	Synced         bool
 }
 
+// NoCardProofIdentity returns a non-secret SHA-256 fingerprint binding an
+// official OpenAI API account's no-card proof to its billing organization
+// (AuthData.AccountID) and credential (AuthData.Key). Returns "" when the
+// account is not an official API-key account with a non-empty key.
+func (a StoredAccount) NoCardProofIdentity() string {
+	if a.AuthMode != AuthModeAPIKey || a.IsRelay() || a.AuthData.Key == nil {
+		return ""
+	}
+	key := strings.TrimSpace(*a.AuthData.Key)
+	if key == "" {
+		return ""
+	}
+	org := ""
+	if a.AuthData.AccountID != nil {
+		org = strings.ToLower(strings.TrimSpace(*a.AuthData.AccountID))
+	}
+	sum := sha256.Sum256([]byte("no-card-v1\x00" + org + "\x00" + key))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// NoCardProofMatches reports whether this ledger entry's no-card proof is
+// bound to acct's current billing organization and API key identity.
+func (e CreditEntry) NoCardProofMatches(acct StoredAccount) bool {
+	want := acct.NoCardProofIdentity()
+	got := strings.TrimSpace(e.NoCardVerifiedIdentity)
+	if want == "" || got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+// ConflictingOfficialAPIKeyIDs quarantines non-expired official API-key
+// accounts that share an OpenAI organization ID or API key, because separate
+// ledger rows for one billing org cannot enforce an independent safety floor.
+func ConflictingOfficialAPIKeyIDs(accounts []StoredAccount, now time.Time) map[string]bool {
+	owners := make(map[string]string)
+	conflicts := make(map[string]bool)
+	for _, a := range accounts {
+		if a.AuthMode != AuthModeAPIKey || a.IsRelay() || (a.SubscriptionExpiresAt != nil && !a.SubscriptionExpiresAt.After(now)) {
+			continue
+		}
+		var keys []string
+		if a.AuthData.AccountID != nil {
+			if id := strings.ToLower(strings.TrimSpace(*a.AuthData.AccountID)); id != "" {
+				keys = append(keys, "org:"+id)
+			}
+		}
+		if a.AuthData.Key != nil {
+			if key := strings.TrimSpace(*a.AuthData.Key); key != "" {
+				keys = append(keys, "key:"+key)
+			}
+		}
+		for _, k := range keys {
+			if other, exists := owners[k]; exists && other != a.ID {
+				conflicts[a.ID] = true
+				conflicts[other] = true
+			}
+			owners[k] = a.ID
+		}
+	}
+	return conflicts
+}
+
 // OfficialFreeCreditAllowed reports whether an API-key account may spend
 // automated gateway traffic. Third-party relays are explicitly distinguished;
 // official OpenAI API orgs fail closed unless CardOnFile is false and a fresh
-// NoCardVerified proof within CreditNoCardProofTTL is recorded.
+// identity-bound NoCardVerified proof within CreditNoCardProofTTL is recorded.
 func (e CreditEntry) OfficialFreeCreditAllowed(acct StoredAccount, now time.Time) bool {
 	if acct.IsRelay() {
 		return true
 	}
-	if e.CardOnFile || !e.NoCardVerified || e.NoCardVerifiedAt == nil {
+	if e.CardOnFile || !e.NoCardVerified || e.NoCardVerifiedAt == nil || !e.NoCardProofMatches(acct) {
 		return false
 	}
 	if e.NoCardVerifiedAt.After(now.Add(time.Minute)) {
@@ -176,7 +243,7 @@ func (e CreditEntry) EffectiveSafetyFloorUSD(acct StoredAccount) float64 {
 	if e.GrantUSD <= 0 {
 		return 0
 	}
-	if !acct.IsRelay() && (e.CardOnFile || !e.NoCardVerified || e.NoCardVerifiedAt == nil) {
+	if !acct.IsRelay() && (e.CardOnFile || !e.NoCardVerified || e.NoCardVerifiedAt == nil || !e.NoCardProofMatches(acct)) {
 		minFloor := CreditSafetyFloorForGrant(e.GrantUSD)
 		if e.CustomSafetyFloorUSD != nil && *e.CustomSafetyFloorUSD > minFloor {
 			return math.Min(e.GrantUSD, *e.CustomSafetyFloorUSD)
@@ -531,6 +598,7 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 		if entry.CardOnFile {
 			entry.NoCardVerified = false
 			entry.NoCardVerifiedAt = nil
+			entry.NoCardVerifiedIdentity = ""
 		}
 	}
 	if cal.NoCardVerified != nil {
@@ -541,13 +609,23 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 			if entry.CardOnFile {
 				return CreditEntry{}, errors.New("cannot verify no-card billing while card_on_file is true")
 			}
+			proofID := acct.NoCardProofIdentity()
+			if proofID == "" {
+				return CreditEntry{}, errors.New("cannot verify no-card billing without an official API key")
+			}
 			vts := now.UTC()
 			entry.NoCardVerified = true
 			entry.NoCardVerifiedAt = &vts
+			entry.NoCardVerifiedIdentity = proofID
 		} else {
 			entry.NoCardVerified = false
 			entry.NoCardVerifiedAt = nil
+			entry.NoCardVerifiedIdentity = ""
 		}
+	} else if !acct.IsRelay() && entry.NoCardVerified && !entry.NoCardProofMatches(acct) {
+		entry.NoCardVerified = false
+		entry.NoCardVerifiedAt = nil
+		entry.NoCardVerifiedIdentity = ""
 	}
 	if cal.SafetyFloorUSD != nil {
 		if *cal.SafetyFloorUSD < 0 {

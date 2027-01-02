@@ -365,17 +365,17 @@ func codexExplicitRetryWait(now time.Time, err error) (time.Duration, bool) {
 	if !errors.As(err, &failure) {
 		return 0, false
 	}
-	if n, e := strconv.ParseInt(strings.TrimSpace(failure.retryAfter), 10, 64); e == nil && n > 0 && n <= int64(maxWait/time.Second) {
-		return time.Duration(n) * time.Second, true
-	}
-	if date, e := http.ParseTime(strings.TrimSpace(failure.retryAfter)); e == nil && date.After(now) && date.Sub(now) <= maxWait {
-		return date.Sub(now), true
-	}
 	if at := time.Unix(int64(failure.resetsAt), 0); at.After(now) && at.Sub(now) <= maxWait {
 		return at.Sub(now), true
 	}
 	if n := failure.resetsIn; n > 0 && n <= maxWait.Seconds() {
 		return time.Duration(n * float64(time.Second)), true
+	}
+	if n, e := strconv.ParseInt(strings.TrimSpace(failure.retryAfter), 10, 64); e == nil && n > 0 && n <= int64(maxWait/time.Second) {
+		return time.Duration(n) * time.Second, true
+	}
+	if date, e := http.ParseTime(strings.TrimSpace(failure.retryAfter)); e == nil && date.After(now) && date.Sub(now) <= maxWait {
+		return date.Sub(now), true
 	}
 	return 0, false
 }

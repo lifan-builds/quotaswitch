@@ -527,12 +527,13 @@ func TestFirstRoutingSummaryAfterLiveAPIKeyImport(t *testing.T) {
 	for _, path := range []string{"/v1/routing", "/healthz"} {
 		t.Run(path, func(t *testing.T) {
 			store := codex.NewStore(t.TempDir(), t.TempDir())
+			key := "fixture"
+			liveAcct := codex.StoredAccount{AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Key: &key}}
 			verifiedAt := time.Now().UTC().Format(time.RFC3339)
-			if err := os.WriteFile(store.CreditLedgerPath(), []byte(`{"version":1,"accounts":{"API Key account":{"grant_usd":25,"no_card_verified":true,"no_card_verified_at":"`+verifiedAt+`"}}}`), 0600); err != nil {
+			if err := os.WriteFile(store.CreditLedgerPath(), []byte(`{"version":1,"accounts":{"API Key account":{"grant_usd":25,"no_card_verified":true,"no_card_verified_at":"`+verifiedAt+`","no_card_verified_identity":"`+liveAcct.NoCardProofIdentity()+`"}}}`), 0600); err != nil {
 				t.Fatal(err)
 			}
-			key := "fixture"
-			if err := store.WriteLiveAuth(codex.StoredAccount{AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Key: &key}}, time.Now()); err != nil {
+			if err := store.WriteLiveAuth(liveAcct, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			srv := NewServer(NewPool(store, nil, nil, nil), store.CodexHome, "fixture")

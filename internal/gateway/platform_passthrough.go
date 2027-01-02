@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -101,12 +102,21 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 
 	var lastStatus int
 	var lastErr error
+	var lastRetryAfter time.Duration
 	var skippedForCredit bool
 	for i := range candidates {
 		if r.Context().Err() != nil {
 			return
 		}
 		cand := candidates[i]
+		if rem := s.Pool.codexRateLimitRemaining(cand.ID, s.Pool.now()); rem > 0 {
+			lastStatus = http.StatusTooManyRequests
+			lastErr = errors.New("API key account is cooling down after Retry-After rate limit")
+			if lastRetryAfter == 0 || rem < lastRetryAfter {
+				lastRetryAfter = rem
+			}
+			continue
+		}
 		var creditRes *creditReservation
 		if r.Method == http.MethodPost {
 			var ok bool
@@ -140,7 +150,9 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 			}
 			for k, vals := range r.Header {
 				lk := strings.ToLower(k)
-				if lk == "authorization" || lk == "x-api-key" || lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "x-quotaswitch-") {
+				if lk == "authorization" || lk == "x-api-key" || lk == "host" || lk == "content-length" ||
+					lk == "openai-organization" || lk == "openai-project" ||
+					strings.HasPrefix(lk, "x-quotaswitch-") {
 					continue
 				}
 				for _, v := range vals {
@@ -160,7 +172,7 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 					return true
 				}
 				redactedErr := codex.RedactError(doErr, cand.APIKey)
-				if creatingJob || acctFilter != "" {
+				if r.Method == http.MethodPost || creatingJob || acctFilter != "" {
 					setQuotaswitchHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name)
 					writeOpenAIError(w, http.StatusBadGateway, "upstream_error", redactedErr.Error())
 					return true
@@ -200,8 +212,7 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 						(resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && isCodexTrueExhaustion(failure))
 				}
 				if isCodexTransientThrottle(resp.StatusCode, failure) {
-					d := s.Pool.transientThrottleCooldown(cand.ID, s.Pool.now(), failure)
-					s.Pool.MarkCooldown(BackendCodex, cand.ID, d)
+					s.Pool.recordCodexShortCooldown(cand.ID, s.Pool.now(), failure)
 					if acctFilter == "" && retry {
 						return false
 					}
@@ -210,6 +221,9 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 					return false
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+					w.Header().Set("Retry-After", ra)
+				}
 				setQuotaswitchRouteHeaders(w, "openai-api-key", cand.DisplayName, cand.Account.Name, authHeaderValueForAccount(cand.Account), "", "")
 				w.WriteHeader(resp.StatusCode)
 				_, _ = w.Write([]byte(codex.RedactSecret(string(errBytes), cand.APIKey)))
@@ -259,6 +273,11 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 
 	if lastErr == nil && skippedForCredit {
 		writeOpenAIError(w, http.StatusTooManyRequests, "credit_balance_exhausted", ErrAPIKeyCreditsExhausted.Error())
+		return
+	}
+	if lastStatus == http.StatusTooManyRequests && lastRetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(lastRetryAfter.Seconds()))))
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", lastErr.Error())
 		return
 	}
 	writeOpenAIError(w, nonZeroStatus(lastStatus, http.StatusTooManyRequests), "quota_exhausted", fmt.Sprintf("OpenAI API key pool exhausted: %v", lastErr))

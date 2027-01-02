@@ -4,9 +4,11 @@
 package gateway
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1102,4 +1104,554 @@ func TestLead745WeeklyOnlySeatMissingFiveHourClassification(t *testing.T) {
 	if pool.isCodexTransientRateLimited("seat-weekly", now) || pool.isCoolingDown(BackendCodex, "seat-weekly", now) {
 		t.Fatal("benign 60m WS close applied cooldown to weekly-only seat")
 	}
+}
+
+func TestReview741NoCardIdentityRelayAndPlatformGuards(t *testing.T) {
+	t.Run("identity_binding_and_stale_ws_credential", func(t *testing.T) {
+		for _, mode := range []string{"key", "org", "removed", "reverified_new_key_blocks_old_ws", "alias"} {
+			t.Run(mode, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				p := s.Pool
+				d, err := p.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := d.ByID("first")
+				old := *a
+				v := "synthetic-replacement"
+				switch mode {
+				case "key", "reverified_new_key_blocks_old_ws":
+					a.AuthData.Key = &v
+				case "org":
+					a.AuthData.AccountID = &v
+				case "alias":
+					a.Name = v
+				case "removed":
+					var kept []codex.StoredAccount
+					for _, row := range d.Accounts {
+						if row.ID != old.ID {
+							kept = append(kept, row)
+						}
+					}
+					d.Accounts = kept
+				}
+				if err := p.CodexStore.Save(d); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "reverified_new_key_blocks_old_ws" {
+					noCard := true
+					if _, err := p.CodexStore.CalibrateCredit(*a, codex.CreditCalibration{NoCardVerified: &noCard}, p.now()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				candidates, _ := p.OpenAIAPIKeyCandidatesWithReserve("first", 0.5)
+				r, allowed := p.reserveAPIKeyCredit(old, 0.5, true)
+				defer r.Release()
+				wantOldAllowed := mode == "alias"
+				if allowed != wantOldAllowed {
+					t.Fatalf("mode=%s old WS credential allowed=%v, want %v", mode, allowed, wantOldAllowed)
+				}
+				if (mode == "key" || mode == "org" || mode == "removed") && len(candidates) != 0 {
+					t.Fatalf("mode=%s pinned candidates=%d, want 0", mode, len(candidates))
+				}
+				if mode == "reverified_new_key_blocks_old_ws" && len(candidates) != 1 {
+					t.Fatalf("reverified replacement key should be selectable as fresh candidate, got %d", len(candidates))
+				}
+			})
+		}
+	})
+
+	t.Run("official_hosts_never_exempted_as_relay", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			base      string
+			wantAllow bool
+		}{
+			{"stored_official", "https://api.openai.com/v1", false},
+			{"qualified_official_dot", "https://api.openai.com./v1", false},
+			{"real_relay", "https://relay.invalid/v1", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				p := s.Pool
+				d, err := p.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := d.ByID("unknown")
+				a.AuthData.BaseURL = tc.base
+				if err := p.CodexStore.Save(d); err != nil {
+					t.Fatal(err)
+				}
+				cands, _ := p.OpenAIAPIKeyCandidatesWithReserve(a.ID, 0.05)
+				r, ok := p.reserveAPIKeyCredit(*a, 0.05, false)
+				defer r.Release()
+				if (ok && len(cands) > 0) != tc.wantAllow {
+					t.Fatalf("%s: allowed=%t cands=%d, wantAllow=%t", tc.name, ok, len(cands), tc.wantAllow)
+				}
+			})
+		}
+	})
+
+	t.Run("platform_transport_no_failover_org_stripped_retry_after_honored", func(t *testing.T) {
+		for _, mode := range []string{"transport", "orgHeader", "rateLimit"} {
+			t.Run(mode, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				calls := 0
+				s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if mode == "transport" {
+						return nil, io.ErrClosedPipe
+					}
+					if mode == "orgHeader" && (r.Header.Get("OpenAI-Organization") != "" || r.Header.Get("OpenAI-Project") != "") {
+						t.Errorf("forwarded billing override headers org=%q proj=%q", r.Header.Get("OpenAI-Organization"), r.Header.Get("OpenAI-Project"))
+					}
+					if mode == "rateLimit" {
+						return &http.Response{
+							StatusCode: http.StatusTooManyRequests,
+							Header:     http.Header{"Retry-After": {"38"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"rate_limit_exceeded"}}`)),
+						}, nil
+					}
+					return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"usage":{"prompt_tokens":10}}`))}, nil
+				})
+				run := func() *httptest.ResponseRecorder {
+					req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hi"}`))
+					req.Header.Set("Authorization", "Bearer "+s.APIKey)
+					req.Header.Set("OpenAI-Organization", "org-caller")
+					req.Header.Set("OpenAI-Project", "proj-caller")
+					if mode != "transport" {
+						req.Header.Set(HeaderAccount, "first")
+					}
+					rec := httptest.NewRecorder()
+					s.ServeHTTP(rec, req)
+					return rec
+				}
+				rec1 := run()
+				if mode == "rateLimit" {
+					rec2 := run()
+					if rec2.Code != http.StatusTooManyRequests || rec2.Header().Get("Retry-After") == "" {
+						t.Fatalf("second pinned call during Retry-After: status=%d retry-after=%q", rec2.Code, rec2.Header().Get("Retry-After"))
+					}
+				}
+				if mode == "transport" && rec1.Code != http.StatusBadGateway {
+					t.Fatalf("transport error status=%d, want 502", rec1.Code)
+				}
+				if calls != 1 {
+					t.Fatalf("mode=%s upstream calls=%d, want 1", mode, calls)
+				}
+			})
+		}
+	})
+}
+
+func TestReview741WSOverlappingBinaryDisconnectAndOAuthGuards(t *testing.T) {
+	t.Run("overlapping_out_of_order_duplicate_and_partial_error", func(t *testing.T) {
+		s := nativeCreditServer(t, 7, availableWeeklyQuota)
+		p := s.Pool
+		p.UpdateCodexSeatHeadroom("acc-1", 0, true)
+		p.UpdateCodexSeatHeadroom("acc-2", 0, true)
+		d, err := p.CodexStore.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := *d.ByID("first")
+		floor := 8.55 // 9.55 grant -> exactly $1.00 usable = 2 independent $0.50 reserves
+		if _, err := p.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, p.now()); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		bothArrived := make(chan struct{})
+		releaseReplies := make(chan struct{})
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := nativeCodexWSUpgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			_ = ws.SetReadDeadline(time.Now().Add(4 * time.Second))
+			for i := 0; i < 2; i++ {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+				calls.Add(1)
+			}
+			close(bothArrived)
+			<-releaseReplies
+			// Bind resp_1 and resp_2, complete resp_2 FIRST, send duplicate resp_2, then fail resp_1 with partial usage.
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_1"}}`))
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_2"}}`))
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_2","usage":{"input_tokens":100,"output_tokens":50}}}`))
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_2","usage":{"input_tokens":100,"output_tokens":50}}}`))
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.failed","response":{"id":"resp_1","error":{"code":"server_error"},"usage":{"input_tokens":40,"output_tokens":10}}}`))
+			// Now accept sequential Turn 3 after Turn 1 & 2 settled.
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+			calls.Add(1)
+			_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_3","usage":{"input_tokens":20,"output_tokens":5}}}`))
+		}))
+		defer up.Close()
+		s.CodexResponsesURL = up.URL
+		gw := httptest.NewServer(s)
+		defer gw.Close()
+
+		c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http")+nativeCodexPath+"/responses", http.Header{"Authorization": {"Bearer test-token-1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(4 * time.Second))
+
+		// Send 3 overlapping creates: first 2 admitted, 3rd denied without releasing 1 or 2!
+		for i := 0; i < 3; i++ {
+			if err := c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","input":"turn"}`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		<-bothArrived
+		_, errFrame, err := c.ReadMessage()
+		if err != nil || !strings.Contains(string(errFrame), "credit_balance_exhausted") {
+			t.Fatalf("3rd overlapping create expected credit_balance_exhausted, got (%q, %v)", string(errFrame), err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("upstream calls during overlap = %d, want 2", calls.Load())
+		}
+		close(releaseReplies)
+		// Drain the 5 server events (2 created, 2 completed for resp_2, 1 failed for resp_1).
+		for i := 0; i < 5; i++ {
+			if _, _, err := c.ReadMessage(); err != nil {
+				t.Fatalf("read event %d: %v", i, err)
+			}
+		}
+		// Sequential Turn 3 must now succeed on the same tunnel.
+		if err := c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","input":"turn3"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_, msg3, err := c.ReadMessage()
+		if err != nil || !strings.Contains(string(msg3), "resp_3") {
+			t.Fatalf("turn 3 read = (%q, %v)", string(msg3), err)
+		}
+		_ = c.Close()
+
+		ledger, err := p.CodexStore.LoadCreditLedger()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, _ := ledger.Lookup(a)
+		if calls.Load() != 3 || e.Requests != 3 || e.InputTokens != 160 || e.OutputTokens != 65 {
+			t.Fatalf("exact-once metering mismatch: calls=%d entry=%+v", calls.Load(), e)
+		}
+	})
+
+	t.Run("binary_non_json_and_floor_and_disconnect_after_output", func(t *testing.T) {
+		for _, mode := range []string{"binaryFloor", "binaryOpaque", "disconnectedAfterOutput"} {
+			t.Run(mode, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				p := s.Pool
+				p.UpdateCodexSeatHeadroom("acc-1", 0, true)
+				p.UpdateCodexSeatHeadroom("acc-2", 0, true)
+				d, err := p.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := *d.ByID("first")
+				f := 9.05
+				if _, err := p.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &f}, p.now()); err != nil {
+					t.Fatal(err)
+				}
+				var calls atomic.Int32
+				up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ws, err := nativeCodexWSUpgrader.Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer ws.Close()
+					_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+					if _, _, err := ws.ReadMessage(); err != nil {
+						return
+					}
+					calls.Add(1)
+					if mode == "disconnectedAfterOutput" {
+						_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.output_text.delta","delta":"hello world"}`))
+						return
+					}
+				}))
+				defer up.Close()
+				s.CodexResponsesURL = up.URL
+				gw := httptest.NewServer(s)
+				defer gw.Close()
+				c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http")+nativeCodexPath+"/responses", http.Header{"Authorization": {"Bearer test-token-1"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				switch mode {
+				case "binaryFloor":
+					fHigh := 9.55
+					if _, err := p.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &fHigh}, p.now()); err != nil {
+						t.Fatal(err)
+					}
+					_ = c.WriteMessage(websocket.BinaryMessage, []byte(`{"type":"response.create","input":"hello"}`))
+				case "binaryOpaque":
+					_ = c.WriteMessage(websocket.BinaryMessage, []byte{0x00, 0xff, 0x01, 0x02})
+				case "disconnectedAfterOutput":
+					_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","input":"hello"}`))
+				}
+				for {
+					if _, _, err := c.ReadMessage(); err != nil {
+						break
+					}
+				}
+				ledger, err := p.CodexStore.LoadCreditLedger()
+				if err != nil {
+					t.Fatal(err)
+				}
+				e, _ := ledger.Lookup(a)
+				if mode == "disconnectedAfterOutput" {
+					if calls.Load() != 1 || e.Requests != 1 || e.OutputTokens == 0 || e.MeteredUSD <= 0 {
+						t.Fatalf("disconnectedAfterOutput: calls=%d entry=%+v", calls.Load(), e)
+					}
+				} else if calls.Load() != 0 || e.Requests != 0 {
+					t.Fatalf("%s: calls=%d requests=%d, want 0", mode, calls.Load(), e.Requests)
+				}
+			})
+		}
+	})
+
+	t.Run("oauth_throttled_benched_mid_tunnel_and_mixed_reset_precedence", func(t *testing.T) {
+		for _, mode := range []string{"throttled", "benchDuringTunnel", "mixedReset"} {
+			t.Run(mode, func(t *testing.T) {
+				now := time.Now().UTC()
+				var calls atomic.Int32
+				s, p, _ := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+					c, err := nativeCodexWSUpgrader.Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer c.Close()
+					if _, _, err := c.ReadMessage(); err == nil {
+						calls.Add(1)
+						_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"a"}}`))
+					}
+				})
+				p.MarkCodexBenched("seat-b", time.Hour)
+				cand, err := p.CodexCandidatesWithMode("seat-a", "oauth")
+				if err != nil {
+					t.Fatal(err)
+				}
+				fail := &codexFailure{message: "usage_limit_reached", status: 429, exhausted: true, resetsIn: 1500, retryAfter: "10"}
+				if mode == "mixedReset" {
+					s.coolCodexCandidate(cand[0], 429, fail)
+					until, _ := p.CodexBenchedUntil("seat-a")
+					if until.Sub(now) != 1500*time.Second {
+						t.Fatalf("mixedReset bench=%s, want 1500s", until.Sub(now))
+					}
+					return
+				}
+				if mode == "throttled" {
+					s.coolCodexCandidate(cand[0], 429, &codexFailure{message: "rate_limit_exceeded", status: 429, retryAfter: "38"})
+				}
+				gw := httptest.NewServer(s)
+				defer gw.Close()
+				c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http")+nativeCodexPath+"/responses", http.Header{"Authorization": {"Bearer tok-a"}, HeaderAuth: {"oauth"}})
+				if err != nil {
+					if mode == "throttled" {
+						return
+					}
+					t.Fatal(err)
+				}
+				defer c.Close()
+				if mode == "benchDuringTunnel" {
+					s.coolCodexCandidate(cand[0], 429, fail)
+				}
+				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","input":"test"}`))
+				_, _, _ = c.ReadMessage()
+				if calls.Load() != 0 {
+					t.Fatalf("mode=%s upstream creates=%d, want 0", mode, calls.Load())
+				}
+			})
+		}
+	})
+}
+
+func TestReview741HTTPBoundingExhaustionReservationAndStreamPressure(t *testing.T) {
+	t.Run("uncapped_turn_injects_budget_bound_max_output_tokens", func(t *testing.T) {
+		s := nativeCreditServer(t, 7, availableWeeklyQuota)
+		p := s.Pool
+		d, err := p.CodexStore.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := *d.ByID("first")
+		f := 9.05 // $0.50 usable
+		if _, err := p.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &f}, p.now()); err != nil {
+			t.Fatal(err)
+		}
+		var gotMaxOut int
+		s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+			var body struct {
+				MaxOutputTokens int `json:"max_output_tokens"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotMaxOut = body.MaxOutputTokens
+			// Cap-honoring upstream stops at gotMaxOut tokens.
+			outTok := min(16000, gotMaxOut)
+			sse := "data: " + `{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":` + strconvItoa(outTok) + `}}}` + "\n\n"
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, nil
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"hello"}`))
+		req.Header.Set("Authorization", "Bearer "+s.APIKey)
+		req.Header.Set(HeaderAccount, a.Name)
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if gotMaxOut <= 0 || gotMaxOut > 12500 {
+			t.Fatalf("injected max_output_tokens=%d, want in (0, 12500]", gotMaxOut)
+		}
+		ledger, err := p.CodexStore.LoadCreditLedger()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, _ := ledger.Lookup(a)
+		if e.MeteredUSD <= 0 || e.MeteredUSD > 0.50 {
+			t.Fatalf("MeteredUSD=%f, want in (0, 0.50]", e.MeteredUSD)
+		}
+	})
+
+	t.Run("http_message429_failedJSON_noUsageFailure_and_tpm_precedence", func(t *testing.T) {
+		e := codexEventFailure(map[string]any{"error": map[string]any{
+			"code":                "rate_limit_exceeded",
+			"message":             "Tokens per minute exceeded. See your usage limits.",
+			"retry_after_seconds": float64(15),
+		}}, "error")
+		if isCodexTrueExhaustion(e) {
+			t.Fatal("explicit TPM rate_limit_exceeded must not be treated as hard exhaustion")
+		}
+		for _, mode := range []string{"message429", "failedJSON", "noUsageFailure"} {
+			t.Run(mode, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				p := s.Pool
+				d, err := p.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := *d.ByID("first")
+				f := 9.05
+				if _, err := p.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &f}, p.now()); err != nil {
+					t.Fatal(err)
+				}
+				s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+					switch mode {
+					case "message429":
+						return &http.Response{StatusCode: 429, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"Quota exceeded. Check your plan and billing details."}}`))}, nil
+					case "failedJSON":
+						return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"status":"failed","error":{"code":"insufficient_quota"},"usage":{"input_tokens":100,"output_tokens":50}}`))}, nil
+					default:
+						return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n"))}, nil
+					}
+				})
+				req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"hello"}`))
+				req.Header.Set("Authorization", "Bearer "+s.APIKey)
+				req.Header.Set(HeaderAccount, a.Name)
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, req)
+				ledger, err := p.CodexStore.LoadCreditLedger()
+				if err != nil {
+					t.Fatal(err)
+				}
+				entry, _ := ledger.Lookup(a)
+				if mode == "noUsageFailure" {
+					if entry.MeteredUSD <= 0 {
+						t.Fatalf("noUsageFailure MeteredUSD=%f, want > 0", entry.MeteredUSD)
+					}
+				} else if !entry.Exhausted {
+					t.Fatalf("%s did not mark account exhausted", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("reservation_twoPools_writeFailure_and_doubleComplete", func(t *testing.T) {
+		for _, mode := range []string{"twoPools", "writeFailure", "doubleComplete"} {
+			t.Run(mode, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				p := s.Pool
+				d, err := p.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := *d.ByID("first")
+				f := 9.05
+				if _, err := p.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &f}, p.now()); err != nil {
+					t.Fatal(err)
+				}
+				r, ok := p.reserveAPIKeyCredit(a, 0.50, true)
+				if !ok {
+					t.Fatal("initial reserve failed")
+				}
+				defer r.Release()
+				p2 := p
+				if mode == "twoPools" {
+					p2 = NewPool(p.CodexStore, nil, nil, nil)
+					p2.Now = p.Now
+				}
+				delta := codex.CreditCallDelta{Requests: 1, CostUSD: 0.20}
+				if mode == "writeFailure" {
+					lock := filepath.Join(p.CodexStore.SwitcherDir, "credit_ledger.lock")
+					if err := os.Rename(lock, lock+".saved"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(lock, 0700); err != nil {
+						t.Fatal(err)
+					}
+					r.Complete(delta)
+				}
+				if mode == "doubleComplete" {
+					r.Complete(delta)
+					r.Complete(delta)
+					ledger, err := p.CodexStore.LoadCreditLedger()
+					if err != nil {
+						t.Fatal(err)
+					}
+					e, _ := ledger.Lookup(a)
+					if e.Requests != 1 {
+						t.Fatalf("doubleComplete requests=%d, want 1", e.Requests)
+					}
+					return
+				}
+				r2, ok := p2.reserveAPIKeyCredit(a, 0.50, true)
+				defer r2.Release()
+				if ok {
+					t.Fatalf("%s: admitted second reservation against same $0.50 headroom", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("weekly_only_stream_pressure_preserved", func(t *testing.T) {
+		now := time.Now().UTC()
+		_, p, store := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, nil)
+		d, err := store.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := *d.ByID("seat-a")
+		p.observeCodexQuota(a.ID, a.SeatDigest(), codex.QuotaSnapshot{Weekly: &codex.Window{RemainingPercent: 97}}, false)
+		now = now.Add(5 * time.Minute)
+		p.observeCodexStreamHeadroom(buildCodexCandidate(a, true), 85, true)
+		e, ok := p.codexHeadroom(a)
+		if !ok || !e.pressure {
+			t.Fatalf("weekly-only 97->85 stream update: ok=%v pressure=%v", ok, e.pressure)
+		}
+	})
+}
+
+func strconvItoa(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

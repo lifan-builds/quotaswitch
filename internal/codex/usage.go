@@ -756,7 +756,7 @@ func (c *UsageClient) fetchAPIKeyCreditSnapshot(ctx context.Context, store *Stor
 	rem := entry.RemainingUSD(now, account.SubscriptionExpiresAt)
 	usable := entry.UsableUSDForAccount(account, now)
 	pct := entry.RemainingPercent(now, account.SubscriptionExpiresAt)
-	snap.HasCredits = usable > 0.004
+	snap.HasCredits = usable > 0.004 && (account.IsRelay() || entry.OfficialFreeCreditAllowed(account, now))
 	snap.CreditBalance = FormatCreditGrantLabel(rem, entry.GrantUSD)
 	snap.Weekly = &Window{
 		RemainingPercent: pct,

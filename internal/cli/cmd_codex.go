@@ -1002,7 +1002,18 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			if !force {
 				if activeAcct.AuthMode == codex.AuthModeAPIKey {
 					notExpired := activeAcct.SubscriptionExpiresAt == nil || activeAcct.SubscriptionExpiresAt.After(now)
-					if uErr == nil && notExpired && snap.HasCredits && snap.CandidateAvailable() {
+					freeAllowed := activeAcct.IsRelay()
+					if !freeAllowed {
+						conflicts := codex.ConflictingOfficialAPIKeyIDs(data.Accounts, now)
+						if !conflicts[activeAcct.ID] && activeAcct.SubscriptionExpiresAt != nil && activeAcct.SubscriptionExpiresAt.After(now) {
+							if ledger, lErr := store.LoadCreditLedger(); lErr == nil {
+								if entry, ok := ledger.Lookup(activeAcct); ok && !entry.Exhausted && entry.GrantUSD > 0 {
+									freeAllowed = entry.OfficialFreeCreditAllowed(activeAcct, now)
+								}
+							}
+						}
+					}
+					if uErr == nil && notExpired && freeAllowed && snap.HasCredits && snap.CandidateAvailable() {
 						oauthReady := false
 						for i, cand := range data.Accounts {
 							if i == activeIdx || cand.AuthMode == codex.AuthModeAPIKey || !gate.AllowsSeat(cand, now) {
@@ -1272,6 +1283,8 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 	// Fall back to official API-key credit accounts (earliest expiry first) only when all OAuth seats are exhausted.
 	// Third-party relays require custom base_url routing via the local gateway rather than direct auth.json activation.
 	if len(ranked) == 0 {
+		ledger, lErr := store.LoadCreditLedger()
+		conflicts := codex.ConflictingOfficialAPIKeyIDs(data.Accounts, now)
 		for _, cand := range order {
 			if cand.AuthMode != codex.AuthModeAPIKey || cand.IsRelay() {
 				continue
@@ -1279,7 +1292,14 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			if cand.AuthData.Key == nil || strings.TrimSpace(*cand.AuthData.Key) == "" {
 				continue
 			}
-			if cand.SubscriptionExpiresAt != nil && !cand.SubscriptionExpiresAt.After(now) {
+			if cand.SubscriptionExpiresAt == nil || !cand.SubscriptionExpiresAt.After(now) {
+				continue
+			}
+			if lErr != nil || conflicts[cand.ID] {
+				continue
+			}
+			entry, ok := ledger.Lookup(*cand)
+			if !ok || entry.Exhausted || entry.GrantUSD <= 0 || !entry.OfficialFreeCreditAllowed(*cand, now) {
 				continue
 			}
 			snap, uErr := a.CodexUsage.FetchUsage(ctx, store, *cand, false)

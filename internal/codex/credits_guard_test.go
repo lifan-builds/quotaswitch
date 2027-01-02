@@ -4,7 +4,10 @@
 package codex
 
 import (
+	"context"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -72,9 +75,15 @@ func TestOfficialFreeCreditAllowedGuard(t *testing.T) {
 			want:  false,
 		},
 		{
-			name:  "official_fresh_no_card_verified_allowed",
+			name:  "official_legacy_missing_identity_fails_closed",
 			acct:  official,
 			entry: CreditEntry{GrantUSD: 40, NoCardVerified: true, NoCardVerifiedAt: &fresh},
+			want:  false,
+		},
+		{
+			name:  "official_fresh_no_card_verified_allowed",
+			acct:  official,
+			entry: CreditEntry{GrantUSD: 40, NoCardVerified: true, NoCardVerifiedAt: &fresh, NoCardVerifiedIdentity: official.NoCardProofIdentity()},
 			want:  true,
 		},
 	} {
@@ -168,5 +177,185 @@ func TestCalibrateCreditNoCardGuardAndFloorHistoryPreservation(t *testing.T) {
 	}
 	if _, err := store.CalibrateCredit(acct, CreditCalibration{SafetyFloorUSD: &zero}, now.Add(4*time.Minute)); err == nil {
 		t.Fatal("expected error lowering floor to 0 on card-on-file official org")
+	}
+}
+
+func TestNoCardProofBoundToOrgAndKeyIdentity(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	origKey := "sk-free-secret-original-999"
+	newKey := "sk-paid-secret-rotated-888"
+	origOrg := "org-free-alpha"
+	newOrg := "org-paid-beta"
+	exp := now.Add(15 * 24 * time.Hour)
+
+	acct := StoredAccount{
+		ID:                    "same-local-id",
+		Name:                  "official-free",
+		AuthMode:              AuthModeAPIKey,
+		AuthData:              AuthData{Type: AuthModeAPIKey, Key: &origKey, AccountID: &origOrg},
+		SubscriptionExpiresAt: &exp,
+		CreatedAt:             now.Add(-24 * time.Hour),
+	}
+
+	grant, zero := 40.0, 0.0
+	trueVal := true
+	entry, err := store.CalibrateCredit(acct, CreditCalibration{
+		GrantUSD:       &grant,
+		UsedUSD:        &zero,
+		SafetyFloorUSD: &zero,
+		NoCardVerified: &trueVal,
+	}, now)
+	if err != nil {
+		t.Fatalf("calibrate verified org: %v", err)
+	}
+	if !entry.OfficialFreeCreditAllowed(acct, now.Add(time.Minute)) {
+		t.Fatal("verified org should be allowed for its exact key and org")
+	}
+	if got := entry.EffectiveSafetyFloorUSD(acct); got != 0 {
+		t.Fatalf("verified org floor = %v, want 0", got)
+	}
+
+	// Raw secrets must never be persisted to credit_ledger.json.
+	rawLedger, err := os.ReadFile(store.CreditLedgerPath())
+	if err != nil {
+		t.Fatalf("read ledger: %v", err)
+	}
+	if strings.Contains(string(rawLedger), origKey) {
+		t.Fatalf("credit_ledger.json leaked raw API key!")
+	}
+
+	// 1. Legacy/missing identity proof (booleans + fresh timestamp only) MUST fail closed.
+	fresh := now.Add(-time.Hour)
+	legacyEntry := CreditEntry{GrantUSD: 40, NoCardVerified: true, NoCardVerifiedAt: &fresh}
+	if legacyEntry.OfficialFreeCreditAllowed(acct, now) {
+		t.Fatal("legacy proof without identity binding must fail closed")
+	}
+	if got := legacyEntry.EffectiveSafetyFloorUSD(acct); got < CreditSafetyFloorUSD {
+		t.Fatalf("legacy proof floor = %v, want >= %v", got, CreditSafetyFloorUSD)
+	}
+
+	// 2. Changed API key under the same local store ID MUST lose authorization and revert floor >= $3.
+	changedKeyAcct := acct
+	changedKeyAcct.AuthData.Key = &newKey
+	if entry.OfficialFreeCreditAllowed(changedKeyAcct, now.Add(time.Minute)) {
+		t.Fatal("changed API key under same local store ID must lose authorization")
+	}
+	if got := entry.EffectiveSafetyFloorUSD(changedKeyAcct); got < CreditSafetyFloorUSD {
+		t.Fatalf("changed key floor = %v, want >= %v", got, CreditSafetyFloorUSD)
+	}
+
+	// 3. Changed billing org under the same local store ID MUST lose authorization.
+	changedOrgAcct := acct
+	changedOrgAcct.AuthData.AccountID = &newOrg
+	if entry.OfficialFreeCreditAllowed(changedOrgAcct, now.Add(time.Minute)) {
+		t.Fatal("changed org under same local store ID must lose authorization")
+	}
+
+	// 4. Cleared billing org under the same local store ID MUST lose authorization.
+	clearedOrgAcct := acct
+	clearedOrgAcct.AuthData.AccountID = nil
+	if entry.OfficialFreeCreditAllowed(clearedOrgAcct, now.Add(time.Minute)) {
+		t.Fatal("cleared org under same local store ID must lose authorization")
+	}
+
+	// 5. Higher manual floor (e.g. $40) MUST still be preserved even after key/org change.
+	floor40 := 40.0
+	entry40, err := store.CalibrateCredit(acct, CreditCalibration{SafetyFloorUSD: &floor40, ResetMetered: false}, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("set manual floor 40: %v", err)
+	}
+	if got := entry40.EffectiveSafetyFloorUSD(changedKeyAcct); got != 40.0 {
+		t.Fatalf("manual floor 40 after key change = %v, want 40", got)
+	}
+}
+
+func TestRelayOfficialHostAndUsageHasCreditsGuard(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	for _, bad := range []string{
+		"https://api.openai.com/v1",
+		"https://api.openai.com./v1",
+		"https://API.OPENAI.COM./v1",
+		"https://chatgpt.com/v1",
+		"https://chatgpt.com./v1",
+		"https://sub.openai.com/v1",
+	} {
+		if _, err := NormalizeRelayBaseURL(bad); err == nil {
+			t.Errorf("NormalizeRelayBaseURL(%q) succeeded, want error", bad)
+		}
+		key := "sk-fake-relay"
+		acct := StoredAccount{
+			ID:       "bad-relay",
+			Name:     "bad-relay",
+			AuthMode: AuthModeAPIKey,
+			AuthData: AuthData{Type: AuthModeAPIKey, Key: &key, BaseURL: bad},
+		}
+		if acct.IsRelay() {
+			t.Errorf("IsRelay() = true for official host %q, want false", bad)
+		}
+	}
+	goodKey := "sk-real-relay"
+	realRelay := StoredAccount{
+		ID:       "real-relay",
+		Name:     "real-relay",
+		AuthMode: AuthModeAPIKey,
+		AuthData: AuthData{Type: AuthModeAPIKey, Key: &goodKey, BaseURL: "https://relay.invalid/v1"},
+	}
+	if _, err := NormalizeRelayBaseURL(realRelay.AuthData.BaseURL); err != nil {
+		t.Fatalf("NormalizeRelayBaseURL(realRelay): %v", err)
+	}
+	if !realRelay.IsRelay() {
+		t.Fatal("realRelay.IsRelay() = false, want true")
+	}
+
+	// UsageClient.FetchUsage must report HasCredits=false for card-on-file, unverified, or changed-key official orgs.
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	exp := now.Add(14 * 24 * time.Hour)
+	key1, key2 := "sk-usage-orig", "sk-usage-rotated"
+	official := StoredAccount{
+		ID:                    "official-usage",
+		Name:                  "official-usage",
+		AuthMode:              AuthModeAPIKey,
+		AuthData:              AuthData{Type: AuthModeAPIKey, Key: &key1},
+		SubscriptionExpiresAt: &exp,
+		CreatedAt:             now.Add(-time.Hour),
+	}
+	grant, used := 40.0, 2.0
+	cardTrue := true
+	if _, err := store.CalibrateCredit(official, CreditCalibration{GrantUSD: &grant, UsedUSD: &used, CardOnFile: &cardTrue}, now); err != nil {
+		t.Fatal(err)
+	}
+	client := NewUsageClient()
+	client.Now = func() time.Time { return now }
+	snap, err := client.FetchUsage(context.Background(), store, official, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.HasCredits {
+		t.Fatal("card-on-file official account reported HasCredits=true")
+	}
+
+	cardFalse, noCardTrue := false, true
+	if _, err := store.CalibrateCredit(official, CreditCalibration{CardOnFile: &cardFalse, NoCardVerified: &noCardTrue}, now); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = client.FetchUsage(context.Background(), store, official, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.HasCredits {
+		t.Fatal("verified no-card official account reported HasCredits=false")
+	}
+
+	rotated := official
+	rotated.AuthData.Key = &key2
+	snap, err = client.FetchUsage(context.Background(), store, rotated, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.HasCredits {
+		t.Fatal("changed-key official account reported HasCredits=true")
 	}
 }

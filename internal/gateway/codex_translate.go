@@ -17,6 +17,7 @@ import (
 type codexFailure struct {
 	benign             bool
 	exhausted          bool
+	transient          bool
 	status             int
 	retryable          bool
 	message            string
@@ -108,6 +109,15 @@ func codexStreamQuotaCode(code string) bool {
 	return isQuotaHardExhausted(code)
 }
 
+func isCodexExplicitTransientCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "rate_limit_exceeded", "too_many_requests", "overloaded", "server_overloaded",
+		"capacity_exceeded", "insufficient_capacity", "tokens_per_minute", "requests_per_minute":
+		return true
+	}
+	return false
+}
+
 func codexEventFailure(ev map[string]any, evType string) *codexFailure {
 	details := ev
 	var rawUsage any
@@ -151,9 +161,10 @@ func codexEventFailure(ev map[string]any, evType string) *codexFailure {
 			usage:   parseResponsesUsage(rawUsage),
 		}
 	}
-	exhausted := codexStreamQuotaCode(code) || codexStreamQuotaCode(message) ||
+	explicitTransient := isCodexExplicitTransientCode(code) && !codexStreamQuotaCode(code)
+	exhausted := codexStreamQuotaCode(code) || (!explicitTransient && (codexStreamQuotaCode(message) ||
 		strings.HasPrefix(strings.ToLower(message), "quota exceeded") ||
-		strings.HasPrefix(strings.ToLower(message), "usage limit reached")
+		strings.HasPrefix(strings.ToLower(message), "usage limit reached")))
 	status := http.StatusBadGateway
 	lower := strings.ToLower(code)
 	lowerMessage := strings.ToLower(message)
@@ -185,6 +196,7 @@ func codexEventFailure(ev map[string]any, evType string) *codexFailure {
 	}
 	return &codexFailure{
 		exhausted:  exhausted,
+		transient:  explicitTransient,
 		retryAfter: retryAfter,
 		resetsAt:   resetsAt,
 		resetsIn:   resetsIn,

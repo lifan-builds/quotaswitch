@@ -639,6 +639,24 @@ func (p *Pool) isCodexTransientRateLimited(id string, now time.Time) bool {
 	return true
 }
 
+func (p *Pool) codexRateLimitRemaining(id string, now time.Time) time.Duration {
+	if p == nil || id == "" {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := p.cooldownKey(BackendCodex, id)
+	until, ok := p.rateLimitUntil[key]
+	if !ok {
+		return 0
+	}
+	if !until.After(now) {
+		delete(p.rateLimitUntil, key)
+		return 0
+	}
+	return until.Sub(now)
+}
+
 func (p *Pool) markCodexRateLimited(id string, holdoffUntil time.Time, explicitWait time.Duration, attemptStartedAt time.Time) time.Duration {
 	if p == nil || id == "" {
 		return 0
@@ -1163,7 +1181,8 @@ func (p *Pool) updateSeatHeadroom(provider, id string, e seatHeadroomEntry) {
 	}
 	if e.hasFiveHour == nil {
 		e.hasFiveHour = prev.hasFiveHour
-	} else if provider == BackendCodex {
+	}
+	if provider == BackendCodex && e.hasFiveHour != nil {
 		if *e.hasFiveHour || e.remainingPct == 0 {
 			delete(p.weeklyHistory, id)
 		} else {
@@ -2167,6 +2186,7 @@ func (p *Pool) hasMatchingCodexAPIKey(filter, authPref string) bool {
 	}
 	ledger, _, ledgerErr := p.snapshotCreditState()
 	now := p.now()
+	conflicts := conflictingCreditRoutes(data.Accounts, now)
 	for _, acct := range data.Accounts {
 		if acct.AuthMode != codex.AuthModeAPIKey {
 			continue
@@ -2178,7 +2198,7 @@ func (p *Pool) hasMatchingCodexAPIKey(filter, authPref string) bool {
 			continue
 		}
 		if !acct.IsRelay() {
-			if ledgerErr != nil || acct.SubscriptionExpiresAt == nil {
+			if ledgerErr != nil || acct.SubscriptionExpiresAt == nil || conflicts[acct.ID] {
 				continue
 			}
 			entry, _ := ledger.Lookup(acct)
@@ -2210,7 +2230,8 @@ func isQuotaHardExhausted(errMsg string) bool {
 	return strings.Contains(lower, "insufficient_quota") ||
 		strings.Contains(lower, "credit_balance_exhausted") ||
 		strings.Contains(lower, "billing_hard_limit_reached") ||
-		strings.Contains(lower, "exceeded your current quota")
+		strings.Contains(lower, "exceeded your current quota") ||
+		strings.Contains(lower, "quota exceeded")
 }
 
 func isUnsupportedModelError(status int, errMsg string) bool {

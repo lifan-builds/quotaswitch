@@ -56,10 +56,12 @@ func TestCreditLedgerAndOrgCostsSync(t *testing.T) {
 
 	grant := 120.0
 	used := 10.0
+	noCard := true
 	entry, err := store.CalibrateCredit(acct, CreditCalibration{
-		GrantUSD:     &grant,
-		UsedUSD:      &used,
-		ResetMetered: true,
+		GrantUSD:       &grant,
+		UsedUSD:        &used,
+		NoCardVerified: &noCard,
+		ResetMetered:   true,
 	}, now)
 	if err != nil {
 		t.Fatalf("CalibrateCredit: %v", err)

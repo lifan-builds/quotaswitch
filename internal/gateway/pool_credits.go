@@ -7,11 +7,100 @@ import (
 	"encoding/json"
 	"maps"
 	"math"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
+
+type sharedCreditLedger struct {
+	mu       sync.Mutex
+	inFlight map[string]float64
+}
+
+var (
+	sharedCreditLedgersMu sync.Mutex
+	sharedCreditLedgers   = make(map[string]*sharedCreditLedger)
+)
+
+func sharedCreditLedgerFor(store *codex.Store) *sharedCreditLedger {
+	if store == nil {
+		return nil
+	}
+	key := filepath.Clean(store.CreditLedgerPath())
+	if key == "" || key == "." {
+		return nil
+	}
+	sharedCreditLedgersMu.Lock()
+	defer sharedCreditLedgersMu.Unlock()
+	st := sharedCreditLedgers[key]
+	if st == nil {
+		st = &sharedCreditLedger{inFlight: make(map[string]float64)}
+		sharedCreditLedgers[key] = st
+	}
+	return st
+}
+
+func (p *Pool) lockCredit() func() {
+	p.creditMu.Lock()
+	shared := sharedCreditLedgerFor(p.CodexStore)
+	if shared != nil {
+		shared.mu.Lock()
+		return func() {
+			shared.mu.Unlock()
+			p.creditMu.Unlock()
+		}
+	}
+	return func() {
+		p.creditMu.Unlock()
+	}
+}
+
+func (p *Pool) inFlightMapLocked() map[string]float64 {
+	if shared := sharedCreditLedgerFor(p.CodexStore); shared != nil {
+		return shared.inFlight
+	}
+	if p.inFlightCredit == nil {
+		p.inFlightCredit = make(map[string]float64)
+	}
+	return p.inFlightCredit
+}
+
+func (p *Pool) syncPoolInFlightLocked(id string, m map[string]float64) {
+	if p.inFlightCredit == nil {
+		p.inFlightCredit = make(map[string]float64)
+	}
+	if v, ok := m[id]; ok && v > 1e-9 {
+		p.inFlightCredit[id] = v
+	} else {
+		delete(p.inFlightCredit, id)
+	}
+}
+
+func (p *Pool) addInFlightLocked(id string, delta float64) {
+	if delta <= 0 {
+		return
+	}
+	m := p.inFlightMapLocked()
+	m[id] += delta
+	p.syncPoolInFlightLocked(id, m)
+}
+
+func (p *Pool) subInFlightLocked(id string, delta float64) {
+	if delta <= 0 {
+		return
+	}
+	m := p.inFlightMapLocked()
+	rem := m[id] - delta
+	if rem <= 1e-9 {
+		delete(m, id)
+	} else {
+		m[id] = rem
+	}
+	p.syncPoolInFlightLocked(id, m)
+}
 
 const (
 	// Per-request in-flight budget reservations (USD) held atomically while an
@@ -71,6 +160,46 @@ func creditReserveForRequest(model, tier string, rawBody []byte) float64 {
 	return floor
 }
 
+// boundAPIKeyOutputTokens injects or clamps max_output_tokens on official
+// OpenAI API-key requests so an uncapped turn cannot exceed its reserved
+// budget and cross the zero-overage safety floor.
+func boundAPIKeyOutputTokens(rawBody []byte, model string, budgetUSD float64) ([]byte, bool) {
+	if len(rawBody) == 0 || budgetUSD <= 0 {
+		return rawBody, true
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(rawBody, &fields) != nil || fields == nil {
+		return rawBody, true
+	}
+	outRatePer1M := codex.EstimateTokenCostUSD(model, 0, 0, 1_000_000, false)
+	if outRatePer1M <= 0 {
+		return rawBody, true
+	}
+	estInput := (len(rawBody) + 2) / 3
+	inCost := codex.EstimateTokenCostUSD(model, estInput, 0, 0, false)
+	availOutUSD := budgetUSD - inCost
+	if availOutUSD <= 0 {
+		return nil, false
+	}
+	maxAffordable := int(math.Floor((availOutUSD / outRatePer1M) * 1_000_000))
+	if maxAffordable < 1 {
+		return nil, false
+	}
+	var curMax int
+	if raw, ok := fields["max_output_tokens"]; ok {
+		_ = json.Unmarshal(raw, &curMax)
+	}
+	if curMax > 0 && curMax <= maxAffordable {
+		return rawBody, true
+	}
+	fields["max_output_tokens"], _ = json.Marshal(maxAffordable)
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return rawBody, true
+	}
+	return out, true
+}
+
 type creditReservation struct {
 	pool        *Pool
 	acct        codex.StoredAccount
@@ -82,20 +211,61 @@ func (r *creditReservation) Complete(delta codex.CreditCallDelta) {
 	if r == nil || r.pool == nil {
 		return
 	}
-	r.pool.creditMu.Lock()
-	defer r.pool.creditMu.Unlock()
+	unlock := r.pool.lockCredit()
+	defer unlock()
+	if r.released {
+		return
+	}
 	if r.pool.CodexStore != nil && r.acct.AuthMode == codex.AuthModeAPIKey {
-		_ = r.pool.CodexStore.RecordCreditCall(r.acct, delta, r.pool.now())
+		if err := r.pool.CodexStore.RecordCreditCall(r.acct, delta, r.pool.now()); err != nil {
+			// Ledger write failed: keep the reservation quarantined in-flight so
+			// another turn cannot spend against the unrecorded headroom.
+			r.released = true
+			if delta.CostUSD > r.reservedUSD {
+				r.pool.addInFlightLocked(r.acct.ID, delta.CostUSD-r.reservedUSD)
+			}
+			return
+		}
 	}
 	r.releaseLocked()
+}
+
+// CompleteUnreconciled records conservative observed spend for a turn that
+// delivered output but ended without upstream usage accounting, and quarantines
+// any remaining reserved headroom until calibrated/reconciled.
+func (r *creditReservation) CompleteUnreconciled(delta codex.CreditCallDelta) {
+	if r == nil || r.pool == nil {
+		return
+	}
+	unlock := r.pool.lockCredit()
+	defer unlock()
+	if r.released {
+		return
+	}
+	if r.pool.CodexStore != nil && r.acct.AuthMode == codex.AuthModeAPIKey {
+		if err := r.pool.CodexStore.RecordCreditCall(r.acct, delta, r.pool.now()); err != nil {
+			r.released = true
+			if delta.CostUSD > r.reservedUSD {
+				r.pool.addInFlightLocked(r.acct.ID, delta.CostUSD-r.reservedUSD)
+			}
+			return
+		}
+	}
+	r.released = true
+	if r.reservedUSD > 0 {
+		releaseAmt := math.Min(r.reservedUSD, math.Max(0, delta.CostUSD))
+		if releaseAmt > 0 {
+			r.pool.subInFlightLocked(r.acct.ID, releaseAmt)
+		}
+	}
 }
 
 func (r *creditReservation) Release() {
 	if r == nil || r.pool == nil {
 		return
 	}
-	r.pool.creditMu.Lock()
-	defer r.pool.creditMu.Unlock()
+	unlock := r.pool.lockCredit()
+	defer unlock()
 	r.releaseLocked()
 }
 
@@ -104,15 +274,10 @@ func (r *creditReservation) releaseLocked() {
 		return
 	}
 	r.released = true
-	if r.reservedUSD <= 0 || r.pool.inFlightCredit == nil {
+	if r.reservedUSD <= 0 {
 		return
 	}
-	rem := r.pool.inFlightCredit[r.acct.ID] - r.reservedUSD
-	if rem <= 1e-9 {
-		delete(r.pool.inFlightCredit, r.acct.ID)
-	} else {
-		r.pool.inFlightCredit[r.acct.ID] = rem
-	}
+	r.pool.subInFlightLocked(r.acct.ID, r.reservedUSD)
 }
 
 type AccountCreditStatus struct {
@@ -219,21 +384,21 @@ func roundMicroUSD(v float64) float64 {
 }
 
 func (p *Pool) snapshotCreditState() (*codex.CreditLedger, map[string]float64, error) {
-	p.creditMu.Lock()
-	defer p.creditMu.Unlock()
+	unlock := p.lockCredit()
+	defer unlock()
 	ledger, err := p.CodexStore.LoadCreditLedger()
 	if err != nil {
 		return nil, nil, err
 	}
-	return ledger, maps.Clone(p.inFlightCredit), nil
+	return ledger, maps.Clone(p.inFlightMapLocked()), nil
 }
 
 func (p *Pool) RecordAPIKeyUsage(acct codex.StoredAccount, delta codex.CreditCallDelta) {
 	if p == nil || p.CodexStore == nil || acct.AuthMode != codex.AuthModeAPIKey {
 		return
 	}
-	p.creditMu.Lock()
-	defer p.creditMu.Unlock()
+	unlock := p.lockCredit()
+	defer unlock()
 	_ = p.CodexStore.RecordCreditCall(acct, delta, p.now())
 }
 
@@ -241,12 +406,12 @@ func (p *Pool) MarkAPIKeyExhausted(acct codex.StoredAccount) {
 	if p == nil || p.CodexStore == nil || acct.AuthMode != codex.AuthModeAPIKey {
 		return
 	}
-	p.creditMu.Lock()
-	defer p.creditMu.Unlock()
+	unlock := p.lockCredit()
+	defer unlock()
 	_ = p.CodexStore.MarkCreditExhausted(acct, p.now())
 }
 
-func (p *Pool) creditBudgetBlockedLocked(acct codex.StoredAccount, native bool, reserveUSD float64, now time.Time) (bool, codex.CreditEntry) {
+func (p *Pool) creditBudgetBlockedLocked(acct codex.StoredAccount, native bool, reserveUSD float64, includeInFlight bool, now time.Time) (bool, codex.CreditEntry) {
 	if acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now) {
 		return true, codex.CreditEntry{}
 	}
@@ -257,18 +422,33 @@ func (p *Pool) creditBudgetBlockedLocked(acct codex.StoredAccount, native bool, 
 		return !acct.IsRelay(), codex.CreditEntry{}
 	}
 	if !acct.IsRelay() {
+		expectedIdentity := acct.NoCardProofIdentity()
+		if expectedIdentity == "" {
+			return true, codex.CreditEntry{}
+		}
 		data, err := p.CodexStore.Load()
 		if err != nil {
 			return true, codex.CreditEntry{}
 		}
-		if live := data.ByID(acct.ID); live != nil {
-			acct = *live
+		live := data.ByID(acct.ID)
+		if live == nil || live.AuthMode != codex.AuthModeAPIKey || live.IsRelay() {
+			return true, codex.CreditEntry{}
 		}
+		if live.NoCardProofIdentity() != expectedIdentity {
+			return true, codex.CreditEntry{}
+		}
+		acct = *live
 		if acct.SubscriptionExpiresAt == nil || !acct.SubscriptionExpiresAt.After(now) {
 			return true, codex.CreditEntry{}
 		}
 		if conflictingCreditRoutes(data.Accounts, now)[acct.ID] {
 			return true, codex.CreditEntry{}
+		}
+	} else {
+		if data, err := p.CodexStore.Load(); err == nil {
+			if live := data.ByID(acct.ID); live != nil && !live.IsRelay() {
+				return true, codex.CreditEntry{}
+			}
 		}
 	}
 	ledger, err := p.CodexStore.LoadCreditLedger()
@@ -285,7 +465,10 @@ func (p *Pool) creditBudgetBlockedLocked(acct codex.StoredAccount, native bool, 
 		}
 		return true, entry
 	}
-	usable := entry.UsableUSDForAccount(acct, now) - p.inFlightCredit[acct.ID]
+	usable := entry.UsableUSDForAccount(acct, now)
+	if includeInFlight {
+		usable -= p.inFlightMapLocked()[acct.ID]
+	}
 	if acct.IsRelay() {
 		if usable <= 0 {
 			return true, entry
@@ -302,9 +485,19 @@ func (p *Pool) codexCreditBlocked(acct codex.StoredAccount, native bool, reserve
 	if p == nil || acct.AuthMode != codex.AuthModeAPIKey {
 		return false
 	}
-	p.creditMu.Lock()
-	defer p.creditMu.Unlock()
-	blocked, _ := p.creditBudgetBlockedLocked(acct, native, reserveUSD, p.now())
+	unlock := p.lockCredit()
+	defer unlock()
+	blocked, _ := p.creditBudgetBlockedLocked(acct, native, reserveUSD, true, p.now())
+	return blocked
+}
+
+func (p *Pool) codexCreditBlockedIgnoringInFlight(acct codex.StoredAccount, native bool, reserveUSD float64) bool {
+	if p == nil || acct.AuthMode != codex.AuthModeAPIKey {
+		return false
+	}
+	unlock := p.lockCredit()
+	defer unlock()
+	blocked, _ := p.creditBudgetBlockedLocked(acct, native, reserveUSD, false, p.now())
 	return blocked
 }
 
@@ -315,9 +508,9 @@ func (p *Pool) reserveAPIKeyCredit(acct codex.StoredAccount, reserveUSD float64,
 	if p == nil || acct.AuthMode != codex.AuthModeAPIKey {
 		return nil, true
 	}
-	p.creditMu.Lock()
-	defer p.creditMu.Unlock()
-	blocked, entry := p.creditBudgetBlockedLocked(acct, native, reserveUSD, p.now())
+	unlock := p.lockCredit()
+	defer unlock()
+	blocked, entry := p.creditBudgetBlockedLocked(acct, native, reserveUSD, true, p.now())
 	if blocked {
 		return nil, false
 	}
@@ -325,16 +518,13 @@ func (p *Pool) reserveAPIKeyCredit(acct codex.StoredAccount, reserveUSD float64,
 	if entry.GrantUSD > 0 && reserveUSD > 0 {
 		actualReserve := reserveUSD
 		if acct.IsRelay() {
-			usable := entry.UsableUSDForAccount(acct, p.now()) - p.inFlightCredit[acct.ID]
+			usable := entry.UsableUSDForAccount(acct, p.now()) - p.inFlightMapLocked()[acct.ID]
 			if usable < actualReserve {
 				actualReserve = math.Max(0, usable)
 			}
 		}
 		if actualReserve > 0 {
-			if p.inFlightCredit == nil {
-				p.inFlightCredit = make(map[string]float64)
-			}
-			p.inFlightCredit[acct.ID] += actualReserve
+			p.addInFlightLocked(acct.ID, actualReserve)
 			res.reservedUSD = actualReserve
 		}
 	}
@@ -362,32 +552,7 @@ func (p *Pool) CreditsSummary() (*CreditsReport, error) {
 // that share an OpenAI organization ID or API key, because separate ledger
 // rows for one billing org cannot enforce an independent safety floor.
 func conflictingCreditRoutes(accounts []codex.StoredAccount, now time.Time) map[string]bool {
-	owners := make(map[string]string)
-	conflicts := make(map[string]bool)
-	for _, a := range accounts {
-		if a.AuthMode != codex.AuthModeAPIKey || a.IsRelay() || (a.SubscriptionExpiresAt != nil && !a.SubscriptionExpiresAt.After(now)) {
-			continue
-		}
-		var keys []string
-		if a.AuthData.AccountID != nil {
-			if id := strings.ToLower(strings.TrimSpace(*a.AuthData.AccountID)); id != "" {
-				keys = append(keys, "org:"+id)
-			}
-		}
-		if a.AuthData.Key != nil {
-			if key := strings.TrimSpace(*a.AuthData.Key); key != "" {
-				keys = append(keys, "key:"+key)
-			}
-		}
-		for _, k := range keys {
-			if other, exists := owners[k]; exists && other != a.ID {
-				conflicts[a.ID] = true
-				conflicts[other] = true
-			}
-			owners[k] = a.ID
-		}
-	}
-	return conflicts
+	return codex.ConflictingOfficialAPIKeyIDs(accounts, now)
 }
 
 func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.CreditLedger, inFlight map[string]float64, now time.Time) *CreditsReport {
@@ -461,6 +626,11 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 			wireAPI = acct.RelayWireAPI()
 			models = acct.AuthData.Models
 		}
+		proofMatches := entry.NoCardVerified && entry.NoCardProofMatches(acct)
+		var verifiedAt *time.Time
+		if proofMatches {
+			verifiedAt = entry.NoCardVerifiedAt
+		}
 		st := AccountCreditStatus{
 			ID:                acct.ID,
 			Alias:             acct.Name,
@@ -489,8 +659,8 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 			AudioChars:        entry.AudioChars,
 			Exhausted:         entry.Exhausted,
 			CardOnFile:        entry.CardOnFile,
-			NoCardVerified:    entry.NoCardVerified,
-			NoCardVerifiedAt:  entry.NoCardVerifiedAt,
+			NoCardVerified:    proofMatches,
+			NoCardVerifiedAt:  verifiedAt,
 			FreeCreditAllowed: freeAllowed,
 			Expired:           expired,
 			CoolingDown:       cooling,

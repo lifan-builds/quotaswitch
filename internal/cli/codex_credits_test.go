@@ -167,7 +167,7 @@ func TestCodexRotateFallsBackToEarliestAPIKeyAndReturnsToOAuth(t *testing.T) {
 		appCal, _, errCal := env.app("")
 		appCal.CodexStore = codexStore
 		appCal.CodexUsage = usageClient
-		if code := appCal.Run([]string{"codex", "credits", "--set", name, "--grant", "40", "--used", "2"}); code != 0 {
+		if code := appCal.Run([]string{"codex", "credits", "--set", name, "--grant", "40", "--used", "2", "--no-card-verified", "true"}); code != 0 {
 			t.Fatalf("calibrate %s failed: %s", name, errCal.String())
 		}
 	}

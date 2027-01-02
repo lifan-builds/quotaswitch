@@ -407,6 +407,7 @@ func (a *App) applyCodexCreditCalibration(
 
 	rem := entry.RemainingUSD(now, target.SubscriptionExpiresAt)
 	freeAllowed := entry.OfficialFreeCreditAllowed(*target, now)
+	proofMatches := entry.NoCardVerified && entry.NoCardProofMatches(*target)
 	usable := entry.UsableUSDForAccount(*target, now)
 	if !target.IsRelay() && !freeAllowed {
 		usable = 0
@@ -425,11 +426,11 @@ func (a *App) applyCodexCreditCalibration(
 			"remaining_percent":   entry.RemainingPercent(now, target.SubscriptionExpiresAt),
 			"exhausted":           entry.Exhausted,
 			"card_on_file":        entry.CardOnFile,
-			"no_card_verified":    entry.NoCardVerified,
+			"no_card_verified":    proofMatches,
 			"free_credit_allowed": freeAllowed,
 			"has_admin_key":       target.AuthData.AdminKey != nil && strings.TrimSpace(*target.AuthData.AdminKey) != "",
 		}
-		if entry.NoCardVerifiedAt != nil {
+		if proofMatches && entry.NoCardVerifiedAt != nil {
 			payload["no_card_verified_at"] = entry.NoCardVerifiedAt.UTC().Format(time.RFC3339)
 		}
 		if target.IsRelay() {

@@ -60,7 +60,11 @@ func nativeCreditServer(t *testing.T, days int, quota string) *Server {
 		acct := codex.StoredAccount{ID: item.name, Name: item.name, AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Type: codex.AuthModeAPIKey, Key: &key}, SubscriptionExpiresAt: &item.expiry, CreatedAt: now.Add(-24 * time.Hour)}
 		data.Accounts = append(data.Accounts, acct)
 		if item.grant > 0 {
-			if _, err := store.CalibrateCredit(acct, CreditCalibrationHelper(item.grant, item.used, nil), now); err != nil {
+			cal := CreditCalibrationHelper(item.grant, item.used, nil)
+			if item.name == "missing-key" {
+				cal.NoCardVerified = nil
+			}
+			if _, err := store.CalibrateCredit(acct, cal, now); err != nil {
 				t.Fatal(err)
 			}
 		}

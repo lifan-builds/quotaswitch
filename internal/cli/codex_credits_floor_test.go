@@ -6,7 +6,9 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -223,6 +225,253 @@ func TestPrepareSessionFailsClosedOnUnverifiedOrCardOnFileOfficialAPIOrg(t *test
 			}
 			if resp.Data.Bucket != tc.wantBucket {
 				t.Fatalf("%s: bucket=%q decision=%q, want bucket=%q", tc.name, resp.Data.Bucket, resp.Data.Decision, tc.wantBucket)
+			}
+		})
+	}
+}
+
+func TestPrepareSessionFailsClosedOnChangedKeyOrOrgAndLegacyProof(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mutate  func(t *testing.T, store *codex.Store, data *codex.AccountsStore)
+		wantBkt string
+	}{
+		{
+			name:    "matching_verified_key_and_org_selected",
+			mutate:  func(t *testing.T, store *codex.Store, data *codex.AccountsStore) {},
+			wantBkt: "codex_api_credits",
+		},
+		{
+			name: "changed_key_same_id_fails_closed",
+			mutate: func(t *testing.T, store *codex.Store, data *codex.AccountsStore) {
+				newKey := "sk-prep-rotated-paid"
+				data.ByID("api-official-prep").AuthData.Key = &newKey
+				if err := store.Save(data); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBkt: "codex_oauth",
+		},
+		{
+			name: "changed_org_same_id_fails_closed",
+			mutate: func(t *testing.T, store *codex.Store, data *codex.AccountsStore) {
+				newOrg := "org-prep-paid"
+				data.ByID("api-official-prep").AuthData.AccountID = &newOrg
+				if err := store.Save(data); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBkt: "codex_oauth",
+		},
+		{
+			name: "legacy_proof_without_identity_fails_closed",
+			mutate: func(t *testing.T, store *codex.Store, data *codex.AccountsStore) {
+				legacy := `{"version":1,"accounts":{"api-official-prep":{"account_id":"api-official-prep","grant_usd":40,"no_card_verified":true,"no_card_verified_at":"` + testNow.Add(-time.Hour).UTC().Format(time.RFC3339) + `"}}}`
+				if err := os.WriteFile(store.CreditLedgerPath(), []byte(legacy), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBkt: "codex_oauth",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, provider := sessionFixture(t)
+			codexHome := filepath.Join(env.dir, "codex-home")
+			t.Setenv("CODEX_HOME", codexHome)
+			codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), codexHome)
+
+			ws := "ws-prep-id"
+			idTok := makeCodexIDToken(t, "seat-prep-id@example.com", "sub-prep-id", ws, "pro")
+			if _, _, err := codexStore.UpsertTokens(codex.TokenData{
+				IDToken:      idTok,
+				AccessToken:  "tok-prep-id",
+				RefreshToken: "ref-prep-id",
+				AccountID:    &ws,
+			}, "seat-prep-id", true, testNow); err != nil {
+				t.Fatal(err)
+			}
+			data, err := codexStore.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			exp := testNow.Add(48 * time.Hour).UTC()
+			apiKey := "sk-prep-free-orig"
+			orgID := "org-prep-free"
+			officialAcct := codex.StoredAccount{
+				ID:                    "api-official-prep",
+				Name:                  "api-official-prep",
+				SubscriptionExpiresAt: &exp,
+				AuthMode:              codex.AuthModeAPIKey,
+				AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &apiKey, AccountID: &orgID},
+				CreatedAt:             testNow.Add(-24 * time.Hour),
+			}
+			data.Accounts = append(data.Accounts, officialAcct)
+			if err := codexStore.Save(data); err != nil {
+				t.Fatal(err)
+			}
+			grant, zero := 40.0, 0.0
+			noCard := true
+			if _, err := codexStore.CalibrateCredit(officialAcct, codex.CreditCalibration{
+				GrantUSD: &grant, UsedUSD: &zero, NoCardVerified: &noCard,
+			}, testNow.Add(-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+
+			tc.mutate(t, codexStore, data)
+
+			pool := gateway.NewPool(codexStore, nil, nil, nil)
+			pool.Now = func() time.Time { return testNow }
+			for _, acct := range data.Accounts {
+				if acct.AuthMode == codex.AuthModeChatGPT {
+					pool.UpdateSeatHeadroom(gateway.BackendCodex, acct.ID, 0)
+				}
+			}
+			gwSrv := gateway.NewServer(pool, codexHome, gateway.DefaultAPIKey)
+			ts := httptest.NewServer(gwSrv)
+			t.Cleanup(ts.Close)
+			if err := codex.EnableCodexPool(codexHome, ts.URL); err != nil {
+				t.Fatal(err)
+			}
+
+			app, out, stderr := env.app("")
+			app.CodexStore = codexStore
+			app.UsageFull = provider
+			app.Now = func() time.Time { return testNow }
+			_ = app.Run([]string{"ops", "prepare-session", "--readonly", "--agent", "codex", "--model", "gpt-6.3-astra", "--work", "coding", "--effort", "high", "--json"})
+
+			var resp struct {
+				Data sessionDecision `json:"data"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+				t.Fatalf("parse prepare-session output %q (stderr=%q): %v", out.String(), stderr.String(), err)
+			}
+			if resp.Data.Bucket != tc.wantBkt {
+				t.Fatalf("%s: bucket=%q decision=%q, want %q", tc.name, resp.Data.Bucket, resp.Data.Decision, tc.wantBkt)
+			}
+		})
+	}
+}
+
+func TestOpsRotateEnforcesOfficialFreeCreditGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		calArgs    []string
+		mutateKey  bool
+		wantAPIKey bool
+	}{
+		{
+			name:       "card_on_file_refused",
+			calArgs:    []string{"--grant", "40", "--used", "2", "--card-on-file", "true"},
+			wantAPIKey: false,
+		},
+		{
+			name:       "unverified_refused",
+			calArgs:    []string{"--grant", "40", "--used", "2"},
+			wantAPIKey: false,
+		},
+		{
+			name:       "verified_then_key_changed_refused",
+			calArgs:    []string{"--grant", "40", "--used", "2", "--no-card-verified", "true"},
+			mutateKey:  true,
+			wantAPIKey: false,
+		},
+		{
+			name:       "verified_no_card_allowed",
+			calArgs:    []string{"--grant", "40", "--used", "2", "--no-card-verified", "true"},
+			wantAPIKey: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, true)
+			codexStore := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), filepath.Join(env.dir, "codex-home"))
+
+			ws := "ws-oauth-rot"
+			if _, _, err := codexStore.UpsertTokens(codex.TokenData{
+				IDToken:      makeCodexIDToken(t, "oauth@example.com", "sub-oauth", ws, "team"),
+				AccessToken:  "tok-oauth",
+				RefreshToken: "ref-oauth",
+				AccountID:    &ws,
+			}, "oauth-seat", true, testNow); err != nil {
+				t.Fatal(err)
+			}
+
+			exp := testNow.Add(15 * 24 * time.Hour).UTC()
+			key := "sk-rot-orig"
+			data, err := codexStore.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data.Accounts = append(data.Accounts, codex.StoredAccount{
+				ID:                    "api-rot",
+				Name:                  "api-rot",
+				SubscriptionExpiresAt: &exp,
+				AuthMode:              codex.AuthModeAPIKey,
+				AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &key},
+				CreatedAt:             testNow,
+			})
+			if err := codexStore.Save(data); err != nil {
+				t.Fatal(err)
+			}
+
+			whamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"plan_type": "team",
+					"rate_limit": map[string]any{
+						"primary_window": map[string]any{
+							"used_percent":         100.0,
+							"limit_window_seconds": 18000,
+							"reset_at":             testNow.Add(time.Hour).Unix(),
+						},
+						"secondary_window": map[string]any{
+							"used_percent":         20.0,
+							"limit_window_seconds": 604800,
+							"reset_at":             testNow.Add(24 * time.Hour).Unix(),
+						},
+					},
+				})
+			}))
+			defer whamSrv.Close()
+
+			usageClient := codex.NewUsageClient()
+			usageClient.UsageURL = whamSrv.URL
+			usageClient.Now = func() time.Time { return testNow }
+			idleOps := &codex.ProcessOps{
+				Inspect:         func() codex.ProcessSummary { return codex.ProcessSummary{} },
+				CaptureRecovery: func(string, []int, time.Time) []codex.RecoveryTarget { return nil },
+				ResumeRecovery:  func(string, []codex.RecoveryTarget) []string { return nil },
+			}
+
+			appCal, _, errCal := env.app("")
+			appCal.CodexStore = codexStore
+			appCal.CodexUsage = usageClient
+			args := append([]string{"codex", "credits", "--set", "api-rot"}, tc.calArgs...)
+			if code := appCal.Run(args); code != 0 {
+				t.Fatalf("calibrate failed: %s", errCal.String())
+			}
+			if tc.mutateKey {
+				d, err := codexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				newKey := "sk-rot-replaced"
+				d.ByID("api-rot").AuthData.Key = &newKey
+				if err := codexStore.Save(d); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			appRot, _, _ := env.app("")
+			appRot.CodexStore = codexStore
+			appRot.CodexUsage = usageClient
+			appRot.CodexOps = idleOps
+			code := appRot.Run([]string{"ops", "rotate", "--provider", "codex"})
+			live, err := codexStore.ReadLiveAuth()
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotAPIKey := live.OpenAIAPIKey != nil
+			if gotAPIKey != tc.wantAPIKey {
+				t.Fatalf("%s: ops rotate exit=%d live OpenAIAPIKey present=%t, want %t", tc.name, code, gotAPIKey, tc.wantAPIKey)
 			}
 		})
 	}

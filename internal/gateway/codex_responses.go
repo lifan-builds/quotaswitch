@@ -23,10 +23,12 @@ import (
 var errCodexPreludeEOF = errors.New("Codex stream ended before response.completed")
 
 type codexResponseOutcome struct {
-	committed bool
-	complete  bool
-	usage     *ChatCompletionUsage
-	err       error
+	committed   bool
+	complete    bool
+	sawOutput   bool
+	outputBytes int
+	usage       *ChatCompletionUsage
+	err         error
 }
 
 type codexBodies struct {
@@ -146,6 +148,15 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 			if !ok {
 				skippedAPIForCredit = true
 				continue
+			}
+			if !cand.Account.IsRelay() && creditRes != nil && creditRes.reservedUSD > 0 {
+				bounded, fits := boundAPIKeyOutputTokens(rawBody, candModel, creditRes.reservedUSD)
+				if !fits {
+					creditRes.Release()
+					skippedAPIForCredit = true
+					continue
+				}
+				rawBody = bounded
 			}
 		}
 
@@ -305,13 +316,16 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				_ = resp.Body.Close()
 				releaseSlot()
 				if outcome.err != nil {
-					if cand.AuthMode == codex.AuthModeAPIKey && outcome.usage != nil &&
-						(outcome.usage.PromptTokens > 0 || outcome.usage.CompletionTokens > 0 || outcome.usage.TotalTokens > 0) {
+					if cand.AuthMode == codex.AuthModeAPIKey {
 						meterModel := ""
 						if cfg.meterAPIModel {
 							meterModel = candModel
 						}
-						s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
+						if hasPositiveTokenUsage(outcome.usage) {
+							s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
+						} else if outcome.sawOutput {
+							s.completeUnreconciledAPIKeyUsage(creditRes, cand.Account, meterModel, len(seatBody), outcome.outputBytes)
+						}
 					}
 					if requestCanceled(ctx, outcome.err) || errors.Is(outcome.err, errDownstreamWrite) {
 						return true, true, 0, outcome.err
@@ -402,7 +416,11 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					if cfg.meterAPIModel {
 						meterModel = candModel
 					}
-					s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
+					if !outcome.complete && !hasPositiveTokenUsage(outcome.usage) && outcome.sawOutput {
+						s.completeUnreconciledAPIKeyUsage(creditRes, cand.Account, meterModel, len(seatBody), outcome.outputBytes)
+					} else {
+						s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
+					}
 				}
 				return true, true, http.StatusOK, nil
 			}
@@ -451,8 +469,7 @@ func (s *Server) coolCodexCandidateWithAuth(cand CodexCandidate, status int, err
 			return 0, false
 		}
 		if isCodexTransientThrottle(status, err) {
-			d := s.Pool.transientThrottleCooldown(cand.ID, now, err)
-			s.Pool.MarkCooldown(BackendCodex, cand.ID, d)
+			s.Pool.recordCodexShortCooldown(cand.ID, now, err)
 			return 0, false
 		}
 		errMsg := ""
@@ -511,6 +528,10 @@ func (s *Server) canRetryTransientCodexSeat(cand CodexCandidate, retries int, to
 	return false
 }
 
+func hasPositiveTokenUsage(u *ChatCompletionUsage) bool {
+	return u != nil && (u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0)
+}
+
 func (s *Server) completeAPIKeyTokenUsage(res *creditReservation, acct codex.StoredAccount, model string, usage *ChatCompletionUsage) {
 	var inTok, cachedTok, outTok int
 	if usage != nil {
@@ -528,6 +549,23 @@ func (s *Server) completeAPIKeyTokenUsage(res *creditReservation, acct codex.Sto
 	}
 	if res != nil {
 		res.Complete(delta)
+		return
+	}
+	s.Pool.RecordAPIKeyUsage(acct, delta)
+}
+
+func (s *Server) completeUnreconciledAPIKeyUsage(res *creditReservation, acct codex.StoredAccount, model string, inputBytes, outputBytes int) {
+	inTok := max(1, (inputBytes+3)/4)
+	outTok := max(1, (outputBytes+3)/4)
+	delta := codex.CreditCallDelta{
+		Model:        model,
+		CostUSD:      codex.EstimateTokenCostUSD(model, inTok, 0, outTok, false),
+		Requests:     1,
+		InputTokens:  int64(inTok),
+		OutputTokens: int64(outTok),
+	}
+	if res != nil {
+		res.CompleteUnreconciled(delta)
 		return
 	}
 	s.Pool.RecordAPIKeyUsage(acct, delta)
@@ -623,8 +661,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			count := capture != nil && cand.AuthMode == codex.AuthModeChatGPT &&
 				r.Header.Get("X-Quotaswitch-Probe") == "" && r.Header.Get("X-Quotaswitch-Test") == ""
 			if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-				usage, complete, committed, streamErr := s.forwardResponsesStream(r.Context(), w, resp, cand, decision.Tier, candModel, hasNext, count)
-				return codexResponseOutcome{committed: committed, complete: complete, usage: usage, err: streamErr}
+				return s.forwardResponsesStreamOutcome(r.Context(), w, resp, cand, decision.Tier, candModel, hasNext, count)
 			}
 			writeCodexResponsesHeaders(w, resp, cand, decision.Tier, candModel)
 			// Native Responses Lite can send SSE without a Content-Type.
@@ -635,8 +672,11 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 				meter.onFailure = func(err *codexFailure) { s.observeCodexStreamFailure(cand, err) }
 				dst = io.MultiWriter(&meter, w)
 			}
-			complete, usage, explicit := streamResponsesJSONOutcome(dst, resp.Body)
+			complete, usage, explicit, jsonFailure := streamResponsesJSONOutcome(dst, resp.Body)
 			meter.Flush()
+			if jsonFailure != nil {
+				s.observeCodexStreamFailure(cand, jsonFailure)
+			}
 			if usage == nil && meter.usage != nil {
 				usage = meter.usage
 			}
@@ -793,16 +833,62 @@ func (s *Server) observeCodexStreamFailure(cand CodexCandidate, failure *codexFa
 	return false
 }
 
+func responseEventOutputBytes(kind string, event map[string]any) (addBytes int, minTotalBytes int, sawOutput bool) {
+	if !strings.HasPrefix(kind, "response.") {
+		return 0, 0, false
+	}
+	if strings.HasSuffix(kind, ".delta") {
+		if delta, ok := event["delta"].(string); ok {
+			return len(delta), 0, true
+		}
+		return 1, 0, true
+	}
+	switch kind {
+	case "response.output_text.done", "response.refusal.done":
+		if text, ok := event["text"].(string); ok {
+			return 0, len(text), true
+		}
+		return 0, 1, true
+	case "response.function_call_arguments.done":
+		if args, ok := event["arguments"].(string); ok {
+			return 0, len(args), true
+		}
+		return 0, 1, true
+	case "response.output_item.added", "response.output_item.done", "response.content_part.added", "response.content_part.done":
+		return 0, 1, true
+	}
+	if strings.HasPrefix(kind, "response.output_") {
+		return 0, 1, true
+	}
+	return 0, 0, false
+}
+
 func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string, hasNext, count bool) (*ChatCompletionUsage, bool, bool, error) {
+	out := s.forwardResponsesStreamOutcome(ctx, w, resp, cand, tier, model, hasNext, count)
+	return out.usage, out.complete, out.committed, out.err
+}
+
+func (s *Server) forwardResponsesStreamOutcome(ctx context.Context, w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string, hasNext, count bool) codexResponseOutcome {
 	reader := bufio.NewReader(resp.Body)
 	var usage *ChatCompletionUsage
-	var completed, failed, committed bool
+	var completed, failed, committed, sawOutput bool
+	var outputBytes int
 	var name string
 	var prelude bytes.Buffer
+	mkOut := func(complete bool, err error) codexResponseOutcome {
+		return codexResponseOutcome{
+			committed:   committed,
+			complete:    complete,
+			sawOutput:   sawOutput,
+			outputBytes: outputBytes,
+			usage:       usage,
+			err:         err,
+		}
+	}
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if requestCanceled(ctx, readErr) {
-			return usage, false, committed, context.Canceled
+			return mkOut(false, context.Canceled)
 		}
 		var eventType string
 		content := bytes.TrimSpace(line)
@@ -828,6 +914,13 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 			if eventType == "" {
 				eventType = name
 			}
+			if addB, minB, out := responseEventOutputBytes(eventType, event); out {
+				sawOutput = true
+				outputBytes += addB
+				if minB > outputBytes {
+					outputBytes = minB
+				}
+			}
 			switch {
 			case eventType == "codex.rate_limits":
 				if rem, ok := extractCodexStreamHeadroom(event); ok {
@@ -842,7 +935,7 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 				}
 				failure := codexEventFailure(event, eventType)
 				if hasNext && !committed && failure.retryable {
-					return usage, false, false, failure
+					return codexResponseOutcome{committed: false, complete: false, sawOutput: sawOutput, outputBytes: outputBytes, usage: usage, err: failure}
 				}
 				s.observeCodexStreamFailure(cand, failure)
 			case eventType == "response.completed":
@@ -856,9 +949,9 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 		if !committed {
 			if hasNext && readErr != nil && !completed {
 				if readErr == io.EOF && !failed {
-					return nil, false, false, errCodexPreludeEOF
+					return codexResponseOutcome{sawOutput: sawOutput, outputBytes: outputBytes, err: errCodexPreludeEOF}
 				}
-				return nil, false, false, fmt.Errorf("reading Codex stream: %w", readErr)
+				return codexResponseOutcome{sawOutput: sawOutput, outputBytes: outputBytes, err: fmt.Errorf("reading Codex stream: %w", readErr)}
 			}
 			if hasNext && readErr == nil && prelude.Len()+len(line) < maxResponseCaptureBytes &&
 				(eventType == "" || eventType == "response.created" || eventType == "response.in_progress" ||
@@ -875,10 +968,10 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 		}
 		if len(line) > 0 {
 			if _, err := w.Write(line); err != nil {
-				return usage, false, committed, errDownstreamWrite
+				return mkOut(false, errDownstreamWrite)
 			}
 			if err := flushResponse(w); err != nil {
-				return usage, false, committed, errDownstreamWrite
+				return mkOut(false, errDownstreamWrite)
 			}
 		}
 		// A Responses client may close after the terminal SSE event, before
@@ -887,26 +980,26 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 			w.(*statusCaptureWriter).oauthResponse = true
 		}
 		if ctx.Err() != nil {
-			return usage, false, committed, ctx.Err()
+			return mkOut(false, ctx.Err())
 		}
 		if readErr != nil {
-			return usage, readErr == io.EOF && completed && !failed, committed, nil
+			return mkOut(readErr == io.EOF && completed && !failed, nil)
 		}
 	}
 }
 
-func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatCompletionUsage, bool) {
+func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatCompletionUsage, bool, *codexFailure) {
 	tee := io.TeeReader(body, w)
 	dec := json.NewDecoder(tee)
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
 		_, _ = io.Copy(io.Discard, tee)
-		return false, nil, false
+		return false, nil, false, nil
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		_, _ = io.Copy(io.Discard, tee)
-		return false, nil, false
+		return false, nil, false, nil
 	}
 	var status string
 	var errVal any
@@ -957,9 +1050,17 @@ func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatComplet
 	_, _ = io.Copy(io.Discard, tee)
 	usage := parseResponsesUsage(usageVal)
 	if !parseOK {
-		return false, usage, false
+		return false, usage, false, nil
 	}
-	return errVal == nil && status != "incomplete" && status != "failed", usage, errVal == nil && status == "completed"
+	var jsonFailure *codexFailure
+	if errVal != nil || status == "failed" {
+		jsonFailure = codexEventFailure(map[string]any{
+			"status": status,
+			"error":  errVal,
+			"usage":  usageVal,
+		}, "response.failed")
+	}
+	return errVal == nil && status != "incomplete" && status != "failed", usage, errVal == nil && status == "completed", jsonFailure
 }
 
 func skipJSONValue(dec *json.Decoder) error {
@@ -1117,12 +1218,17 @@ func (s *Server) doCodexResponsesRequestWithSession(incoming *http.Request, cand
 			}
 			if isBenignCodexWSLimitError(payload.Error.Code, payload.Error.Message) || isBenignCodexWSLimitError(payload.Error.Type, "") {
 				failure.benign = true
+			} else if isCodexExplicitTransientCode(payload.Error.Code) && !codexStreamQuotaCode(payload.Error.Code) && !codexStreamQuotaCode(payload.Error.Type) {
+				failure.transient = true
 			} else if codexStreamQuotaCode(payload.Error.Code) || codexStreamQuotaCode(payload.Error.Type) || codexStreamQuotaCode(payload.Error.Message) {
 				failure.exhausted = true
 			}
 		}
 		if !failure.benign && isBenignCodexWSLimitError("", msg) {
 			failure.benign = true
+		}
+		if !failure.benign && !failure.transient && !failure.exhausted && isQuotaHardExhausted(msg) {
+			failure.exhausted = true
 		}
 		s.Pool.alertCodex(cand, resp.StatusCode, failure)
 		return nil, resp.StatusCode, failure
@@ -1149,8 +1255,13 @@ func isCodexTrueExhaustion(err error) bool {
 		return true
 	}
 	var failure *codexFailure
-	if errors.As(err, &failure) && failure.exhausted {
-		return true
+	if errors.As(err, &failure) {
+		if failure.exhausted {
+			return true
+		}
+		if failure.transient {
+			return false
+		}
 	}
 	return isCodexHardQuotaError(err)
 }
