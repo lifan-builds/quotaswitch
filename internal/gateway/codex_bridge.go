@@ -385,8 +385,14 @@ func (s *Server) tryCodexChatCompletions(
 					return nil, 0, err
 				}
 			}
-			if sessionOv.rotated && sessionOv.promptCacheKey != "" {
-				body, _ = rewritePromptCacheKey(body, "", sessionOv.promptCacheKey)
+			rotSID := ""
+			rotPCK := ""
+			if sessionOv.rotated {
+				rotSID = sessionOv.sessionID
+				rotPCK = sessionOv.promptCacheKey
+			}
+			if rotPCK != "" || rotSID != "" || sessionOv.installationID != "" {
+				body, _ = rewriteCodexSessionBody(body, "", rotPCK, sessionOv.installationID, rotSID)
 			}
 			return s.doRelayChatCompletionsRequest(incoming, cand, body, sessionOv)
 		},

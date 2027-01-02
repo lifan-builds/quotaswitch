@@ -29,6 +29,7 @@ type persistedCodexPoolState struct {
 	Version         int                                 `json:"version"`
 	UpdatedAt       time.Time                           `json:"updated_at"`
 	BenchedUntil    map[string]time.Time                `json:"benched_until,omitempty"`
+	SeatInstallIDs  map[string]string                   `json:"seat_installation_ids,omitempty"`
 	SessionAffinity map[string]persistedSessionAffinity `json:"session_affinity,omitempty"`
 }
 
@@ -68,12 +69,14 @@ func (p *Pool) LoadCodexPoolState() error {
 		return fmt.Errorf("parse %s: %w", codexPoolStateFilename, err)
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.benchedUntil == nil {
 		p.benchedUntil = make(map[string]time.Time)
 	}
 	if p.cooldownUntil == nil {
 		p.cooldownUntil = make(map[string]time.Time)
+	}
+	if p.seatInstallIDs == nil {
+		p.seatInstallIDs = make(map[string]string)
 	}
 	if p.sessionAffinity == nil {
 		p.sessionAffinity = make(map[string]sessionAffinityBinding)
@@ -91,22 +94,82 @@ func (p *Pool) LoadCodexPoolState() error {
 			p.cooldownUntil[key] = until
 		}
 	}
+	for seatID, installID := range state.SeatInstallIDs {
+		seatID = strings.TrimSpace(seatID)
+		installID = strings.TrimSpace(installID)
+		if seatID == "" || installID == "" {
+			continue
+		}
+		if _, exists := p.seatInstallIDs[seatID]; !exists {
+			p.seatInstallIDs[seatID] = installID
+		}
+	}
+	// Transparently migrate any legacy "qs-" prefixed prompt_cache_key entries
+	// to clean native UUIDs so no proxy watermark is emitted after upgrade.
+	migratedKeys := map[string]string{}
+	migrated := false
 	for k, entry := range state.SessionAffinity {
 		k = strings.TrimSpace(k)
 		seatID := strings.TrimSpace(entry.SeatID)
 		if k == "" || seatID == "" || entry.ExpiresAt.IsZero() {
 			continue
 		}
+		pck := strings.TrimSpace(entry.UpstreamPromptCacheKey)
+		if strings.HasPrefix(pck, "qs-") {
+			clean, ok := migratedKeys[pck]
+			if !ok {
+				clean = newAffinityUUID()
+				migratedKeys[pck] = clean
+			}
+			pck = clean
+			migrated = true
+		}
+		if strings.HasPrefix(k, "pck:qs-") {
+			oldKey := strings.TrimPrefix(k, "pck:")
+			clean, ok := migratedKeys[oldKey]
+			if !ok {
+				clean = newAffinityUUID()
+				migratedKeys[oldKey] = clean
+			}
+			k = "pck:" + clean
+			migrated = true
+		}
 		if prev, ok := p.sessionAffinity[k]; !ok || entry.ExpiresAt.After(prev.expiresAt) {
 			p.sessionAffinity[k] = sessionAffinityBinding{
 				seatID:                 seatID,
 				upstreamSessionID:      strings.TrimSpace(entry.UpstreamSessionID),
-				upstreamPromptCacheKey: strings.TrimSpace(entry.UpstreamPromptCacheKey),
+				upstreamPromptCacheKey: pck,
 				expiresAt:              entry.ExpiresAt,
 			}
 		}
 	}
+	p.mu.Unlock()
+	if migrated {
+		_ = p.persistCodexPoolState()
+	}
 	return nil
+}
+
+// codexSeatInstallationID returns a stable, distinct persistent installation_id
+// UUID for a Codex seat so seats never share one host-level installation_id.
+func (p *Pool) codexSeatInstallationID(seatID string) string {
+	seatID = strings.TrimSpace(seatID)
+	if p == nil || seatID == "" {
+		return ""
+	}
+	p.mu.Lock()
+	if p.seatInstallIDs == nil {
+		p.seatInstallIDs = make(map[string]string)
+	}
+	if id := p.seatInstallIDs[seatID]; id != "" {
+		p.mu.Unlock()
+		return id
+	}
+	id := newAffinityUUID()
+	p.seatInstallIDs[seatID] = id
+	p.mu.Unlock()
+	_ = p.persistCodexPoolState()
+	return id
 }
 
 // persistCodexPoolState atomically persists active benchedUntil and
@@ -136,6 +199,15 @@ func (p *Pool) persistCodexPoolState() error {
 			state.BenchedUntil = make(map[string]time.Time)
 		}
 		state.BenchedUntil[id] = until.UTC()
+	}
+	for seatID, installID := range p.seatInstallIDs {
+		if strings.TrimSpace(seatID) == "" || strings.TrimSpace(installID) == "" {
+			continue
+		}
+		if state.SeatInstallIDs == nil {
+			state.SeatInstallIDs = make(map[string]string)
+		}
+		state.SeatInstallIDs[seatID] = installID
 	}
 	for k, entry := range p.sessionAffinity {
 		if !entry.expiresAt.After(now) {

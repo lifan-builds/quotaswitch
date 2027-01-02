@@ -286,7 +286,7 @@ func NewUsageClient() *UsageClient {
 		WarmupURL:             DefaultWarmupURL,
 		OpenAIBaseURL:         DefaultOpenAIBaseURL,
 		OAuth:                 DefaultOAuthConfig(),
-		HTTPClient:            &http.Client{Timeout: 12 * time.Second},
+		HTTPClient:            &http.Client{Timeout: 12 * time.Second, Transport: NewCodexTransport(12 * time.Second)},
 		Now:                   time.Now,
 	}
 }

@@ -65,14 +65,13 @@ func (s *Server) sleep(ctx context.Context, d time.Duration) error {
 }
 
 func NewServer(pool *Pool, codexHome, apiKey string) *Server {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = 10 * time.Minute
+	transport := codex.NewCodexTransport(10 * time.Minute)
 	return &Server{
 		Pool:        pool,
 		CodexHome:   codexHome,
 		APIKey:      apiKey,
 		AgyEndpoint: DefaultAgyEndpoint,
-		HTTPClient:  &http.Client{Transport: modelTransport{transport}},
+		HTTPClient:  &http.Client{Transport: modelTransport{base: transport}},
 	}
 }
 

@@ -161,7 +161,7 @@ func TestCodexSeatSlotConcurrentCancelDoesNotLeakSlots(t *testing.T) {
 	r2()
 }
 
-func TestCodexBusySeatSpilloverSpreadsBoundSessionsWithoutLeakingKeys(t *testing.T) {
+func TestCodexBusySeatSpilloverSpreadsUnboundWhileKeepingBoundSticky(t *testing.T) {
 	now := time.Date(2027, 1, 1, 23, 5, 0, 0, time.UTC)
 	type callRec struct {
 		auth      string
@@ -226,6 +226,7 @@ func TestCodexBusySeatSpilloverSpreadsBoundSessionsWithoutLeakingKeys(t *testing
 		_, _ = io.WriteString(w, completedCodexTestStream)
 	})
 	pool.CodexMaxConcurrencyPerSeat = 2
+	pool.CodexSeatMinDispatchInterval = -1
 	pool.SessionAffinityTTL = 36 * time.Hour
 
 	// Simulate drought: only weekly-only seat-a has headroom; seat-b is at 0%.
@@ -261,22 +262,10 @@ func TestCodexBusySeatSpilloverSpreadsBoundSessionsWithoutLeakingKeys(t *testing
 	// Seat-b resets to 100% 5h headroom.
 	pool.UpdateCodexSeatHeadroom("seat-b", 100, true)
 
-	// Idle sequential turn on sess-1 must stay sticky on seat-a.
+	// Fill seat-a's 2 slots with sess-1 and sess-2.
 	mu.Lock()
 	calls = nil
 	mu.Unlock()
-	if rec := sendTurn("sess-1", "conv-1", "pck-1"); rec.Code != http.StatusOK {
-		t.Fatalf("idle sticky turn failed: %d", rec.Code)
-	}
-	mu.Lock()
-	if len(calls) != 1 || calls[0].auth != "Bearer tok-a" || calls[0].sessionID != "sess-1" {
-		t.Fatalf("idle sequential turn did not stay sticky on seat-a: %+v", calls)
-	}
-	calls = nil
-	mu.Unlock()
-
-	// Fill seat-a's 2 slots with sess-1 and sess-2, then send sess-3 concurrently:
-	// sess-3 must spill to idle seat-b WITHOUT waiting for seat-a and WITHOUT leaking seat-a keys!
 	holdConcurrent.Store(true)
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -297,49 +286,78 @@ func TestCodexBusySeatSpilloverSpreadsBoundSessionsWithoutLeakingKeys(t *testing
 		}
 	}
 
-	// While seat-a is saturated, sess-3 MUST spill immediately to seat-b and complete before releaseHold!
-	rec3 := sendTurn("sess-3", "conv-3", "pck-3")
-	if rec3.Code != http.StatusOK {
+	// 1. A NEW unbound session (sess-new) spills immediately onto idle seat-b while seat-a is busy.
+	recNew := sendTurn("sess-new", "conv-new", "pck-new")
+	if recNew.Code != http.StatusOK {
 		close(releaseHold)
 		wg.Wait()
-		t.Fatalf("spillover sess-3 failed: %d %s", rec3.Code, rec3.Body.String())
+		t.Fatalf("unbound sess-new failed: %d %s", recNew.Code, recNew.Body.String())
 	}
-
 	mu.Lock()
-	if len(calls) != 1 {
+	if len(calls) != 1 || calls[0].auth != "Bearer tok-b" {
 		mu.Unlock()
 		close(releaseHold)
 		wg.Wait()
-		t.Fatalf("expected sess-3 to complete on seat-b while seat-a was held; calls=%+v", calls)
+		t.Fatalf("expected unbound sess-new to spill immediately to seat-b; calls=%+v", calls)
 	}
-	spillRec := calls[0]
 	mu.Unlock()
+
+	// 2. A BOUND conversation (sess-3, bound to healthy seat-a) must NOT hop onto seat-b
+	// mid-conversation; it queues cleanly on seat-a and finishes on seat-a once a slot opens.
+	sess3Done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		sess3Done <- sendTurn("sess-3", "conv-3", "pck-3")
+	}()
+	select {
+	case rec := <-sess3Done:
+		close(releaseHold)
+		wg.Wait()
+		t.Fatalf("bound sess-3 hopped off busy healthy seat-a prematurely (status=%d)", rec.Code)
+	case <-time.After(40 * time.Millisecond):
+	}
 
 	close(releaseHold)
 	wg.Wait()
 	holdConcurrent.Store(false)
 
-	if spillRec.auth != "Bearer tok-b" {
-		t.Fatalf("sess-3 did not spill to seat-b: %+v", spillRec)
+	rec3 := <-sess3Done
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("bound sess-3 failed after slot release: %d %s", rec3.Code, rec3.Body.String())
 	}
-	if spillRec.sessionID == "sess-3" || spillRec.convID == "conv-3" || spillRec.pck == "pck-3" || spillRec.turnState != "" {
-		t.Fatalf("spillover leaked seat-a session state onto seat-b: %+v", spillRec)
+	mu.Lock()
+	sess3Seat := ""
+	for _, c := range calls {
+		if c.sessionID == "sess-3" {
+			sess3Seat = c.auth
+		}
+	}
+	mu.Unlock()
+	if sess3Seat != "Bearer tok-a" {
+		t.Fatalf("bound sess-3 seat = %q, want Bearer tok-a (strict conversation affinity)", sess3Seat)
 	}
 	if peakA.Load() > 2 || peakB.Load() > 2 {
 		t.Fatalf("per-seat concurrency cap exceeded: peakA=%d peakB=%d", peakA.Load(), peakB.Load())
 	}
 
-	// Subsequent turn on sess-3 must stay sticky on seat-b with the same rotated keys (no ping-pong).
+	// 3. When seat-a drops to the anti-burst reserve (<= CodexSessionReservePct),
+	// sess-3 cleanly fails over to seat-b with rotated native UUID keys (no "qs-" prefix).
+	pool.UpdateCodexSeatHeadroom("seat-a", CodexSessionReservePct, false)
 	mu.Lock()
 	calls = nil
 	mu.Unlock()
 	if rec := sendTurn("sess-3", "conv-3", "pck-3"); rec.Code != http.StatusOK {
-		t.Fatalf("post-spillover sess-3 failed: %d", rec.Code)
+		t.Fatalf("reserve failover sess-3 failed: %d", rec.Code)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 1 || calls[0].auth != "Bearer tok-b" || calls[0].sessionID != spillRec.sessionID || calls[0].pck != spillRec.pck {
-		t.Fatalf("post-spillover turn did not stay sticky on seat-b: got=%+v want_sid=%q want_pck=%q", calls, spillRec.sessionID, spillRec.pck)
+	if len(calls) != 1 || calls[0].auth != "Bearer tok-b" {
+		t.Fatalf("reserve failover did not route sess-3 to seat-b: %+v", calls)
+	}
+	if calls[0].sessionID == "sess-3" || calls[0].convID == "conv-3" || calls[0].pck == "pck-3" || calls[0].turnState != "" {
+		t.Fatalf("failover leaked seat-a session state onto seat-b: %+v", calls[0])
+	}
+	if strings.HasPrefix(calls[0].pck, "qs-") {
+		t.Fatalf("rotated prompt_cache_key leaked qs- proxy prefix: %q", calls[0].pck)
 	}
 }
 

@@ -91,6 +91,7 @@ func TestCodexStickySeatPeakReplay(t *testing.T) {
 
 			pool := NewPool(codexStore, nil, nil, nil)
 			pool.Now = func() time.Time { return now }
+			pool.CodexSeatMinDispatchInterval = -1
 			pool.UpdateCodexSeatHeadroom(activeID, 100, false)
 			for i := 1; i <= tc.teamSeats; i++ {
 				pool.UpdateCodexSeatHeadroom(fmt.Sprintf("team-%d", i), 100, true)
@@ -107,8 +108,9 @@ func TestCodexStickySeatPeakReplay(t *testing.T) {
 				seatReqs[seatID]++
 				usedPct := 0
 				if isTeam {
-					// Drain smoothly from 100% down to the 1% reserve over reqsPerSeatBudget requests.
-					usedPct = min(99, (seatReqs[seatID]*99+tc.reqsPerSeatBudget-1)/tc.reqsPerSeatBudget)
+					// Drain smoothly from 100% down to the session reserve over reqsPerSeatBudget requests.
+					maxUsed := 100 - CodexSessionReservePct
+					usedPct = min(maxUsed, (seatReqs[seatID]*maxUsed+tc.reqsPerSeatBudget-1)/tc.reqsPerSeatBudget)
 				} else {
 					usedPct = min(50, seatReqs[seatID]/2)
 				}

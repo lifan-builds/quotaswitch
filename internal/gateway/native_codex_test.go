@@ -161,7 +161,7 @@ func TestNativeWeeklyResetBeforeInference(t *testing.T) {
 		{"weekly zero", `{"rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"limit_window_seconds":604800}}}`, bankedResets, resetOK, availableWeeklyQuota, "account 1"},
 		{"weekly one", nearWeeklyLimit, bankedResets, resetOK, availableWeeklyQuota, "account 1"},
 		{"weekly rounds to one with 1.4 percent left", `{"rate_limit":{"secondary_window":{"used_percent":98.6}}}`, "", "", "", "account 2"},
-		{"weekly two", `{"rate_limit":{"secondary_window":{"used_percent":98}}}`, "", "", "", "account 1"},
+		{"weekly above reserve", fmt.Sprintf(`{"rate_limit":{"secondary_window":{"used_percent":%d}}}`, 100-CodexSessionReservePct-1), "", "", "", "account 1"},
 		{"five hour only", `{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000}}}`, "", "", "", "account 2"},
 		{"five hour empty weekly healthy", `{"rate_limit":{"primary_window":{"used_percent":100},"secondary_window":{"used_percent":10}}}`, "", "", "", "account 2"},
 		{"no banked credit", nearWeeklyLimit, `{"available_count":0,"immediate_reset_purchase_eligible":true,"credits":[]}`, "", "", "account 2"},

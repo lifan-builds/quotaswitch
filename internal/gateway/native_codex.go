@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/klauspost/compress/zstd"
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 	"github.com/lifan-builds/quotaswitch/internal/registry"
@@ -63,7 +64,11 @@ func (s *Server) handleNativeCodex(dst http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && path == "/responses":
 		s.handleCodexResponsesPassthrough(w, r)
 	case r.Method == http.MethodGet && path == "/responses":
-		w.WriteHeader(http.StatusUpgradeRequired)
+		if websocket.IsWebSocketUpgrade(r) {
+			s.serveNativeCodexWebSocket(w, r)
+		} else {
+			w.WriteHeader(http.StatusUpgradeRequired)
+		}
 	case r.Method == http.MethodGet && path == "/models" && auth.Tokens != nil:
 		s.serveNativeCodexModels(w, r, active, auth.Tokens.AccountID)
 	default:

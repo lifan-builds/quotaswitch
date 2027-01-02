@@ -36,12 +36,16 @@ func timingFor(ctx context.Context) *requestTiming {
 
 // Only the model transport sees this trace. The request context also travels
 // to quota, auth and reset clients, whose traffic must not enter these phases.
-type modelTransport struct{ *http.Transport }
+type modelTransport struct{ base http.RoundTripper }
 
 func (m modelTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	base := m.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
 	t := timingFor(r.Context())
 	if t == nil {
-		return m.Transport.RoundTrip(r)
+		return base.RoundTrip(r)
 	}
 	t.attempts++
 	t.lastFirstByte = time.Time{}
@@ -50,7 +54,7 @@ func (m modelTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// goroutine updates the logical request, once per transport attempt.
 	var first atomic.Int64
 	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first.CompareAndSwap(0, int64(time.Since(start))+1) }}
-	resp, err := m.Transport.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), trace)))
+	resp, err := base.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), trace)))
 	if ns := first.Load(); ns != 0 {
 		elapsed := time.Duration(ns - 1)
 		t.replies++
@@ -58,6 +62,12 @@ func (m modelTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		t.lastFirstByte = start.Add(elapsed)
 	}
 	return resp, err
+}
+
+func (m modelTransport) CloseIdleConnections() {
+	if c, ok := m.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 type phaseMetrics struct {

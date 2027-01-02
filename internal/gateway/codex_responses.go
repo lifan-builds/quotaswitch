@@ -178,7 +178,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				scarceOAuth := cand.AuthMode == codex.AuthModeChatGPT && !hasOtherReadyOAuth(i)
 				releaseSlot := func() {}
 				if cand.AuthMode == codex.AuthModeChatGPT {
-					if !attemptedSeats[cand.ID] && !deferredBusySeats[cand.ID] && s.Pool.shouldDeferBusyCodexSeat(cand.ID, cfg.candidates[i+1:], deferredBusySeats) {
+					if !attemptedSeats[cand.ID] && !deferredBusySeats[cand.ID] && boundSession.seatID != cand.ID && s.Pool.shouldDeferBusyCodexSeat(cand.ID, cfg.candidates[i+1:], deferredBusySeats) {
 						deferredBusySeats[cand.ID] = true
 						cfg.candidates = append(cfg.candidates, cand)
 						return false, false, 0, nil
@@ -983,7 +983,7 @@ func (s *Server) doCodexResponsesRequestWithSession(incoming *http.Request, cand
 			headers := []string{"session_id", "conversation_id"}
 			if strings.HasPrefix(incoming.URL.Path, nativeCodexPath+"/") {
 				headers = append(headers, "session-id", "thread-id", "version", "User-Agent", "Originator",
-					"x-client-request-id", "x-codex-beta-features", "x-codex-window-id",
+					"OpenAI-Beta", "x-client-request-id", "x-codex-beta-features", "x-codex-window-id",
 					"x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-turn-state",
 					"x-openai-internal-codex-responses-lite", "Content-Encoding")
 			}

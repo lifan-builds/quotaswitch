@@ -4,9 +4,12 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -374,6 +377,20 @@ func (w *statusCaptureWriter) Write(p []byte) (int, error) {
 		w.ttfb = time.Since(w.started)
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	if w.status == 0 {
+		w.status = http.StatusSwitchingProtocols
+	}
+	if w.ttfb == 0 {
+		w.ttfb = time.Since(w.started)
+	}
+	return h.Hijack()
 }
 
 func (s *Server) finishRoute(route string, w *statusCaptureWriter) time.Duration {

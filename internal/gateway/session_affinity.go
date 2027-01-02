@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,6 +51,7 @@ type codexSessionOverrides struct {
 	sessionID            string
 	promptCacheKey       string
 	clientRequestID      string
+	installationID       string
 	stripTurnHeaders     bool
 	clearContentEncoding bool
 }
@@ -140,13 +140,36 @@ func newAffinityUUID() string {
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-func perAccountPromptCacheKey(seatID string) string {
-	sum := sha256.Sum256([]byte("quotaswitch-seat:" + seatID))
-	return fmt.Sprintf("qs-%s-%s", hex.EncodeToString(sum[:4]), newAffinityUUID())
+func perAccountPromptCacheKey(_ string) string {
+	return newAffinityUUID()
 }
 
-func rewritePromptCacheKey(rawBody []byte, contentEncoding, newKey string) ([]byte, bool) {
-	if len(rawBody) == 0 || newKey == "" {
+func sanitizeMetadataObject(meta map[string]any, installationID, rotatedSessionID string) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	changed := false
+	if installationID != "" {
+		if cur, _ := meta["installation_id"].(string); cur != installationID {
+			meta["installation_id"] = installationID
+			changed = true
+		}
+	}
+	if rotatedSessionID != "" {
+		for _, k := range []string{"session_id", "thread_id", "conversation_id"} {
+			if _, exists := meta[k]; exists {
+				if cur, _ := meta[k].(string); cur != rotatedSessionID {
+					meta[k] = rotatedSessionID
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func rewriteCodexSessionBody(rawBody []byte, contentEncoding, newKey, installationID, rotatedSessionID string) ([]byte, bool) {
+	if len(rawBody) == 0 || (newKey == "" && installationID == "" && rotatedSessionID == "") {
 		return rawBody, false
 	}
 	decoded, wasZstd := decodeCodexRequestBody(rawBody, contentEncoding)
@@ -157,14 +180,32 @@ func rewritePromptCacheKey(rawBody []byte, contentEncoding, newKey string) ([]by
 	if json.Unmarshal(decoded, &fields) != nil || fields == nil {
 		return rawBody, false
 	}
-	if _, exists := fields["prompt_cache_key"]; !exists {
+	changed := false
+	if newKey != "" {
+		if _, exists := fields["prompt_cache_key"]; exists {
+			if encoded, err := json.Marshal(newKey); err == nil {
+				fields["prompt_cache_key"] = encoded
+				changed = true
+			}
+		}
+	}
+	if rawMeta, exists := fields["client_metadata"]; exists && len(rawMeta) > 0 {
+		var meta map[string]any
+		if json.Unmarshal(rawMeta, &meta) == nil && meta != nil {
+			if sanitizeMetadataObject(meta, installationID, rotatedSessionID) {
+				if encoded, err := json.Marshal(meta); err == nil {
+					fields["client_metadata"] = encoded
+					changed = true
+				}
+			}
+		} else if rotatedSessionID != "" {
+			delete(fields, "client_metadata")
+			changed = true
+		}
+	}
+	if !changed {
 		return rawBody, false
 	}
-	encoded, err := json.Marshal(newKey)
-	if err != nil {
-		return rawBody, false
-	}
-	fields["prompt_cache_key"] = encoded
 	updated, err := json.Marshal(fields)
 	if err != nil {
 		return rawBody, false
@@ -274,21 +315,21 @@ func (p *Pool) prepareCodexSeatSession(
 	switched := len(attemptedSeats) > 0 || (bound.seatID != "" && bound.seatID != cand.ID)
 	ttl := p.sessionAffinityTTL()
 	expiresAt := p.now().Add(ttl)
+	installID := p.codexSeatInstallationID(cand.ID)
 
 	if switched {
 		ov := codexSessionOverrides{
 			rotated:          true,
 			sessionID:        newAffinityUUID(),
 			clientRequestID:  newAffinityUUID(),
+			installationID:   installID,
 			stripTurnHeaders: true,
 		}
-		updatedBody := rawBody
 		if info.promptCacheKey != "" {
 			ov.promptCacheKey = perAccountPromptCacheKey(cand.ID)
-			var clearedEnc bool
-			updatedBody, clearedEnc = rewritePromptCacheKey(rawBody, contentEncoding, ov.promptCacheKey)
-			ov.clearContentEncoding = clearedEnc
 		}
+		updatedBody, clearedEnc := rewriteCodexSessionBody(rawBody, contentEncoding, ov.promptCacheKey, installID, ov.sessionID)
+		ov.clearContentEncoding = clearedEnc
 		if cand.AuthMode == codex.AuthModeChatGPT && len(info.keys) > 0 {
 			p.recordCodexSessionBinding(info.keys, sessionAffinityBinding{
 				seatID:                 cand.ID,
@@ -311,32 +352,52 @@ func (p *Pool) prepareCodexSeatSession(
 				sessionID:        bound.upstreamSessionID,
 				promptCacheKey:   bound.upstreamPromptCacheKey,
 				clientRequestID:  newAffinityUUID(),
+				installationID:   installID,
 				stripTurnHeaders: true,
 			}
-			updatedBody := rawBody
-			if bound.upstreamPromptCacheKey != "" {
-				var clearedEnc bool
-				updatedBody, clearedEnc = rewritePromptCacheKey(rawBody, contentEncoding, bound.upstreamPromptCacheKey)
-				ov.clearContentEncoding = clearedEnc
-			}
+			updatedBody, clearedEnc := rewriteCodexSessionBody(rawBody, contentEncoding, bound.upstreamPromptCacheKey, installID, bound.upstreamSessionID)
+			ov.clearContentEncoding = clearedEnc
 			return ov, updatedBody
 		}
-		return codexSessionOverrides{}, rawBody
+		ov := codexSessionOverrides{installationID: installID}
+		updatedBody, clearedEnc := rewriteCodexSessionBody(rawBody, contentEncoding, "", installID, "")
+		ov.clearContentEncoding = clearedEnc
+		return ov, updatedBody
 	}
 
-	// Fresh session landing on its first seat: bind for 24-48h and preserve exact wire payload.
+	// Fresh session landing on its first seat: bind for 24-48h while isolating
+	// per-seat installation_id so distinct seats never share host telemetry.
 	if cand.AuthMode == codex.AuthModeChatGPT && len(info.keys) > 0 {
 		p.recordCodexSessionBinding(info.keys, sessionAffinityBinding{
 			seatID:    cand.ID,
 			expiresAt: expiresAt,
 		})
 	}
-	return codexSessionOverrides{}, rawBody
+	ov := codexSessionOverrides{installationID: installID}
+	updatedBody, clearedEnc := rewriteCodexSessionBody(rawBody, contentEncoding, "", installID, "")
+	ov.clearContentEncoding = clearedEnc
+	return ov, updatedBody
 }
 
 func applyCodexSessionHeaderOverrides(req *http.Request, ov codexSessionOverrides) {
 	if ov.clearContentEncoding {
 		req.Header.Del("Content-Encoding")
+	}
+	if rawMeta := strings.TrimSpace(req.Header.Get("x-codex-turn-metadata")); rawMeta != "" && (ov.installationID != "" || ov.rotated) {
+		var meta map[string]any
+		if json.Unmarshal([]byte(rawMeta), &meta) == nil && meta != nil {
+			rotSID := ""
+			if ov.rotated {
+				rotSID = ov.sessionID
+			}
+			if sanitizeMetadataObject(meta, ov.installationID, rotSID) {
+				if encoded, err := json.Marshal(meta); err == nil {
+					req.Header.Set("x-codex-turn-metadata", string(encoded))
+				}
+			}
+		} else if ov.rotated {
+			req.Header.Del("x-codex-turn-metadata")
+		}
 	}
 	if !ov.rotated {
 		return

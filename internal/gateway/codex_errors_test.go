@@ -178,7 +178,7 @@ func TestNativeResponsesPinsPolicyAndPreservesHeaders(t *testing.T) {
 							t.Fatalf("failover candidate %d did not rotate %s: got %q (orig %q)", calls, name, got, want)
 						}
 						continue
-					case "X-Codex-Turn-State", "X-Codex-Window-Id":
+					case "X-Codex-Turn-State", "X-Codex-Window-Id", "X-Codex-Turn-Metadata":
 						want = ""
 					}
 				}

@@ -23,19 +23,24 @@ import (
 )
 
 const (
-	defaultCooldown              = 2 * time.Minute
-	seatHeadroomTTL              = 10 * time.Minute
-	seatZeroHeadroomTTL          = 5 * time.Minute
-	defaultCodexMaxConcurrency   = 2
-	maxCodexMaxConcurrency       = 3
-	minCodexCapacityBench        = 6 * time.Hour
-	envCodexMaxConcurrency       = "QUOTASWITCH_CODEX_MAX_CONCURRENCY"
-	singleSeatDefaultConcurrency = defaultCodexMaxConcurrency
-	minPacedConcurrency          = 1
-	maxTransient429Retries       = 4
-	maxTransient429TotalWait     = 65 * time.Second
-	maxExplicitTransientWait     = 60 * time.Second
-	pacerSuccessStepUp           = 4
+	defaultCooldown                  = 2 * time.Minute
+	seatHeadroomTTL                  = 10 * time.Minute
+	seatZeroHeadroomTTL              = 5 * time.Minute
+	defaultCodexMaxConcurrency       = 2
+	maxCodexMaxConcurrency           = 3
+	minCodexCapacityBench            = 6 * time.Hour
+	envCodexMaxConcurrency           = "QUOTASWITCH_CODEX_MAX_CONCURRENCY"
+	defaultCodexSeatDispatchInterval = 750 * time.Millisecond
+	maxCodexSeatDispatchInterval     = 4 * time.Second
+	codexBurstWindow                 = 60 * time.Second
+	codexBurstSoftThreshold          = 6
+	envCodexSeatPaceInterval         = "QUOTASWITCH_CODEX_SEAT_PACE_INTERVAL"
+	singleSeatDefaultConcurrency     = defaultCodexMaxConcurrency
+	minPacedConcurrency              = 1
+	maxTransient429Retries           = 4
+	maxTransient429TotalWait         = 65 * time.Second
+	maxExplicitTransientWait         = 60 * time.Second
+	pacerSuccessStepUp               = 4
 )
 
 type codexSlotWaiter struct {
@@ -44,13 +49,15 @@ type codexSlotWaiter struct {
 }
 
 type codexSeatPacer struct {
-	inFlight        int
-	limit           int // 0 = uncapped unless scarce-seat concurrency cap applies
-	consecutiveOK   int
-	consecutive429  int
-	paceUntil       time.Time
-	lastRateLimitAt time.Time
-	waiters         []*codexSlotWaiter
+	inFlight         int
+	limit            int // 0 = uncapped unless scarce-seat concurrency cap applies
+	consecutiveOK    int
+	consecutive429   int
+	paceUntil        time.Time
+	lastRateLimitAt  time.Time
+	lastDispatchAt   time.Time
+	recentDispatches []time.Time
+	waiters          []*codexSlotWaiter
 }
 
 type CodexCandidate struct {
@@ -101,6 +108,11 @@ type Pool struct {
 	// CodexMaxConcurrencyPerSeat sets the hard in-flight concurrency cap per
 	// Codex OAuth seat (default 2, clamped to [1, 3]).
 	CodexMaxConcurrencyPerSeat int
+	// CodexSeatMinDispatchInterval sets the smooth minimum spacing between
+	// consecutive dispatches on the same Codex OAuth seat (default 750ms;
+	// negative disables dispatch pacing). Under burst spikes, spacing ramps
+	// smoothly up to maxCodexSeatDispatchInterval.
+	CodexSeatMinDispatchInterval time.Duration
 	// SessionAffinityTTL sets the sticky session-to-account TTL (default 36h,
 	// clamped to [24h, 48h]).
 	SessionAffinityTTL time.Duration
@@ -122,6 +134,7 @@ type Pool struct {
 	seatPacers        map[string]*codexSeatPacer
 	seatHeadroom      map[string]seatHeadroomEntry
 	seatUsedAt        map[string]time.Time
+	seatInstallIDs    map[string]string
 	sessionAffinity   map[string]sessionAffinityBinding
 	quotaChecks       map[string]*nativeQuotaCheck
 	projectCache      map[string]string
@@ -147,6 +160,7 @@ func NewPool(codexStore *codex.Store, agyStore *registry.Store, agyStorage *agy.
 		rateLimitUntil:  make(map[string]time.Time),
 		seatPacers:      make(map[string]*codexSeatPacer),
 		seatHeadroom:    make(map[string]seatHeadroomEntry),
+		seatInstallIDs:  make(map[string]string),
 		sessionAffinity: make(map[string]sessionAffinityBinding),
 		projectCache:    make(map[string]string),
 		inFlightCredit:  make(map[string]float64),
@@ -595,7 +609,7 @@ func (p *Pool) recordCodexSeatSuccess(id string, attemptStartedAt time.Time) {
 		}
 		p.grantCodexSeatWaitersLocked(id, pacer)
 	}
-	if pacer.inFlight == 0 && len(pacer.waiters) == 0 && pacer.limit == 0 && pacer.paceUntil.IsZero() {
+	if p.canCleanupCodexPacerLocked(pacer, p.now()) {
 		delete(p.seatPacers, id)
 	}
 }
@@ -626,6 +640,83 @@ func (p *Pool) grantCodexSeatWaitersLocked(id string, pacer *codexSeatPacer) {
 	}
 }
 
+func (p *Pool) codexSeatDispatchInterval() time.Duration {
+	if p != nil && p.CodexSeatMinDispatchInterval < 0 {
+		return 0
+	}
+	if p != nil && p.CodexSeatMinDispatchInterval > 0 {
+		return min(p.CodexSeatMinDispatchInterval, maxCodexSeatDispatchInterval)
+	}
+	if raw := strings.TrimSpace(os.Getenv(envCodexSeatPaceInterval)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil {
+			if d <= 0 {
+				return 0
+			}
+			return min(d, maxCodexSeatDispatchInterval)
+		}
+	}
+	return defaultCodexSeatDispatchInterval
+}
+
+func (p *Pool) pruneCodexDispatchesLocked(pacer *codexSeatPacer, now time.Time) {
+	if pacer == nil || len(pacer.recentDispatches) == 0 {
+		return
+	}
+	cutoff := now.Add(-codexBurstWindow)
+	keep := pacer.recentDispatches[:0]
+	for _, ts := range pacer.recentDispatches {
+		if ts.After(cutoff) {
+			keep = append(keep, ts)
+		}
+	}
+	if len(keep) == 0 {
+		pacer.recentDispatches = nil
+	} else {
+		pacer.recentDispatches = keep
+	}
+}
+
+func (p *Pool) nextCodexDispatchWaitLocked(pacer *codexSeatPacer, now time.Time) time.Duration {
+	base := p.codexSeatDispatchInterval()
+	if base <= 0 || pacer == nil || pacer.lastDispatchAt.IsZero() {
+		return 0
+	}
+	p.pruneCodexDispatchesLocked(pacer, now)
+	interval := base
+	n := len(pacer.recentDispatches)
+	if n >= codexBurstSoftThreshold*2 {
+		interval = min(base*4, maxCodexSeatDispatchInterval)
+	} else if n >= codexBurstSoftThreshold {
+		interval = min(base*2, maxCodexSeatDispatchInterval)
+	}
+	nextAllowed := pacer.lastDispatchAt.Add(interval)
+	if !nextAllowed.After(now) {
+		return 0
+	}
+	return nextAllowed.Sub(now)
+}
+
+func (p *Pool) recordCodexDispatchLocked(pacer *codexSeatPacer, now time.Time) {
+	if pacer == nil || p.codexSeatDispatchInterval() <= 0 {
+		return
+	}
+	p.pruneCodexDispatchesLocked(pacer, now)
+	pacer.lastDispatchAt = now
+	pacer.recentDispatches = append(pacer.recentDispatches, now)
+}
+
+func (p *Pool) canCleanupCodexPacerLocked(pacer *codexSeatPacer, now time.Time) bool {
+	if pacer == nil {
+		return false
+	}
+	p.pruneCodexDispatchesLocked(pacer, now)
+	return pacer.inFlight == 0 &&
+		len(pacer.waiters) == 0 &&
+		pacer.limit == 0 &&
+		!pacer.paceUntil.After(now) &&
+		len(pacer.recentDispatches) == 0
+}
+
 func (p *Pool) releaseCodexSeatSlotLocked(id string) {
 	cur := p.seatPacers[id]
 	if cur == nil {
@@ -635,7 +726,7 @@ func (p *Pool) releaseCodexSeatSlotLocked(id string) {
 		cur.inFlight--
 	}
 	p.grantCodexSeatWaitersLocked(id, cur)
-	if cur.inFlight == 0 && len(cur.waiters) == 0 && cur.limit == 0 && !cur.paceUntil.After(p.now()) {
+	if p.canCleanupCodexPacerLocked(cur, p.now()) {
 		delete(p.seatPacers, id)
 	}
 }
@@ -651,12 +742,15 @@ func (p *Pool) makeCodexSlotReleaser(id string) func() {
 	}
 }
 
-// reorderCodexCandidatesForAvailability spills saturated OAuth seats onto
-// available peer seats so concurrent bursts and post-reset sessions do not
-// queue behind one pinned seat while healthy seats sit idle. When candidates[0]
-// already has an open slot, the existing affinity/priority order is preserved.
+// reorderCodexCandidatesForAvailability spills new/unbound sessions off
+// saturated OAuth seats onto idle peer seats so concurrent workers spread
+// evenly across healthy seats. Conversations already bound to a healthy seat
+// stay strictly pinned to that seat (never hopping seats mid-conversation).
 func (p *Pool) reorderCodexCandidatesForAvailability(candidates []CodexCandidate, bound sessionAffinityBinding) []CodexCandidate {
 	if p == nil || len(candidates) < 2 || candidates[0].AuthMode != codex.AuthModeChatGPT {
+		return candidates
+	}
+	if bound.seatID != "" && bound.seatID == candidates[0].ID {
 		return candidates
 	}
 	now := p.now()
@@ -792,6 +886,7 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 		}()
 	}
 	pacedOnce := false
+	dispatchPacedOnce := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -810,6 +905,18 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 				pacedOnce = true
 			}
 			continue
+		}
+		if sleepFn != nil && !dispatchPacedOnce {
+			if wait := p.nextCodexDispatchWaitLocked(pacer, now); wait > 0 {
+				p.mu.Unlock()
+				if err := sleepFn(ctx, wait); err != nil {
+					return nil, err
+				}
+				if !p.now().After(now) {
+					dispatchPacedOnce = true
+				}
+				continue
+			}
 		}
 		effLimit := p.codexSeatEffectiveLimitLocked(pacer)
 		if effLimit > 0 && pacer != nil && (pacer.inFlight >= effLimit || len(pacer.waiters) > 0) {
@@ -833,7 +940,7 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 					if len(cur.waiters) == 0 {
 						cur.waiters = nil
 					}
-					if cur.inFlight == 0 && len(cur.waiters) == 0 && cur.limit == 0 && !cur.paceUntil.After(p.now()) {
+					if p.canCleanupCodexPacerLocked(cur, p.now()) {
 						delete(p.seatPacers, id)
 					}
 				}
@@ -860,6 +967,22 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 					}
 					continue
 				}
+				if sleepFn != nil && !dispatchPacedOnce {
+					if wait := p.nextCodexDispatchWaitLocked(p.seatPacers[id], now); wait > 0 {
+						p.releaseCodexSeatSlotLocked(id)
+						p.mu.Unlock()
+						if err := sleepFn(ctx, wait); err != nil {
+							return nil, err
+						}
+						if !p.now().After(now) {
+							dispatchPacedOnce = true
+						}
+						continue
+					}
+				}
+				if sleepFn != nil {
+					p.recordCodexDispatchLocked(p.seatPacers[id], now)
+				}
 				if p.seatUsedAt == nil {
 					p.seatUsedAt = make(map[string]time.Time)
 				}
@@ -876,6 +999,9 @@ func (p *Pool) acquireCodexSeatSlot(ctx context.Context, id string, scarce bool,
 			p.seatPacers[id] = pacer
 		}
 		pacer.inFlight++
+		if sleepFn != nil {
+			p.recordCodexDispatchLocked(pacer, now)
+		}
 		if p.seatUsedAt == nil {
 			p.seatUsedAt = make(map[string]time.Time)
 		}
