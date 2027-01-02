@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/registry"
 )
 
 func TestNativeCodexWSForcedRefresh(t *testing.T) {
@@ -237,11 +239,15 @@ func TestCodexAuthLogFailureBeforeInferenceOrRetry(t *testing.T) {
 		{"HTTP", "usage"}, {"WS", "usage"},
 		{"HTTP", "refresh"}, {"WS", "refresh"},
 		{"HTTP", "reset"}, {"SSE", "reset"},
+		{"HTTP", "consume"}, {"WS", "consume"},
 	} {
 		t.Run(tc.transport+"/"+tc.stage, func(t *testing.T) {
 			transport, stage := tc.transport, tc.stage
 			s := nativeCreditServer(t, 7, availableWeeklyQuota)
 			p := s.Pool
+			if err := p.EnableHealth(t.TempDir()); err != nil {
+				t.Fatal(err)
+			}
 			p.CodexRunning = func() bool { return false }
 			p.CircuitBreaker = codex.NewOAuthCircuitBreaker(codex.OAuthCircuitBreakerConfig{Threshold401: 1})
 			p.MarkCodexBenched("acc-2", time.Hour)
@@ -258,13 +264,40 @@ func TestCodexAuthLogFailureBeforeInferenceOrRetry(t *testing.T) {
 			if err != nil || len(seats) < 2 || seats[0].ID != "acc-1" || seats[1].AuthMode != codex.AuthModeAPIKey {
 				t.Fatal("expected OAuth with eligible credit fallback", err)
 			}
-			var calls, paid atomic.Int32
+			before, err := store.LoadCreditLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls, paid, consumes, refreshes atomic.Int32
 			path := filepath.Join(store.SwitcherDir, "auth_events.jsonl")
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer fixture-") {
 					paid.Add(1)
-					w.WriteHeader(403)
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, completedCodexTestStream)
+					return
+				}
+				if stage == "consume" {
+					switch r.Method + " " + r.URL.Path {
+					case "GET /usage":
+						io.WriteString(w, `{"rate_limit":{"secondary_window":{"used_percent":100,"limit_window_seconds":604800}}}`)
+					case "GET /reset-credits":
+						io.WriteString(w, `{"available_count":1,"credits":[{"id":"banked","status":"available","is_supported_by_plan":true}]}`)
+					case "POST /reset-credits/consume":
+						consumes.Add(1)
+						if err := os.Mkdir(path, 0700); err != nil {
+							t.Error(err)
+						}
+						w.WriteHeader(401)
+					case "POST /oauth/token":
+						refreshes.Add(1)
+						w.WriteHeader(401)
+						io.WriteString(w, `{"error":"invalid_grant","error_description":"private"}`)
+					default:
+						t.Error("unexpected upstream request", r.URL.Path)
+						w.WriteHeader(500)
+					}
 					return
 				}
 				if stage == "refresh" && r.URL.Path == "/responses" {
@@ -304,6 +337,10 @@ func TestCodexAuthLogFailureBeforeInferenceOrRetry(t *testing.T) {
 			}
 			if stage == "usage" {
 				wantCalls = 1
+			} else if stage == "consume" {
+				s.CodexUsage.ResetCreditsURL = up.URL + "/reset-credits"
+				s.CodexUsage.OAuth.Issuer = up.URL
+				wantCalls = 5 // Two usage checks, inventory, consume, refresh.
 			}
 			var rec *httptest.ResponseRecorder
 			if stage == "reset" {
@@ -318,14 +355,27 @@ func TestCodexAuthLogFailureBeforeInferenceOrRetry(t *testing.T) {
 				s.serveNativeCodexWebSocket(&statusCaptureWriter{ResponseWriter: rec}, httptest.NewRequest(http.MethodGet, "/", nil))
 			}
 			if rec.Code != 500 || !strings.Contains(rec.Body.String(), "auth_evidence_error") || strings.Contains(rec.Body.String(), "auth_events") || strings.Contains(rec.Body.String(), "private") || calls.Load() != wantCalls || paid.Load() != 0 {
-				t.Errorf("status=%d calls=%d paid=%d", rec.Code, calls.Load(), paid.Load())
+				t.Errorf("status=%d calls=%d consumes=%d refreshes=%d paid=%d", rec.Code, calls.Load(), consumes.Load(), refreshes.Load(), paid.Load())
 			}
-			if p.CodexOAuthDisabled() || p.isCoolingDown(BackendCodex, "acc-1", p.now()) {
+			if stage == "consume" && (consumes.Load() != 1 || refreshes.Load() != 1) {
+				t.Errorf("consumes=%d refreshes=%d", consumes.Load(), refreshes.Load())
+			}
+			ledger, err := store.LoadCreditLedger()
+			if err != nil || !reflect.DeepEqual(before, ledger) {
+				t.Error("credit ledger changed", err)
+			}
+			alias := registry.SafeAlias(seats[0].Account.Name, seats[0].ID)
+			if p.CodexOAuthDisabled() || p.isCoolingDown(BackendCodex, "acc-1", p.now()) || p.health.auth(alias, BackendCodex).State != "" {
 				t.Error("logging failure changed seat health")
 			}
 			after, err := store.Load()
-			if err != nil || after.ByID("acc-1").IsAuthInvalid() || (stage != "refresh" && after.ByID("acc-1").AuthStatus != "") {
-				t.Error("logging failure changed auth state", err)
+			if err != nil || after.ByID("acc-1") == nil {
+				t.Fatal("failed to reload seat", err)
+			}
+			seat := after.ByID("acc-1")
+			wantStatus := map[string]string{"consume": codex.AuthStatusQuotaExhausted, "refresh": codex.AuthStatusValid}[stage]
+			if seat.IsAuthInvalid() || seat.AuthStatus != wantStatus {
+				t.Errorf("seat auth status = %q, want %q", seat.AuthStatus, wantStatus)
 			}
 		})
 	}

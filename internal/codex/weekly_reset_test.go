@@ -175,6 +175,77 @@ func TestAutoResetRetriesLostResponseWithSameRedemption(t *testing.T) {
 	}
 }
 
+func TestConsumeResetCreditRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{{"renewed", nil}, {"rejected", usage.ErrAuth}, {"log failure", ErrAuthEvidence}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewStore(t.TempDir(), t.TempDir())
+			account := StoredAccount{ID: "seat", AuthMode: AuthModeChatGPT, AuthData: AuthData{AccessToken: "old", RefreshToken: "refresh"}}
+			if err := store.Save(&AccountsStore{Accounts: []StoredAccount{account}}); err != nil {
+				t.Fatal(err)
+			}
+			var attempts, refreshes atomic.Int32
+			var firstID atomic.Value
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/credits/consume":
+					var req struct {
+						ID string `json:"redeem_request_id"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
+						t.Error("missing redemption ID", err)
+					}
+					if attempts.Add(1) == 1 {
+						firstID.Store(req.ID)
+						if tc.wantErr == ErrAuthEvidence {
+							if err := os.Mkdir(store.authEventsPath(), 0700); err != nil {
+								t.Error(err)
+							}
+						}
+						w.WriteHeader(401)
+						return
+					}
+					if firstID.Load() != req.ID || r.Header.Get("Authorization") != "Bearer renewed" {
+						t.Error("retry changed redemption ID or used stale token")
+					}
+					fmt.Fprint(w, `{"code":"reset","credit":{"id":"banked"}}`)
+				case "/oauth/token":
+					refreshes.Add(1)
+					if tc.wantErr != nil {
+						w.WriteHeader(401)
+						fmt.Fprint(w, `{"error":"invalid_grant"}`)
+						return
+					}
+					fmt.Fprint(w, `{"access_token":"renewed","refresh_token":"new-refresh"}`)
+				case "/usage":
+					fmt.Fprint(w, `{"rate_limit":{"secondary_window":{"used_percent":0,"limit_window_seconds":604800}}}`)
+				case "/credits":
+					fmt.Fprint(w, `{"available_count":0,"credits":[]}`)
+				default:
+					t.Error("unexpected request", r.URL.Path)
+					w.WriteHeader(500)
+				}
+			}))
+			defer server.Close()
+			client := NewUsageClient()
+			client.UsageURL, client.ResetCreditsURL, client.OAuth.Issuer = server.URL+"/usage", server.URL+"/credits", server.URL
+			_, result, err := client.ConsumeResetCredit(t.Context(), store, account, "banked", nil, false)
+			if refreshes.Load() != 1 {
+				t.Fatalf("refreshes=%d", refreshes.Load())
+			}
+			if tc.wantErr == nil {
+				if err != nil || attempts.Load() != 2 || !result.Redeemed() || result.UsageError != nil {
+					t.Fatalf("retry failed, attempts=%d err=%v", attempts.Load(), err)
+				}
+			} else if !errors.Is(err, tc.wantErr) || !errors.Is(err, ErrResetPending) || attempts.Load() != 1 || result != nil {
+				t.Fatalf("attempts=%d expected pending with %v, got %v", attempts.Load(), tc.wantErr, err)
+			}
+		})
+	}
+}
+
 func TestWeeklyResetPathKeyedByAccountAndSeatAndClearable(t *testing.T) {
 	store := NewStore(t.TempDir(), t.TempDir())
 	wsA, wsB := "ws-a", "ws-b"

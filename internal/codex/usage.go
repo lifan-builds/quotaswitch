@@ -503,6 +503,9 @@ func (c *UsageClient) consumeResetCredit(ctx context.Context, store *Store, acco
 		if refreshed, rErr := c.refreshAndPersist(ctx, store, *account, true); rErr == nil {
 			*account = *refreshed
 			res, _, err = c.requestConsumeResetCredit(ctx, endpoint, *account, strings.TrimSpace(creditID), reqID)
+		} else if errors.Is(rErr, ErrAuthEvidence) {
+			// A local evidence failure must stop failover, even with a pending reset.
+			return nil, rErr
 		}
 	}
 	return res, err
