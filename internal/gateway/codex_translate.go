@@ -26,14 +26,6 @@ type codexFailure struct {
 
 func (e *codexFailure) Error() string { return e.message }
 
-func codexStreamFailureStatus(err error) (int, bool) {
-	var failure *codexFailure
-	if errors.As(err, &failure) {
-		return failure.status, failure.retryable
-	}
-	return http.StatusBadGateway, true
-}
-
 func incompleteReason(ev map[string]any) string {
 	details := ev
 	if response, ok := ev["response"].(map[string]any); ok {
@@ -101,7 +93,7 @@ func codexStreamQuotaCode(code string) bool {
 	return isQuotaHardExhausted(code)
 }
 
-func codexEventFailure(ev map[string]any, evType string) error {
+func codexEventFailure(ev map[string]any, evType string) *codexFailure {
 	details := ev
 	var rawUsage any
 	if response, ok := ev["response"].(map[string]any); ok {

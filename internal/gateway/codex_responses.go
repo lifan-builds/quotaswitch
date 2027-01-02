@@ -20,6 +20,8 @@ import (
 	"github.com/lifan-builds/quotaswitch/internal/registry"
 )
 
+var errCodexPreludeEOF = errors.New("Codex stream ended before response.completed")
+
 type codexResponseOutcome struct {
 	committed bool
 	complete  bool
@@ -66,6 +68,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	ctx := r.Context()
 	var lastStatus int
 	var lastErr error
+	var oauthOnlyAfterEOF bool
 	var skippedAPIForCredit bool
 	var skippedRelayForModel bool
 	capture, _ := w.(*statusCaptureWriter)
@@ -121,6 +124,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 		useRelayChat := false
 		var creditRes *creditReservation
 		if cand.AuthMode == codex.AuthModeAPIKey {
+			if oauthOnlyAfterEOF {
+				continue
+			}
 			rawBody = cfg.bodies.platform
 			candModel = cfg.apiModel
 			if cand.Account.IsRelay() {
@@ -250,6 +256,11 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					if requestCanceled(ctx, doErr) {
 						return true, true, 0, ctx.Err()
 					}
+					if status == 0 {
+						// No upstream status: never bill another seat for local I/O.
+						writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Codex request failed")
+						return true, true, http.StatusBadGateway, doErr
+					}
 					if capture != nil && status == http.StatusTooManyRequests {
 						capture.upstream429++
 					}
@@ -305,8 +316,24 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					if requestCanceled(ctx, outcome.err) || errors.Is(outcome.err, errDownstreamWrite) {
 						return true, true, 0, outcome.err
 					}
-					var retryable bool
-					lastStatus, retryable = codexStreamFailureStatus(outcome.err)
+					// A local decoder or transport error is not a provider denial.
+					// Preserve the existing OAuth prelude EOF handoff only.
+					var failure *codexFailure
+					if !errors.As(outcome.err, &failure) {
+						if !outcome.committed {
+							clearQuotaswitchRouteHeaders(w)
+							if errors.Is(outcome.err, errCodexPreludeEOF) && cand.AuthMode == codex.AuthModeChatGPT && hasOtherReadyOAuth(i) {
+								// Never let a skipped or newly benched peer turn this EOF into a paid retry.
+								oauthOnlyAfterEOF = true
+								lastStatus, lastErr = http.StatusBadGateway, outcome.err
+								return false, false, 0, nil
+							}
+							writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Could not read Codex response")
+						}
+						return true, true, http.StatusBadGateway, outcome.err
+					}
+					lastStatus = failure.status
+					retryable := failure.retryable
 					if capture != nil && lastStatus == http.StatusTooManyRequests {
 						capture.upstream429++
 					}
@@ -606,10 +633,11 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			var meter liteMeter
 			var dst io.Writer = w
 			if native && r.Header.Get("X-OpenAI-Internal-Codex-Responses-Lite") != "" {
-				meter.onFailure = func(err error) { s.observeCodexStreamFailure(cand, err) }
+				meter.onFailure = func(err *codexFailure) { s.observeCodexStreamFailure(cand, err) }
 				dst = io.MultiWriter(&meter, w)
 			}
 			complete, usage, explicit := streamResponsesJSONOutcome(dst, resp.Body)
+			meter.Flush()
 			if count && (explicit || meter.completed) {
 				capture.oauthResponse = true
 			}
@@ -746,8 +774,8 @@ func writeCodexResponsesHeaders(w http.ResponseWriter, resp *http.Response, cand
 
 // Once the client owns the stream we can only change the next selection.
 // Record the denial before writing the terminal event (the client may disconnect).
-func (s *Server) observeCodexStreamFailure(cand CodexCandidate, failure error) bool {
-	status, _ := codexStreamFailureStatus(failure)
+func (s *Server) observeCodexStreamFailure(cand CodexCandidate, failure *codexFailure) bool {
+	status := failure.status
 	if status == http.StatusTooManyRequests || isCodexCapacityOrRateLimitError(status, failure.Error()) {
 		s.coolCodexCandidate(cand, status, failure)
 		return true
@@ -803,8 +831,7 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 					usage = parseResponsesUsage(event["usage"])
 				}
 				failure := codexEventFailure(event, eventType)
-				_, retryable := codexStreamFailureStatus(failure)
-				if hasNext && !committed && retryable {
+				if hasNext && !committed && failure.retryable {
 					return usage, false, false, failure
 				}
 				s.observeCodexStreamFailure(cand, failure)
@@ -818,8 +845,8 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 		}
 		if !committed {
 			if hasNext && readErr != nil && !completed {
-				if readErr == io.EOF {
-					return nil, false, false, errors.New("Codex stream ended before response.completed")
+				if readErr == io.EOF && !failed {
+					return nil, false, false, errCodexPreludeEOF
 				}
 				return nil, false, false, fmt.Errorf("reading Codex stream: %w", readErr)
 			}
@@ -1054,8 +1081,8 @@ func (s *Server) doCodexResponsesRequestWithSession(incoming *http.Request, cand
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		_ = resp.Body.Close()
-		if errors.Is(readErr, context.Canceled) {
-			return nil, resp.StatusCode, readErr
+		if readErr != nil {
+			return nil, 0, readErr
 		}
 		msg := strings.TrimSpace(string(bodyBytes))
 		if msg == "" {

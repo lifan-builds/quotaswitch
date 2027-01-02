@@ -420,7 +420,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 // liteMeter parses terminal SSE data events across arbitrary transport chunks.
 // It never matches a substring of generated text or persists response data.
 type liteMeter struct {
-	onFailure func(error)
+	onFailure func(*codexFailure)
+	eventName string
+	skipLine  bool
 	line      []byte
 	terminal  bool
 	completed bool
@@ -431,9 +433,11 @@ func (m *liteMeter) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) > 0 && !m.failed {
 		part, rest, end := bytes.Cut(p, []byte{'\n'})
-		if len(m.line)+len(part) > maxResponseCaptureBytes {
-			m.failed = true
-			break
+		if m.skipLine || len(m.line)+len(part) > maxResponseCaptureBytes {
+			m.line = m.line[:0]
+			m.skipLine = !end
+			p = rest
+			continue
 		}
 		m.line = append(m.line, part...)
 		if !end {
@@ -441,9 +445,12 @@ func (m *liteMeter) Write(p []byte) (int, error) {
 		}
 		line := bytes.TrimSpace(m.line)
 		if len(line) == 0 {
+			m.eventName = ""
 			if m.terminal {
 				m.completed = true
 			}
+		} else if name, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+			m.eventName = string(bytes.TrimSpace(name))
 		} else if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 			data = bytes.TrimSpace(data)
 			if !bytes.Equal(data, []byte("[DONE]")) {
@@ -453,6 +460,9 @@ func (m *liteMeter) Write(p []byte) (int, error) {
 					break
 				}
 				kind, _ := event["type"].(string)
+				if kind == "" {
+					kind = m.eventName
+				}
 				switch {
 				case codexFailureEvent(event, kind):
 					m.failed = true
@@ -473,4 +483,11 @@ func (m *liteMeter) Write(p []byte) (int, error) {
 		m.completed = false
 	}
 	return n, nil
+}
+
+// Flush handles a final data line without manufacturing a blank SSE event.
+func (m *liteMeter) Flush() {
+	if len(m.line) > 0 {
+		_, _ = m.Write([]byte{'\n'})
+	}
 }

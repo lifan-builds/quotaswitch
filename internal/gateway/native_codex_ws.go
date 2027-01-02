@@ -225,7 +225,8 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 			}
 			code, msg := readWSHandshakeError(resp)
 			if resp == nil {
-				msg = codex.RedactSecret(dialErr.Error(), cand.APIKey)
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Codex websocket connection failed")
+				return
 			}
 			if code == http.StatusUpgradeRequired || code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
 				wsDenied = true

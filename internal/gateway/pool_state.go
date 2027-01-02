@@ -29,6 +29,9 @@ type persistedSessionAffinity struct {
 type codexBenchInfo struct {
 	At    time.Time `json:"at"`
 	Owner string    `json:"owner,omitempty"`
+	// A changed login or workspace bypasses the sampler backoff.
+	probeOwner             string
+	probeChange, nextProbe time.Time
 }
 
 type persistedCodexPoolState struct {
@@ -195,6 +198,9 @@ func (p *Pool) codexSeatInstallationID(seatID string) string {
 // ClearCodexBench updates the offline state and records a per-seat reset
 // timestamp. Every pool sharing this store applies each reset once.
 func ClearCodexBench(dir, id string) (bool, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false, err
+	}
 	path := filepath.Join(dir, codexPoolStateFilename)
 	unlock, err := filelock.Acquire(path + ".lock")
 	if err != nil {
@@ -213,8 +219,19 @@ func ClearCodexBench(dir, id string) (bool, error) {
 	if state.Cleared == nil {
 		state.Cleared = make(map[string]time.Time)
 	}
-	_, benched := state.BenchedUntil[id]
-	state.Cleared[id] = time.Now().UTC()
+	now := time.Now().UTC()
+	benched := state.BenchedUntil[id].After(now)
+	benchAt := state.BenchInfo[id].At
+	if benchAt.IsZero() && benched {
+		benchAt = state.UpdatedAt
+	}
+	at := now
+	for _, prev := range []time.Time{benchAt, state.Cleared[id]} {
+		if !at.After(prev) {
+			at = prev.Add(time.Nanosecond)
+		}
+	}
+	state.Cleared[id] = at
 	delete(state.BenchedUntil, id)
 	delete(state.BenchInfo, id)
 	return benched, writeCodexPoolState(path, state)
@@ -227,6 +244,7 @@ func (p *Pool) clearCodexBenchLocked(id string) {
 	delete(p.cooldownUntil, key)
 	delete(p.rateLimitUntil, key)
 	delete(p.seatHeadroom, key)
+	delete(p.weeklyHistory, id)
 	if pacer := p.seatPacers[id]; pacer != nil {
 		pacer.paceUntil = time.Time{}
 	}
@@ -241,14 +259,16 @@ func (p *Pool) applyCodexClearsLocked(cleared map[string]time.Time) {
 	p.benchClearedAt = cleared
 }
 
-func (p *Pool) syncCodexClears() error {
+func (p *Pool) syncCodexClears() {
 	path := p.CodexPoolStateFilePath()
 	if path == "" {
-		return nil
+		return
 	}
 	p.persistMu.Lock()
 	defer p.persistMu.Unlock()
-	return p.readCodexClears(path)
+	// Leave in-memory benches intact on I/O or parse failure. Persistence
+	// still returns the error and refuses to overwrite the unreadable file.
+	_ = p.readCodexClears(path)
 }
 
 // Pool state is replaced atomically. Skip parsing session affinity on the
@@ -265,6 +285,9 @@ func (p *Pool) readCodexClears(path string) error {
 		return nil
 	}
 	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

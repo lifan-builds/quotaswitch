@@ -84,7 +84,7 @@ type seatHeadroomEntry struct {
 	owner            string
 	remainingPct     int
 	hasFiveHour      *bool
-	weekly           []weeklySample
+	pressure         bool
 	fiveHourResetAt  time.Time
 	updatedAt        time.Time
 	retryAt          time.Time
@@ -137,6 +137,7 @@ type Pool struct {
 	rateLimitUntil    map[string]time.Time
 	seatPacers        map[string]*codexSeatPacer
 	seatHeadroom      map[string]seatHeadroomEntry
+	weeklyHistory     map[string]weeklyHistory
 	seatUsedAt        map[string]time.Time
 	seatInstallIDs    map[string]string
 	sessionAffinity   map[string]sessionAffinityBinding
@@ -194,12 +195,14 @@ func (p *Pool) CodexOAuthGate() (*codex.OAuthPoolGate, string) {
 	if p == nil || p.CodexStore == nil {
 		return (*codex.Store)(nil).OAuthGate(now)
 	}
+	// An unreadable reset notification must not displace live routing state.
+	p.syncCodexClears()
 	gate, status := p.CodexStore.OAuthGate(now)
 	if status == codex.OAuthPoolStatusDisabled && gate != nil && gate.IsQuotaResetLock() && p.countUsableCodexOAuthSeats(now, "") > 0 {
 		if cleared, ok, err := p.CodexStore.ClearQuotaResetGate(now, "auto-cleared stale quota_reset gate: healthy Codex OAuth seat available"); err == nil && ok && cleared != nil {
 			return cleared, codex.OAuthPoolStatusFull
 		}
-		return &codex.OAuthPoolGate{Version: 1, Status: codex.OAuthPoolStatusFull, UpdatedAt: now.UTC()}, codex.OAuthPoolStatusFull
+		return p.CodexStore.OAuthGate(now)
 	}
 	return gate, status
 }
@@ -387,6 +390,7 @@ func (p *Pool) CodexBenchedUntil(id string) (time.Time, bool) {
 	if !ok || !until.After(now) {
 		if ok {
 			delete(p.benchedUntil, id)
+			delete(p.benchInfo, id)
 			pruned = true
 		}
 		p.mu.Unlock()
@@ -412,6 +416,7 @@ func (p *Pool) isCodexBenched(id string, now time.Time) bool {
 	}
 	if !until.After(now) {
 		delete(p.benchedUntil, id)
+		delete(p.benchInfo, id)
 		pruned = true
 		p.mu.Unlock()
 		if pruned {
@@ -1069,9 +1074,20 @@ func (p *Pool) updateSeatHeadroom(provider, id string, e seatHeadroomEntry) {
 	}
 	if e.hasFiveHour == nil {
 		e.hasFiveHour = prev.hasFiveHour
-		e.weekly = prev.weekly // A stream update has no weekly baseline.
-	} else if provider == BackendCodex && !*e.hasFiveHour && e.remainingPct > 0 {
-		e.weekly = observeWeeklyDrop(prev.weekly, e.updatedAt, e.remainingPct)
+	} else if provider == BackendCodex {
+		if *e.hasFiveHour || e.remainingPct == 0 {
+			delete(p.weeklyHistory, id)
+		} else {
+			if p.weeklyHistory == nil {
+				p.weeklyHistory = make(map[string]weeklyHistory)
+			}
+			h := p.weeklyHistory[id]
+			if h.owner != e.owner {
+				h = weeklyHistory{owner: e.owner}
+			}
+			h.observe(e.updatedAt, e.remainingPct)
+			p.weeklyHistory[id] = h
+		}
 	}
 	if e.fiveHourResetAt.IsZero() && prev.fiveHourResetAt.After(e.updatedAt) {
 		e.fiveHourResetAt = prev.fiveHourResetAt
@@ -1126,7 +1142,7 @@ func (p *Pool) codexStickyTierLocked(id string, now time.Time) int {
 		return 0
 	}
 	e, ok := p.seatHeadroomEntryLocked(BackendCodex, id, now)
-	if !ok {
+	if !ok && !e.pressure {
 		return 1
 	}
 	if e.retryAt.After(now) || e.quotaBlocked(true) {
@@ -1138,13 +1154,28 @@ func (p *Pool) codexStickyTierLocked(id string, now time.Time) int {
 func (p *Pool) seatHeadroomEntryLocked(provider, id string, now time.Time) (seatHeadroomEntry, bool) {
 	key := p.cooldownKey(provider, id)
 	e, ok := p.seatHeadroom[key]
+	var stale seatHeadroomEntry
+	if provider == BackendCodex {
+		if h, exists := p.weeklyHistory[id]; exists {
+			// Pressure survives the ten-minute TTL without making stale
+			// headroom available for authorization or quota reporting.
+			h.prune(now)
+			if len(h.samples) == 0 {
+				delete(p.weeklyHistory, id)
+			} else {
+				p.weeklyHistory[id] = h
+				e.pressure = h.samples[0].remaining-h.samples[len(h.samples)-1].remaining >= 10
+				stale = seatHeadroomEntry{owner: h.owner, pressure: e.pressure}
+			}
+		}
+	}
 	if !ok {
-		return seatHeadroomEntry{}, false
+		return stale, false
 	}
 	if !e.retryAt.IsZero() {
 		if !e.retryAt.After(now) {
 			delete(p.seatHeadroom, key)
-			return seatHeadroomEntry{}, false
+			return stale, false
 		}
 		return e, true
 	}
@@ -1157,7 +1188,7 @@ func (p *Pool) seatHeadroomEntryLocked(provider, id string, now time.Time) (seat
 	}
 	if !e.updatedAt.IsZero() && now.Sub(e.updatedAt) >= ttl {
 		delete(p.seatHeadroom, key)
-		return seatHeadroomEntry{}, false
+		return stale, false
 	}
 	return e, true
 }
@@ -1181,7 +1212,7 @@ func (p *Pool) SeatHeadroom(provider, id string) (int, bool) {
 }
 
 func (e seatHeadroomEntry) codexTier() int {
-	if e.remainingPct <= CodexSessionReservePct || e.weeklyPressure() {
+	if e.remainingPct <= CodexSessionReservePct || e.pressure {
 		return 0
 	}
 	if e.hasFiveHour != nil && *e.hasFiveHour {
@@ -1209,8 +1240,10 @@ func rankSeat(provider string, index int, active, sticky bool, e seatHeadroomEnt
 				return r, false
 			}
 			r.tier = e.codexTier()
-			r.pressure = e.weeklyPressure()
 		}
+	}
+	if e.pressure {
+		r.pressure, r.tier = true, 0
 	}
 	if sticky && (provider != BackendCodex || r.tier > 0) {
 		r.sticky = true
@@ -1283,12 +1316,10 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 	if p == nil {
 		return
 	}
-	if err := p.syncCodexClears(); err != nil {
-		return
-	}
 	now := p.now()
 	gate, gateStatus := p.CodexOAuthGate()
-	if gateStatus != codex.OAuthPoolStatusDisabled && p.CodexStore != nil && codexUsage != nil {
+	quotaReset := gateStatus == codex.OAuthPoolStatusDisabled && gate.IsQuotaResetLock()
+	if (gateStatus != codex.OAuthPoolStatusDisabled || quotaReset) && p.CodexStore != nil && codexUsage != nil {
 		data := new(codex.AccountsStore)
 		if _, err := p.CodexStore.SyncActiveFromLiveAuth(data, now); err == nil {
 			seats := map[string]string{}
@@ -1297,11 +1328,13 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 				if acct.AuthMode != codex.AuthModeChatGPT {
 					continue
 				}
-				if !gate.AllowsSeat(acct, now) {
+				if p.isCodexBenched(acct.ID, now) && (quotaReset || gate.AllowsSeat(acct, now)) {
+					if ctx.Err() == nil {
+						p.recheckCodexBench(ctx, codexUsage, acct)
+					}
 					continue
 				}
-				if p.isCodexBenched(acct.ID, now) {
-					p.recheckCodexBench(ctx, codexUsage, acct)
+				if !gate.AllowsSeat(acct, now) {
 					continue
 				}
 				seats[acct.ID] = registry.SafeAlias(acct.Name, acct.ID)
@@ -1461,9 +1494,6 @@ func (p *Pool) codexCandidatesWithReserve(accountFilter, normAuth, tier string, 
 }
 
 func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, minReserveUSD float64, requestedModel string, requireResponses bool) ([]CodexCandidate, error) {
-	if err := p.syncCodexClears(); err != nil {
-		return nil, err
-	}
 	native := normAuth == nativePoolAuth
 	var useAPI, useOAuth, useRelay, apiFirst bool
 	switch normAuth {

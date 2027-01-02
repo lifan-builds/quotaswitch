@@ -32,7 +32,7 @@ func nativeCreditServer(t *testing.T, days int, quota string) *Server {
 		io.WriteString(w, quota)
 	})
 	s.CodexResponsesURL = ""
-	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC() // Freeze the pool at the same clock as the reset CLI.
 	s.Pool.Now = func() time.Time { return now }
 	store := s.Pool.CodexStore
 	data, err := store.Load()

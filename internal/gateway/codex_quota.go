@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,35 +32,42 @@ type weeklySample struct {
 	remaining int
 }
 
-func observeWeeklyDrop(history []weeklySample, now time.Time, remaining int) []weeklySample {
-	for len(history) > 0 && now.Sub(history[0].at) >= 5*time.Hour {
-		history = history[1:]
-	}
-	if n := len(history); n > 0 {
-		switch last := history[n-1].remaining; {
-		case remaining > last:
-			history = nil // weekly reset
-		case remaining == last:
-			history = history[:n-1]
-		}
-	}
-	return append(slices.Clone(history), weeklySample{now, remaining})
+type weeklyHistory struct {
+	owner   string
+	samples []weeklySample
 }
 
-func (e seatHeadroomEntry) weeklyPressure() bool {
-	n := len(e.weekly)
-	return n > 1 && e.weekly[0].remaining-e.weekly[n-1].remaining >= 10
+func (h *weeklyHistory) prune(now time.Time) {
+	for len(h.samples) > 0 && now.Sub(h.samples[0].at) >= 5*time.Hour {
+		h.samples = h.samples[1:]
+	}
+}
+
+func (h *weeklyHistory) observe(now time.Time, remaining int) {
+	h.prune(now)
+	if n := len(h.samples); n > 0 {
+		switch last := h.samples[n-1].remaining; {
+		case remaining > last:
+			h.samples = nil // weekly reset
+		case remaining == last:
+			h.samples = h.samples[:n-1]
+		}
+	}
+	h.samples = append(h.samples, weeklySample{now, remaining})
 }
 
 // A sign-in can reuse a local slot. Only the workspace that supplied
 // a quota reading can inherit its ranking, reserve or cached refusal.
 func (p *Pool) codexHeadroom(account codex.StoredAccount) (seatHeadroomEntry, bool) {
 	e, ok := p.seatHeadroomEntry(BackendCodex, account.ID)
-	if !ok || e.owner == "" || e.owner == account.SeatDigest() {
+	if e.owner == "" || e.owner == account.SeatDigest() {
 		return e, ok
 	}
 	p.mu.Lock()
 	key := p.cooldownKey(BackendCodex, account.ID)
+	if p.weeklyHistory[account.ID].owner == e.owner {
+		delete(p.weeklyHistory, account.ID)
+	}
 	if p.seatHeadroom[key].owner == e.owner {
 		delete(p.seatHeadroom, key)
 	}
@@ -125,10 +131,10 @@ func benchOwner(acct codex.StoredAccount) string {
 // activation or workspace change, using the access token without refreshing.
 // A stale result must not lift a newer denial or a different seat's bench.
 func (p *Pool) recheckCodexBench(ctx context.Context, client *codex.UsageClient, acct codex.StoredAccount) {
+	now := p.now()
+	owner := benchOwner(acct)
 	p.mu.Lock()
 	bench := p.benchInfo[acct.ID]
-	p.mu.Unlock()
-	owner := acct.SeatDigest()
 	changed := bench.At
 	if acct.LastLoginAt != nil && acct.LastLoginAt.After(changed) {
 		changed = *acct.LastLoginAt
@@ -136,9 +142,14 @@ func (p *Pool) recheckCodexBench(ctx context.Context, client *codex.UsageClient,
 	if acct.LastUsedAt != nil && acct.LastUsedAt.After(changed) {
 		changed = *acct.LastUsedAt
 	}
-	if !changed.After(bench.At) && (bench.Owner == "" || bench.Owner == benchOwner(acct)) {
+	unchanged := !changed.After(bench.At) && (bench.Owner == "" || bench.Owner == owner)
+	if unchanged || (bench.probeOwner == owner && bench.probeChange.Equal(changed) && now.Before(bench.nextProbe)) {
+		p.mu.Unlock()
 		return
 	}
+	bench.probeChange, bench.probeOwner, bench.nextProbe = changed, owner, now.Add(5*time.Minute)
+	p.benchInfo[acct.ID] = bench
+	p.mu.Unlock()
 	q, err := client.FetchUsage(ctx, nil, acct, true)
 	if err != nil || ctx.Err() != nil || q.UpdatedAt.Before(changed) || !q.UpdatedAt.After(bench.At) ||
 		q.IncludedLimitReached || q.WeeklyResetPending || q.MinRemainingPercent() <= CodexSessionReservePct {
@@ -159,7 +170,7 @@ func (p *Pool) recheckCodexBench(ctx context.Context, client *codex.UsageClient,
 	}
 	p.clearCodexBenchLocked(acct.ID)
 	p.mu.Unlock()
-	p.observeCodexQuota(acct.ID, owner, q, false)
+	p.observeCodexQuota(acct.ID, acct.SeatDigest(), q, false)
 	p.observeCodexSeat(acct, nil, true, "gateway_sampler")
 	_ = p.persistCodexPoolState()
 }
