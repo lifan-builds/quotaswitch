@@ -714,7 +714,7 @@ func (w *disconnectedGatewayWriter) Write(p []byte) (int, error) {
 
 func (w *disconnectedGatewayWriter) FlushError() error { return io.ErrClosedPipe }
 
-func TestCodexGatewayUsesFastTierAndRedeemsResetOnQuotaError(t *testing.T) {
+func TestCodexGatewayUsesStandardTierAndRedeemsResetOnQuotaError(t *testing.T) {
 	tmp := t.TempDir()
 	codexStore := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
 	accID := "acc-reset"
@@ -793,8 +793,8 @@ func TestCodexGatewayUsesFastTierAndRedeemsResetOnQuotaError(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	if seenServiceTier != "priority" {
-		t.Fatalf("service_tier = %q, want priority (fast mode)", seenServiceTier)
+	if seenServiceTier != "" {
+		t.Fatalf("service_tier = %q, want omitted (OAuth Standard)", seenServiceTier)
 	}
 	if atomic.LoadInt32(&redeemed) != 1 || atomic.LoadInt32(&calls) != 2 {
 		t.Fatalf("redeemed=%d calls=%d, want redeemed=1 calls=2", redeemed, calls)

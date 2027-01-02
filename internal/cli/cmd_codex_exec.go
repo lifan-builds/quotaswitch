@@ -402,7 +402,7 @@ func buildCodexExecArgs(workDir string, inGit bool, sandbox, model string, useAP
 		"--ephemeral", "--json",
 		"-C", workDir,
 		"-s", sandbox,
-		"-c", `service_tier="fast"`,
+		"-c", `service_tier="default"`,
 		"-c", "features.memories=false",
 		"-c", "notify=[]",
 		"-c", `plugins."computer-use@openai-bundled".enabled=false`,

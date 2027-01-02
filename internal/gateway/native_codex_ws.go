@@ -154,7 +154,7 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 	candidates, boundSession = s.Pool.applyCodexSessionAffinity(candidates, sessionInfo)
 	candidates = s.Pool.reorderCodexCandidatesForAvailability(candidates, boundSession)
 	attemptedSeats := make(map[string]bool, len(candidates))
-	_, hasAPIKey := candidateModes(candidates)
+	_, hasAPIKey, hasRelay := candidateModes(candidates)
 	dialer := s.codexWSDialer(websocket.Subprotocols(r))
 
 	var (
@@ -189,7 +189,7 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 				continue
 			}
 			if s.CodexUsage != nil {
-				if status, qErr := s.verifyNativeCodexQuota(ctx, cand, hasAPIKey); qErr != nil {
+				if status, qErr := s.verifyNativeCodexQuota(ctx, cand, hasAPIKey || hasRelay); qErr != nil {
 					if requestCanceled(ctx, qErr) {
 						return
 					}
@@ -309,13 +309,14 @@ func (s *Server) normalizeCodexWSCreatePayload(payload []byte, cand CodexCandida
 	} else {
 		fields["reasoning"] = json.RawMessage(`{"effort":"` + codex.GPTEffort + `"}`)
 	}
-	if cand.AuthMode != codex.AuthModeAPIKey {
-		if _, ok := fields["service_tier"]; !ok {
-			fields["service_tier"] = json.RawMessage(`"priority"`)
-		}
-	} else {
-		delete(fields, "service_tier")
+	oauthTier, platformTier := codexServiceTiers(fields["service_tier"])
+	if cand.AuthMode == codex.AuthModeAPIKey {
+		fields["service_tier"] = platformTier
 		delete(fields, "client_metadata")
+	} else if oauthTier == nil {
+		delete(fields, "service_tier")
+	} else {
+		fields["service_tier"] = oauthTier
 	}
 
 	// Enforce per-seat prompt_cache_key and client_metadata isolation.

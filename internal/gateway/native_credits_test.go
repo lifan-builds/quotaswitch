@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/klauspost/compress/zstd"
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
@@ -117,8 +118,92 @@ func TestNativeCreditOrder(t *testing.T) {
 				p.MarkCooldown(BackendCodex, alias, time.Hour)
 			}
 			candidates, _ := p.codexCandidates("", nativePoolAuth, TierPrimary)
-			if _, hasAPI := candidateModes(candidates); hasAPI {
+			if _, hasAPI, hasRelay := candidateModes(candidates); hasAPI || hasRelay {
 				t.Fatal("all grants cooling, at safety floor, unavailable or spent")
+			}
+		})
+	}
+}
+
+func TestCodexServiceTiers(t *testing.T) {
+	for _, mode := range []string{"oauth", "api_key"} {
+		t.Run(mode, func(t *testing.T) {
+			s := nativeCreditServer(t, 21, availableWeeklyQuota)
+			s.Pool.CodexSeatMinDispatchInterval = -1
+			if mode == "api_key" {
+				for _, id := range []string{"acc-1", "acc-2"} {
+					s.Pool.UpdateCodexSeatHeadroom(id, 0, true)
+				}
+			}
+
+			// Echo the upstream frame to check consecutive turns on the same socket.
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := nativeCodexWSUpgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer c.Close()
+				for {
+					kind, data, err := c.ReadMessage()
+					if err != nil || c.WriteMessage(kind, data) != nil {
+						return
+					}
+				}
+			}))
+			defer upstream.Close()
+			s.CodexResponsesURL = upstream.URL
+			gw := httptest.NewServer(s)
+			defer gw.Close()
+			ws, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http")+nativeCodexPath+"/responses", http.Header{"Authorization": {"Bearer test-token-1"}})
+			if err != nil || resp.Header.Get(HeaderAuth) != mode {
+				t.Fatalf("WS route: %v %v", resp, err)
+			}
+			defer ws.Close()
+			ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+			for _, tc := range []struct{ input, oauth, platform string }{
+				{"", "", `"default"`},
+				{`"priority"`, `"priority"`, `"priority"`},
+				{`"auto"`, "", `"default"`},
+				{`"fast"`, `"priority"`, `"fast"`},
+				{`"default"`, "", `"default"`},
+				{`null`, "", `"default"`},
+			} {
+				want := tc.oauth
+				if mode == "api_key" {
+					want = tc.platform
+				}
+				field := ""
+				if tc.input != "" {
+					field = `,"service_tier":` + tc.input
+				}
+				if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"`+field+`}`)); err != nil {
+					t.Fatal(err)
+				}
+				var frame map[string]json.RawMessage
+				if err := ws.ReadJSON(&frame); err != nil || string(frame["service_tier"]) != want {
+					t.Fatalf("WS input=%s got=%s want=%s err=%v", tc.input, frame["service_tier"], want, err)
+				}
+				for _, path := range []string{nativeCodexPath + "/responses", "/v1/responses", "/v1/chat/completions"} {
+					var got map[string]json.RawMessage
+					s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+						if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+							t.Fatal(err)
+						}
+						return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(completedCodexTestStream))}, nil
+					})
+					req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"input":"hi"`+field+`}`))
+					req.Header.Set("Authorization", "Bearer test")
+					if strings.HasPrefix(path, nativeCodexPath) {
+						req.RemoteAddr = "127.0.0.1:5000"
+						req.Header.Set("Authorization", "Bearer test-token-1")
+					}
+					rec := httptest.NewRecorder()
+					s.ServeHTTP(rec, req)
+					if rec.Code != 200 || rec.Header().Get(HeaderAuth) != mode || string(got["service_tier"]) != want {
+						t.Fatalf("%s input=%s got=%s want=%s route=%s status=%d", path, tc.input, got["service_tier"], want, rec.Header().Get(HeaderAuth), rec.Code)
+					}
+				}
 			}
 		})
 	}
@@ -166,7 +251,7 @@ func TestNativeCreditRequests(t *testing.T) {
 						t.Error("platform used Codex transport")
 					}
 					var fields map[string]json.RawMessage
-					if json.Unmarshal(body, &fields) != nil || string(fields["model"]) != "\""+tc.wantModel+"\"" || fields["service_tier"] != nil || fields["client_metadata"] != nil || string(fields["seed"]) != "9007199254740993" || !bytes.Contains(fields["input"], []byte("additional_tools")) || string(fields["reasoning"]) != `{"effort":"high"}` {
+					if json.Unmarshal(body, &fields) != nil || string(fields["model"]) != "\""+tc.wantModel+"\"" || string(fields["service_tier"]) != `"priority"` || fields["client_metadata"] != nil || string(fields["seed"]) != "9007199254740993" || !bytes.Contains(fields["input"], []byte("additional_tools")) || string(fields["reasoning"]) != `{"effort":"high"}` {
 						t.Fatalf("platform body %s", body)
 					}
 					if bytes.Contains(fields["input"], []byte("configuration_update")) != (tc.wantModel == "gpt-6.3-astra") {

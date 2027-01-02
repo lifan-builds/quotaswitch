@@ -190,6 +190,9 @@ func TestGatewayRelayRoutingAllPathsHeadersAllowlistAndErrors(t *testing.T) {
 		var doc map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&doc)
 		lastRespModel, _ = doc["model"].(string)
+		if _, set := doc["service_tier"]; set {
+			t.Errorf("unexpected service tier on relay: %v", doc["service_tier"])
+		}
 		if doc["reasoning"].(map[string]any)["effort"] != "high" {
 			t.Error("responses effort")
 		}

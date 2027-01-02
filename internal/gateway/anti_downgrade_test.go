@@ -322,6 +322,9 @@ func TestNativeCodexWebSocketProxyAndFailover(t *testing.T) {
 	if instB, _ := handshakeMeta["installation_id"].(string); !nativeUUIDPattern.MatchString(instB) || instB == "host-install" {
 		t.Fatalf("WS seat-b installation_id not isolated: %q", instB)
 	}
+	if _, set := receivedCreate["service_tier"]; set {
+		t.Fatalf("OAuth Standard must omit service_tier: %v", receivedCreate["service_tier"])
+	}
 	if receivedCreate["model"] != DefaultCodexModel {
 		t.Fatalf("WS response.create model = %v, want %q", receivedCreate["model"], DefaultCodexModel)
 	}

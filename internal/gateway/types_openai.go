@@ -6,6 +6,7 @@ package gateway
 import "encoding/json"
 
 type ChatCompletionRequest struct {
+	ServiceTier         json.RawMessage `json:"service_tier,omitempty"`
 	Model               string          `json:"model"`
 	Messages            []ChatMessage   `json:"messages"`
 	Tools               []ChatTool      `json:"tools,omitempty"`
@@ -119,7 +120,7 @@ type codexResponsesRequest struct {
 	Reasoning         *codexReasoning     `json:"reasoning,omitempty"`
 	MaxOutputTokens   int                 `json:"max_output_tokens,omitempty"`
 	PromptCacheKey    string              `json:"prompt_cache_key,omitempty"`
-	ServiceTier       string              `json:"service_tier,omitempty"`
+	ServiceTier       json.RawMessage     `json:"service_tier,omitempty"`
 	Stream            bool                `json:"stream"`
 	Store             bool                `json:"store"`
 }

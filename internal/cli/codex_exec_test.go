@@ -589,10 +589,10 @@ func TestCodexExecRepoIgnoresWorktreeEnvOverrides(t *testing.T) {
 	}
 }
 
-func TestBuildCodexExecArgsEnablesFastModeAndDisablesOverhead(t *testing.T) {
+func TestBuildCodexExecArgsDefaultsToStandardAndDisablesOverhead(t *testing.T) {
 	args := buildCodexExecArgs("/tmp/repo", true, "read-only", "gpt-6.3-astra", false, "/tmp/out.txt", "", []string{`model_reasoning_effort="low"`}, "check")
 	for _, want := range []string{
-		`service_tier="fast"`,
+		`service_tier="default"`,
 		`model_reasoning_effort="high"`,
 		"features.memories=false",
 		"notify=[]",
@@ -601,6 +601,10 @@ func TestBuildCodexExecArgsEnablesFastModeAndDisablesOverhead(t *testing.T) {
 		if !slices.Contains(args, want) {
 			t.Errorf("buildCodexExecArgs missing %q in %v", want, args)
 		}
+	}
+	override := buildCodexExecArgs("/tmp/repo", true, "read-only", "gpt-6.3-astra", true, "/tmp/out.txt", "", []string{`service_tier="priority"`}, "check")
+	if slices.Index(override, `service_tier="priority"`) <= slices.Index(override, `service_tier="default"`) {
+		t.Errorf("explicit speed must follow the default: %v", override)
 	}
 	if slices.Index(args, `model_reasoning_effort="high"`) < slices.Index(args, `model_reasoning_effort="low"`) {
 		t.Errorf("policy must follow caller overrides: %v", args)

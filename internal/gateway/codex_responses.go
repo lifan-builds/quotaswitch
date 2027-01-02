@@ -27,12 +27,15 @@ type codexResponseOutcome struct {
 	err       error
 }
 
+type codexBodies struct {
+	oauth, platform, relay []byte
+}
+
 type codexCandidateLoopConfig struct {
 	candidates              []CodexCandidate
 	decision                RouteDecision
 	requestedModel          string
-	oauthBody               []byte
-	apiBody                 []byte
+	bodies                  codexBodies
 	oauthModel              string
 	apiModel                string
 	meterAPIModel           bool
@@ -45,15 +48,18 @@ type codexCandidateLoopConfig struct {
 	handleRelayChatResponse func(resp *http.Response, cand CodexCandidate, candModel string) codexResponseOutcome
 }
 
-func candidateModes(candidates []CodexCandidate) (oauth, api bool) {
+func candidateModes(candidates []CodexCandidate) (oauth, platform, relay bool) {
 	for i := range candidates {
-		if candidates[i].AuthMode == codex.AuthModeAPIKey {
-			api = true
-		} else {
+		switch {
+		case candidates[i].AuthMode != codex.AuthModeAPIKey:
 			oauth = true
+		case candidates[i].Account.IsRelay():
+			relay = true
+		default:
+			platform = true
 		}
 	}
-	return oauth, api
+	return oauth, platform, relay
 }
 
 func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, cfg codexCandidateLoopConfig) (bool, int, error) {
@@ -63,12 +69,15 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	var skippedAPIForCredit bool
 	var skippedRelayForModel bool
 	capture, _ := w.(*statusCaptureWriter)
-	infoBody := cfg.oauthBody
+	infoBody := cfg.bodies.oauth
 	infoEnc := ""
 	if len(infoBody) > 0 && cfg.native {
 		infoEnc = r.Header.Get("Content-Encoding")
 	} else if len(infoBody) == 0 {
-		infoBody = cfg.apiBody
+		infoBody = cfg.bodies.platform
+		if len(infoBody) == 0 {
+			infoBody = cfg.bodies.relay
+		}
 	}
 	sessionInfo := extractRequestSessionInfo(r, infoBody, infoEnc)
 	var boundSession sessionAffinityBinding
@@ -107,14 +116,15 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				continue
 			}
 		}
-		rawBody := cfg.oauthBody
+		rawBody := cfg.bodies.oauth
 		candModel := cfg.oauthModel
 		useRelayChat := false
 		var creditRes *creditReservation
 		if cand.AuthMode == codex.AuthModeAPIKey {
-			rawBody = cfg.apiBody
+			rawBody = cfg.bodies.platform
 			candModel = cfg.apiModel
 			if cand.Account.IsRelay() {
+				rawBody = cfg.bodies.relay
 				relayModel, allowed := relayModelFor(cfg.decision, cfg.requestedModel, cand.Account)
 				if !allowed {
 					skippedRelayForModel = true
@@ -147,7 +157,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				return false, false, 0, nil
 			}
 			if cfg.native && cand.AuthMode == codex.AuthModeChatGPT {
-				if status, err := s.verifyNativeCodexQuota(ctx, cand, len(cfg.apiBody) > 0); err != nil {
+				if status, err := s.verifyNativeCodexQuota(ctx, cand, len(cfg.bodies.platform) > 0 || len(cfg.bodies.relay) > 0); err != nil {
 					if requestCanceled(ctx, err) {
 						return true, true, 0, ctx.Err()
 					}
@@ -564,7 +574,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		}
 		return
 	}
-	oauthBodyBytes, apiBodyBytes, err := responsesBodies(fields, native, decision, candidates)
+	bodies, err := responsesBodies(fields, native, candidates)
 	if err != nil {
 		writeOpenAIError(w, 400, "invalid_request_error", err.Error())
 		return
@@ -573,8 +583,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 		candidates:          candidates,
 		decision:            decision,
 		requestedModel:      requestedModel,
-		oauthBody:           oauthBodyBytes,
-		apiBody:             apiBodyBytes,
+		bodies:              bodies,
 		oauthModel:          DefaultCodexModel,
 		apiModel:            DefaultCodexModel,
 		meterAPIModel:       true,
@@ -659,21 +668,53 @@ func pinResponses(fields map[string]json.RawMessage) error {
 	return nil
 }
 
-func responsesBodies(fields map[string]json.RawMessage, native bool, decision RouteDecision, candidates []CodexCandidate) (oauthBody, apiBody []byte, err error) {
-	useOAuth, useAPI := candidateModes(candidates)
-	if useAPI {
+// Codex OAuth uses omission for Standard. OpenAI API projects can inherit
+// Fast on omission or auto, so the platform needs an explicit default.
+func codexServiceTiers(raw json.RawMessage) (oauth, platform json.RawMessage) {
+	var tier string
+	if len(raw) > 0 && json.Unmarshal(raw, &tier) != nil {
+		return raw, raw
+	}
+	switch tier {
+	case "", "auto", "default":
+		return nil, json.RawMessage(`"default"`)
+	case "fast":
+		return json.RawMessage(`"priority"`), raw
+	default:
+		return raw, raw
+	}
+}
+
+func responsesBodies(fields map[string]json.RawMessage, native bool, candidates []CodexCandidate) (b codexBodies, err error) {
+	useOAuth, useAPI, useRelay := candidateModes(candidates)
+	oauthTier, platformTier := codexServiceTiers(fields["service_tier"])
+	if useAPI || useRelay {
 		platform := maps.Clone(fields)
 		if native {
 			delete(platform, "service_tier")
 			delete(platform, "client_metadata")
 		}
-		apiBody, err = json.Marshal(platform)
-		if err != nil {
-			return nil, nil, err
+		if useRelay {
+			b.relay, err = json.Marshal(platform)
+			if err != nil {
+				return
+			}
+		}
+		if useAPI {
+			platform["service_tier"] = platformTier
+			b.platform, err = json.Marshal(platform)
+			if err != nil {
+				return
+			}
 		}
 	}
 	if !useOAuth {
-		return nil, apiBody, nil
+		return
+	}
+	if oauthTier == nil {
+		delete(fields, "service_tier")
+	} else {
+		fields["service_tier"] = oauthTier
 	}
 	if !native {
 		if _, ok := fields["store"]; !ok {
@@ -682,12 +723,9 @@ func responsesBodies(fields map[string]json.RawMessage, native bool, decision Ro
 		if _, ok := fields["instructions"]; !ok {
 			fields["instructions"], _ = json.Marshal(defaultDirectInstructions)
 		}
-		if _, ok := fields["service_tier"]; !ok && decision.Tier == TierPrimary {
-			fields["service_tier"] = json.RawMessage(`"priority"`)
-		}
 		fields["stream"] = json.RawMessage("true")
 	}
-	oauthBody, err = json.Marshal(fields)
+	b.oauth, err = json.Marshal(fields)
 	return
 }
 

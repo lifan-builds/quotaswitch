@@ -287,13 +287,13 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	if primRec.Header().Get(HeaderAccount) != "codex-secondary" || primRec.Header().Get(HeaderAuth) != "oauth" || primRec.Header().Get(HeaderTier) != TierPrimary {
 		t.Fatalf("primary headers: account=%q auth=%q tier=%q", primRec.Header().Get(HeaderAccount), primRec.Header().Get(HeaderAuth), primRec.Header().Get(HeaderTier))
 	}
-	if lastCodexModel != "gpt-6.3-astra" || lastCodexServiceTier != "priority" {
-		t.Fatalf("primary model=%q service_tier=%q, want gpt-6.3-astra / priority", lastCodexModel, lastCodexServiceTier)
+	if lastCodexModel != "gpt-6.3-astra" || lastCodexServiceTier != "" {
+		t.Fatalf("primary model=%q service_tier=%q, want gpt-6.3-astra / OAuth Standard", lastCodexModel, lastCodexServiceTier)
 	}
 
 	// 2. Strict subscription-first: even with expiring promo credits (48h left), healthy OAuth seats lead for primary AND background!
 	primAutoRec := doReq("/v1/chat/completions", `{"model":"quotaswitch/primary","messages":[{"role":"user","content":"design architecture"}]}`, nil)
-	if primAutoRec.Code != http.StatusOK || primAutoRec.Header().Get(HeaderAccount) != "codex-secondary" || primAutoRec.Header().Get(HeaderAuth) != "oauth" || lastCodexModel != "gpt-6.3-astra" || lastCodexServiceTier != "priority" {
+	if primAutoRec.Code != http.StatusOK || primAutoRec.Header().Get(HeaderAccount) != "codex-secondary" || primAutoRec.Header().Get(HeaderAuth) != "oauth" || lastCodexModel != "gpt-6.3-astra" || lastCodexServiceTier != "" {
 		t.Fatalf("strict subscription-first primary: status=%d hdr=%v model=%q tier=%q", primAutoRec.Code, primAutoRec.Header(), lastCodexModel, lastCodexServiceTier)
 	}
 
@@ -321,7 +321,7 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	pool.UpdateSeatHeadroom(BackendCodex, "oauth-secondary", 0)
 
 	bgFallback1 := doReq("/v1/chat/completions", `{"model":"quotaswitch/background","messages":[{"role":"user","content":"triage"}]}`, nil)
-	if bgFallback1.Code != http.StatusOK || bgFallback1.Header().Get("X-Quotaswitch-Account-ID") != "promo-soon" || bgFallback1.Header().Get(HeaderAuth) != "api_key" || lastCodexModel != "gpt-6.3-astra" || lastCodexServiceTier != "" {
+	if bgFallback1.Code != http.StatusOK || bgFallback1.Header().Get("X-Quotaswitch-Account-ID") != "promo-soon" || bgFallback1.Header().Get(HeaderAuth) != "api_key" || lastCodexModel != "gpt-6.3-astra" || lastCodexServiceTier != "default" {
 		t.Fatalf("bgFallback1: status=%d hdr=%v model=%q tier=%q", bgFallback1.Code, bgFallback1.Header(), lastCodexModel, lastCodexServiceTier)
 	}
 
@@ -333,7 +333,7 @@ func TestSmartRouterCreditExpiryAutopilotAndPrimaryHeadroom(t *testing.T) {
 	if respRec.Code != http.StatusOK {
 		t.Fatalf("primary /v1/responses status=%d body=%s", respRec.Code, respRec.Body.String())
 	}
-	if respRec.Header().Get("X-Quotaswitch-Account-ID") != "promo-later" || respRec.Header().Get(HeaderAuth) != "api_key" || respRec.Header().Get(HeaderTier) != TierPrimary || lastCodexModel != DefaultAPIKeyPrimaryModel {
+	if respRec.Header().Get("X-Quotaswitch-Account-ID") != "promo-later" || respRec.Header().Get(HeaderAuth) != "api_key" || respRec.Header().Get(HeaderTier) != TierPrimary || lastCodexModel != DefaultAPIKeyPrimaryModel || lastCodexServiceTier != "default" {
 		t.Fatalf("primary /v1/responses headers: id=%q auth=%q tier=%q", respRec.Header().Get("X-Quotaswitch-Account-ID"), respRec.Header().Get(HeaderAuth), respRec.Header().Get(HeaderTier))
 	}
 

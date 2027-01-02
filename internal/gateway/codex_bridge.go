@@ -303,19 +303,23 @@ func (s *Server) tryCodexChatCompletions(
 		return false, 0, err
 	}
 
-	useOAuth, useAPI := candidateModes(candidates)
+	useOAuth, useAPI, useRelay := candidateModes(candidates)
 	payload := buildCodexResponsesPayload(req, upstreamModel, defaultEffort)
 	apiModel := decision.APIKeyModel()
-	var rawOAuthBody, rawAPIBody []byte
+	var bodies codexBodies
+	oauthTier, platformTier := codexServiceTiers(req.ServiceTier)
 	if useOAuth {
-		if decision.Tier == TierPrimary {
-			payload.ServiceTier = "priority"
-		}
-		rawOAuthBody, err = json.Marshal(payload)
+		payload.ServiceTier = oauthTier
+		bodies.oauth, err = json.Marshal(payload)
 	}
+	payload.Model = apiModel
 	if useAPI && err == nil {
-		payload.Model, payload.ServiceTier = apiModel, ""
-		rawAPIBody, err = json.Marshal(payload)
+		payload.ServiceTier = platformTier
+		bodies.platform, err = json.Marshal(payload)
+	}
+	if useRelay && err == nil {
+		payload.ServiceTier = nil
+		bodies.relay, err = json.Marshal(payload)
 	}
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -326,8 +330,7 @@ func (s *Server) tryCodexChatCompletions(
 		candidates:          candidates,
 		decision:            decision,
 		requestedModel:      req.Model,
-		oauthBody:           rawOAuthBody,
-		apiBody:             rawAPIBody,
+		bodies:              bodies,
 		oauthModel:          upstreamModel,
 		apiModel:            apiModel,
 		meterAPIModel:       true,
