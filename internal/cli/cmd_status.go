@@ -42,7 +42,7 @@ func (a *App) cmdStatus(args []string) int {
 
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` to check storage.", "could not read the account registry")
 	}
 
 	mirrorHealed := false
@@ -116,6 +116,7 @@ func (a *App) cmdStatus(args []string) int {
 			"registry":          a.Store.Dir,
 			"registry_file":     a.Store.Registry,
 			"accounts_dir":      a.Store.AccountsDir,
+			"encryption_key":    a.Store.Vault.KeyPath,
 			"token_file":        a.Storage.FilePath,
 			"keyring_service":   a.Storage.Service,
 			"keyring_user":      a.Storage.User,

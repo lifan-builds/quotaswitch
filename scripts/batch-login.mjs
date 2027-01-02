@@ -62,7 +62,7 @@ function startAgyLogin(alias, email, redirectUri) {
       ['login', 'agy', '--alias', alias, '--login-hint', email, '--no-activate', '--no-browser'],
       {
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, QUOTASWITCH_REDIRECT_URI: redirectUri, QUOTASWITCH_NO_UPDATE_CHECK: '1' },
+        env: { ...process.env, QUOTASWITCH_REDIRECT_URI: redirectUri },
       }
     );
     let out = '';

@@ -2,15 +2,15 @@
 
 ## Sub-features
 - Version attribution (`version`)
-- Path resolution (`account path --json`)
-- Empty-state readiness (`account status --json`, `account list --json`, `account list --provider codex --json`)
+- Status & path resolution (`account status --json`)
+- Empty-state readiness (`account list --json`, `account list --provider codex --json`)
 
 ## How to get to it (user POV)
 A user runs `quotaswitch` on a fresh machine to inspect storage locations and verify health before adding accounts.
 
 ## Driving it with CLI
 ```bash
-env HOME="$QS_SCRATCH/home" QUOTASWITCH_HOME="$QS_SCRATCH/qs" CODEX_HOME="$QS_SCRATCH/codex" "$QS_SCRATCH/quotaswitch" account path --json > "$QS_EVIDENCE/paths.json"
+env HOME="$QS_SCRATCH/home" QUOTASWITCH_HOME="$QS_SCRATCH/qs" CODEX_HOME="$QS_SCRATCH/codex" "$QS_SCRATCH/quotaswitch" account status --json > "$QS_EVIDENCE/status.json"
 env HOME="$QS_SCRATCH/home" QUOTASWITCH_HOME="$QS_SCRATCH/qs" CODEX_HOME="$QS_SCRATCH/codex" "$QS_SCRATCH/quotaswitch" account list --json > "$QS_EVIDENCE/list.json"
 env HOME="$QS_SCRATCH/home" QUOTASWITCH_HOME="$QS_SCRATCH/qs" CODEX_HOME="$QS_SCRATCH/codex" "$QS_SCRATCH/quotaswitch" account list --provider codex --json > "$QS_EVIDENCE/codex-list.json"
 ```

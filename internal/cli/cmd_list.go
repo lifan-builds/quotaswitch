@@ -18,7 +18,6 @@ func (a *App) cmdList(args []string) int {
 	const name = "account list"
 	fs := a.newFlagSet(name)
 	provider := fs.String("provider", "agy", "agy, codex, or all")
-	live := fs.Bool("live", false, "interactive live view")
 	activeOnly := fs.Bool("active", false, "only show the active account")
 	noSync := fs.Bool("no-sync", false, "do not refresh the stored snapshot of the live account")
 	noUsage := fs.Bool("no-usage", false, "do not look up plan and quota")
@@ -29,9 +28,6 @@ func (a *App) cmdList(args []string) int {
 		return a.usageFor(name, "list takes no arguments")
 	}
 	prov := strings.ToLower(strings.TrimSpace(*provider))
-	if *live && prov != "agy" {
-		return a.usageFor("account list", "list --live is currently supported for --provider=agy")
-	}
 	switch prov {
 	case "agy":
 	case "codex":
@@ -41,12 +37,6 @@ func (a *App) cmdList(args []string) int {
 	default:
 		return a.usageFor("account list", "provider must be 'agy', 'codex', or 'all'")
 	}
-	if *live {
-		if *activeOnly {
-			return a.usageFor("account list", "list --live cannot be combined with --active")
-		}
-		return a.runLive(liveModeList, &liveState{})
-	}
 
 	return a.listAgy(*activeOnly, *noSync, *noUsage)
 }
@@ -54,7 +44,7 @@ func (a *App) cmdList(args []string) int {
 func (a *App) listAgy(activeOnly, noSync, noUsage bool) int {
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` to check storage.", "could not read the account registry")
 	}
 
 	var currentRaw []byte

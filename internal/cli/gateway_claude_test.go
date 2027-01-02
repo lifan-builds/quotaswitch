@@ -141,6 +141,8 @@ func TestSavingsTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	metricsPath := filepath.Join(env.storeDir, "gateway_metrics.json")
+	settingsPath := filepath.Join(env.dir, "settings.json")
+	closedAddr := closedGatewayAddr(t)
 	write := func(path, data string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
@@ -151,38 +153,35 @@ func TestSavingsTelemetry(t *testing.T) {
 		t.Helper()
 		a, out, stderr := env.app("")
 		a.CodexStore = store
-		if code := a.Run(append([]string{"ops", "savings"}, args...)); code != 0 {
+		if code := a.Run(append([]string{"gateway", "status", "--listen", closedAddr, "--settings", settingsPath}, args...)); code != 0 {
 			t.Fatal(code, stderr)
 		}
 		return out.String()
 	}
-	zero := "This week: 0 rate-limit walls avoided · 0.0% cache hit · ~$0.00"
-	if s := run(); !strings.HasPrefix(s, zero) {
-		t.Fatal(s)
+	if s := run(); strings.Contains(s, "this week:") {
+		t.Fatalf("empty metrics should omit weekly savings line: %s", s)
 	}
 	write(metricsPath, "")
 	write(store.CreditLedgerPath(), "  ")
-	if s := run(); !strings.HasPrefix(s, zero) {
-		t.Fatal(s)
+	if s := run(); strings.Contains(s, "this week:") {
+		t.Fatalf("blank metrics should omit weekly savings line: %s", s)
 	}
 	write(metricsPath, `{"Routes":{"messages":{"Total":22,"RateLimit":3},"responses":{"Total":18,"RateLimit":2}},"Routing":{"promo_fallback_requests":123}}`)
 	write(store.CreditLedgerPath(), `{"version":1,"accounts":{"seat-a":{"grant_usd":300,"baseline_used_usd":10,"metered_usd":1.75,"input_tokens":200,"cached_tokens":150},"seat-b":{"metered_usd":2,"input_tokens":100,"cached_tokens":30}}}`)
-	if s := run(); !strings.HasPrefix(s, zero) || !strings.Contains(s, "40 requests · 5 final 429s") || !strings.Contains(s, "$3.75 metered · 60.0% cache hit") || strings.Contains(s, "seat-a") {
+	if s := run(); !strings.Contains(s, "this week: 0 429s avoided · 60.0% cache hit · ~$0.00 saved · 40 reqs (5 final 429s) · $3.75 metered") || strings.Contains(s, "seat-a") {
 		t.Fatal(s)
 	}
 	write(metricsPath, `{"Savings":{"week_start":"2026-10-19","avoided_429":3,"input_tokens":100,"cached_tokens":70,"output_tokens":500,"subscription_usd":1.50,"cache_discount_usd":0.25}}`)
-	if s := run(); !strings.HasPrefix(s, "This week: 3 rate-limit walls avoided · 70.0% cache hit · ~$1.75") || !strings.Contains(s, "70/100 input tokens cached") {
+	if s := run(); !strings.Contains(s, "this week: 3 429s avoided · 70.0% cache hit · ~$1.75 saved") {
 		t.Fatal(s)
 	}
-	if s := run("--json"); !json.Valid([]byte(s)) || strings.Contains(s, "seat-a") {
+	if s := run("--json"); !json.Valid([]byte(s)) || strings.Contains(s, "seat-a") || !strings.Contains(s, `"savings"`) {
 		t.Fatal(s)
 	}
 	for _, p := range []string{metricsPath, store.CreditLedgerPath()} {
 		write(p, "{")
-		a, _, stderr := env.app("")
-		a.CodexStore = store
-		if a.Run([]string{"ops", "savings"}) == 0 || stderr.Len() == 0 {
-			t.Fatal("invalid data ignored", p)
+		if s := run(); strings.Contains(s, "this week:") {
+			t.Fatal("invalid data should not emit savings:", p, s)
 		}
 		write(p, "{}")
 	}

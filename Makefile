@@ -41,7 +41,7 @@ install:
 		go build -trimpath -ldflags "$(LDFLAGS)" -o "$$tmp" ./cmd/quotaswitch && \
 		chmod 0755 "$$tmp" && \
 		mv -f "$$tmp" "$(PREFIX)/bin/quotaswitch"
-	@QUOTASWITCH_NO_UPDATE_CHECK=1 "$(PREFIX)/bin/quotaswitch" ops service restart --if-loaded --binary "$(PREFIX)/bin/quotaswitch"
+	@"$(PREFIX)/bin/quotaswitch" ops service restart --if-loaded --binary "$(PREFIX)/bin/quotaswitch"
 
 release:
 	@echo "git tag v$(VERSION) && git push origin v$(VERSION)"

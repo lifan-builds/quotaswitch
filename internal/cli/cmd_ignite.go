@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	defaultIgniteInterval    = 1 * time.Minute
+	defaultIgniteInterval    = 5 * time.Minute
 	igniteCooldown           = 3 * time.Minute
 	igniteTimeout            = 60 * time.Second
 	defaultCodexIgniteDelay  = 12 * time.Second
@@ -233,13 +233,22 @@ func (a *App) igniteAgyPool(ctx context.Context, query string, force, dryRun boo
 		token  *agy.TokenFile
 		groups usage.Groups
 		err    error
+		cached bool
 	}
+	fullCache, _ := a.UsageFull.(*usage.FullCache)
 	jobs := make([]agyJob, 0, len(accounts))
 	for _, acct := range accounts {
 		raw, err := a.Store.LoadToken(acct.ID)
 		job := agyJob{acct: acct, err: err}
 		if err == nil {
 			job.token, job.err = agy.ParseTokenFile(raw)
+		}
+		if job.err == nil && !force && fullCache != nil {
+			if groups, gErr, ok := fullCache.CachedFreshGroups(acct.ID); ok {
+				job.groups = groups
+				job.err = gErr
+				job.cached = true
+			}
 		}
 		jobs = append(jobs, job)
 	}
@@ -255,7 +264,7 @@ func (a *App) igniteAgyPool(ctx context.Context, query string, force, dryRun boo
 		go func() {
 			defer wg.Done()
 			for idx := range ch {
-				if jobs[idx].token == nil {
+				if jobs[idx].token == nil || jobs[idx].cached {
 					continue
 				}
 				groups, gErr := a.UsageGroups.FetchGroups(ctx, jobs[idx].token)
@@ -265,7 +274,7 @@ func (a *App) igniteAgyPool(ctx context.Context, query string, force, dryRun boo
 		}()
 	}
 	for i := range jobs {
-		if jobs[i].token != nil {
+		if jobs[i].token != nil && !jobs[i].cached {
 			ch <- i
 		}
 	}

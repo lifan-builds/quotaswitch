@@ -40,10 +40,6 @@ func TestGatewayRotationPreservesSession(t *testing.T) {
 	if err != nil || string(current) != string(env.raw) {
 		t.Fatalf("live credential changed: %v", err)
 	}
-	state := &liveState{}
-	if got := app.maybeAutoSwitch(state, liveModeSwitch); got != "" || state.autoSwitched {
-		t.Fatalf("live view attempted automatic switching: %q", got)
-	}
 	// Read the setting again on each cycle; disabling restores normal rotation.
 	if err := os.WriteFile(app.GatewaySettingsPath, []byte(`{"gateway":{"enabled":false}}`), 0o600); err != nil {
 		t.Fatal(err)

@@ -4,7 +4,6 @@
 package cli
 
 import (
-	"bytes"
 	"os"
 	"testing"
 	"time"
@@ -83,27 +82,5 @@ func TestReadKeyEvents(t *testing.T) {
 	}
 	if events[2].kind != keyRune || events[2].r != '7' {
 		t.Errorf("digit = %+v", events[2])
-	}
-}
-
-func TestPaintLiveFrameIncremental(t *testing.T) {
-	app := &App{Out: &bytes.Buffer{}}
-	state := &liveState{}
-	app.paintLiveFrame(state, []string{"one", "two"})
-	first := app.Out.(*bytes.Buffer).String()
-	if !bytes.Contains([]byte(first), []byte("\x1b[2J")) {
-		t.Errorf("first frame did not clear: %q", first)
-	}
-	app.Out = &bytes.Buffer{}
-	app.paintLiveFrame(state, []string{"one", "changed"})
-	second := app.Out.(*bytes.Buffer).String()
-	if bytes.Contains([]byte(second), []byte("\x1b[2J")) {
-		t.Errorf("incremental frame cleared the screen: %q", second)
-	}
-	if bytes.Contains([]byte(second), []byte("one")) {
-		t.Errorf("unchanged line was repainted: %q", second)
-	}
-	if !bytes.Contains([]byte(second), []byte("changed")) {
-		t.Errorf("changed line was not painted: %q", second)
 	}
 }

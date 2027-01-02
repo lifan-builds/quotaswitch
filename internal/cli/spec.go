@@ -24,14 +24,17 @@ var commandSpecs = []CommandSpec{
 		Name:    "quota",
 		run:     (*App).cmdDash,
 		Summary: "See both providers, remaining quota and routing",
-		Usage:   []string{"quotaswitch quota [--watch]"},
+		Usage:   []string{"quotaswitch quota [--watch] [--interval <duration>]"},
 		Description: "Show one compact table per pool: Antigravity accounts with 5-hour/weekly quota,\n" +
 			"Codex OAuth seat headroom, API credit grants ordered by expiry with live $/d\n" +
 			"burn rate and depletion forecasts, active primary/background routing targets,\n" +
 			"and the local gateway on 127.0.0.1:18455. --watch repaints in place every\n" +
-			"live refresh interval (`quotaswitch ops config`); with --json it emits one document per refresh.",
-		Options:  []OptionSpec{{Flag: "--watch", Description: "Refresh continuously until interrupted"}},
-		Examples: []string{"quotaswitch quota", "quotaswitch quota --watch", "quotaswitch --json quota"},
+			"--interval (default 60s); with --json it emits one document per refresh.",
+		Options: []OptionSpec{
+			{Flag: "--watch", Description: "Refresh continuously until interrupted"},
+			{Flag: "--interval <duration>", Description: "Refresh interval for --watch (5s-1h, default 60s)"},
+		},
+		Examples: []string{"quotaswitch quota", "quotaswitch quota --watch --interval 30s", "quotaswitch --json quota"},
 	},
 	{
 		Name:    "login agy",
@@ -60,12 +63,11 @@ var commandSpecs = []CommandSpec{
 		Name:    "switch agy",
 		run:     (*App).cmdSwitch,
 		Summary: "Choose an Antigravity account",
-		Usage:   []string{"quotaswitch switch agy [<query>|-] [--live] [--target <target>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--recover-idle-agy]"},
+		Usage:   []string{"quotaswitch switch agy [<query>|-] [--target <target>] [--relaunch] [--no-relaunch] [--no-auto-continue] [--close-desktop] [--recover-idle-agy]"},
 		Description: "Switch the active agy and Antigravity Desktop credentials. Without a query, an interactive picker is\n" +
 			"shown. Queries accept a row number from \"quotaswitch account list\", an alias, an exact\n" +
-			"email, an email substring, or an account ID prefix. --live opens a refreshing\n" +
-			"view and switches on Enter. When Antigravity Desktop restarts, conversations\n" +
-			"stopped by quota exhaustion are automatically continued unless --no-auto-continue is passed.",
+			"email, an email substring, or an account ID prefix. When Antigravity Desktop restarts,\n" +
+			"conversations stopped by quota exhaustion are automatically continued unless --no-auto-continue is passed.",
 		Options: []OptionSpec{
 			{Flag: "--target <target>", Description: "Switch target: all, cli, or desktop (default \"all\")"},
 			{Flag: "--relaunch", Description: "Relaunch Antigravity Desktop after switching"},
@@ -73,14 +75,12 @@ var commandSpecs = []CommandSpec{
 			{Flag: "--no-auto-continue", Description: "Do not auto-continue stopped conversations after restarting Desktop"},
 			{Flag: "--close-desktop", Description: "Gracefully close Antigravity Desktop before switching"},
 			{Flag: "--recover-idle-agy", Description: "Opt-in: gracefully terminate confirmed-idle pre-switch Orca `agy acp` sessions"},
-			{Flag: "--live", Description: "Interactive live view; select and press Enter to switch"},
 		},
 		Examples: []string{
 			"quotaswitch switch agy work",
 			"quotaswitch switch agy work --relaunch",
 			"quotaswitch switch agy work --target=cli",
 			"quotaswitch switch agy 2",
-			"quotaswitch switch agy --live",
 		},
 		Notes: []string{
 			"Restart agy after switching; an already-running agy process keeps the old",
@@ -133,15 +133,18 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch gateway serve [--listen <addr>] [--api-key <key>]",
 			"quotaswitch gateway enable [--client codex|antigravity|claude-code] [--listen <addr>] [--api-key <key>] [--default-model <id>] [--no-service]",
 			"quotaswitch gateway disable [--client codex|antigravity|claude-code] [--keep-service]",
-			"quotaswitch gateway status",
+			"quotaswitch gateway status [--listen <addr>] [--client <name>] [--settings <path>]",
 			"quotaswitch gateway models",
+			"quotaswitch gateway probe [--listen <addr>] [--json]",
+			"quotaswitch gateway events [--json]",
 		},
 		Description: "Serve Anthropic Messages, OpenAI Responses and Chat Completions. Route GPT\n" +
 			"models to the pooled Codex accounts and Claude/Gemini models to the pooled\n" +
 			"Antigravity accounts, failing over to the next account on quota errors.\n" +
 			"Use --client codex to pool model requests from the built-in OpenAI provider.\n" +
-			"By default, enable writes ~/.antigravity/settings.json (gateway + models) and\n" +
-			"installs a LaunchAgent that keeps the gateway running on 127.0.0.1:18455.",
+			"Status includes weekly gateway savings telemetry when available.\n" +
+			"Probe checks loopback health and authenticated routing without inference;\n" +
+			"events drains unread health transitions.",
 		Options: []OptionSpec{
 			{Flag: "--client <name>", Description: "Configure claude-code, codex or antigravity (default)"},
 			{Flag: "--listen <addr>", Description: "Listen address (default \"127.0.0.1:18455\")"},
@@ -156,6 +159,8 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch gateway enable --client codex",
 			"quotaswitch gateway enable",
 			"quotaswitch gateway status",
+			"quotaswitch gateway probe --json",
+			"quotaswitch gateway events --json",
 			"quotaswitch gateway models",
 			"quotaswitch gateway disable",
 		},
@@ -164,20 +169,18 @@ var commandSpecs = []CommandSpec{
 		Name:    "account list",
 		run:     (*App).cmdList,
 		Summary: "List accounts and quota (--provider agy|codex|all)",
-		Usage:   []string{"quotaswitch account list [--provider <agy|codex|all>] [--active] [--no-sync] [--no-usage] [--live]"},
+		Usage:   []string{"quotaswitch account list [--provider <agy|codex|all>] [--active] [--no-sync] [--no-usage]"},
 		Description: "List stored accounts. The live agy credential is marked with *.\n" +
 			"The active account snapshot is refreshed automatically when agy has rotated\n" +
 			"its tokens; pass --no-sync to keep this command read-only. Plan and shared\n" +
-			"5-hour/weekly quota are fetched when available; --no-usage skips that lookup.\n" +
-			"--live opens a refreshing interactive view.",
+			"5-hour/weekly quota are fetched when available; --no-usage skips that lookup.",
 		Options: []OptionSpec{
 			{Flag: "--provider <name>", Description: "Provider to list: agy, codex, or all (default \"agy\")"},
 			{Flag: "--active", Description: "Only show the active account"},
 			{Flag: "--no-sync", Description: "Do not update the stored snapshot of the live account"},
 			{Flag: "--no-usage", Description: "Do not fetch plan and quota data"},
-			{Flag: "--live", Description: "Interactive live view"},
 		},
-		Examples: []string{"quotaswitch account list", "quotaswitch account list --active", "quotaswitch account list --no-usage", "quotaswitch account list --live"},
+		Examples: []string{"quotaswitch account list", "quotaswitch account list --active", "quotaswitch account list --no-usage"},
 	},
 	{
 		Name:    "account usage",
@@ -225,17 +228,15 @@ var commandSpecs = []CommandSpec{
 		Name:    "account remove",
 		run:     (*App).cmdRemove,
 		Summary: "Remove stored accounts",
-		Usage:   []string{"quotaswitch account remove [<query>...] [--all] [--logout] [--yes] [--live]"},
+		Usage:   []string{"quotaswitch account remove [<query>...] [--all] [--logout] [--yes]"},
 		Description: "Remove stored account snapshots. Removing an account does not sign agy out\n" +
-			"unless --logout is passed. With no query, an interactive prompt is shown.\n" +
-			"--live opens a checkbox view and removes checked accounts on Enter.",
+			"unless --logout is passed. With no query, an interactive prompt is shown.",
 		Options: []OptionSpec{
 			{Flag: "--all", Description: "Remove every stored account"},
 			{Flag: "--logout", Description: "Also delete the live agy credential when removing the active account"},
 			{Flag: "--yes", Description: "Skip the confirmation prompt"},
-			{Flag: "--live", Description: "Interactive live view; Space toggles and Enter removes"},
 		},
-		Examples: []string{"quotaswitch account remove work", "quotaswitch account remove --all --yes", "quotaswitch account remove --live"},
+		Examples: []string{"quotaswitch account remove work", "quotaswitch account remove --all --yes"},
 	},
 	{
 		Name:    "account status",
@@ -349,14 +350,6 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
-		Name:        "ops health",
-		run:         (*App).cmdHealth,
-		Summary:     "Read gateway events or probe loopback routing",
-		Usage:       []string{"quotaswitch ops health events [--json]", "quotaswitch ops health probe [--listen <addr>] [--json]"},
-		Description: "Events drains unread transitions. Probe checks health and authenticated routing without inference.",
-		Options:     []OptionSpec{{Flag: "--listen <addr>", Description: "Loopback gateway address for probe"}},
-	},
-	{
 		Name:    "ops service",
 		run:     (*App).cmdService,
 		Summary: "Inspect or restart macOS LaunchAgents",
@@ -377,14 +370,6 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch ops service restart --if-loaded",
 			"quotaswitch ops service restart --dry-run",
 		},
-	},
-	{
-		Name:        "ops savings",
-		run:         (*App).cmdSavings,
-		Summary:     "Estimate weekly gateway savings",
-		Usage:       []string{"quotaswitch ops savings"},
-		Description: "Weekly totals start Monday in local time. Recoveries count completed requests after upstream 429s. Estimates use Codex subscription tokens at API list price plus API cache discounts. Ledger totals include metered spend separately.",
-		Examples:    []string{"quotaswitch ops savings", "quotaswitch --json ops savings"},
 	},
 	{
 		Name:    "ops probe",
@@ -431,89 +416,12 @@ var commandSpecs = []CommandSpec{
 		},
 	},
 	{
-		Name:    "ops config",
-		run:     (*App).cmdConfig,
-		Summary: "Show or set the live refresh interval",
-		Usage:   []string{"quotaswitch ops config [--interval <seconds>]"},
-		Description: "Show the effective live refresh interval, or set it to 5-3600 seconds.\n" +
-			"The setting is stored in registry.json and applies to the live refresh loop,\n" +
-			"quota --watch, and the quota cache.",
-		Options:  []OptionSpec{{Flag: "--interval <seconds>", Description: "Live refresh interval (5-3600)"}},
-		Examples: []string{"quotaswitch ops config", "quotaswitch ops config --interval 30"},
-	},
-	{
-		Name:    "account import",
-		run:     (*App).cmdImport,
-		Summary: "Load credentials or rebuild the registry",
-		Usage: []string{
-			"quotaswitch account import <file-or-directory> [--alias <alias>] [--activate]",
-			"quotaswitch account import --purge",
-		},
-		Description: "Import agy credential JSON files (the same format as\n" +
-			"~/.gemini/antigravity-cli/antigravity-oauth-token). Invalid files are skipped\n" +
-			"and reported. --alias is only valid for a single file. Imported accounts do not\n" +
-			"become active unless --activate is passed (the first account is always selected).\n" +
-			"--purge rebuilds registry.json from stored account snapshots, preserving aliases\n" +
-			"and active/previous where possible.",
-		Options: []OptionSpec{
-			{Flag: "--alias <alias>", Description: "Alias for a single imported file"},
-			{Flag: "--activate", Description: "Activate a single imported file"},
-			{Flag: "--purge", Description: "Rebuild the registry from stored account snapshots"},
-		},
-		Examples: []string{"quotaswitch account import ./token.json --alias work", "quotaswitch account import --purge"},
-	},
-	{
-		Name:    "account export",
-		run:     (*App).cmdExport,
-		Summary: "Write credential files to disk",
-		Usage:   []string{"quotaswitch account export [--dir <directory>] [<query>...]"},
-		Description: "Write stored credential JSON files to a directory (default: current directory)\n" +
-			"with 0600 permissions. Export every account when no query is given. Per-file\n" +
-			"results and a summary are printed.",
-		Options: []OptionSpec{
-			{Flag: "--dir <directory>", Description: "Destination directory (default: current directory)"},
-		},
-		Examples: []string{"quotaswitch account export --dir ./backup"},
-	},
-	{
-		Name:        "account path",
-		run:         (*App).cmdPath,
-		Summary:     "Show storage paths",
-		Usage:       []string{"quotaswitch account path"},
-		Description: "Print the registry, credential file, and keyring locations.",
-	},
-	{
-		Name:    "account clean",
-		run:     (*App).cmdClean,
-		Summary: "Prune backups and orphan snapshots",
-		Usage:   []string{"quotaswitch account clean [--dry-run]"},
-		Description: "Remove managed backup files beyond retention and snapshot files not\n" +
-			"referenced by the registry. Snapshots are preserved when registry.json is\n" +
-			"missing so the registry can be rebuilt.",
-		Options: []OptionSpec{
-			{Flag: "--dry-run", Description: "Show what would be removed"},
-		},
-		Examples: []string{"quotaswitch account clean --dry-run", "quotaswitch account clean"},
-	},
-	{
-		Name:        "ops update",
-		run:         (*App).cmdUpdate,
-		Summary:     "Check for or install a release",
-		Usage:       []string{"quotaswitch ops update", "quotaswitch ops update --check"},
-		Description: "Check for a newer release of quotaswitch or install it immediately. Standalone\nrelease binaries verify the SHA-256 checksum before atomic replacement. Other\ncommands never check for or install updates in the background.",
-		Options: []OptionSpec{
-			{Flag: "--check", Description: "Check the latest published version without installing"},
-		},
-		Examples: []string{"quotaswitch ops update", "quotaswitch ops update --check", "quotaswitch ops update --check --json"},
-	},
-	{
 		Name:        "version",
 		run:         (*App).cmdVersion,
 		Summary:     "Print version and attribution",
-		Usage:       []string{"quotaswitch version", "quotaswitch version --check"},
-		Description: "Print the quotaswitch version. --check queries GitHub Releases for a newer release.",
-		Options:     []OptionSpec{{Flag: "--check", Description: "Check the latest published version"}},
-		Examples:    []string{"quotaswitch version", "quotaswitch version --check"},
+		Usage:       []string{"quotaswitch version"},
+		Description: "Print the quotaswitch version, commit, attribution, and license.",
+		Examples:    []string{"quotaswitch version", "quotaswitch version --json"},
 	},
 }
 

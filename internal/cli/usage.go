@@ -22,7 +22,6 @@ const usageWorkers = 8
 
 type usageRowResult struct {
 	snapshot usage.Snapshot
-	detail   *usage.Detail
 	groups   *usage.Groups
 	err      error
 }
@@ -62,10 +61,6 @@ func (a *App) enrichUsageFull(rows []accountRow, model string) map[string]int {
 		result := usageRowResult{snapshot: full.Snapshot, err: err}
 		if result.err == nil {
 			result.err = full.Err
-		}
-		if len(full.Detail.Buckets) > 0 {
-			detail := full.Detail
-			result.detail = &detail
 		}
 		if full.Groups.Sample != nil || len(full.Groups.Groups) > 0 {
 			groups := full.Groups
@@ -120,9 +115,6 @@ func (a *App) enrichRows(rows []accountRow, model string, fetch usageFetcher) ma
 				if result.snapshot.Sample != nil || result.snapshot.FiveHour != nil || result.snapshot.Weekly != nil || len(result.snapshot.Groups) > 0 {
 					value := result.snapshot
 					rows[job.index].Usage = &value
-				}
-				if result.detail != nil {
-					rows[job.index].detail = result.detail
 				}
 				if result.groups != nil {
 					rows[job.index].groups = result.groups

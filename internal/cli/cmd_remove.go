@@ -17,17 +17,10 @@ func (a *App) cmdRemove(args []string) int {
 	all := fs.Bool("all", false, "remove every stored account")
 	logout := fs.Bool("logout", false, "also delete the live agy credential when removing the active account")
 	yes := fs.Bool("yes", false, "skip the confirmation prompt")
-	live := fs.Bool("live", false, "interactive live view")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 
-	if *live {
-		if fs.NArg() > 0 || *all {
-			return a.usageFor("account remove", "remove --live does not take selectors or --all")
-		}
-		return a.runLive(liveModeRemove, &liveState{logout: *logout})
-	}
 	if *all && fs.NArg() > 0 {
 		return a.usageFor("account remove", "remove --all cannot be combined with a query")
 	}
@@ -40,7 +33,7 @@ func (a *App) cmdRemove(args []string) int {
 
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` to check storage.", "could not read the account registry")
 	}
 	if len(reg.Accounts) == 0 {
 		return a.failCode("account_not_found", "Run `quotaswitch account add` or `quotaswitch login agy` first.", "no stored accounts to remove")
@@ -129,7 +122,7 @@ func (a *App) cmdRemove(args []string) int {
 	removed, err := a.Store.RemoveAccounts(selected)
 	if err != nil {
 		if len(removed) != 0 {
-			return a.failCode("state_uncertain", "Run `quotaswitch account clean` to remove leftover snapshots.", "registry updated but some snapshots could not be removed")
+			return a.failCode("state_uncertain", "Run `quotaswitch account status` to inspect storage.", "registry updated but some snapshots could not be removed")
 		}
 		return a.registryFailure(err, "could not update the account registry")
 	}

@@ -529,6 +529,7 @@ func (s *Server) tryAgyChatCompletions(
 			return true, http.StatusBadRequest, err
 		}
 
+		s.Pool.recordAgySeatUsed(cand.ID)
 		resp, status, doErr := s.doAgyStreamRequest(ctx, cand.Alias, accessToken, rawBody)
 		if cand.Alias != "" && healthClass(doErr) == "refresh_failed" {
 			s.Pool.observeSeat(cand.Alias, BackendAgy, doErr, false)

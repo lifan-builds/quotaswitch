@@ -83,7 +83,6 @@ type accountRow struct {
 	AuthRetryAt   *time.Time          `json:"auth_retry_at,omitempty"`
 
 	token  *agy.TokenFile
-	detail *usage.Detail
 	groups *usage.Groups
 }
 

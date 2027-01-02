@@ -114,7 +114,7 @@ Use `quotaswitch account list --provider all` to compare accounts. Select one by
 
 Add `--json` for [machine-readable output](docs/user-guide.md#json-output) or `--no-color` for plain text.
 
-## Quota and live views
+## Quota views
 
 `quotaswitch account list` shows the current plan and the 5-hour/weekly quota groups, including reset times. `quotaswitch account usage --all` shows every group for every stored account:
 
@@ -122,17 +122,10 @@ Add `--json` for [machine-readable output](docs/user-guide.md#json-output) or `-
 
 ```shell
 quotaswitch account usage --all
+quotaswitch quota --watch --interval 30s
 ```
 
-For an interactive view:
-
-```shell
-quotaswitch account list --live
-quotaswitch switch agy --live
-quotaswitch account remove --live
-```
-
-In `switch agy --live`, pressing Enter switches and keeps the view open. The view can also switch automatically when a quota group is exhausted. See the [user guide](docs/user-guide.md#quota-and-live-views) for keys and details.
+`quotaswitch quota --watch` repaints both Antigravity and Codex pools plus gateway routing health in place on every interval (`5s`–`1h`, default `60s`). See the [user guide](docs/user-guide.md#quota-views) for details.
 
 ## Batch Onboarding & Continuous Auto-Switch (macOS)
 
@@ -150,17 +143,13 @@ quotaswitch account list --provider=all
 ./scripts/install-autoswitch-service.sh
 ```
 
-## Updates
-
-Run `quotaswitch ops update --check` to check GitHub Releases and `quotaswitch ops update` to install or see package-manager instructions. Updates are explicit. Regular commands and background services never check for or install releases.
-
 ## Storage and safety
 
-`quotaswitch` uses the same credential storage as `agy` (OS keyring with a file fallback). Account snapshots and active-credential backups are encrypted with AES-256-GCM. `quotaswitch account path` prints the storage locations.
+`quotaswitch` uses the same credential storage as `agy` (OS keyring with a file fallback). Account snapshots and active-credential backups are encrypted with AES-256-GCM. `quotaswitch account status --json` prints storage health and exact locations.
 
 Codex accounts use `os.UserConfigDir()/quotaswitch/codex/accounts.json` (`~/Library/Application Support/quotaswitch/codex/accounts.json` on macOS). An existing `~/.codex-switcher/accounts.json` remains the fallback until a native store is present. Codex JSON contains plaintext tokens with private file permissions; see the [Codex storage and migration guide](docs/user-guide.md#codex-accounts).
 
-> Back up the encryption key separately. The default path is `~/Library/Application Support/quotaswitch/encryption.key` on macOS and `~/.config/quotaswitch/encryption.key` on Linux. Without it, encrypted snapshots cannot be recovered. Exported credentials are plaintext; delete them after use.
+> Back up the encryption key separately. The default path is `~/Library/Application Support/quotaswitch/encryption.key` on macOS and `~/.config/quotaswitch/encryption.key` on Linux. Without it, encrypted snapshots cannot be recovered.
 
 See [Security](SECURITY.md) and the [user guide](docs/user-guide.md#storage-and-switching) for the trust model and recovery details.
 

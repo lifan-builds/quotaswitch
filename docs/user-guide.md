@@ -7,7 +7,7 @@ This page covers behavior beyond the [README](../README.md): storage, quota view
 `quotaswitch` uses the same credential storage as Antigravity CLI:
 
 - The active credential is written to the OS keyring (`gemini` / `antigravity`) and the file mirror at `~/.gemini/antigravity-cli/antigravity-oauth-token`.
-- Stored accounts live under `~/.config/quotaswitch/`; use `quotaswitch account path` to print the exact locations.
+- Stored accounts live under `~/.config/quotaswitch/`; use `quotaswitch account status --json` to print the exact locations.
 
 ```
 ~/.config/quotaswitch/
@@ -20,13 +20,11 @@ This page covers behavior beyond the [README](../README.md): storage, quota view
 
 `accounts/*.json` and `backups/active-*.json` are encrypted with AES-256-GCM (`quotaswitch-encrypted:v1:`). `encryption.key` is the separate 32-byte key file (`0600`, directory `0700`). Back up `encryption.key` separately; losing it makes the snapshots unrecoverable. Registry backups contain metadata only and remain plaintext.
 
-Before replacing or deleting the live credential, `quotaswitch` snapshots the current value under `backups/` (`0600`, keep 5). `registry.json` is backed up when its contents change. `account clean` prunes managed backups beyond retention and snapshots not referenced by the registry; if `registry.json` is missing, snapshots are preserved for rebuild.
+Before replacing or deleting the live credential, `quotaswitch` snapshots the current value under `backups/` (`0600`, keep 5). `registry.json` is backed up when its contents change.
 
 `switch agy` writes the selected snapshot to both the OS keyring and the file fallback, then updates the registry. By default, `switch agy` also swaps the Antigravity Desktop profile in `~/.config/Antigravity/` (`--target=all`). Pass `--target=cli` or `--target=desktop` to restrict switching to one environment. Use `--relaunch` to gracefully restart running Desktop processes during switch. `agy` refreshes expired access tokens itself with the stored refresh token. Restart `agy` after switching; running sessions keep the old credential.
 
 `ops rotate` inspects 5-hour quota across all stored accounts and automatically switches to the healthiest candidate with remaining quota when the active account is exhausted. If the active account is healthy, it reports the remaining quota and exits 0; pass `--force` to rotate unconditionally. It supports `--target=all|cli|desktop`, `--relaunch`, and `--close-desktop`.
-
-`account export` decrypts selected snapshots and writes plaintext credential JSON to the destination. Treat exported files as secrets and delete them after use.
 
 ## Queries and tables
 
@@ -36,21 +34,17 @@ Rows are ordered active first, then email. The same `01`-style numbers are used 
 
 Account tables show `PLAN`, `5H`, `WEEKLY`, `GROUP`, `5H RESET`, and `WEEKLY RESET` when quota data is available. Token expiry, auth method, and last-used date are JSON-only. The `GROUP` column identifies the quota group owning the lower of the displayed `5H`/`WEEKLY` values; `quotaswitch account usage` shows every group explicitly.
 
-## Quota and live views
+## Quota views
 
-`account list` fetches the current plan and grouped quota summary from the Antigravity Code Assist backend. The quota source uses the project ID cached by `agy`, an `antigravity/cli` User-Agent, and the account's access token; expired access tokens are refreshed in memory through the same OAuth client used by `login agy`. Results are cached for 60 seconds (or the live interval while a live view is running). Quota failures are non-fatal: the table shows `-` (or cached values marked `*`) and JSON rows carry `usage_error`. Use `account list --no-usage` to skip the lookup.
+`account list` fetches the current plan and grouped quota summary from the Antigravity Code Assist backend. The quota source uses the project ID cached by `agy`, an `antigravity/cli` User-Agent, and the account's access token; expired access tokens are refreshed in memory through the same OAuth client used by `login agy`. Results are cached for 60 seconds. Quota failures are non-fatal: the table shows `-` (or cached values marked `*`) and JSON rows carry `usage_error`. Use `account list --no-usage` to skip the lookup.
 
 Use `quotaswitch account usage --model gemini-4-neon --json` to sample one pool for the current account. Without `--model`, QuotaSwitch uses the Antigravity selection or defaults to Gemini 4 Neon. The sample labels the model, group, time and provider. Cloud Code is the fallback when AI Code lacks usable windows for that model. A missing window has a null percentage.
 
-Weekly quota below 10% triggers `low_weekly`, matching the session rotation cutoff. At 10% the warning clears. Route new work to another pool when the warning appears. For `model_group_mismatch`, check the model selection and sample again before routing. The gateway records transitions for `quotaswitch ops health events --json` once per account, group and condition. Reading events acknowledges them.
+Weekly quota below 10% triggers `low_weekly`, matching the session rotation cutoff. At 10% the warning clears. Route new work to another pool when the warning appears. For `model_group_mismatch`, check the model selection and sample again before routing. The gateway records transitions for `quotaswitch gateway events --json` once per account, group and condition. Reading events acknowledges them.
 
 `quotaswitch account usage` shows the same grouped quota data as `agy /usage`: `Gemini Models`, `Claude and GPT models`, and any tier-specific group such as Ultra. Each group row has its 5-hour and weekly remaining percentages and reset times. `account usage --all` compares every stored account, with a blank line between account blocks; a query selects one account.
 
-`account list --live`, `switch agy --live`, and `account remove --live` open an interactive view with a 1 Hz repaint and a configurable 5–3600 second refresh (default 60). Arrow/SS3/CSI-u keys, `j`/`k`, PgUp/PgDn, Home/End, and `0-9` row jumps are supported; lone Esc is distinguished from escape sequences. The frame repaints incrementally and reflows on terminal resize.
-
-`quotaswitch quota` prints one compact table per pool: Antigravity accounts (5H/weekly and the binding window's reset), Codex OAuth seats with headroom totals, API credit grants ordered by expiry with live `$/d` burn-rate and days-until-expiry depletion/unspent forecasts (highlighted warning banner and row emphasis within 5 days, red within 24h), active `primary` vs `background` routing tier targets (plus live gateway request counters when `:18455` is running), and the local gateway's health. `quota --watch` repaints in place every live refresh interval; `--json dash --watch` emits one envelope per refresh.
-
-`switch agy --live` switches on Enter and stays open; `account remove --live` uses Space to check rows and Enter to remove them. `switch agy --live` also auto-switches when any fresh named quota group is at 0%, choosing the healthy stored account with the earliest reset. If group data is unavailable, it falls back to the shared summary and model detail. `--live` requires a terminal and cannot be combined with `--json`.
+`quotaswitch quota` prints one compact table per pool: Antigravity accounts (5H/weekly and the binding window's reset), Codex OAuth seats with headroom totals, API credit grants ordered by expiry with live `$/d` burn-rate and days-until-expiry depletion/unspent forecasts (highlighted warning banner and row emphasis within 5 days, red within 24h), active `primary` vs `background` routing tier targets (plus live gateway request counters when `:18455` is running), and the local gateway's health. `quota --watch` repaints in place every `--interval` (default `60s`, range `5s`–`1h`); `quota --watch --json` emits one envelope per refresh.
 
 ## OAuth login
 
@@ -249,43 +243,40 @@ quotaswitch ops service restart              # kickstart loaded LaunchAgents
 
 ### Read local health transitions
 
-Run `quotaswitch ops health events --json` from one consumer. Successful output acknowledges `data.events` in the local health file. Empty polls return an empty list. Auth failures isolate a seat. The gateway's minute sampler retries once after at least a minute, skips refresh of an active Codex seat in use, and reports `reauth_needed` after rejection. Network errors are separate. Recovery clears the incident. Positive balances emit one reminder in each 7-, 3- and 1-day window, rounding remaining days up.
+Run `quotaswitch gateway events --json` from one consumer. Successful output acknowledges `data.events` in the local health file. Empty polls return an empty list. Auth failures isolate a seat. The gateway's minute sampler retries once after at least a minute, skips refresh of an active Codex seat in use, and reports `reauth_needed` after rejection. Network errors are separate. Recovery clears the incident. Positive balances emit one reminder in each 7-, 3- and 1-day window, rounding remaining days up.
 
-Run `quotaswitch ops health probe --listen 127.0.0.1:18455 --json` from the host supervisor every minute. For a custom gateway credential inject `QUOTASWITCH_GATEWAY_API_KEY` through the supervisor's secret store. The probe checks `HEAD /healthz` and authenticated `GET /v1/routing` without inference. Inspect `healthz`, `authenticated_routing`, `health_write_failed` and `oauth_candidates` separately. Zero candidates means pause dispatch. Any supervisor restart policy should verify service ownership and require three consecutive liveness failures. The probe itself never restarts a process.
+Run `quotaswitch gateway probe --listen 127.0.0.1:18455 --json` from the host supervisor every minute. For a custom gateway credential inject `QUOTASWITCH_GATEWAY_API_KEY` through the supervisor's secret store. The probe checks `HEAD /healthz` and authenticated `GET /v1/routing` without inference. Inspect `healthz`, `authenticated_routing`, `health_write_failed` and `oauth_candidates` separately. Zero candidates means pause dispatch. Any supervisor restart policy should verify service ownership and require three consecutive liveness failures. The probe itself never restarts a process.
 
 ## Command changes
 
 Use `quotaswitch --help` for daily tasks. Run `quotaswitch help all` for the full menu, then `quotaswitch help ops rotate` or `quotaswitch account list --help` for details.
 
-Change scripts, automation prompts and service arguments together with the binary. The credential files, current and previous account IDs, aliases and live interval stay in place. To roll back, restore the preceding scripts and service arguments with their matching binary.
+Change scripts, automation prompts and service arguments together with the binary. The credential files, current and previous account IDs, and aliases stay in place. To roll back, restore the preceding scripts and service arguments with their matching binary.
 
 | Previous command after `quotaswitch` | Use now |
 | --- | --- |
-| `dash` | `quota` |
+| `dash` | `quota` (`quota --watch --interval <dur>` for live refresh) |
 | `login`, `switch` or `use` | `login agy`, `switch agy` |
 | `codex login`, `codex switch` or `codex use` | `login codex`, `switch codex` |
-| `list` or `ls`, `usage`, `add`, `remove` or `rm`, `alias set/clear`, `status`, `import`, `export`, `clean` | Prefix the long spelling with `account` |
+| `list` or `ls`, `usage`, `add`, `remove` or `rm`, `alias set/clear`, `status` | Prefix the long spelling with `account` |
 | `codex list` or `codex ls`, `codex usage` | `account list --provider codex`, `account usage --provider codex` |
-| `current` | `account status`. Check `data.current` even on success. A signed-out user can get exit 0 and null. |
+| `current`, `path`, `paths`, `account path` | `account status --json` (`data.current`, `data.registry`, `data.accounts_dir`, `data.encryption_key`). |
 | `alias list` | `account list --no-sync --no-usage`. Read `data.accounts[].alias`. |
-| `path` or `paths` | `account path` |
-| `rotate`, `ignite` or `warmup`, `prepare-session`, `service` or `daemon`, `health`, `update`, `probe`, `savings` | Prefix the first spelling in each pair with `ops`, e.g. `ops prepare-session launch` |
+| `rotate`, `ignite` or `warmup`, `prepare-session`, `service` or `daemon`, `probe` | Prefix the first spelling in each pair with `ops`, e.g. `ops prepare-session launch` |
+| `ops health probe`, `ops health events` | `gateway probe`, `gateway events` |
+| `ops savings` | `gateway status` (includes weekly savings summary in text and `data.savings` in JSON) |
 | `codex warmup --all` | `ops ignite --provider codex` for eligible OAuth windows only. Preview with `--dry-run`. To target one seat, specify its name. No API-key warmups. JSON lists `data.ignited` and `data.errors`. |
 | `codex add`, `codex status` | `account add --provider codex`, `account status --provider codex`. Codex status exposes `data.active`. |
 | `codex rotate` | `ops rotate --provider codex` |
-| `config` or `config live` | `ops config` with the same optional `--interval <seconds>` |
+| `config`, `config live`, `ops config` | `quota --watch --interval <dur>` (no persistent live config command) |
+| `ops update`, `version --check` | Update via npm (`npm i -g quotaswitch`) or GitHub Releases (`make install` from source) |
+| `account clean`, `account import`, `account export`, `--live` | Retired (use `quota --watch` for live refresh and `account status --json` for store paths) |
 | `service status --role rotate` | `ops service status --role autoswitch`. Use that role for restart too. |
 | `gateway setup`, `gateway restart` | `gateway enable`, `ops service restart --role gateway` |
 | `codex credit`, `codex billing` | `codex credits` for API credit limits. See the provider billing page for subscription details. |
 | `report-issue` | Review a sanitized draft and submit manually on the repository issue page. |
 
 Use the `quotaswitch` executable. Removed commands return usage error 2. Combined list and usage reports with `--provider all` fail on unreadable or malformed stores. Treat nonzero exits as failures before reading `data`. For quota decisions also check each row’s `usage_error` and freshness.
-
-## Updates
-
-Only `ops update`, `ops update --check` and `version --check` fetch release metadata from GitHub. The two check commands never install. `ops update --check --json` reports `auto_update_enabled: false`. Background workers, update locks, and automatic release checks have been removed. Previous opt-out variables and local update caches are unnecessary and can stay in place.
-
-`quotaswitch ops update` installs writable standalone releases on supported Unix systems after verifying the SHA-256 checksum, or invokes npm for writable npm installs. Managed and unsupported installations print manual instructions. Restart long-running instances after an update.
 
 ## JSON output
 
@@ -352,11 +343,11 @@ Usage and operation errors use the same envelope:
 
 `command` identifies the operation, for example `account.usage` for either provider. `plan` and `usage` are omitted when quota data is unavailable. `usage_error` carries a short stable code (`missing_auth`, `auth`, `forbidden`, `unsupported`, `timeout`, `network`, `invalid_response`, `refresh_failed`, or `http_<status>`); `usage.stale: true` marks cached values retained after a failed refresh. Each `five_hour`/`weekly` window may include a `group` field naming the quota group that supplied the limiting value.
 
-`account usage --json` returns `account`, `email`, `plan`, `updated_at`, `sample` and `groups` under `data`. The `sample` includes `model`, `model_source`, `expected_group`, `sampled_group`, `source`, `sampled_at`, `fallback`, `warnings` and two windows, `five_hour` and `weekly`. Each window includes `status` (`ok` or `missing`), `remaining_percent` and, when present, `bucket_id` and `resets_at`. Both windows share the sample’s group, source and timestamp. Each group has a `name`, `model_group`, `description`, and `buckets`; each bucket has `id`, `name`, `window` (`5h`/`weekly`), `remaining_fraction`, `remaining_percent`, and `reset_time`. `account usage --all --json` returns an `accounts` array with the same group data plus `usage_error`. `ops config --json` returns `live_interval_seconds`.
+`account usage --json` returns `account`, `email`, `plan`, `updated_at`, `sample` and `groups` under `data`. The `sample` includes `model`, `model_source`, `expected_group`, `sampled_group`, `source`, `sampled_at`, `fallback`, `warnings` and two windows, `five_hour` and `weekly`. Each window includes `status` (`ok` or `missing`), `remaining_percent` and, when present, `bucket_id` and `resets_at`. Both windows share the sample’s group, source and timestamp. Each group has a `name`, `model_group`, `description`, and `buckets`; each bucket has `id`, `name`, `window` (`5h`/`weekly`), `remaining_fraction`, `remaining_percent`, and `reset_time`. `account usage --all --json` returns an `accounts` array with the same group data plus `usage_error`.
 
-Stable error codes include `usage`, `account_not_found`, `ambiguous_query`, `previous_not_found`, `credential_not_found`, `credential_error`, `credential_write_failed`, `backup_error`, `registry_error`, `state_uncertain`, `oauth_error`, `quota_error`, `import_failed`, `invalid_credential`, `export_failed`, `clean_failed`, `confirmation_required`, `confirmation_declined`, `selection_failed`, `input_error`, `agy_not_found`, `state_conflict`, `update_check_failed`, and `output_error`.
+Stable error codes include `usage`, `account_not_found`, `ambiguous_query`, `previous_not_found`, `credential_not_found`, `credential_error`, `credential_write_failed`, `backup_error`, `registry_error`, `state_uncertain`, `oauth_error`, `quota_error`, `confirmation_required`, `confirmation_declined`, `selection_failed`, `input_error`, `agy_not_found`, `state_conflict`, and `output_error`.
 
-`ambiguous_query` errors include a `candidates` array with account IDs, emails, and aliases. Hints are included when there is a concrete recovery step. `import` and `export` JSON responses include a `files` array with per-file outcomes and a `summary` object; `import` keeps the `imported` account array, and `export` keeps the `exported` array.
+`ambiguous_query` errors include a `candidates` array with account IDs, emails, and aliases. Hints are included when there is a concrete recovery step.
 
 ## Exit codes
 

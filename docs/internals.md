@@ -30,4 +30,4 @@ Update `antigravityClientIDHash`/`antigravityClientSecretHash` in `internal/oaut
 - User data: `~/.config/Antigravity/` (Linux), `~/Library/Application Support/Antigravity` (macOS), `%APPDATA%\Antigravity` (Windows).
 - Swapped files: `Cookies`, `Cookies-journal`, `Local Storage/leveldb/`, `app_storage.json`, `Preferences`. Linux Chromium encrypts cookies with a per-user Secret Service key (`application: Antigravity`, `schema: chrome_libsecret_os_crypt_password_v2`), so snapshots decrypt across swaps on the same host.
 - Swapping SQLite/LevelDB while Desktop runs risks WAL corruption; without `--relaunch`, Desktop swaps defer with a warning.
-- `accounts/<id>.json` snapshots are authoritative; rebuild a lost/corrupt `registry.json` via `quotaswitch account import --purge`.
+- `accounts/<id>.json` encrypted snapshots are authoritative and paired with `encryption.key` (`account status --json` prints both paths).

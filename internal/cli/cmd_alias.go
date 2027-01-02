@@ -35,7 +35,7 @@ func (a *App) cmdAlias(args []string) int {
 	}
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` to check storage.", "could not read the account registry")
 	}
 	account, code := a.resolveOne(reg, fs.Arg(0), "Select an account", false)
 	if code != 0 {

@@ -16,9 +16,8 @@
  *   AGY_LOGIN_PASS='<password>' node onboard-accounts.mjs [email...]
  */
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createDecipheriv, createHash } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import {
   clickAt,
@@ -96,27 +95,55 @@ async function checkQuotaOrValidationUrl(accessToken) {
   return { status: r.status, validationUrl };
 }
 
-const { clientId, clientSecret } = discoverOAuthClient();
-const exportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-onboard-export-'));
-const candidates = [];
+const SNAPSHOT_PREFIX = 'agy-auth-encrypted:v1:';
 
-try {
-  execFileSync(process.env.QUOTASWITCH_BIN || 'quotaswitch', ['account', 'export', '--dir', exportDir], { stdio: 'ignore' });
-  for (const f of fs.readdirSync(exportDir).sort()) {
-    if (!f.endsWith('.json')) continue;
-    const email = f.split('-acct_')[0].toLowerCase();
-    if (filterEmails.size > 0 && !filterEmails.has(email)) continue;
-    const tok = JSON.parse(fs.readFileSync(path.join(exportDir, f), 'utf8'));
-    const accessToken = await refreshAccessToken(clientId, clientSecret, tok.token.refresh_token);
-    const { status, validationUrl } = await checkQuotaOrValidationUrl(accessToken);
-    if (status === 403 && validationUrl) {
-      candidates.push({ email, refreshToken: tok.token.refresh_token, validationUrl });
-    } else {
-      console.log(`[OK] ${email} is already onboarded (HTTP ${status})`);
-    }
+function decryptSnapshot(raw, keyBuf) {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith(SNAPSHOT_PREFIX)) return JSON.parse(trimmed);
+  const payload = Buffer.from(trimmed.slice(SNAPSHOT_PREFIX.length), 'base64');
+  const nonce = payload.subarray(0, 12);
+  const tag = payload.subarray(payload.length - 16);
+  const ciphertext = payload.subarray(12, payload.length - 16);
+  const decipher = createDecipheriv('aes-256-gcm', keyBuf, nonce);
+  decipher.setAAD(Buffer.from(SNAPSHOT_PREFIX));
+  decipher.setAuthTag(tag);
+  const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return JSON.parse(plain.toString('utf8'));
+}
+
+function loadStoredTokens(qsBin) {
+  const statusOut = execFileSync(qsBin, ['account', 'status', '--json'], { encoding: 'utf8' });
+  const listOut = execFileSync(qsBin, ['account', 'list', '--no-usage', '--json'], { encoding: 'utf8' });
+  const status = JSON.parse(statusOut)?.data || {};
+  const accounts = JSON.parse(listOut)?.data?.accounts || [];
+  const keyBuf = status.encryption_key && fs.existsSync(status.encryption_key)
+    ? Buffer.from(fs.readFileSync(status.encryption_key, 'utf8').trim(), 'base64')
+    : null;
+  const rows = [];
+  for (const acct of accounts) {
+    if (!acct?.id) continue;
+    const snapPath = path.join(status.accounts_dir, `${acct.id}.json`);
+    if (!fs.existsSync(snapPath)) continue;
+    const tok = decryptSnapshot(fs.readFileSync(snapPath, 'utf8'), keyBuf);
+    const email = (acct.email || tok.id_token_email || '').trim().toLowerCase();
+    rows.push({ email, tok });
   }
-} finally {
-  fs.rmSync(exportDir, { recursive: true, force: true });
+  return rows.sort((a, b) => a.email.localeCompare(b.email));
+}
+
+const { clientId, clientSecret } = discoverOAuthClient();
+const candidates = [];
+const qsBin = process.env.QUOTASWITCH_BIN || 'quotaswitch';
+
+for (const { email, tok } of loadStoredTokens(qsBin)) {
+  if (filterEmails.size > 0 && !filterEmails.has(email)) continue;
+  const accessToken = await refreshAccessToken(clientId, clientSecret, tok.token.refresh_token);
+  const { status, validationUrl } = await checkQuotaOrValidationUrl(accessToken);
+  if (status === 403 && validationUrl) {
+    candidates.push({ email, refreshToken: tok.token.refresh_token, validationUrl });
+  } else {
+    console.log(`[OK] ${email} is already onboarded (HTTP ${status})`);
+  }
 }
 
 if (candidates.length === 0) {

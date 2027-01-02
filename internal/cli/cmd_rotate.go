@@ -78,7 +78,7 @@ func (a *App) cmdRotate(args []string) int {
 	if *dryRun {
 		reg, err := a.Store.Load()
 		if err != nil {
-			return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
+			return a.failCode("registry_error", "Run `quotaswitch account status` to check storage.", "could not read the account registry")
 		}
 		rep := a.recoverIdleAgySessions(reg, true)
 		if a.JSON {
@@ -322,7 +322,7 @@ func (a *App) rotateOnceWithGroupAndRecovery(tgt, groupPolicy string, relaunch, 
 	}
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` to check storage.", "could not read the account registry")
 	}
 	if len(reg.Accounts) == 0 {
 		return a.failCode("account_not_found", "Run `quotaswitch account add` or `quotaswitch login agy` first.", "no stored accounts")
@@ -922,12 +922,6 @@ func quotaRemaining(row *accountRow) int {
 			return row.Usage.Weekly.RemainingPercent
 		}
 	}
-	if row.detail != nil && !row.detail.Stale {
-		lowest := row.detail.Lowest()
-		if lowest != nil {
-			return lowest.RemainingPercent
-		}
-	}
 	return 0
 }
 
@@ -964,4 +958,217 @@ func earliestPriorityReset(rows []accountRow) (string, time.Time) {
 		}
 	}
 	return bestName, bestTime
+}
+
+const minCandidateQuotaPercent = 2
+
+func groupDataUsable(row *accountRow) bool {
+	if row == nil || row.groups == nil || row.groups.Stale {
+		return false
+	}
+	for _, group := range row.groups.Groups {
+		if len(group.Buckets) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func quotaDataFresh(row *accountRow) bool {
+	if row == nil || row.UsageError != "" {
+		return false
+	}
+	if row.Usage != nil && row.Usage.Stale {
+		return false
+	}
+	return groupDataUsable(row) ||
+		(row.Usage != nil && (row.Usage.FiveHour != nil || row.Usage.Weekly != nil))
+}
+
+func groupMinRemaining(g usage.Group) (int, bool) {
+	if len(g.Buckets) == 0 {
+		return 0, false
+	}
+	min := 100
+	for _, b := range g.Buckets {
+		if b.RemainingPercent < min {
+			min = b.RemainingPercent
+		}
+	}
+	return min, true
+}
+
+func isClaudeGroup(g usage.Group) bool {
+	if strings.Contains(strings.ToLower(g.Name), "claude") {
+		return true
+	}
+	for _, b := range g.Buckets {
+		if strings.HasPrefix(strings.ToLower(b.ID), "3p-") {
+			return true
+		}
+	}
+	return false
+}
+
+func isArgonGroup(g usage.Group) bool {
+	if strings.Contains(strings.ToLower(g.Name), "argon") {
+		return true
+	}
+	for _, b := range g.Buckets {
+		if strings.Contains(strings.ToLower(b.ID), "argon") {
+			return true
+		}
+	}
+	return false
+}
+
+func isGeminiModelsGroup(g usage.Group) bool {
+	if g.ModelGroup != "" {
+		return g.ModelGroup == "gemini-4"
+	}
+	name := strings.ToLower(strings.TrimSpace(g.Name))
+	return name == "gemini models" || (strings.Contains(name, "gemini") && !strings.Contains(name, "argon"))
+}
+
+func shouldIgnoreClaudeQuota(row *accountRow) bool {
+	if row == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(row.Plan), "Free")
+}
+
+// priorityGroupQuotas returns the effective remaining percent of the two quota
+// groups that drive rotation: Claude Family and Gemini 4 Argon.
+func priorityGroupQuotas(row *accountRow) (claudePct int, hasClaude bool, argonPct int, hasArgon bool) {
+	if !groupDataUsable(row) {
+		return 0, false, 0, false
+	}
+	ignoreClaude := shouldIgnoreClaudeQuota(row)
+	var geminiPct int
+	var hasGemini bool
+	for _, g := range row.groups.Groups {
+		if isClaudeGroup(g) {
+			if !ignoreClaude {
+				if rem, ok := groupMinRemaining(g); ok && (!hasClaude || rem < claudePct) {
+					claudePct, hasClaude = rem, true
+				}
+			}
+		} else if isArgonGroup(g) {
+			if rem, ok := groupMinRemaining(g); ok && (!hasArgon || rem < argonPct) {
+				argonPct, hasArgon = rem, true
+			}
+		} else if isGeminiModelsGroup(g) {
+			if rem, ok := groupMinRemaining(g); ok && (!hasGemini || rem < geminiPct) {
+				geminiPct, hasGemini = rem, true
+			}
+		}
+	}
+	if !hasArgon && hasGemini {
+		argonPct, hasArgon = geminiPct, true
+	}
+	return claudePct, hasClaude, argonPct, hasArgon
+}
+
+func quotaExhausted(row *accountRow) bool {
+	if row == nil {
+		return false
+	}
+	if claudePct, hasClaude, argonPct, hasArgon := priorityGroupQuotas(row); hasClaude || hasArgon {
+		return !(hasClaude && claudePct > 0) && !(hasArgon && argonPct > 0)
+	}
+	if groupDataUsable(row) {
+		for _, group := range row.groups.Groups {
+			for _, bucket := range group.Buckets {
+				if bucket.RemainingPercent <= 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if row.Usage != nil && !row.Usage.Stale {
+		if row.Usage.FiveHour != nil && row.Usage.FiveHour.RemainingPercent <= 0 {
+			return true
+		}
+		if row.Usage.Weekly != nil && row.Usage.Weekly.RemainingPercent <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func quotaAvailable(row *accountRow) bool {
+	if row == nil || row.UsageError != "" {
+		return false
+	}
+	if row.groups != nil {
+		if row.groups.Stale || (row.groups.Sample != nil && !row.groups.Sample.Complete()) {
+			return false
+		}
+	} else if row.Usage != nil && row.Usage.Sample != nil && !row.Usage.Sample.Complete() {
+		return false
+	}
+	if row.Usage != nil && row.Usage.Stale {
+		return false
+	}
+	if claudePct, hasClaude, argonPct, hasArgon := priorityGroupQuotas(row); hasClaude || hasArgon {
+		return (hasClaude && claudePct >= minCandidateQuotaPercent) || (hasArgon && argonPct >= minCandidateQuotaPercent)
+	}
+	if groupDataUsable(row) {
+		hasData := false
+		for _, group := range row.groups.Groups {
+			for _, bucket := range group.Buckets {
+				hasData = true
+				if bucket.RemainingPercent < minCandidateQuotaPercent {
+					return false
+				}
+			}
+		}
+		return hasData
+	}
+	hasData := false
+	if row.Usage != nil && !row.Usage.Stale {
+		hasData = true
+		if row.Usage.FiveHour != nil && row.Usage.FiveHour.RemainingPercent < minCandidateQuotaPercent {
+			return false
+		}
+		if row.Usage.Weekly != nil && row.Usage.Weekly.RemainingPercent < minCandidateQuotaPercent {
+			return false
+		}
+	}
+	return hasData
+}
+
+func quotaNextReset(row *accountRow) time.Time {
+	if row == nil {
+		return time.Time{}
+	}
+	var next time.Time
+	if groupDataUsable(row) {
+		for _, group := range row.groups.Groups {
+			for _, bucket := range group.Buckets {
+				reset, ok := bucket.ResetAt()
+				if !ok {
+					continue
+				}
+				if next.IsZero() || reset.Before(next) {
+					next = reset
+				}
+			}
+		}
+		if !next.IsZero() {
+			return next
+		}
+	}
+	if row.Usage != nil && !row.Usage.Stale {
+		for _, window := range []*usage.Window{row.Usage.FiveHour, row.Usage.Weekly} {
+			if window == nil || window.ResetsAt == nil {
+				continue
+			}
+			if next.IsZero() || window.ResetsAt.Before(next) {
+				next = *window.ResetsAt
+			}
+		}
+	}
+	return next
 }

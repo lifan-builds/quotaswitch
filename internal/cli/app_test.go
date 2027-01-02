@@ -72,8 +72,8 @@ func TestRejectExtraHelpAndGatewayStatusArguments(t *testing.T) {
 
 func TestGlobalsStopAtDoubleDash(t *testing.T) {
 	app, out, stderr := newTestEnv(t, false).app("")
-	code := app.Run([]string{"account", "clean", "--dry-run", "--", "--json", "--no-color"})
-	if code != 2 || app.JSON || app.NoColor || out.Len() != 0 || !strings.Contains(stderr.String(), "clean takes no positional arguments") {
+	code := app.Run([]string{"account", "list", "--no-usage", "--", "--json", "--no-color"})
+	if code != 2 || app.JSON || app.NoColor || out.Len() != 0 || !strings.Contains(stderr.String(), "list takes no arguments") {
 		t.Fatalf("exit = %d, JSON = %t, NoColor = %t, stdout = %q, stderr = %q", code, app.JSON, app.NoColor, out, stderr)
 	}
 }

@@ -24,7 +24,6 @@ import (
 
 func (a *App) cmdSwitch(args []string) int {
 	fs := a.newFlagSet("switch agy")
-	live := fs.Bool("live", false, "interactive live view")
 	var opts switchOptions
 	fs.StringVar(&opts.Target, "target", "all", "switch target: all, cli, or desktop")
 	fs.BoolVar(&opts.Relaunch, "relaunch", false, "relaunch Antigravity desktop after switching")
@@ -44,19 +43,13 @@ func (a *App) cmdSwitch(args []string) int {
 	default:
 		return a.usageFor("switch agy", "target must be 'all', 'cli', or 'desktop'")
 	}
-	if *live {
-		if fs.NArg() > 0 {
-			return a.usageFor("switch agy", "switch --live does not take a query")
-		}
-		return a.runLive(liveModeSwitch, &liveState{switchOptions: opts})
-	}
 	if a.JSON && fs.NArg() == 0 {
 		return a.usageFor("switch agy", "switch --json requires a query")
 	}
 
 	reg, err := a.Store.Load()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not read the account registry")
+		return a.failCode("registry_error", "Run `quotaswitch account status` to check storage.", "could not read the account registry")
 	}
 	if len(reg.Accounts) == 0 {
 		return a.failCode("account_not_found", "Run `quotaswitch account add` or `quotaswitch login agy` first.", "no stored accounts")

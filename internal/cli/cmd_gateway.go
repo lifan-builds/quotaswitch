@@ -51,8 +51,14 @@ func (a *App) cmdGateway(args []string) int {
 	case "models":
 		a.Command = "gateway.models"
 		return a.cmdGatewayModels(rest)
+	case "probe":
+		a.Command = "gateway.probe"
+		return a.cmdGatewayProbe(rest)
+	case "events":
+		a.Command = "gateway.events"
+		return a.cmdGatewayEvents(rest)
 	default:
-		return a.usageFor("gateway", "unknown gateway subcommand %q (expected serve, enable, disable, status, or models)", sub)
+		return a.usageFor("gateway", "unknown gateway subcommand %q (expected serve, enable, disable, status, models, probe, or events)", sub)
 	}
 }
 
@@ -607,6 +613,11 @@ func (a *App) cmdGatewayStatus(args []string) int {
 	}
 	status := gatewayStatusFor(*listen, *settingsPath)
 	status.CodexPooling = codex.CodexPoolEnabled(a.gatewayCodexHome())
+	if a.Store != nil {
+		if s, err := gateway.LoadSavings(a.Store.Dir, a.CodexStore, a.now()); err == nil && (s.Avoided > 0 || s.Requests > 0 || s.MeteredUSD > 0 || s.Input > 0) {
+			status.Savings = &s
+		}
+	}
 	if a.JSON {
 		return a.okJSON(status)
 	}
@@ -624,19 +635,105 @@ func (a *App) cmdGatewayStatus(args []string) int {
 			fmt.Fprintf(a.Out, "accounts:  codex=%v agy=%v, models=%v\n", h["codex_accounts"], h["agy_accounts"], h["models_count"])
 		}
 	}
+	if s := status.Savings; s != nil {
+		pct := 0.0
+		switch {
+		case s.Input > 0:
+			pct = 100 * float64(s.Cached) / float64(s.Input)
+		case s.LedgerInput > 0:
+			pct = 100 * float64(s.LedgerCached) / float64(s.LedgerInput)
+		}
+		fmt.Fprintf(a.Out, "this week: %d 429s avoided · %.1f%% cache hit · ~$%.2f saved · %d reqs (%d final 429s) · $%.2f metered\n",
+			s.Avoided, pct, s.SubscriptionUSD+s.CacheDiscountUSD, s.Requests, s.RateLimited, s.MeteredUSD)
+	}
 	return 0
 }
 
 type gatewayStatus struct {
-	CodexPooling   bool           `json:"codex_pooling"`
-	Listen         string         `json:"listen"`
-	SettingsPath   string         `json:"settings_path"`
-	SettingsActive bool           `json:"settings_active"`
-	ServiceFile    bool           `json:"service_file"`
-	Running        bool           `json:"running"`
-	GatewayURL     string         `json:"gateway_url,omitempty"`
-	DefaultModel   string         `json:"default_model,omitempty"`
-	Health         map[string]any `json:"health,omitempty"`
+	CodexPooling   bool                   `json:"codex_pooling"`
+	Listen         string                 `json:"listen"`
+	SettingsPath   string                 `json:"settings_path"`
+	SettingsActive bool                   `json:"settings_active"`
+	ServiceFile    bool                   `json:"service_file"`
+	Running        bool                   `json:"running"`
+	GatewayURL     string                 `json:"gateway_url,omitempty"`
+	DefaultModel   string                 `json:"default_model,omitempty"`
+	Health         map[string]any         `json:"health,omitempty"`
+	Savings        *gateway.SavingsReport `json:"savings,omitempty"`
+}
+
+func (a *App) cmdGatewayProbe(args []string) int {
+	fs := a.newFlagSet("gateway")
+	listen := fs.String("listen", gateway.DefaultListenAddr, "")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		return a.usageFor("gateway", "gateway probe takes no positional arguments")
+	}
+	host, _, err := net.SplitHostPort(*listen)
+	if err != nil || !net.ParseIP(host).IsLoopback() {
+		return a.usageFor("gateway", "expected loopback IP and port")
+	}
+	key := os.Getenv("QUOTASWITCH_GATEWAY_API_KEY")
+	if key == "" {
+		key = gateway.DefaultAPIKey
+	}
+	url := "http://" + *listen
+	client := http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	healthy := nativeCodexGatewayReady(url, 0)
+	var routing gateway.RoutingSummary
+	authenticated := false
+	if healthy {
+		req, err := http.NewRequest(http.MethodGet, url+"/v1/routing", nil)
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+key)
+			if res, err := client.Do(req); err == nil {
+				defer res.Body.Close()
+				authenticated = res.StatusCode == http.StatusOK && json.NewDecoder(res.Body).Decode(&routing) == nil && routing.Primary.Tier == gateway.TierPrimary
+			}
+		}
+	}
+	code := 0
+	if !authenticated || routing.HealthWriteFailed {
+		code = 1
+	}
+	if a.JSON {
+		return a.emitJSONExit(code, map[string]any{
+			"healthz":               healthy,
+			"authenticated_routing": authenticated,
+			"oauth_candidates":      routing.OAuthCandidates,
+			"health_write_failed":   routing.HealthWriteFailed,
+		})
+	}
+	fmt.Fprintf(a.Out, "healthz=%t authenticated_routing=%t oauth_candidates=%d health_write_failed=%t\n", healthy, authenticated, routing.OAuthCandidates, routing.HealthWriteFailed)
+	return code
+}
+
+func (a *App) cmdGatewayEvents(args []string) int {
+	fs := a.newFlagSet("gateway")
+	if ok, code := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		return a.usageFor("gateway", "gateway events takes no positional arguments")
+	}
+	err := gateway.ConsumeHealthEvents(a.Store.Dir, func(events []gateway.HealthEvent) error {
+		if a.JSON {
+			return a.emitJSON(map[string]any{"events": events})
+		}
+		for _, e := range events {
+			if _, err := fmt.Fprintln(a.Out, e.At.Format(time.RFC3339), e.Alias, e.Bucket, e.Class, e.State); err != nil {
+				return err
+			}
+			renderSample(a.Out, "", e.Sample)
+		}
+		return nil
+	})
+	if err != nil {
+		return a.failCode("health_state", "", "could not deliver health transitions")
+	}
+	return 0
 }
 
 func gatewayStatusFor(listen, settingsPath string) gatewayStatus {

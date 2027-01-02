@@ -15,7 +15,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -121,13 +120,9 @@ func (e *testEnv) app(input string) (*App, *bytes.Buffer, *bytes.Buffer) {
 
 func addSecondAccount(t *testing.T, env *testEnv, email, subject, refresh, alias string) {
 	t.Helper()
-	path := filepath.Join(env.dir, subject+".json")
-	if err := os.WriteFile(path, makeCLIToken(t, email, subject, refresh), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "import", path, "--alias", alias}); code != 0 {
-		t.Fatalf("import %s exit = %d, stderr = %s", alias, code, errOut)
+	store := registry.NewStore(env.storeDir)
+	if _, err := store.Upsert(makeCLIToken(t, email, subject, refresh), alias, false); err != nil {
+		t.Fatalf("upsert %s: %v", alias, err)
 	}
 }
 
@@ -202,26 +197,6 @@ func TestCLILifecycle(t *testing.T) {
 		t.Fatalf("alias exit = %d, stderr = %s", code, errOut)
 	}
 
-	exportDir := filepath.Join(env.dir, "export")
-	app, _, errOut = env.app("")
-	if code := app.Run([]string{"account", "export", "--dir", exportDir}); code != 0 {
-		t.Fatalf("export exit = %d, stderr = %s", code, errOut)
-	}
-	entries, err := os.ReadDir(exportDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("exported files = %d", len(entries))
-	}
-	exported := filepath.Join(exportDir, entries[0].Name())
-
-	// Flags after the positional argument must still parse.
-	app, _, errOut = env.app("")
-	if code := app.Run([]string{"account", "import", exported, "--alias", "imported"}); code != 0 {
-		t.Fatalf("import exit = %d, stderr = %s", code, errOut)
-	}
-
 	app, out, _ = env.app("")
 	if code := app.Run([]string{"--json", "account", "list"}); code != 0 {
 		t.Fatalf("list exit = %d", code)
@@ -234,8 +209,8 @@ func TestCLILifecycle(t *testing.T) {
 	if err := json.Unmarshal(envelope.Data, &listPayload); err != nil {
 		t.Fatal(err)
 	}
-	if len(listPayload.Accounts) != 1 || listPayload.Accounts[0].Alias != "imported" {
-		t.Errorf("unexpected accounts after import: %+v", listPayload.Accounts)
+	if len(listPayload.Accounts) != 1 || listPayload.Accounts[0].Alias != "work" {
+		t.Errorf("unexpected accounts after alias: %+v", listPayload.Accounts)
 	}
 
 	app, _, errOut = env.app("")
@@ -575,9 +550,7 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 		{"alias missing subcommand", []string{"account", "alias"}},
 		{"alias set missing alias", []string{"account", "alias", "set", "work"}},
 		{"alias list extra", []string{"account", "alias", "list", "extra"}},
-		{"import missing path", []string{"account", "import"}},
 		{"status extra", []string{"account", "status", "extra"}},
-		{"path extra", []string{"account", "path", "extra"}},
 		{"version extra", []string{"version", "extra"}},
 		{"unknown flag", []string{"account", "list", "--nope"}},
 		{"unknown command", []string{"unknown-command"}},
@@ -642,24 +615,25 @@ func TestJSONEnvelopeVersionAndPath(t *testing.T) {
 	}
 
 	app, out, errOut = env.app("")
-	if code := app.Run([]string{"account", "path", "--json"}); code != 0 {
-		t.Fatalf("path exit = %d, stderr = %s", code, errOut)
+	if code := app.Run([]string{"account", "status", "--json"}); code != 0 {
+		t.Fatalf("status exit = %d, stderr = %s", code, errOut)
 	}
 	envelope = decodeTestEnvelope(t, out)
-	if envelope.SchemaVersion != 1 || envelope.Command != "account.path" || envelope.Error != nil {
-		t.Fatalf("unexpected path envelope: %+v", envelope)
+	if envelope.SchemaVersion != 1 || envelope.Command != "account.status" || envelope.Error != nil {
+		t.Fatalf("unexpected status envelope: %+v", envelope)
 	}
-	var pathData map[string]any
-	if err := json.Unmarshal(envelope.Data, &pathData); err != nil {
+	var statusData map[string]any
+	if err := json.Unmarshal(envelope.Data, &statusData); err != nil {
 		t.Fatal(err)
 	}
-	registryDir, _ := pathData["registry"].(string)
-	registryFile, _ := pathData["registry_file"].(string)
-	if registryDir == "" || registryFile == "" {
-		t.Errorf("unexpected path data: %+v", pathData)
+	registryDir, _ := statusData["registry"].(string)
+	registryFile, _ := statusData["registry_file"].(string)
+	encKey, _ := statusData["encryption_key"].(string)
+	if registryDir == "" || registryFile == "" || encKey == "" {
+		t.Errorf("unexpected status data: %+v", statusData)
 	}
 	if errOut.Len() != 0 {
-		t.Errorf("path stderr = %q", errOut.String())
+		t.Errorf("status stderr = %q", errOut.String())
 	}
 }
 
@@ -910,433 +884,6 @@ func TestRemoveAmbiguousPicker(t *testing.T) {
 	}
 }
 
-func TestExportAmbiguousPicker(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
-		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
-	}
-	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
-
-	dir := filepath.Join(env.dir, "export-picker")
-	app, out, errOut := env.app("1\n")
-	app.TTY = true
-	if code := app.Run([]string{"account", "export", "--dir", dir, "example.com"}); code != 0 {
-		t.Fatalf("export exit = %d, stderr = %s", code, errOut)
-	}
-	if !strings.Contains(out.String(), "Select an account to export") {
-		t.Errorf("missing candidate picker: %q", out.String())
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Errorf("exported files = %d", len(entries))
-	}
-}
-
-func TestCleanJSON(t *testing.T) {
-	env := newTestEnv(t, false)
-	store := registry.NewStore(env.storeDir)
-	if err := store.Save(&registry.Registry{Version: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(store.AccountsDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	orphanPath := filepath.Join(store.AccountsDir, "acct_orphan.json")
-	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"account", "clean", "--dry-run", "--json"}); code != 0 {
-		t.Fatalf("clean exit = %d, stderr = %s", code, errOut)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	if envelope.Command != "account.clean" {
-		t.Fatalf("command = %q", envelope.Command)
-	}
-	var data struct {
-		DryRun    bool     `json:"dry_run"`
-		Backups   []string `json:"backups"`
-		Snapshots []string `json:"snapshots"`
-		Preserved bool     `json:"preserved"`
-	}
-	if err := json.Unmarshal(envelope.Data, &data); err != nil {
-		t.Fatal(err)
-	}
-	if !data.DryRun || data.Preserved || !reflect.DeepEqual(data.Snapshots, []string{"acct_orphan.json"}) {
-		t.Fatalf("unexpected dry-run data: %+v", data)
-	}
-	if _, err := os.Stat(orphanPath); err != nil {
-		t.Errorf("dry run removed orphan: %v", err)
-	}
-
-	app, out, errOut = env.app("")
-	if code := app.Run([]string{"account", "clean", "--json"}); code != 0 {
-		t.Fatalf("clean exit = %d, stderr = %s", code, errOut)
-	}
-	envelope = decodeTestEnvelope(t, out)
-	if err := json.Unmarshal(envelope.Data, &data); err != nil {
-		t.Fatal(err)
-	}
-	if data.DryRun || data.Preserved || !reflect.DeepEqual(data.Snapshots, []string{"acct_orphan.json"}) {
-		t.Fatalf("unexpected clean data: %+v", data)
-	}
-	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
-		t.Errorf("orphan still exists: %v", err)
-	}
-
-	app, out, errOut = env.app("")
-	if code := app.Run([]string{"account", "clean", "--json"}); code != 0 {
-		t.Fatalf("second clean exit = %d, stderr = %s", code, errOut)
-	}
-	envelope = decodeTestEnvelope(t, out)
-	if err := json.Unmarshal(envelope.Data, &data); err != nil {
-		t.Fatal(err)
-	}
-	if len(data.Snapshots) != 0 {
-		t.Errorf("snapshots = %v after clean", data.Snapshots)
-	}
-}
-
-func writeTestToken(t *testing.T, dir, name, email, subject, refresh string) string {
-	t.Helper()
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, makeCLIToken(t, email, subject, refresh), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-func TestImportReportSkipsInvalidFiles(t *testing.T) {
-	env := newTestEnv(t, false)
-	dir := filepath.Join(env.dir, "imports")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeTestToken(t, dir, "a.json", "a@example.com", "subject-a", "refresh-a")
-	writeTestToken(t, dir, "b.json", "b@example.com", "subject-b", "refresh-b")
-	badPath := filepath.Join(dir, "bad.json")
-	if err := os.WriteFile(badPath, []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"account", "import", dir, "--json"}); code != 0 {
-		t.Fatalf("import exit = %d, stderr = %s", code, errOut)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	if envelope.Command != "account.import" {
-		t.Fatalf("command = %q", envelope.Command)
-	}
-	var report importReport
-	if err := json.Unmarshal(envelope.Data, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Summary.Imported != 2 || report.Summary.Updated != 0 || report.Summary.Skipped != 1 || report.Summary.Total != 3 {
-		t.Fatalf("summary = %+v", report.Summary)
-	}
-	if len(report.Files) != 3 || report.Files[2].Outcome != outcomeSkipped || report.Files[2].Reason != "invalid credential" {
-		t.Errorf("files = %+v", report.Files)
-	}
-	reg, err := registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reg.Accounts) != 2 {
-		t.Errorf("accounts = %d, want 2", len(reg.Accounts))
-	}
-}
-
-func TestImportReportHuman(t *testing.T) {
-	env := newTestEnv(t, false)
-	dir := filepath.Join(env.dir, "imports-human")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeTestToken(t, dir, "good.json", "good@example.com", "subject-good", "refresh-good")
-	badPath := filepath.Join(dir, "bad.json")
-	if err := os.WriteFile(badPath, []byte("broken"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"account", "import", dir}); code != 0 {
-		t.Fatalf("import exit = %d, stderr = %s", code, errOut)
-	}
-	if !strings.Contains(out.String(), "imported  good.json") {
-		t.Errorf("stdout = %q", out.String())
-	}
-	if !strings.Contains(out.String(), "Import Summary: 1 imported, 0 updated, 1 skipped") {
-		t.Errorf("stdout summary = %q", out.String())
-	}
-	if !strings.Contains(errOut.String(), "skipped  bad.json: invalid credential") {
-		t.Errorf("stderr = %q", errOut.String())
-	}
-}
-
-func TestImportSingleInvalidFails(t *testing.T) {
-	env := newTestEnv(t, false)
-	badPath := filepath.Join(env.dir, "bad.json")
-	if err := os.WriteFile(badPath, []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	app, out, _ := env.app("")
-	if code := app.Run([]string{"account", "import", badPath, "--json"}); code != 1 {
-		t.Fatalf("import exit = %d", code)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	var report importReport
-	if err := json.Unmarshal(envelope.Data, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Summary.Imported != 0 || report.Summary.Skipped != 1 || report.Summary.Total != 1 {
-		t.Errorf("summary = %+v", report.Summary)
-	}
-	if len(report.Files) != 1 || report.Files[0].Reason != "invalid credential" {
-		t.Errorf("files = %+v", report.Files)
-	}
-}
-
-func TestImportActivate(t *testing.T) {
-	env := newTestEnv(t, false)
-	path := writeTestToken(t, env.dir, "new.json", "new@example.com", "subject-new", "refresh-new")
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"account", "import", path, "--activate", "--json"}); code != 0 {
-		t.Fatalf("import exit = %d, stderr = %s", code, errOut)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	var report importReport
-	if err := json.Unmarshal(envelope.Data, &report); err != nil {
-		t.Fatal(err)
-	}
-	if !report.Activated || report.Summary.Imported != 1 {
-		t.Errorf("report = %+v", report)
-	}
-	if _, err := os.Stat(env.tokenPath); err != nil {
-		t.Errorf("live credential was not written: %v", err)
-	}
-	reg, err := registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reg.Active != report.Imported[0].ID {
-		t.Errorf("active = %q, want %q", reg.Active, report.Imported[0].ID)
-	}
-}
-
-func TestPurgeRebuildsRegistry(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
-		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
-	}
-	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
-	app, _, errOut = env.app("")
-	if code := app.Run([]string{"account", "alias", "set", "second", "work"}); code != 0 {
-		t.Fatalf("alias exit = %d, stderr = %s", code, errOut)
-	}
-	app, _, errOut = env.app("")
-	if code := app.Run([]string{"switch", "agy", "second", "--json"}); code != 0 {
-		t.Fatalf("switch exit = %d, stderr = %s", code, errOut)
-	}
-
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"account", "import", "--purge", "--json"}); code != 0 {
-		t.Fatalf("purge exit = %d, stderr = %s", code, errOut)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	var report importReport
-	if err := json.Unmarshal(envelope.Data, &report); err != nil {
-		t.Fatal(err)
-	}
-	if !report.Rebuilt || report.Summary.Imported != 2 || report.Summary.Skipped != 0 {
-		t.Fatalf("report = %+v", report)
-	}
-	reg, err := registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reg.Accounts) != 2 {
-		t.Fatalf("accounts = %d", len(reg.Accounts))
-	}
-	first := reg.Resolve("first")
-	second := reg.Resolve("work")
-	if len(first) != 1 || len(second) != 1 {
-		t.Fatalf("aliases not carried: first=%v second=%v", first, second)
-	}
-	if reg.Active != second[0].ID || reg.Previous != first[0].ID {
-		t.Errorf("active = %q, previous = %q", reg.Active, reg.Previous)
-	}
-}
-
-func TestPurgeWithoutRegistry(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
-		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
-	}
-	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
-	if err := os.Remove(filepath.Join(env.storeDir, "registry.json")); err != nil {
-		t.Fatal(err)
-	}
-
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"account", "import", "--purge", "--json"}); code != 0 {
-		t.Fatalf("purge exit = %d, stderr = %s", code, errOut)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	var report importReport
-	if err := json.Unmarshal(envelope.Data, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Summary.Imported != 2 || report.Active == "" {
-		t.Fatalf("report = %+v", report)
-	}
-	reg, err := registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reg.Accounts) != 2 || reg.Active == "" {
-		t.Errorf("registry = %+v", reg)
-	}
-}
-
-func TestExportReport(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
-		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
-	}
-	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
-
-	dir := filepath.Join(env.dir, "export-report")
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"account", "export", "--dir", dir, "--json"}); code != 0 {
-		t.Fatalf("export exit = %d, stderr = %s", code, errOut)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	var report exportReport
-	if err := json.Unmarshal(envelope.Data, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Summary.Exported != 2 || report.Summary.Skipped != 0 || report.Summary.Total != 2 {
-		t.Fatalf("summary = %+v", report.Summary)
-	}
-	if len(report.Exported) != 2 || len(report.Files) != 2 {
-		t.Errorf("report = %+v", report)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 2 {
-		t.Errorf("exported files = %d", len(entries))
-	}
-	for _, event := range report.Files {
-		if event.Outcome != outcomeExported || !strings.HasSuffix(event.Path, ".json") {
-			t.Errorf("event = %+v", event)
-		}
-	}
-}
-
-func TestExportSkipsUnreadableCredential(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
-		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
-	}
-	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
-	reg, err := registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	second := reg.Resolve("second")
-	if len(second) != 1 {
-		t.Fatalf("second matches = %d", len(second))
-	}
-	if err := os.Remove(filepath.Join(env.storeDir, "accounts", second[0].ID+".json")); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := filepath.Join(env.dir, "export-skip")
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"account", "export", "--dir", dir, "--json"}); code != 0 {
-		t.Fatalf("export exit = %d, stderr = %s", code, errOut)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	var report exportReport
-	if err := json.Unmarshal(envelope.Data, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Summary.Exported != 1 || report.Summary.Skipped != 1 {
-		t.Errorf("summary = %+v", report.Summary)
-	}
-	for _, event := range report.Files {
-		if event.Outcome == outcomeSkipped && event.Reason != "credential unreadable" {
-			t.Errorf("skipped event = %+v", event)
-		}
-	}
-
-	first := reg.Resolve("first")
-	if len(first) != 1 {
-		t.Fatalf("first matches = %d", len(first))
-	}
-	if err := os.Remove(filepath.Join(env.storeDir, "accounts", first[0].ID+".json")); err != nil {
-		t.Fatal(err)
-	}
-	app, out, _ = env.app("")
-	if code := app.Run([]string{"account", "export", "--dir", filepath.Join(env.dir, "export-skip-all"), "--json"}); code != 1 {
-		t.Fatalf("all-skipped export exit = %d", code)
-	}
-	envelope = decodeTestEnvelope(t, out)
-	var all exportReport
-	if err := json.Unmarshal(envelope.Data, &all); err != nil {
-		t.Fatal(err)
-	}
-	if all.Summary.Exported != 0 || all.Summary.Skipped != 2 {
-		t.Errorf("all-skipped summary = %+v", all.Summary)
-	}
-}
-
-func TestPurgeMalformedRegistry(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
-		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
-	}
-	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
-	if err := os.WriteFile(filepath.Join(env.storeDir, "registry.json"), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"account", "import", "--purge", "--json"}); code != 0 {
-		t.Fatalf("purge exit = %d, stderr = %s", code, errOut)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	var report importReport
-	if err := json.Unmarshal(envelope.Data, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Summary.Imported != 2 {
-		t.Errorf("summary = %+v", report.Summary)
-	}
-	if !strings.Contains(errOut.String(), "rebuilding without aliases") {
-		t.Errorf("stderr = %q", errOut.String())
-	}
-	reg, err := registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reg.Accounts) != 2 {
-		t.Errorf("accounts = %d", len(reg.Accounts))
-	}
-}
-
 func TestListJSONCanonicalOrder(t *testing.T) {
 	env := newTestEnv(t, true)
 	app, _, errOut := env.app("")
@@ -1509,214 +1056,6 @@ func TestRenderAccountTableInteractiveHighlight(t *testing.T) {
 	}
 }
 
-func makeLiveRows(count int) []accountRow {
-	rows := make([]accountRow, count)
-	for i := range rows {
-		rows[i] = accountRow{
-			Number:     i + 1,
-			ID:         fmt.Sprintf("acct_%d", i+1),
-			Stored:     true,
-			Email:      fmt.Sprintf("user%d@example.com", i+1),
-			Alias:      fmt.Sprintf("alias%d", i+1),
-			AuthMethod: "consumer",
-		}
-	}
-	return rows
-}
-
-func TestLiveRequiresTTY(t *testing.T) {
-	env := newTestEnv(t, false)
-	for _, args := range [][]string{
-		{"account", "list", "--live"},
-		{"switch", "agy", "--live"},
-		{"account", "remove", "--live"},
-	} {
-		app, _, errOut := env.app("")
-		if code := app.Run(args); code != 2 {
-			t.Errorf("%v exit = %d", args, code)
-		}
-		if !strings.Contains(errOut.String(), "requires an interactive terminal") {
-			t.Errorf("%v stderr = %q", args, errOut.String())
-		}
-	}
-
-	app, out, _ := env.app("")
-	if code := app.Run([]string{"account", "list", "--live", "--json"}); code != 2 {
-		t.Fatalf("json live exit = %d", code)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	if envelope.Error == nil || envelope.Error.Code != "usage" || !strings.Contains(envelope.Error.Message, "cannot be used with --json") {
-		t.Errorf("unexpected error: %+v", envelope.Error)
-	}
-}
-
-func TestLiveSwitchRejectsInvalidTarget(t *testing.T) {
-	app, _, errOut := newTestEnv(t, false).app("")
-	if code := app.Run([]string{"switch", "agy", "--live", "--target=typo"}); code != 2 {
-		t.Fatalf("exit = %d, want 2", code)
-	}
-	if !strings.Contains(errOut.String(), "target must be 'all', 'cli', or 'desktop'") {
-		t.Fatalf("unexpected usage error: %s", errOut)
-	}
-}
-
-func TestLiveViewport(t *testing.T) {
-	state := liveState{rows: makeLiveRows(10), selectedID: "acct_10"}
-	start, end := state.viewport(10)
-	if start != 6 || end != 10 {
-		t.Errorf("viewport = [%d,%d), want [6,10)", start, end)
-	}
-	state.moveTo(0)
-	start, end = state.viewport(10)
-	if start != 0 || end != 4 {
-		t.Errorf("home viewport = [%d,%d), want [0,4)", start, end)
-	}
-	state.selectedID = "acct_5"
-	start, end = state.viewport(10)
-	if start > 4 || end <= 4 {
-		t.Errorf("selected row not visible: [%d,%d)", start, end)
-	}
-}
-
-func TestLiveStatusLine(t *testing.T) {
-	state := liveState{source: "keyring", nextRefresh: testNow.Add(42 * time.Second)}
-	if line := state.statusLine(testNow); line != "Live refresh: keyring | Refresh in 42s" {
-		t.Errorf("status = %q", line)
-	}
-	state.refreshing = true
-	if line := state.statusLine(testNow); !strings.Contains(line, "Refresh running") {
-		t.Errorf("running status = %q", line)
-	}
-	state.refreshing = false
-	state.refreshErr = "refresh failed"
-	if line := state.statusLine(testNow); !strings.Contains(line, "Error: refresh failed") {
-		t.Errorf("error status = %q", line)
-	}
-}
-
-func TestRenderLiveFrame(t *testing.T) {
-	env := newTestEnv(t, false)
-	app, out, _ := env.app("")
-	app.Width = 48
-	app.Height = 10
-	state := liveState{
-		rows:        makeLiveRows(10),
-		selectedID:  "acct_10",
-		checked:     map[string]bool{"acct_10": true},
-		action:      "Removed 1 account(s).",
-		source:      "keyring",
-		nextRefresh: testNow.Add(42 * time.Second),
-		interval:    time.Minute,
-	}
-	app.renderLiveFrame(&state, liveModeRemove)
-	text := out.String()
-	for _, want := range []string{"Select accounts to remove", "[x]", "Live refresh: keyring | Refresh in 42s", "Removed 1 account(s).", "space toggle"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("frame missing %q: %q", want, text)
-		}
-	}
-	if !strings.Contains(text, "07") || strings.Contains(text, "01 ") {
-		t.Errorf("viewport did not start at the selected row: %q", text)
-	}
-	for _, line := range strings.Split(text, "\r\n") {
-		if visibleWidth(line) > app.Width {
-			t.Errorf("line exceeds width: %q (%d)", line, visibleWidth(line))
-		}
-	}
-}
-
-func TestLiveNavigationAndToggle(t *testing.T) {
-	env := newTestEnv(t, false)
-	app, _, _ := env.app("")
-	state := liveState{rows: makeLiveRows(5), selectedID: "acct_1", checked: map[string]bool{}}
-	if quit, refresh := app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'j'}, liveModeRemove); quit || refresh {
-		t.Fatalf("j = quit %v refresh %v", quit, refresh)
-	}
-	if state.selectedID != "acct_2" {
-		t.Errorf("selected = %q", state.selectedID)
-	}
-	app.handleLiveKey(&state, keyEvent{kind: keySpace}, liveModeRemove)
-	if !state.checked["acct_2"] {
-		t.Errorf("checked = %+v", state.checked)
-	}
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'G'}, liveModeRemove)
-	if state.selectedID != "acct_5" {
-		t.Errorf("end selected = %q", state.selectedID)
-	}
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'g'}, liveModeRemove)
-	if state.selectedID != "acct_1" {
-		t.Errorf("home selected = %q", state.selectedID)
-	}
-	if quit, _ := app.handleLiveKey(&state, keyEvent{kind: keyRune, r: 'q'}, liveModeRemove); !quit {
-		t.Error("q did not quit")
-	}
-}
-
-func TestLiveTypeahead(t *testing.T) {
-	env := newTestEnv(t, false)
-	app, _, _ := env.app("")
-	state := liveState{rows: makeLiveRows(12), selectedID: "acct_1"}
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: '1'}, liveModeRemove)
-	if state.selectedID != "acct_1" {
-		t.Errorf("first digit selected = %q", state.selectedID)
-	}
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: '2'}, liveModeRemove)
-	if state.selectedID != "acct_12" {
-		t.Errorf("two-digit selected = %q", state.selectedID)
-	}
-	state.digits = "1"
-	state.digitAt = testNow.Add(-2 * time.Second)
-	app.handleLiveKey(&state, keyEvent{kind: keyRune, r: '2'}, liveModeRemove)
-	if state.selectedID != "acct_2" {
-		t.Errorf("expired typeahead selected = %q", state.selectedID)
-	}
-}
-
-func TestLiveSilentActions(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
-		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
-	}
-	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
-	reg, err := registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := reg.Resolve("first")
-	second := reg.Resolve("second")
-	if len(first) != 1 || len(second) != 1 {
-		t.Fatalf("resolution first=%v second=%v", first, second)
-	}
-
-	app, _, _ = env.app("")
-	row := accountRow{ID: second[0].ID, Alias: second[0].Alias}
-	action := app.liveSwitch(&row, switchOptions{Target: "all"})
-	if !strings.Contains(action, "Switched to") {
-		t.Errorf("switch action = %q", action)
-	}
-	reg, err = registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reg.Active != second[0].ID {
-		t.Errorf("active = %q, want %q", reg.Active, second[0].ID)
-	}
-
-	app, _, _ = env.app("")
-	action = app.liveRemove([]string{first[0].ID}, false)
-	if !strings.Contains(action, "Removed 1") {
-		t.Errorf("remove action = %q", action)
-	}
-	reg, err = registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reg.Accounts) != 1 || reg.FindByID(first[0].ID) != nil {
-		t.Errorf("registry after remove = %+v", reg.Accounts)
-	}
-}
-
 func TestJSONInteractiveGuards(t *testing.T) {
 	env := newTestEnv(t, false)
 	cases := []struct {
@@ -1819,21 +1158,6 @@ func TestRegistryErrorSanitized(t *testing.T) {
 	}
 	if errOut.Len() != 0 {
 		t.Errorf("stderr = %q", errOut.String())
-	}
-}
-
-func TestImportErrorCode(t *testing.T) {
-	env := newTestEnv(t, false)
-	app, out, _ := env.app("")
-	if code := app.Run([]string{"account", "import", filepath.Join(env.dir, "missing.json"), "--json"}); code != 1 {
-		t.Fatalf("exit = %d", code)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	if envelope.Error == nil || envelope.Error.Code != "import_failed" {
-		t.Fatalf("unexpected error: %+v", envelope.Error)
-	}
-	if envelope.Error.Hint == "" {
-		t.Errorf("missing hint: %+v", envelope.Error)
 	}
 }
 
@@ -2424,197 +1748,6 @@ func TestRenderAccountTableUsageWidth(t *testing.T) {
 	}
 }
 
-func TestAutoSwitchCandidate(t *testing.T) {
-	fiveResetSoon := testNow.Add(time.Hour)
-	fiveResetLater := testNow.Add(2 * time.Hour)
-	weeklyReset := testNow.Add(6 * 24 * time.Hour)
-	active := accountRow{
-		ID:     "acct_active",
-		Active: true,
-		Usage: &usage.Snapshot{
-			FiveHour: &usage.Window{RemainingPercent: 0, ResetsAt: &fiveResetSoon},
-			Weekly:   &usage.Window{RemainingPercent: 80, ResetsAt: &weeklyReset},
-		},
-	}
-	later := accountRow{
-		ID: "acct_later",
-		Usage: &usage.Snapshot{
-			FiveHour: &usage.Window{RemainingPercent: 100, ResetsAt: &fiveResetLater},
-			Weekly:   &usage.Window{RemainingPercent: 100, ResetsAt: &weeklyReset},
-		},
-	}
-	sooner := accountRow{
-		ID: "acct_sooner",
-		Usage: &usage.Snapshot{
-			FiveHour: &usage.Window{RemainingPercent: 90, ResetsAt: &fiveResetSoon},
-			Weekly:   &usage.Window{RemainingPercent: 90, ResetsAt: &weeklyReset},
-		},
-	}
-	candidate := autoSwitchCandidate([]accountRow{active, later, sooner})
-	if candidate == nil || candidate.ID != "acct_sooner" {
-		t.Fatalf("candidate = %+v", candidate)
-	}
-
-	active.Usage.FiveHour.RemainingPercent = 50
-	if candidate := autoSwitchCandidate([]accountRow{active, later, sooner}); candidate != nil {
-		t.Errorf("unexpected candidate for healthy active: %+v", candidate)
-	}
-	active.Usage.FiveHour.RemainingPercent = 0
-	active.Usage.Stale = true
-	if candidate := autoSwitchCandidate([]accountRow{active, later, sooner}); candidate != nil {
-		t.Errorf("unexpected candidate for stale active: %+v", candidate)
-	}
-	active.Usage.Stale = false
-	sooner.Usage.Weekly.RemainingPercent = 0
-	if candidate := autoSwitchCandidate([]accountRow{active, later, sooner}); candidate == nil || candidate.ID != "acct_later" {
-		t.Errorf("exhausted candidate was selected: %+v", candidate)
-	}
-}
-
-func TestAutoSwitchCandidateUsesModelDetail(t *testing.T) {
-	reset := testNow.Add(time.Hour)
-	active := accountRow{
-		ID:     "acct_active",
-		Active: true,
-		Usage:  &usage.Snapshot{FiveHour: &usage.Window{RemainingPercent: 100}, Weekly: &usage.Window{RemainingPercent: 100}},
-		detail: &usage.Detail{Buckets: []usage.Model{{ModelID: "gemini-2.5-pro", RemainingPercent: 0, ResetsAt: &reset}}},
-	}
-	candidate := accountRow{
-		ID:     "acct_candidate",
-		Usage:  &usage.Snapshot{FiveHour: &usage.Window{RemainingPercent: 100}, Weekly: &usage.Window{RemainingPercent: 100}},
-		detail: &usage.Detail{Buckets: []usage.Model{{ModelID: "gemini-2.5-pro", RemainingPercent: 90, ResetsAt: &reset}}},
-	}
-	if got := autoSwitchCandidate([]accountRow{active, candidate}); got == nil || got.ID != "acct_candidate" {
-		t.Errorf("candidate = %+v", got)
-	}
-	active.detail.Stale = true
-	if got := autoSwitchCandidate([]accountRow{active, candidate}); got != nil {
-		t.Errorf("stale detail should be ignored: %+v", got)
-	}
-}
-
-func TestAutoSwitchCandidatePrefersNamedGroups(t *testing.T) {
-	reset := testNow.Add(time.Hour)
-	healthy := usage.Groups{Groups: []usage.Group{
-		{Name: "Gemini Models", Buckets: []usage.GroupBucket{
-			{Window: "weekly", RemainingPercent: 58, RemainingFraction: 0.58, ResetTime: reset.Format(time.RFC3339)},
-			{Window: "5h", RemainingPercent: 100, RemainingFraction: 1, ResetTime: reset.Format(time.RFC3339)},
-		}},
-		{Name: "Claude and GPT models", Buckets: []usage.GroupBucket{
-			{Window: "weekly", RemainingPercent: 100, RemainingFraction: 1, ResetTime: reset.Format(time.RFC3339)},
-			{Window: "5h", RemainingPercent: 100, RemainingFraction: 1, ResetTime: reset.Format(time.RFC3339)},
-		}},
-	}}
-	exhausted := usage.Groups{Groups: []usage.Group{
-		{Name: "Gemini Models", Buckets: []usage.GroupBucket{
-			{Window: "weekly", RemainingPercent: 0, RemainingFraction: 0, ResetTime: reset.Format(time.RFC3339)},
-			{Window: "5h", RemainingPercent: 100, RemainingFraction: 1, ResetTime: reset.Format(time.RFC3339)},
-		}},
-	}}
-	active := accountRow{
-		ID:     "acct_active",
-		Active: true,
-		groups: &healthy,
-		Usage:  &usage.Snapshot{FiveHour: &usage.Window{RemainingPercent: 0}},
-		detail: &usage.Detail{Buckets: []usage.Model{{ModelID: "old-detail", RemainingPercent: 0}}},
-	}
-	candidate := accountRow{ID: "acct_candidate", groups: &healthy}
-	if got := autoSwitchCandidate([]accountRow{active, candidate}); got != nil {
-		t.Errorf("named groups should override stale model detail: %+v", got)
-	}
-
-	active.groups = &exhausted
-	if got := autoSwitchCandidate([]accountRow{active, candidate}); got == nil || got.ID != "acct_candidate" {
-		t.Errorf("exhausted named group did not trigger switch: %+v", got)
-	}
-
-	candidate.groups = &exhausted
-	if got := autoSwitchCandidate([]accountRow{active, candidate}); got != nil {
-		t.Errorf("exhausted candidate should be skipped: %+v", got)
-	}
-}
-
-func TestMaybeAutoSwitch(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
-		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
-	}
-	addSecondAccount(t, env, "second@example.com", "subject-2", "refresh-2", "second")
-	store := registry.NewStore(env.storeDir)
-	reg, err := store.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := reg.Resolve("first")
-	second := reg.Resolve("second")
-	if len(first) != 1 || len(second) != 1 {
-		t.Fatalf("resolution first=%v second=%v", first, second)
-	}
-	profile := store.DesktopProfilePath(second[0].ID)
-	if err := os.MkdirAll(profile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(profile, "Preferences"), []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	reset := testNow.Add(time.Hour)
-	state := &liveState{switchOptions: switchOptions{Target: "desktop"}, rows: []accountRow{
-		{ID: first[0].ID, Active: true, Usage: &usage.Snapshot{
-			FiveHour: &usage.Window{RemainingPercent: 0, ResetsAt: &reset},
-			Weekly:   &usage.Window{RemainingPercent: 50, ResetsAt: &reset},
-		}},
-		{ID: second[0].ID, Usage: &usage.Snapshot{
-			FiveHour: &usage.Window{RemainingPercent: 100, ResetsAt: &reset},
-			Weekly:   &usage.Window{RemainingPercent: 100, ResetsAt: &reset},
-		}},
-	}}
-	action := app.maybeAutoSwitch(state, liveModeSwitch)
-	if !strings.Contains(action, "Auto-switched to") {
-		t.Fatalf("action = %q", action)
-	}
-	if !state.autoSwitched || state.activeRow() == nil || state.activeRow().ID != second[0].ID {
-		t.Errorf("state after auto-switch = %+v", state)
-	}
-	reg, err = store.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reg.Active != second[0].ID {
-		t.Errorf("registry active = %q, want %q", reg.Active, second[0].ID)
-	}
-	if _, err := os.Stat(filepath.Join(app.Desktop.ConfigDir, "Preferences")); err != nil {
-		t.Errorf("desktop profile was not restored: %v", err)
-	}
-	if raw, err := os.ReadFile(env.tokenPath); err != nil || !bytes.Equal(raw, env.raw) {
-		t.Errorf("desktop auto-switch changed CLI credentials (read error: %v)", err)
-	}
-	if action := app.maybeAutoSwitch(state, liveModeSwitch); action != "" {
-		t.Errorf("second auto-switch = %q", action)
-	}
-}
-
-func TestLiveCLISwitchSkipsDesktopModelChange(t *testing.T) {
-	app, _, _ := newTestEnv(t, false).app("")
-	app.AntigravityDataDir = t.TempDir()
-	modelPath := filepath.Join(app.AntigravityDataDir, "antigravity_state.pbtxt")
-	const model = "last_selected_agent_model: MODEL_PLACEHOLDER_M405\n"
-	if err := os.WriteFile(modelPath, []byte(model), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	groups := makePriorityGroups(0, 100, 100)
-	state := &liveState{
-		switchOptions: switchOptions{Target: "cli"},
-		rows:          []accountRow{{ID: "first", Active: true, groups: &groups}},
-	}
-	if action := app.maybeAutoSwitch(state, liveModeSwitch); action != "" {
-		t.Fatalf("unexpected action for healthy CLI account: %q", action)
-	}
-	if raw, err := os.ReadFile(modelPath); err != nil || string(raw) != model {
-		t.Errorf("unexpected desktop model: %q, %v", raw, err)
-	}
-}
-
 type testGroupsProvider struct {
 	mu     sync.Mutex
 	groups usage.Groups
@@ -2883,96 +2016,6 @@ func TestUsageCommandFetchFailure(t *testing.T) {
 	}
 }
 
-func TestConfigLiveInterval(t *testing.T) {
-	env := newTestEnv(t, false)
-	store := registry.NewStore(env.storeDir)
-
-	app, out, errOut := env.app("")
-	if code := app.Run([]string{"ops", "config", "--json"}); code != 0 {
-		t.Fatalf("config get exit = %d, stderr = %s", code, errOut)
-	}
-	envelope := decodeTestEnvelope(t, out)
-	var setting struct {
-		Interval int `json:"live_interval_seconds"`
-	}
-	if err := json.Unmarshal(envelope.Data, &setting); err != nil {
-		t.Fatal(err)
-	}
-	if setting.Interval != 60 {
-		t.Errorf("default interval = %d", setting.Interval)
-	}
-
-	app, out, errOut = env.app("")
-	if code := app.Run([]string{"ops", "config", "--interval", "15", "--json"}); code != 0 {
-		t.Fatalf("config set exit = %d, stderr = %s", code, errOut)
-	}
-	envelope = decodeTestEnvelope(t, out)
-	if err := json.Unmarshal(envelope.Data, &setting); err != nil {
-		t.Fatal(err)
-	}
-	if setting.Interval != 15 {
-		t.Errorf("set interval = %d", setting.Interval)
-	}
-	reg, err := store.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reg.LiveIntervalSeconds() != 15 {
-		t.Errorf("stored interval = %d", reg.LiveIntervalSeconds())
-	}
-
-	app, out, errOut = env.app("")
-	if code := app.Run([]string{"ops", "config"}); code != 0 {
-		t.Fatalf("config human exit = %d, stderr = %s", code, errOut)
-	}
-	if !strings.Contains(out.String(), "15s") {
-		t.Errorf("human output = %q", out.String())
-	}
-	app, _, _ = env.app("")
-	if interval := app.liveInterval(); interval != 15*time.Second {
-		t.Errorf("live interval = %s", interval)
-	}
-
-	app, out, errOut = env.app("")
-	if code := app.Run([]string{"ops", "config", "--interval", "4", "--json"}); code != 2 {
-		t.Fatalf("invalid interval exit = %d, stderr = %s", code, errOut)
-	}
-	envelope = decodeTestEnvelope(t, out)
-	if envelope.Error == nil || envelope.Error.Code != "usage" {
-		t.Errorf("invalid interval error = %+v", envelope.Error)
-	}
-	reg, err = store.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reg.LiveIntervalSeconds() != 15 {
-		t.Errorf("invalid interval changed registry to %d", reg.LiveIntervalSeconds())
-	}
-}
-
-func TestConfigLiveIntervalSurvivesPurge(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, errOut := env.app("")
-	if code := app.Run([]string{"account", "add", "--alias", "first"}); code != 0 {
-		t.Fatalf("add exit = %d, stderr = %s", code, errOut)
-	}
-	app, _, errOut = env.app("")
-	if code := app.Run([]string{"ops", "config", "--interval", "30"}); code != 0 {
-		t.Fatalf("config exit = %d, stderr = %s", code, errOut)
-	}
-	app, _, errOut = env.app("")
-	if code := app.Run([]string{"account", "import", "--purge"}); code != 0 {
-		t.Fatalf("purge exit = %d, stderr = %s", code, errOut)
-	}
-	reg, err := registry.NewStore(env.storeDir).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reg.LiveIntervalSeconds() != 30 {
-		t.Errorf("purge lost interval: %d", reg.LiveIntervalSeconds())
-	}
-}
-
 func TestEveryCommandHasHelp(t *testing.T) {
 	env := newTestEnv(t, false)
 	for _, spec := range commandSpecs {
@@ -3058,41 +2101,6 @@ func TestFailedDesktopOperationPreservesRegistry(t *testing.T) {
 				t.Errorf("registry changed: %v", err)
 			}
 		})
-	}
-}
-
-func TestFailedImportActivationKeepsPriorSelection(t *testing.T) {
-	env := newTestEnv(t, true)
-	app, _, _ := env.app("")
-	first, err := app.Store.Upsert(env.raw, "first", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	app.Storage.UnifiedFlagPath = env.dir
-	path := filepath.Join(env.dir, "new.json")
-	if err := os.WriteFile(path, []byte(`{"unified":true,"token":{"refresh_token":"other"}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if code := app.Run([]string{"account", "import", path, "--activate"}); code == 0 {
-		t.Fatal("reported success")
-	}
-	reg, err := app.Store.Load()
-	if err != nil || reg.Active != first.Account.ID || len(reg.Accounts) != 2 {
-		t.Fatalf("active selection or saved import lost: %v", err)
-	}
-}
-
-func TestFailedFirstImportDoesNotSelectAccount(t *testing.T) {
-	env := newTestEnv(t, false)
-	app, _, _ := env.app("")
-	app.Storage.FilePath = env.dir
-	path := writeTestToken(t, env.dir, "other.json", "other@example.com", "other", "new")
-	if code := app.Run([]string{"account", "import", path, "--activate"}); code == 0 {
-		t.Fatal("expected failed activation")
-	}
-	reg, err := app.Store.Load()
-	if err != nil || reg.Active != "" || len(reg.Accounts) != 1 {
-		t.Fatalf("failed activation changed selection or lost snapshot: %v", err)
 	}
 }
 
@@ -3554,7 +2562,7 @@ func TestRotateClaudeAndArgonPriorityEndToEnd(t *testing.T) {
 	}
 }
 
-func TestRotateAndLiveSwitchUnactivatedFallbackEndToEnd(t *testing.T) {
+func TestRotateUnactivatedFallbackEndToEnd(t *testing.T) {
 	env := newTestEnv(t, false)
 	app, _, _ := env.app("")
 	_ = os.MkdirAll(app.Desktop.ConfigDir, 0o700)
@@ -3588,17 +2596,6 @@ func TestRotateAndLiveSwitchUnactivatedFallbackEndToEnd(t *testing.T) {
 	}
 	if reg, _ := app.Store.Load(); reg.Active != r1.Account.ID {
 		t.Fatalf("active changed to %s; expected to stay on %s", reg.Active, r1.Account.ID)
-	}
-
-	// Live mode must not auto-switch into the unactivated account either.
-	app, _, _ = env.app("")
-	app.UsageFull = prov
-	rows, src, loadErr := app.loadLiveRows(liveModeSwitch, true)
-	state := &liveState{checked: map[string]bool{}, interval: 60 * time.Second}
-	state.apply(rows, src, loadErr, testNow, state.interval)
-	msg := app.maybeAutoSwitch(state, liveModeSwitch)
-	if !strings.Contains(msg, "no activated account has quota left") {
-		t.Fatalf("expected live mode to stay put, got: %q", msg)
 	}
 
 	// Even with --force, rotate must NOT switch into an unactivated (403 VALIDATION_REQUIRED)
@@ -3733,7 +2730,22 @@ func TestRotateAntiThrashAndTransientErrorGuard(t *testing.T) {
 }
 
 func TestRetiredCommandsFailBeforeDoingWork(t *testing.T) {
-	for _, command := range []string{"ls", "use", "rm", "paths", "warmup", "dash", "login --no-browser", "switch work", "list", "codex list", "codex login", "codex add", "codex status", "account status --provider codex --fix", "account add --provider codex --target desktop", "account add --target unknown", "codex warmup --all", "codex usage", "codex rotate", "codex switch work", "prepare-session", "rotate", "health events", "daemon restart", "ops service status --role rotate", "current", "alias list", "config live", "report-issue", "codex ls", "codex use", "codex credit", "codex billing", "gateway setup", "gateway restart", "update --background-apply"} {
+	for _, command := range []string{
+		"ls", "use", "rm", "paths", "warmup", "dash", "login --no-browser", "switch work", "list",
+		"codex list", "codex login", "codex add", "codex status",
+		"account status --provider codex --fix", "account add --provider codex --target desktop", "account add --target unknown",
+		"codex warmup --all", "codex usage", "codex rotate", "codex switch work",
+		"prepare-session", "rotate", "health events", "daemon restart",
+		"ops service status --role rotate", "current", "alias list", "config live", "report-issue",
+		"codex ls", "codex use", "codex credit", "codex billing", "gateway setup", "gateway restart",
+		"update --background-apply",
+		// Retired in Item 704 simplification:
+		"ops update", "ops update --check", "ops config", "ops config --interval 30",
+		"ops savings", "ops health probe", "ops health events",
+		"account path", "account clean", "account import /tmp/nope.json", "account export",
+		"account list --live", "switch agy --live", "account remove --live",
+		"version --check",
+	} {
 		var out bytes.Buffer
 		app := App{Out: &out, Err: &out}
 		if code := app.Run(append(strings.Fields(command), "--json")); code != 2 {

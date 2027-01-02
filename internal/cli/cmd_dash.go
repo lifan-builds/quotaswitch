@@ -20,6 +20,9 @@ import (
 const (
 	creditExpiryWarnWindow     = 5 * 24 * time.Hour
 	creditExpiryCriticalWindow = 24 * time.Hour
+	defaultDashWatchInterval   = 60 * time.Second
+	minDashWatchInterval       = 5 * time.Second
+	maxDashWatchInterval       = time.Hour
 )
 
 type dashReport struct {
@@ -36,26 +39,29 @@ type dashReport struct {
 
 func (a *App) cmdDash(args []string) int {
 	fs := a.newFlagSet("quota")
-	watch := fs.Bool("watch", false, "redraw the dashboard every live refresh interval")
+	watch := fs.Bool("watch", false, "redraw the dashboard every refresh interval")
+	interval := fs.Duration("interval", defaultDashWatchInterval, "refresh interval for --watch (5s-1h)")
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
 		return a.usageFor("quota", "quota takes no arguments")
 	}
+	if *interval < minDashWatchInterval || *interval > maxDashWatchInterval {
+		return a.usageFor("quota", "interval must be between %s and %s", minDashWatchInterval, maxDashWatchInterval)
+	}
 	if !*watch {
 		return a.dashOnce(nil)
 	}
-	interval := a.liveInterval()
 	if cache, ok := a.Usage.(*usage.Cache); ok {
-		cache.SetTTL(interval / 2)
+		cache.SetTTL(*interval / 2)
 	}
 	var prev []string
 	for {
 		if code := a.dashOnce(&prev); code != 0 {
 			return code
 		}
-		time.Sleep(interval)
+		time.Sleep(*interval)
 	}
 }
 
@@ -64,7 +70,7 @@ func (a *App) cmdDash(args []string) int {
 func (a *App) dashOnce(frame *[]string) int {
 	report, err := a.collectDash()
 	if err != nil {
-		return a.failCode("registry_error", "Run `quotaswitch account status` or `quotaswitch account path` to check storage.", "could not build the dashboard: %v", err)
+		return a.failCode("registry_error", "Run `quotaswitch account status` to check storage.", "could not build the dashboard: %v", err)
 	}
 	if a.JSON {
 		return a.okJSON(report)

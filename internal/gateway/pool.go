@@ -462,6 +462,24 @@ func (p *Pool) markHealthy(provider, id string, updatePreferred bool) {
 			p.preferredAgy = id
 		}
 	}
+	if provider == BackendAgy {
+		if p.seatUsedAt == nil {
+			p.seatUsedAt = make(map[string]time.Time)
+		}
+		p.seatUsedAt[key] = now
+	}
+}
+
+func (p *Pool) recordAgySeatUsed(id string) {
+	if p == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.seatUsedAt == nil {
+		p.seatUsedAt = make(map[string]time.Time)
+	}
+	p.seatUsedAt[p.cooldownKey(BackendAgy, id)] = p.now()
+	p.mu.Unlock()
 }
 
 func (p *Pool) isCoolingDown(provider, id string, now time.Time) bool {
@@ -1226,6 +1244,23 @@ func (p *Pool) codexSeatSampleFresh(acct codex.StoredAccount, now time.Time) boo
 	return p.seatUsedAt[acct.ID].Before(e.updatedAt)
 }
 
+// agySeatSampleFresh reports whether a healthy, idle standby Antigravity seat
+// has a recent enough headroom observation to skip this minute's usage poll.
+// The active seat is always polled because external agy CLI/Desktop sessions
+// can spend its quota without passing through the gateway.
+func (p *Pool) agySeatSampleFresh(id, alias string, active bool, now time.Time) bool {
+	if active || p.health.auth(alias, BackendAgy).State != "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.seatHeadroomEntryLocked(BackendAgy, id, now)
+	if !ok || e.remainingPct < usage.LowHeadroomPercent || now.Sub(e.updatedAt) >= codexIdleSampleInterval {
+		return false
+	}
+	return p.seatUsedAt[p.cooldownKey(BackendAgy, id)].Before(e.updatedAt)
+}
+
 // SyncSeatHeadroom refreshes cached OAuth headroom across Codex and Antigravity seats.
 func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClient) {
 	if p == nil {
@@ -1281,6 +1316,9 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 					continue
 				}
 				alias := registry.SafeAlias(acct.Alias, acct.ID)
+				if p.agySeatSampleFresh(acct.ID, alias, acct.ID == reg.Active, now) {
+					continue
+				}
 				failure := p.health.auth(alias, BackendAgy)
 				if failure.State != "" && p.now().Sub(failure.At) < time.Minute {
 					continue

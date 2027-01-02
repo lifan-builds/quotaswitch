@@ -231,6 +231,23 @@ func (c *Client) FetchFull(ctx context.Context, _ string, token *agy.TokenFile) 
 	return c.fetch(ctx, token, true, true)
 }
 
+// FetchSummaryFull returns the complete group and window snapshot without the
+// legacy per-model retrieveUserQuota detail call.
+func (c *Client) FetchSummaryFull(ctx context.Context, _ string, token *agy.TokenFile) (Full, error) {
+	return c.fetch(ctx, token, false, true)
+}
+
+type summaryFullProvider struct{ client *Client }
+
+func (p summaryFullProvider) FetchFull(ctx context.Context, key string, token *agy.TokenFile) (Full, error) {
+	return p.client.FetchSummaryFull(ctx, key, token)
+}
+
+// SummaryProvider adapts Client as a FullProvider that skips legacy detail calls.
+func (c *Client) SummaryProvider() FullProvider {
+	return summaryFullProvider{client: c}
+}
+
 func (c *Client) fetch(ctx context.Context, token *agy.TokenFile, withDetail, verifyAllGroups bool) (Full, error) {
 	for attempt := 0; ; attempt++ {
 		accessToken, err := c.accessToken(ctx, token)
@@ -977,6 +994,45 @@ func (c *FullCache) SetTTL(ttl time.Duration) {
 	c.mu.Lock()
 	c.TTL = ttl
 	c.mu.Unlock()
+}
+
+// CachedFreshGroups returns a fresh cached Groups snapshot for key regardless
+// of which model target populated it, avoiding duplicate provider fetches when
+// rotation and ignition run in the same watch cycle.
+func (c *FullCache) CachedFreshGroups(key string) (Groups, error, bool) {
+	if c == nil || key == "" {
+		return Groups{}, nil, false
+	}
+	now := c.now()
+	ttl := c.ttl()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var best fullCacheEntry
+	found := false
+	for k, entry := range c.entries {
+		if k.account != key || now.Sub(entry.Fetched) >= ttl {
+			continue
+		}
+		err := entry.Err
+		if err == nil {
+			err = entry.Full.Err
+		}
+		if err == nil && len(entry.Full.Groups.Groups) == 0 && entry.Full.Groups.Sample == nil {
+			continue
+		}
+		if !found || entry.Fetched.After(best.Fetched) {
+			best = entry
+			found = true
+		}
+	}
+	if !found {
+		return Groups{}, nil, false
+	}
+	err := best.Err
+	if err == nil {
+		err = best.Full.Err
+	}
+	return best.Full.Groups, err, true
 }
 
 func (c *FullCache) ttl() time.Duration {

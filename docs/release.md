@@ -44,5 +44,5 @@ gh workflow run release.yml -R lifan-builds/quotaswitch --ref main -f tag=v0.5.1
 npm view quotaswitch version
 gh release view "v$(node -p 'require("./package.json").version')" \
   --json assets --jq '.assets[].name'
-quotaswitch version --check
+quotaswitch version
 ```

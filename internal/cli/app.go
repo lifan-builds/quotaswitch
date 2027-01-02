@@ -52,9 +52,6 @@ type App struct {
 	UsageFull           usage.FullProvider
 	UsageGroups         usage.GroupsProvider
 	UsageIgniter        usage.GroupIgniter
-	UpdateURL           string
-	UpdateReleaseURL    string
-	ExecutablePath      func() (string, error)
 	InspectAgyProcesses func(switchedAt time.Time) agyProcessSummary
 	AgyRecoveryOps      *agyRecoveryOps
 	Now                 func() time.Time
@@ -102,11 +99,9 @@ func New() (*App, error) {
 		AntigravityDataDir:  defaultAntigravityDataDir(),
 		GatewaySettingsPath: gateway.DefaultAntigravitySettingsPath(),
 		Usage:               usage.NewCache(usageClient),
-		UsageFull:           usage.NewFullCache(usageClient),
+		UsageFull:           usage.NewFullCache(usageClient.SummaryProvider()),
 		UsageGroups:         usageClient,
 		UsageIgniter:        usageClient,
-		UpdateURL:           defaultUpdateURL,
-		UpdateReleaseURL:    defaultUpdateReleaseURL,
 		InspectAgyProcesses: inspectHostAgyProcesses,
 		Now:                 time.Now,
 		TTY:                 term.IsTerminal(int(os.Stdin.Fd())),
@@ -274,35 +269,13 @@ func (a *App) promptWriter() io.Writer {
 }
 
 func (a *App) cmdVersion(args []string) int {
-	check := false
 	for _, arg := range args {
 		switch arg {
 		case "-h", "--help":
 			return a.printCommandHelp("version")
-		case "--check":
-			check = true
 		default:
 			return a.usageFor("version", "version takes no arguments")
 		}
-	}
-	if check {
-		status, err := a.checkForUpdate()
-		if err != nil {
-			return a.failCode("update_check_failed", "Check network access to api.github.com and try again.", "could not check for updates")
-		}
-		if a.JSON {
-			return a.okJSON(status)
-		}
-		fmt.Fprintf(a.Out, "quotaswitch %s\n", status.Current)
-		if status.Latest != "" {
-			fmt.Fprintf(a.Out, "latest %s\n", status.Latest)
-		}
-		if status.Available {
-			fmt.Fprintf(a.Out, "update available\n  %s\n", updateInstructions)
-		} else {
-			fmt.Fprintln(a.Out, "up to date")
-		}
-		return 0
 	}
 	if a.JSON {
 		return a.okJSON(map[string]string{"version": Version, "commit": Commit, "attribution": Attribution, "license": "AGPL-3.0-only"})
