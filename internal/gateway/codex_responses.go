@@ -334,9 +334,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 						if cfg.meterAPIModel {
 							meterModel = candModel
 						}
-						if hasPositiveTokenUsage(outcome.usage) {
+						if hasItemizedTokenUsage(outcome.usage, outcome.sawOutput) {
 							s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
-						} else if outcome.sawOutput {
+						} else if outcome.sawOutput || (outcome.usage != nil && outcome.usage.TotalTokens > 0) {
 							s.completeUnreconciledAPIKeyUsage(creditRes, cand.Account, meterModel, len(seatBody), outcome.outputBytes)
 						}
 					}
@@ -429,7 +429,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					if cfg.meterAPIModel {
 						meterModel = candModel
 					}
-					if !hasPositiveTokenUsage(outcome.usage) && outcome.sawOutput {
+					if (outcome.sawOutput || (outcome.usage != nil && outcome.usage.TotalTokens > 0)) && !hasItemizedTokenUsage(outcome.usage, outcome.sawOutput) {
 						s.completeUnreconciledAPIKeyUsage(creditRes, cand.Account, meterModel, len(seatBody), outcome.outputBytes)
 					} else {
 						s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
@@ -544,8 +544,18 @@ func (s *Server) canRetryTransientCodexSeat(cand CodexCandidate, retries int, to
 	return false
 }
 
-func hasPositiveTokenUsage(u *ChatCompletionUsage) bool {
-	return u != nil && (u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0)
+// hasItemizedTokenUsage reports whether upstream usage includes itemized token
+// counts sufficient to truthfully price the request. When output was delivered,
+// positive output/completion tokens are required so total_tokens-only or
+// input-only payloads cannot release a reservation at zero output cost.
+func hasItemizedTokenUsage(u *ChatCompletionUsage, sawOutput bool) bool {
+	if u == nil {
+		return false
+	}
+	if sawOutput {
+		return u.CompletionTokens > 0
+	}
+	return u.PromptTokens > 0 || u.CompletionTokens > 0
 }
 
 func (s *Server) completeAPIKeyTokenUsage(res *creditReservation, acct codex.StoredAccount, model string, usage *ChatCompletionUsage) {
@@ -855,6 +865,49 @@ func (s *Server) observeCodexStreamFailure(cand CodexCandidate, failure *codexFa
 	return false
 }
 
+func responsesAnyOutputBytes(v any) int {
+	if v == nil {
+		return 0
+	}
+	var total int
+	hasItems := false
+	var walk func(x any)
+	walk = func(x any) {
+		switch val := x.(type) {
+		case []any:
+			if len(val) > 0 {
+				hasItems = true
+			}
+			for _, elem := range val {
+				walk(elem)
+			}
+		case map[string]any:
+			if len(val) > 0 {
+				hasItems = true
+			}
+			for _, key := range []string{"text", "refusal", "arguments", "output_text"} {
+				if s, ok := val[key].(string); ok {
+					total += len(s)
+				}
+			}
+			if content, ok := val["content"]; ok {
+				walk(content)
+			}
+			if summary, ok := val["summary"]; ok {
+				walk(summary)
+			}
+		}
+	}
+	walk(v)
+	if total > 0 {
+		return total
+	}
+	if hasItems {
+		return 1
+	}
+	return 0
+}
+
 func responseEventOutputBytes(kind string, event map[string]any) (addBytes int, minTotalBytes int, sawOutput bool) {
 	if !strings.HasPrefix(kind, "response.") {
 		return 0, 0, false
@@ -877,10 +930,23 @@ func responseEventOutputBytes(kind string, event map[string]any) (addBytes int, 
 		}
 		return 0, 1, true
 	case "response.output_item.added", "response.output_item.done", "response.content_part.added", "response.content_part.done":
+		if item, ok := event["item"]; ok {
+			if n := responsesAnyOutputBytes(item); n > 0 {
+				return 0, n, true
+			}
+		}
 		return 0, 1, true
 	}
 	if strings.HasPrefix(kind, "response.output_") {
 		return 0, 1, true
+	}
+	if resp, ok := event["response"].(map[string]any); ok {
+		if n := responsesAnyOutputBytes(resp["output"]); n > 0 {
+			return 0, n, true
+		}
+	}
+	if n := responsesAnyOutputBytes(event["output"]); n > 0 {
+		return 0, n, true
 	}
 	return 0, 0, false
 }
@@ -1024,36 +1090,7 @@ func responsesJSONOutputBytes(raw json.RawMessage) int {
 	if json.Unmarshal(trimmed, &items) != nil {
 		return 0
 	}
-	if len(items) == 0 {
-		return 0
-	}
-	total := 0
-	var walk func(v any)
-	walk = func(v any) {
-		switch x := v.(type) {
-		case []any:
-			for _, elem := range x {
-				walk(elem)
-			}
-		case map[string]any:
-			for _, key := range []string{"text", "refusal", "arguments", "output_text"} {
-				if s, ok := x[key].(string); ok {
-					total += len(s)
-				}
-			}
-			if content, ok := x["content"]; ok {
-				walk(content)
-			}
-			if summary, ok := x["summary"]; ok {
-				walk(summary)
-			}
-		}
-	}
-	walk(items)
-	if total == 0 {
-		return 1
-	}
-	return total
+	return responsesAnyOutputBytes(items)
 }
 
 func streamResponsesJSONDetailed(w io.Writer, body io.Reader) (bool, *ChatCompletionUsage, bool, bool, int, *codexFailure) {

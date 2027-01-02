@@ -104,7 +104,8 @@ func TestCreditLedgerAndOrgCostsSync(t *testing.T) {
 		t.Fatalf("LimitGroup = %q, want Credits $106.44/$120", uSnap.LimitGroup())
 	}
 
-	// Verify optional sk-admin-... HTTP org costs sync (with pagination + string/float values).
+	// Verify optional sk-admin-... HTTP org costs sync (with pagination + string/float values)
+	// advances baseline monotonically without double-counting local metered spend.
 	costsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-admin-key-alpha" {
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -113,7 +114,7 @@ func TestCreditLedgerAndOrgCostsSync(t *testing.T) {
 		if r.URL.Query().Get("page") == "p2" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": []map[string]any{
-					{"results": []map[string]any{{"amount": map[string]any{"value": "0.02"}}}},
+					{"results": []map[string]any{{"amount": map[string]any{"value": "2.57"}}}},
 				},
 				"has_more": false,
 			})
@@ -121,7 +122,7 @@ func TestCreditLedgerAndOrgCostsSync(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": []map[string]any{
-				{"results": []map[string]any{{"amount": map[string]any{"value": 0.05}}}},
+				{"results": []map[string]any{{"amount": map[string]any{"value": 12.50}}}},
 			},
 			"has_more":  true,
 			"next_page": "p2",
@@ -138,8 +139,8 @@ func TestCreditLedgerAndOrgCostsSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchUsage with AdminKey: %v", err)
 	}
-	if syncedSnap.CreditBalance != "$119.93/$120" {
-		t.Fatalf("synced CreditBalance = %q, want $119.93/$120", syncedSnap.CreditBalance)
+	if syncedSnap.CreditBalance != "$104.93/$120" {
+		t.Fatalf("synced CreditBalance = %q, want $104.93/$120", syncedSnap.CreditBalance)
 	}
 }
 

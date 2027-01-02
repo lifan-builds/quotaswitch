@@ -6,6 +6,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -140,7 +141,8 @@ func TestCodexServiceTiers(t *testing.T) {
 				}
 			}
 
-			// Echo the upstream frame to check consecutive turns on the same socket.
+			// Echo the upstream frame and emit response.completed so consecutive
+			// turns on the same socket settle their slots and reservations cleanly.
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				c, err := nativeCodexWSUpgrader.Upgrade(w, r, nil)
 				if err != nil {
@@ -148,9 +150,15 @@ func TestCodexServiceTiers(t *testing.T) {
 					return
 				}
 				defer c.Close()
+				seq := 0
 				for {
 					kind, data, err := c.ReadMessage()
 					if err != nil || c.WriteMessage(kind, data) != nil {
+						return
+					}
+					seq++
+					term := fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_echo_%d","usage":{"input_tokens":10,"output_tokens":10}}}`, seq)
+					if c.WriteMessage(websocket.TextMessage, []byte(term)) != nil {
 						return
 					}
 				}
@@ -187,6 +195,10 @@ func TestCodexServiceTiers(t *testing.T) {
 				var frame map[string]json.RawMessage
 				if err := ws.ReadJSON(&frame); err != nil || string(frame["service_tier"]) != want {
 					t.Fatalf("WS input=%s got=%s want=%s err=%v", tc.input, frame["service_tier"], want, err)
+				}
+				var done map[string]json.RawMessage
+				if err := ws.ReadJSON(&done); err != nil || string(done["type"]) != `"response.completed"` {
+					t.Fatalf("WS input=%s terminal=%v err=%v", tc.input, done, err)
 				}
 				for _, path := range []string{nativeCodexPath + "/responses", "/v1/responses", "/v1/chat/completions"} {
 					var got map[string]json.RawMessage

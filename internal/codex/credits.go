@@ -646,23 +646,44 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 			entry.CustomSafetyFloorUSD = nil
 		}
 	}
-	if cal.ResetMetered {
-		entry.MeteredUSD = 0
-		entry.FirstMeteredUnix = 0
-	}
-	if cal.UsedUSD != nil {
-		entry.BaselineUsedUSD = math.Max(0, *cal.UsedUSD)
-		if cal.ResetMetered {
-			entry.MeteredUSD = 0
+	clearSpendBuckets := false
+	if cal.Synced && cal.UsedUSD != nil {
+		// Authoritative org-cost APIs lag behind recent local calls. Advance
+		// BaselineUsedUSD monotonically and deduct only the newly absorbed
+		// delta from MeteredUSD so unreconciled local spend is preserved
+		// without double counting.
+		syncedUsed := math.Max(0, *cal.UsedUSD)
+		prevBaseline := entry.BaselineUsedUSD
+		if syncedUsed > prevBaseline {
+			absorbed := syncedUsed - prevBaseline
+			entry.BaselineUsedUSD = syncedUsed
+			entry.MeteredUSD = math.Max(0, entry.MeteredUSD-absorbed)
 		}
-	} else if cal.RemainingUSD != nil && entry.GrantUSD > 0 {
-		rem := math.Max(0, *cal.RemainingUSD)
-		used := math.Max(0, entry.GrantUSD-rem)
-		if cal.ResetMetered {
-			entry.BaselineUsedUSD = used
+		if entry.MeteredUSD <= 1e-9 {
 			entry.MeteredUSD = 0
-		} else {
-			entry.BaselineUsedUSD = math.Max(0, used-entry.MeteredUSD)
+			entry.FirstMeteredUnix = 0
+			clearSpendBuckets = cal.ResetMetered
+		}
+	} else {
+		if cal.ResetMetered {
+			entry.MeteredUSD = 0
+			entry.FirstMeteredUnix = 0
+			clearSpendBuckets = true
+		}
+		if cal.UsedUSD != nil {
+			entry.BaselineUsedUSD = math.Max(0, *cal.UsedUSD)
+			if cal.ResetMetered {
+				entry.MeteredUSD = 0
+			}
+		} else if cal.RemainingUSD != nil && entry.GrantUSD > 0 {
+			rem := math.Max(0, *cal.RemainingUSD)
+			used := math.Max(0, entry.GrantUSD-rem)
+			if cal.ResetMetered {
+				entry.BaselineUsedUSD = used
+				entry.MeteredUSD = 0
+			} else {
+				entry.BaselineUsedUSD = math.Max(0, used-entry.MeteredUSD)
+			}
 		}
 	}
 	if cal.Exhausted != nil {
@@ -677,13 +698,13 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 	ts := now.UTC()
 	if cal.Synced {
 		entry.LastSyncedAt = &ts
-		if entry.GrantUSD > 0 && entry.BaselineUsedUSD+0.005 >= entry.GrantUSD {
+		if entry.GrantUSD > 0 && entry.UsedUSD()+0.005 >= entry.GrantUSD {
 			entry.Exhausted = true
 		}
 	}
 	entry.UpdatedAt = ts
 	key := ledger.upsert(acct, entry)
-	if cal.ResetMetered {
+	if clearSpendBuckets {
 		delete(ledger.SpendBuckets, key)
 	}
 	if err := s.saveCreditLedgerUnlocked(ledger); err != nil {

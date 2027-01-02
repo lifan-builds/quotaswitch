@@ -394,6 +394,49 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 			}
 			var u *ChatCompletionUsage
 			if respObj, ok := ev["response"].(map[string]any); ok {
+				if outputArr, ok := respObj["output"].([]any); ok {
+					for _, rawItem := range outputArr {
+						item, ok := rawItem.(map[string]any)
+						if !ok {
+							continue
+						}
+						itemType, _ := item["type"].(string)
+						if itemType == "message" && !sawText {
+							if contentArr, ok := item["content"].([]any); ok {
+								for _, rawPart := range contentArr {
+									if pMap, ok := rawPart.(map[string]any); ok {
+										if txt, ok := pMap["text"].(string); ok && txt != "" {
+											sawText = true
+											if err := cb.onText(respID, txt); err != nil {
+												return respID, "", nil, err
+											}
+										}
+									}
+								}
+							}
+						} else if itemType == "function_call" && nextToolIdx == 0 {
+							callID, _ := item["call_id"].(string)
+							if callID == "" {
+								callID, _ = item["id"].(string)
+							}
+							name, _ := item["name"].(string)
+							args, _ := item["arguments"].(string)
+							idx := nextToolIdx
+							nextToolIdx++
+							if err := cb.onToolAdd(respID, idx, normalizeCallID(callID), name); err != nil {
+								return respID, "", nil, err
+							}
+							if args != "" {
+								if err := cb.onToolArgs(respID, idx, args); err != nil {
+									return respID, "", nil, err
+								}
+							}
+							if evType == "response.completed" {
+								finish = "tool_calls"
+							}
+						}
+					}
+				}
 				u = parseResponsesUsage(respObj["usage"])
 			}
 			return respID, finish, u, nil

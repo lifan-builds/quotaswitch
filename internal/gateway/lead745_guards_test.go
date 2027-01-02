@@ -2044,3 +2044,220 @@ func TestPostReview741WSRejectionAndOAuthBurst(t *testing.T) {
 		})
 	}
 }
+
+// TestFinalReview741WSUnmatchedEventEchoAndPartialUsage covers:
+//   - unmatched explicit error.event_id (cancel_B) leaving active resp_A intact and metered;
+//   - OAuth response.create echo without terminal event never releasing concurrency slots;
+//   - terminal-only response.output and total_tokens/input-only usage retaining holds on WS & HTTP;
+//   - dense billable fields (tools descriptions, alternating letter/digit/case input) staying within floor.
+func TestFinalReview741WSUnmatchedEventEchoAndPartialUsage(t *testing.T) {
+	t.Run("ws_cancelError_echo_terminalOnly_totalOnly_inputOnly", func(t *testing.T) {
+		for _, mode := range []string{"cancelError", "echo", "terminalOnly", "totalOnly", "inputOnly", "itemizedControl"} {
+			t.Run(mode, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				s.Pool.CodexSeatMinDispatchInterval = -1
+				d, err := s.Pool.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := *d.ByID("first")
+				floor := 9.05
+				if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+					t.Fatal(err)
+				}
+				if mode != "echo" {
+					s.Pool.UpdateCodexSeatHeadroom("acc-1", 0, true)
+					s.Pool.UpdateCodexSeatHeadroom("acc-2", 0, true)
+				}
+				got := make(chan int, 1)
+				up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ws, err := nativeCodexWSUpgrader.Upgrade(w, r, nil)
+					if err != nil {
+						got <- 0
+						return
+					}
+					defer ws.Close()
+					_ = ws.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+					write := func(v string) { _ = ws.WriteMessage(websocket.TextMessage, []byte(v)) }
+					if mode == "echo" {
+						sent := 0
+						for i := 0; i < 4; i++ {
+							_, raw, err := ws.ReadMessage()
+							if err != nil {
+								break
+							}
+							sent++
+							write(string(raw))
+						}
+						got <- sent
+						return
+					}
+					if _, _, err := ws.ReadMessage(); err != nil {
+						got <- 0
+						return
+					}
+					write(`{"type":"response.created","response":{"id":"resp_A"}}`)
+					switch mode {
+					case "cancelError":
+						if _, raw, err := ws.ReadMessage(); err != nil || !strings.Contains(string(raw), "cancel_B") {
+							got <- 0
+							return
+						}
+						write(`{"type":"error","error":{"code":"invalid_request_error","message":"Response not found","event_id":"cancel_B"}}`)
+						write(`{"type":"response.completed","response":{"id":"resp_A","usage":{"input_tokens":10,"output_tokens":1000}}}`)
+					case "terminalOnly":
+						write(`{"type":"response.completed","response":{"id":"resp_A","output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}`)
+					case "totalOnly":
+						write(`{"type":"response.output_text.delta","response_id":"resp_A","delta":"hello"}`)
+						write(`{"type":"response.completed","response":{"id":"resp_A","usage":{"total_tokens":1010}}}`)
+					case "inputOnly":
+						write(`{"type":"response.output_text.delta","response_id":"resp_A","delta":"hello"}`)
+						write(`{"type":"response.completed","response":{"id":"resp_A","usage":{"input_tokens":10}}}`)
+					case "itemizedControl":
+						write(`{"type":"response.output_text.delta","response_id":"resp_A","delta":"hello"}`)
+						write(`{"type":"response.completed","response":{"id":"resp_A","usage":{"input_tokens":10,"output_tokens":100}}}`)
+					}
+					got <- 1
+				}))
+				defer up.Close()
+				s.CodexResponsesURL = up.URL
+				gw := httptest.NewServer(s)
+				defer gw.Close()
+				c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http")+nativeCodexPath+"/responses", http.Header{"Authorization": {"Bearer test-token-1"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				count := 1
+				if mode == "echo" {
+					count = 4
+				}
+				for i := 0; i < count; i++ {
+					frame := `{"type":"response.create","event_id":"event_` + string(rune('A'+i)) + `","input":"hi"}`
+					if err := c.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "echo" {
+						if _, _, err := c.ReadMessage(); err != nil {
+							break
+						}
+					}
+				}
+				if mode == "cancelError" {
+					if err := c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.cancel","event_id":"cancel_B","response_id":"resp_B"}`)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				completed := 0
+				for {
+					_, raw, err := c.ReadMessage()
+					if err != nil {
+						break
+					}
+					if strings.Contains(string(raw), "response.completed") {
+						completed++
+					}
+				}
+				sent := <-got
+				ledger, held, err := s.Pool.snapshotCreditState()
+				if err != nil {
+					t.Fatal(err)
+				}
+				entry, _ := ledger.Lookup(a)
+				switch mode {
+				case "echo":
+					if sent > s.Pool.codexSeatConcurrencyLimit() {
+						t.Fatalf("echo released active slot before terminal event: sent=%d limit=%d", sent, s.Pool.codexSeatConcurrencyLimit())
+					}
+				case "cancelError":
+					if completed != 1 || entry.Requests != 1 || entry.OutputTokens != 1000 {
+						t.Fatalf("cancelError erased active turn: completed=%d req=%d out=%d", completed, entry.Requests, entry.OutputTokens)
+					}
+				case "itemizedControl":
+					if entry.OutputTokens != 100 || held[a.ID] != 0 {
+						t.Fatalf("itemizedControl mismatch: out=%d held=%.6f", entry.OutputTokens, held[a.ID])
+					}
+				default:
+					if entry.MeteredUSD+held[a.ID] < 0.49999 {
+						t.Fatalf("%s released reserve without itemized output usage: metered=%.6f held=%.6f", mode, entry.MeteredUSD, held[a.ID])
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("http_tools_alternate_camel_terminalOnly_totalOnly_inputOnly", func(t *testing.T) {
+		for _, mode := range []string{"tools", "alternate", "camelCase", "terminalOnly", "totalOnly", "inputOnly", "terminalChat", "terminalMessages"} {
+			t.Run(mode, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				d, err := s.Pool.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := *d.ByID("first")
+				floor := 9.05
+				if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+					t.Fatal(err)
+				}
+				path := "/v1/responses"
+				raw := `{"model":"gpt-6.3-astra","input":"hello"}`
+				switch mode {
+				case "tools":
+					raw = `{"model":"gpt-6.3-astra","input":"hello","tools":[{"type":"function","name":"demo","description":"` + strings.Repeat(" a", 6000) + `","parameters":{"type":"object","properties":{}}}]}`
+				case "alternate":
+					raw = `{"model":"gpt-6.3-astra","input":"` + strings.Repeat("a1", 3000) + `"}`
+				case "camelCase":
+					raw = `{"model":"gpt-6.3-astra","input":"` + strings.Repeat("aA", 3000) + `"}`
+				case "terminalChat":
+					path = "/v1/chat/completions"
+					raw = `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":true}`
+				case "terminalMessages":
+					path = "/v1/messages"
+					raw = `{"model":"gpt-6.3-astra","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"stream":true}`
+				}
+				s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+					var m map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+						t.Fatal(err)
+					}
+					wireCap := int(m["max_output_tokens"].(float64))
+					var body string
+					switch mode {
+					case "tools", "alternate", "camelCase":
+						body = `data: {"type":"response.completed","response":{"usage":{"input_tokens":6000,"output_tokens":` + strconvItoa(wireCap) + `}}}` + "\n\n"
+					case "terminalOnly", "terminalChat", "terminalMessages":
+						body = `data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}` + "\n\n"
+					case "totalOnly":
+						body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":1010}}}\n\n"
+					case "inputOnly":
+						body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10}}}\n\n"
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(raw))
+				req.Header.Set("Authorization", "Bearer "+s.APIKey)
+				req.Header.Set(HeaderAccount, a.Name)
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, req)
+				ledger, held, err := s.Pool.snapshotCreditState()
+				if err != nil {
+					t.Fatal(err)
+				}
+				entry, _ := ledger.Lookup(a)
+				if mode == "tools" || mode == "alternate" || mode == "camelCase" {
+					if entry.MeteredUSD > 0.5000001 {
+						t.Fatalf("%s crossed floor: metered=%.6f", mode, entry.MeteredUSD)
+					}
+					return
+				}
+				if !strings.Contains(rec.Body.String(), "hello") {
+					t.Fatalf("%s lost output: %q", mode, rec.Body.String())
+				}
+				if entry.MeteredUSD+held[a.ID] < 0.49999 {
+					t.Fatalf("%s released reserve without itemized output usage: metered=%.6f held=%.6f", mode, entry.MeteredUSD, held[a.ID])
+				}
+			})
+		}
+	})
+}

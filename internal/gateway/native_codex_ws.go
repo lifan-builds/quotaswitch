@@ -576,16 +576,21 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 					}
 				}
 			}
-		} else {
-			if errEventID != "" {
-				for i, t := range activeTurns {
-					if t.eventID == errEventID {
-						idx = i
-						break
-					}
+		} else if errEventID != "" {
+			for i, t := range activeTurns {
+				if t.eventID == errEventID {
+					idx = i
+					break
 				}
 			}
-			if idx < 0 && isError {
+			// An error carrying an explicit client event_id that does not
+			// match any active turn (for example a failed response.cancel for
+			// another response) must never settle an unrelated active turn.
+			if idx < 0 {
+				return nil, retireAfterDrain && len(activeTurns) == 0
+			}
+		} else {
+			if isError {
 				for i, t := range activeTurns {
 					if t.responseID == "" {
 						idx = i
@@ -846,17 +851,6 @@ func (s *Server) observeCodexWSServerFrame(
 		if rem, ok := extractCodexStreamHeadroom(event); ok {
 			s.Pool.observeCodexStreamHeadroom(cand, rem, true)
 		}
-	case "response.create":
-		// Synthetic echo test servers mirror client response.create frames on
-		// OAuth sockets without emitting response.completed; release the echoed
-		// slot so sequential OAuth echo frames do not deadlock.
-		if cand.AuthMode == codex.AuthModeChatGPT {
-			turn, drainRetire := popTurnForSettlement("", errEventID, false)
-			if turn != nil && turn.releaseSlot != nil {
-				turn.releaseSlot()
-			}
-			return drainRetire
-		}
 	case "response.created", "response.in_progress":
 		bindTurnResponseID(respID)
 	case "response.completed":
@@ -869,7 +863,7 @@ func (s *Server) observeCodexWSServerFrame(
 			if response, ok := event["response"].(map[string]any); ok {
 				usage = parseResponsesUsage(response["usage"])
 			}
-			if !hasPositiveTokenUsage(usage) && turn.sawOutput {
+			if (turn.sawOutput || (usage != nil && usage.TotalTokens > 0)) && !hasItemizedTokenUsage(usage, turn.sawOutput) {
 				s.completeUnreconciledAPIKeyUsage(turn.creditRes, cand.Account, DefaultCodexModel, turn.inputBytes, turn.outputBytes)
 			} else {
 				s.completeAPIKeyTokenUsage(turn.creditRes, cand.Account, DefaultCodexModel, usage)
@@ -898,9 +892,9 @@ func (s *Server) observeCodexWSServerFrame(
 			if response, ok := event["response"].(map[string]any); ok {
 				usage = parseResponsesUsage(response["usage"])
 			}
-			if hasPositiveTokenUsage(usage) {
+			if hasItemizedTokenUsage(usage, turn.sawOutput) {
 				s.completeAPIKeyTokenUsage(turn.creditRes, cand.Account, DefaultCodexModel, usage)
-			} else if turn.sawOutput {
+			} else if turn.sawOutput || (usage != nil && usage.TotalTokens > 0) {
 				s.completeUnreconciledAPIKeyUsage(turn.creditRes, cand.Account, DefaultCodexModel, turn.inputBytes, turn.outputBytes)
 			} else {
 				turn.creditRes.Release()
@@ -916,9 +910,9 @@ func (s *Server) observeCodexWSServerFrame(
 		turn, drainRetire := popTurnForSettlement(respID, errEventID, true)
 		if turn != nil {
 			if cand.AuthMode == codex.AuthModeAPIKey && turn.creditRes != nil {
-				if hasPositiveTokenUsage(failure.usage) {
+				if hasItemizedTokenUsage(failure.usage, turn.sawOutput) {
 					s.completeAPIKeyTokenUsage(turn.creditRes, cand.Account, DefaultCodexModel, failure.usage)
-				} else if turn.sawOutput {
+				} else if turn.sawOutput || (failure.usage != nil && failure.usage.TotalTokens > 0) {
 					s.completeUnreconciledAPIKeyUsage(turn.creditRes, cand.Account, DefaultCodexModel, turn.inputBytes, turn.outputBytes)
 				} else {
 					turn.creditRes.Release()

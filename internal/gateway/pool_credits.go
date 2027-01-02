@@ -143,11 +143,17 @@ func countDenseTextTokens(s string) int {
 	for i := 0; i < len(s); {
 		b := s[i]
 		if b < utf8.RuneSelf {
-			if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+			if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
 				start := i
+				isLower := b >= 'a' && b <= 'z'
+				i++
 				for i < len(s) {
 					c := s[i]
-					if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+					if isLower && c >= 'a' && c <= 'z' {
+						i++
+						continue
+					}
+					if !isLower && c >= 'A' && c <= 'Z' {
 						i++
 						continue
 					}
@@ -155,6 +161,13 @@ func countDenseTextTokens(s string) int {
 				}
 				runLen := i - start
 				tokens += max(1, (runLen+3)/4)
+			} else if b >= '0' && b <= '9' {
+				start := i
+				for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+					i++
+				}
+				runLen := i - start
+				tokens += max(1, (runLen+2)/3)
 			} else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
 				start := i
 				for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
@@ -190,13 +203,52 @@ func accumulateDenseInputTokens(v any) (tokens int, contentBytes int) {
 			contentBytes += b
 		}
 	case map[string]any:
-		for _, val := range x {
-			t, b := accumulateDenseInputTokens(val)
-			tokens += t
-			contentBytes += b
+		for k, val := range x {
+			kt := countDenseTextTokens(k)
+			vt, vb := accumulateDenseInputTokens(val)
+			tokens += kt + vt
+			contentBytes += len(k) + vb
 		}
 	}
 	return tokens, contentBytes
+}
+
+// nonBillableControlKeys lists small request-control fields whose keys/values
+// are configuration metadata rather than billable prompt/tool content. Every
+// other top-level field (input, messages, instructions, prompt, system, tools,
+// functions, tool_choice, text, response_format, etc.) is walked conservatively.
+var nonBillableControlKeys = map[string]bool{
+	"model":                 true,
+	"reasoning":             true,
+	"reasoning_effort":      true,
+	"service_tier":          true,
+	"stream":                true,
+	"stream_options":        true,
+	"store":                 true,
+	"max_output_tokens":     true,
+	"max_completion_tokens": true,
+	"max_tokens":            true,
+	"temperature":           true,
+	"top_p":                 true,
+	"top_logprobs":          true,
+	"logprobs":              true,
+	"n":                     true,
+	"seed":                  true,
+	"user":                  true,
+	"prompt_cache_key":      true,
+	"previous_response_id":  true,
+	"conversation":          true,
+	"metadata":              true,
+	"client_metadata":       true,
+	"parallel_tool_calls":   true,
+	"include":               true,
+	"truncation":            true,
+	"background":            true,
+	"presence_penalty":      true,
+	"frequency_penalty":     true,
+	"modalities":            true,
+	"type":                  true,
+	"event_id":              true,
 }
 
 func estimateRequestInputTokens(rawBody []byte) (int, bool) {
@@ -226,12 +278,13 @@ func estimateRequestInputTokens(rawBody []byte) (int, bool) {
 	}
 	denseTokens := 0
 	contentBytes := 0
-	for _, key := range []string{"input", "messages", "instructions", "prompt"} {
-		if val, ok := fields[key]; ok {
-			t, b := accumulateDenseInputTokens(val)
-			denseTokens += t
-			contentBytes += b
+	for key, val := range fields {
+		if nonBillableControlKeys[key] {
+			continue
 		}
+		t, b := accumulateDenseInputTokens(val)
+		denseTokens += t
+		contentBytes += b
 	}
 	est := byBytes
 	if contentBytes > 0 {
