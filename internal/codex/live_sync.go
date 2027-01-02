@@ -113,6 +113,16 @@ func (s *Store) lastOwnLiveAuthHash() string {
 	return hash
 }
 
+func (s *Store) clearOwnLiveAuthHash() {
+	if s == nil {
+		return
+	}
+	ownLiveAuthHashes.Delete(filepath.Clean(s.LiveAuthPath()))
+	if statePath := s.liveAuthSyncStatePath(); statePath != "" {
+		_ = os.Remove(statePath)
+	}
+}
+
 // InspectLiveOAuthAccount reads ~/.codex/auth.json and matches it against data.
 // Returns ok=false for missing, malformed, API-key-only, or unrecognized files.
 func (s *Store) InspectLiveOAuthAccount(data *AccountsStore) (*StoredAccount, string, bool) {
@@ -161,16 +171,26 @@ func (s *Store) SyncLiveAuthToPool(now time.Time) (LiveSyncResult, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	unlock, err := s.lockAccounts()
+	if err != nil {
+		return LiveSyncResult{Action: LiveSyncNoop}, err
+	}
+	defer unlock()
+
 	raw, err := os.ReadFile(s.LiveAuthPath())
 	if errors.Is(err, os.ErrNotExist) {
+		s.clearOwnLiveAuthHash()
 		return LiveSyncResult{Action: LiveSyncNoop, Reason: "no_live_auth"}, nil
 	}
 	if err != nil {
 		return LiveSyncResult{Action: LiveSyncNoop}, err
 	}
 	rawHash := sha256Hex(raw)
-	if own := s.lastOwnLiveAuthHash(); own != "" && own == rawHash {
-		return LiveSyncResult{Action: LiveSyncNoop, Reason: "own_write"}, nil
+	if own := s.lastOwnLiveAuthHash(); own != "" {
+		if own == rawHash {
+			return LiveSyncResult{Action: LiveSyncNoop, Reason: "own_write"}, nil
+		}
+		s.clearOwnLiveAuthHash()
 	}
 
 	var live AuthDotJson
@@ -180,12 +200,6 @@ func (s *Store) SyncLiveAuthToPool(now time.Time) (LiveSyncResult, error) {
 	if live.Tokens == nil || strings.TrimSpace(live.Tokens.AccessToken) == "" {
 		return LiveSyncResult{Action: LiveSyncNoop, Reason: "non_oauth_live_auth"}, nil
 	}
-
-	unlock, err := s.lockAccounts()
-	if err != nil {
-		return LiveSyncResult{Action: LiveSyncNoop}, err
-	}
-	defer unlock()
 
 	data, err := s.Load()
 	if err != nil {

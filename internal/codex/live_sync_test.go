@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -273,5 +274,155 @@ func TestRotateLiveAuthToAccount_AbortsOnConcurrentExternalEdit(t *testing.T) {
 	got, err := os.ReadFile(store.LiveAuthPath())
 	if err != nil || string(got) != concurrentContent {
 		t.Fatalf("rotation clobbered concurrent external edit: %q", string(got))
+	}
+}
+
+func TestSyncLiveAuthToPool_ExternalRevertToPreviouslyWrittenBytesNotSuppressed(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	id1 := makeTestIDToken(t, "one@example.com", "sub-1", "ws-1", "team", now.Add(2*time.Hour))
+	id2 := makeTestIDToken(t, "two@example.com", "sub-2", "ws-2", "team", now.Add(2*time.Hour))
+	ws1, ws2 := "ws-1", "ws-2"
+
+	acct1, _, err := store.UpsertTokens(TokenData{
+		IDToken: id1, AccessToken: "acc-1", RefreshToken: "ref-1", AccountID: &ws1,
+	}, "Seat One", true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct2, _, err := store.UpsertTokens(TokenData{
+		IDToken: id2, AccessToken: "acc-2", RefreshToken: "ref-2", AccountID: &ws2,
+	}, "Seat Two", false, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture H1 bytes written by QuotaSwitch for Seat One.
+	rawH1, err := os.ReadFile(store.LiveAuthPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// External switch to Seat Two (H2).
+	t2 := now.Add(5 * time.Minute)
+	rawH2, _ := json.MarshalIndent(AuthDotJson{
+		Tokens: &TokenData{
+			IDToken: id2, AccessToken: "acc-2", RefreshToken: "ref-2", AccountID: &ws2,
+		},
+		LastRefresh: &t2,
+	}, "", "  ")
+	if err := os.WriteFile(store.LiveAuthPath(), rawH2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := store.SyncLiveAuthToPool(t2)
+	if err != nil || res2.Action != LiveSyncActivatedKnown || res2.AccountID != acct2.ID {
+		t.Fatalf("expected external switch to Seat Two, got res=%+v err=%v", res2, err)
+	}
+	if _, err := os.Stat(store.liveAuthSyncStatePath()); !os.IsNotExist(err) {
+		t.Fatalf("expected live_auth_sync.json removed after external change, err=%v", err)
+	}
+
+	// External revert back to exact H1 bytes must NOT be suppressed as own_write.
+	if err := os.WriteFile(store.LiveAuthPath(), rawH1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res1, err := store.SyncLiveAuthToPool(t2.Add(time.Minute))
+	if err != nil || res1.Action != LiveSyncActivatedKnown || res1.AccountID != acct1.ID {
+		t.Fatalf("expected external revert to Seat One, got res=%+v err=%v", res1, err)
+	}
+
+	// Missing auth.json also clears own-write hash.
+	if err := store.WriteLiveAuth(*acct1, t2.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	rawAgain, err := os.ReadFile(store.LiveAuthPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(store.LiveAuthPath()); err != nil {
+		t.Fatal(err)
+	}
+	resMissing, err := store.SyncLiveAuthToPool(t2.Add(3 * time.Minute))
+	if err != nil || resMissing.Action != LiveSyncNoop || resMissing.Reason != "no_live_auth" {
+		t.Fatalf("expected no_live_auth, got res=%+v err=%v", resMissing, err)
+	}
+	if err := os.WriteFile(store.LiveAuthPath(), rawAgain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resRestored, err := store.SyncLiveAuthToPool(t2.Add(4 * time.Minute))
+	if err != nil || resRestored.Reason == "own_write" {
+		t.Fatalf("restored file after deletion should not be suppressed as own_write: res=%+v err=%v", resRestored, err)
+	}
+}
+
+func TestSyncLiveAuthToPool_ConcurrentActivateNoTOCTOUClobber(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	id1 := makeTestIDToken(t, "one@example.com", "sub-1", "ws-1", "team", now.Add(4*time.Hour))
+	id2 := makeTestIDToken(t, "two@example.com", "sub-2", "ws-2", "team", now.Add(4*time.Hour))
+	ws1, ws2 := "ws-1", "ws-2"
+
+	acct1, _, err := store.UpsertTokens(TokenData{
+		IDToken: id1, AccessToken: "acc-1", RefreshToken: "ref-1", AccountID: &ws1,
+	}, "Seat One", true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct2, _, err := store.UpsertTokens(TokenData{
+		IDToken: id2, AccessToken: "acc-2", RefreshToken: "ref-2", AccountID: &ws2,
+	}, "Seat Two", false, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if _, err := store.SyncLiveAuthToPool(now.Add(2 * time.Minute)); err != nil {
+						t.Errorf("SyncLiveAuthToPool error: %v", err)
+					}
+				}
+			}
+		}()
+	}
+
+	for i := range 20 {
+		target := *acct2
+		if i%2 == 1 {
+			target = *acct1
+		}
+		if _, err := store.ActivateAccount(target, now.Add(time.Duration(i+3)*time.Minute)); err != nil {
+			t.Fatalf("ActivateAccount %d: %v", i, err)
+		}
+	}
+	// Final activation to Seat Two while SyncLiveAuthToPool goroutines are racing.
+	if _, err := store.ActivateAccount(*acct2, now.Add(time.Hour)); err != nil {
+		t.Fatalf("final ActivateAccount: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ActiveAccountID == nil || *loaded.ActiveAccountID != acct2.ID {
+		t.Fatalf("concurrent SyncLiveAuthToPool clobbered active seat: want %s, got %v", acct2.ID, loaded.ActiveAccountID)
+	}
+	live, err := store.ReadLiveAuth()
+	if err != nil || live.Tokens == nil || live.Tokens.AccessToken != "acc-2" {
+		t.Fatalf("expected live auth.json on Seat Two, got %+v err=%v", live, err)
 	}
 }

@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -387,5 +388,63 @@ func TestCodexLiveSync_APIKeyAndMalformedAuthNeverClobberedInDirectionA(t *testi
 				t.Fatalf("%s auth.json was clobbered: %q", tc.name, string(got))
 			}
 		})
+	}
+}
+
+func TestCodexLiveSync_UnknownHeadroomAlternateIsSafeNoop(t *testing.T) {
+	now := time.Date(2027, 1, 1, 14, 0, 0, 0, time.UTC)
+	pool, store, a1, _, _ := setupLiveSyncTestPool(t, now)
+
+	// Seat 1 is exhausted, while Seat 2 & Seat 3 have never been sampled (unknown headroom).
+	pool.UpdateCodexSeatHeadroom(a1.ID, 0, true)
+
+	beforeRaw, err := os.ReadFile(store.LiveAuthPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := pool.MaybeAutoRotateCodexLiveAuth(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != codex.LiveSyncNoop || res.Reason != "no_healthy_alternative" {
+		t.Fatalf("expected no_healthy_alternative when alternates have unknown headroom, got %+v", res)
+	}
+	afterRaw, err := os.ReadFile(store.LiveAuthPath())
+	if err != nil || !bytes.Equal(beforeRaw, afterRaw) {
+		t.Fatal("unknown-headroom noop modified ~/.codex/auth.json")
+	}
+}
+
+func TestCodexLiveSync_CanceledContextSkipsAutoRotate(t *testing.T) {
+	now := time.Date(2027, 1, 1, 14, 0, 0, 0, time.UTC)
+	pool, store, a1, a2, _ := setupLiveSyncTestPool(t, now)
+
+	// Seat 1 exhausted, Seat 2 verified healthy.
+	pool.UpdateCodexSeatHeadroom(a1.ID, 0, true)
+	pool.UpdateCodexSeatHeadroom(a2.ID, 90, false)
+
+	usageClient := codex.NewUsageClient()
+	usageClient.UsageURL = "http://127.0.0.1:1/unused"
+	usageClient.Now = func() time.Time { return now }
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	beforeRaw, err := os.ReadFile(store.LiveAuthPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.SyncSeatHeadroom(ctx, usageClient)
+
+	afterRaw, err := os.ReadFile(store.LiveAuthPath())
+	if err != nil || !bytes.Equal(beforeRaw, afterRaw) {
+		t.Fatal("SyncSeatHeadroom rotated ~/.codex/auth.json despite canceled context")
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.ActiveAccountID == nil || *loaded.ActiveAccountID != a1.ID {
+		t.Fatalf("expected active seat unchanged (%s), got %v", a1.ID, loaded.ActiveAccountID)
 	}
 }

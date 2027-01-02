@@ -1440,7 +1440,7 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 				p.sampleCodex(ctx, codexUsage, acct, active && codexRunning)
 			}
 			p.setAlertSeats(BackendCodex, seats)
-			if p.codexLiveAuthAutoSyncEnabled() {
+			if ctx.Err() == nil && p.codexLiveAuthAutoSyncEnabled() {
 				_, _ = p.MaybeAutoRotateCodexLiveAuth(p.now())
 			}
 		}

@@ -97,7 +97,6 @@ func (p *Pool) MaybeAutoRotateCodexLiveAuth(now time.Time) (codex.LiveSyncResult
 
 	type liveRotateCandidate struct {
 		account       codex.StoredAccount
-		knownHealthy  bool
 		aboveReserve  bool
 		remainingPct  int
 		noFiveHourCap bool
@@ -125,19 +124,14 @@ func (p *Pool) MaybeAutoRotateCodexLiveAuth(now time.Time) (codex.LiveSyncResult
 			continue
 		}
 		e, known := p.codexHeadroom(acct)
-		if known {
-			if e.quotaBlocked(true) || e.remainingPct <= 0 {
-				continue
-			}
-		} else if acct.AuthStatusMatchesCurrentToken() && acct.AuthStatus == codex.AuthStatusQuotaExhausted {
+		if !known || e.quotaBlocked(true) || e.remainingPct <= 0 {
 			continue
 		}
 		candidates = append(candidates, liveRotateCandidate{
 			account:       acct,
-			knownHealthy:  known && e.remainingPct > 0,
-			aboveReserve:  known && e.remainingPct > CodexSessionReservePct,
+			aboveReserve:  e.remainingPct > CodexSessionReservePct,
 			remainingPct:  e.remainingPct,
-			noFiveHourCap: known && e.hasFiveHour != nil && !*e.hasFiveHour,
+			noFiveHourCap: e.hasFiveHour != nil && !*e.hasFiveHour,
 		})
 	}
 	if len(candidates) == 0 {
@@ -146,9 +140,6 @@ func (p *Pool) MaybeAutoRotateCodexLiveAuth(now time.Time) (codex.LiveSyncResult
 
 	sort.SliceStable(candidates, func(i, j int) bool {
 		a, b := candidates[i], candidates[j]
-		if a.knownHealthy != b.knownHealthy {
-			return a.knownHealthy
-		}
 		if a.aboveReserve != b.aboveReserve {
 			return a.aboveReserve
 		}
