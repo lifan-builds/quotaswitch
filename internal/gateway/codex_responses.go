@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +72,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	ctx := r.Context()
 	var lastStatus int
 	var lastErr error
+	var lastRetryAfter time.Duration
 	var oauthOnlyAfterEOF bool
 	var skippedAPIForCredit bool
 	var skippedRelayForModel bool
@@ -112,6 +115,16 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 		cand := cfg.candidates[i]
 		// Selection is a snapshot. Another request can exhaust or bench a seat,
 		// or trip the OAuth circuit breaker, while this request is trying an earlier candidate.
+		if rem := s.Pool.codexRateLimitRemaining(cand.ID, s.Pool.now()); rem > 0 {
+			if lastRetryAfter == 0 || rem < lastRetryAfter {
+				lastRetryAfter = rem
+			}
+			if lastErr == nil {
+				lastStatus = http.StatusTooManyRequests
+				lastErr = fmt.Errorf("Codex account %s is rate-limited for %s", cand.DisplayName, rem.Round(time.Second))
+			}
+			continue
+		}
 		if cand.AuthMode == codex.AuthModeChatGPT {
 			if s.Pool.CodexOAuthDisabled() {
 				lastErr = codex.ErrCodexOAuthDisabled
@@ -416,7 +429,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					if cfg.meterAPIModel {
 						meterModel = candModel
 					}
-					if !outcome.complete && !hasPositiveTokenUsage(outcome.usage) && outcome.sawOutput {
+					if !hasPositiveTokenUsage(outcome.usage) && outcome.sawOutput {
 						s.completeUnreconciledAPIKeyUsage(creditRes, cand.Account, meterModel, len(seatBody), outcome.outputBytes)
 					} else {
 						s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
@@ -430,6 +443,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 		}
 	}
 
+	if lastRetryAfter > 0 && lastStatus == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(lastRetryAfter.Seconds())))))
+	}
 	if lastErr == nil {
 		if skippedRelayForModel {
 			lastStatus, lastErr = http.StatusBadRequest, fmt.Errorf("%w: %s", ErrModelNotAllowed, strings.TrimSpace(cfg.requestedModel))
@@ -672,7 +688,7 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 				meter.onFailure = func(err *codexFailure) { s.observeCodexStreamFailure(cand, err) }
 				dst = io.MultiWriter(&meter, w)
 			}
-			complete, usage, explicit, jsonFailure := streamResponsesJSONOutcome(dst, resp.Body)
+			complete, usage, explicit, sawOutput, outputBytes, jsonFailure := streamResponsesJSONDetailed(dst, resp.Body)
 			meter.Flush()
 			if jsonFailure != nil {
 				s.observeCodexStreamFailure(cand, jsonFailure)
@@ -680,13 +696,19 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			if usage == nil && meter.usage != nil {
 				usage = meter.usage
 			}
+			if meter.sawOutput {
+				sawOutput = true
+				if meter.outputBytes > outputBytes {
+					outputBytes = meter.outputBytes
+				}
+			}
 			if meter.failed {
 				complete = false
 			}
 			if count && (explicit || meter.completed) {
 				capture.oauthResponse = true
 			}
-			return codexResponseOutcome{committed: true, complete: complete, usage: usage}
+			return codexResponseOutcome{committed: true, complete: complete, sawOutput: sawOutput, outputBytes: outputBytes, usage: usage}
 		},
 	})
 	if !handled && (!native || !s.writeCodexQuotaError(w, lastStatus, lastErr)) {
@@ -989,21 +1011,69 @@ func (s *Server) forwardResponsesStreamOutcome(ctx context.Context, w http.Respo
 }
 
 func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatCompletionUsage, bool, *codexFailure) {
+	complete, usage, explicit, _, _, jsonFailure := streamResponsesJSONDetailed(w, body)
+	return complete, usage, explicit, jsonFailure
+}
+
+func responsesJSONOutputBytes(raw json.RawMessage) int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
+		return 0
+	}
+	var items []any
+	if json.Unmarshal(trimmed, &items) != nil {
+		return 0
+	}
+	if len(items) == 0 {
+		return 0
+	}
+	total := 0
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case []any:
+			for _, elem := range x {
+				walk(elem)
+			}
+		case map[string]any:
+			for _, key := range []string{"text", "refusal", "arguments", "output_text"} {
+				if s, ok := x[key].(string); ok {
+					total += len(s)
+				}
+			}
+			if content, ok := x["content"]; ok {
+				walk(content)
+			}
+			if summary, ok := x["summary"]; ok {
+				walk(summary)
+			}
+		}
+	}
+	walk(items)
+	if total == 0 {
+		return 1
+	}
+	return total
+}
+
+func streamResponsesJSONDetailed(w io.Writer, body io.Reader) (bool, *ChatCompletionUsage, bool, bool, int, *codexFailure) {
 	tee := io.TeeReader(body, w)
 	dec := json.NewDecoder(tee)
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
 		_, _ = io.Copy(io.Discard, tee)
-		return false, nil, false, nil
+		return false, nil, false, false, 0, nil
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		_, _ = io.Copy(io.Discard, tee)
-		return false, nil, false, nil
+		return false, nil, false, false, 0, nil
 	}
 	var status string
 	var errVal any
 	var usageVal any
+	var sawOutput bool
+	var outputBytes int
 	parseOK := true
 	for dec.More() {
 		keyTok, err := dec.Token()
@@ -1029,6 +1099,14 @@ func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatComplet
 			if err := dec.Decode(&usageVal); err != nil {
 				parseOK = false
 			}
+		case "output":
+			var rawOut json.RawMessage
+			if err := dec.Decode(&rawOut); err != nil {
+				parseOK = false
+			} else if n := responsesJSONOutputBytes(rawOut); n > 0 {
+				sawOutput = true
+				outputBytes += n
+			}
 		default:
 			if err := skipJSONValue(dec); err != nil {
 				parseOK = false
@@ -1050,7 +1128,7 @@ func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatComplet
 	_, _ = io.Copy(io.Discard, tee)
 	usage := parseResponsesUsage(usageVal)
 	if !parseOK {
-		return false, usage, false, nil
+		return false, usage, false, sawOutput, outputBytes, nil
 	}
 	var jsonFailure *codexFailure
 	if errVal != nil || status == "failed" {
@@ -1060,7 +1138,7 @@ func streamResponsesJSONOutcome(w io.Writer, body io.Reader) (bool, *ChatComplet
 			"usage":  usageVal,
 		}, "response.failed")
 	}
-	return errVal == nil && status != "incomplete" && status != "failed", usage, errVal == nil && status == "completed", jsonFailure
+	return errVal == nil && status != "incomplete" && status != "failed", usage, errVal == nil && status == "completed", sawOutput, outputBytes, jsonFailure
 }
 
 func skipJSONValue(dec *json.Decoder) error {
@@ -1195,41 +1273,7 @@ func (s *Server) doCodexResponsesRequestWithSession(incoming *http.Request, cand
 		if readErr != nil {
 			return nil, 0, readErr
 		}
-		msg := strings.TrimSpace(string(bodyBytes))
-		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		}
-		msg = codex.RedactSecret(msg, cand.APIKey)
-		failure := &codexFailure{status: resp.StatusCode, message: fmt.Sprintf("Codex upstream HTTP %d: %s", resp.StatusCode, msg), retryAfter: resp.Header.Get("Retry-After")}
-		var payload struct {
-			Error struct {
-				Code       string  `json:"code"`
-				Type       string  `json:"type"`
-				Message    string  `json:"message"`
-				At         float64 `json:"resets_at"`
-				In         float64 `json:"resets_in_seconds"`
-				RetryAfter float64 `json:"retry_after_seconds"`
-			} `json:"error"`
-		}
-		if json.Unmarshal(bodyBytes, &payload) == nil {
-			failure.resetsAt, failure.resetsIn = payload.Error.At, payload.Error.In
-			if failure.resetsIn == 0 && payload.Error.RetryAfter > 0 {
-				failure.resetsIn = payload.Error.RetryAfter
-			}
-			if isBenignCodexWSLimitError(payload.Error.Code, payload.Error.Message) || isBenignCodexWSLimitError(payload.Error.Type, "") {
-				failure.benign = true
-			} else if isCodexExplicitTransientCode(payload.Error.Code) && !codexStreamQuotaCode(payload.Error.Code) && !codexStreamQuotaCode(payload.Error.Type) {
-				failure.transient = true
-			} else if codexStreamQuotaCode(payload.Error.Code) || codexStreamQuotaCode(payload.Error.Type) || codexStreamQuotaCode(payload.Error.Message) {
-				failure.exhausted = true
-			}
-		}
-		if !failure.benign && isBenignCodexWSLimitError("", msg) {
-			failure.benign = true
-		}
-		if !failure.benign && !failure.transient && !failure.exhausted && isQuotaHardExhausted(msg) {
-			failure.exhausted = true
-		}
+		failure := parseCodexHTTPFailure(resp.StatusCode, resp.Header.Get("Retry-After"), bodyBytes, "Codex upstream HTTP", cand.APIKey)
 		s.Pool.alertCodex(cand, resp.StatusCode, failure)
 		return nil, resp.StatusCode, failure
 	}

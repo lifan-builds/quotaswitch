@@ -193,12 +193,7 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 				}
 				errMsg = codex.RedactSecret(errMsg, cand.APIKey)
 				lastStatus = resp.StatusCode
-				failure := &codexFailure{
-					status:     resp.StatusCode,
-					message:    fmt.Sprintf("OpenAI Platform HTTP %d: %s", resp.StatusCode, errMsg),
-					retryAfter: resp.Header.Get("Retry-After"),
-					exhausted:  isQuotaHardExhausted(errMsg),
-				}
+				failure := parseCodexHTTPFailure(resp.StatusCode, resp.Header.Get("Retry-After"), errBytes, "OpenAI Platform HTTP", cand.APIKey)
 				lastErr = failure
 				s.Pool.alertCodex(cand, lastStatus, lastErr)
 				s.logf("platform method=%s path=%q candidate=%d status=%d", r.Method, upPath, i+1, resp.StatusCode)

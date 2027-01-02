@@ -383,8 +383,16 @@ func (a StoredAccount) sameSeat(b StoredAccount) bool {
 		return false
 	}
 	if a.AuthMode == AuthModeAPIKey {
+		aOrg, bOrg := "", ""
+		if a.AuthData.AccountID != nil {
+			aOrg = strings.ToLower(strings.TrimSpace(*a.AuthData.AccountID))
+		}
+		if b.AuthData.AccountID != nil {
+			bOrg = strings.ToLower(strings.TrimSpace(*b.AuthData.AccountID))
+		}
 		return a.AuthData.Key != nil && b.AuthData.Key != nil && *a.AuthData.Key == *b.AuthData.Key &&
-			a.RelayBaseURL() == b.RelayBaseURL()
+			a.RelayBaseURL() == b.RelayBaseURL() &&
+			aOrg == bOrg
 	}
 	ac, bc := ParseIDTokenClaims(a.AuthData.IDToken), ParseIDTokenClaims(b.AuthData.IDToken)
 	if a.workspaceID(ac) != b.workspaceID(bc) {
@@ -444,9 +452,56 @@ func (s *Store) CheckSelection(current *AccountsStore, target StoredAccount) err
 	return nil
 }
 
+// CheckOfficialRotationEligibility verifies that an official API-key account
+// currently has valid identity-bound no-card proof, is not conflicting or
+// exhausted, and has positive usable credit headroom above its safety floor.
+func (s *Store) CheckOfficialRotationEligibility(data *AccountsStore, target StoredAccount, now time.Time) error {
+	if target.AuthMode != AuthModeAPIKey || target.IsRelay() {
+		return nil
+	}
+	if target.AuthData.Key == nil || strings.TrimSpace(*target.AuthData.Key) == "" {
+		return errors.New("official API-key account is missing credential")
+	}
+	if target.SubscriptionExpiresAt == nil || !target.SubscriptionExpiresAt.After(now) {
+		return errors.New("official API-key credit grant is expired or missing expiry")
+	}
+	if data != nil && ConflictingOfficialAPIKeyIDs(data.Accounts, now)[target.ID] {
+		return errors.New("official API-key account shares billing org or key with another active account")
+	}
+	ledger, err := s.LoadCreditLedger()
+	if err != nil {
+		return err
+	}
+	entry, ok := ledger.Lookup(target)
+	if !ok || entry.GrantUSD <= 0 {
+		return errors.New("official API-key account has no verified credit grant")
+	}
+	if entry.Exhausted {
+		return errors.New("official API-key credit balance is exhausted")
+	}
+	if !entry.OfficialFreeCreditAllowed(target, now) {
+		return errors.New("official API-key account lacks current no-card proof for its org and credential")
+	}
+	if entry.UsableUSDForAccount(target, now) <= 0.004 {
+		return errors.New("official API-key account is at or below its safety floor")
+	}
+	return nil
+}
+
 // ActivateAccount commits the latest credentials for the selected ID under the
 // same lock as roster changes and single-use token refreshes.
 func (s *Store) ActivateAccount(sample StoredAccount, now time.Time) (StoredAccount, error) {
+	return s.activateAccount(sample, now, false)
+}
+
+// ActivateRotationAccount commits the selected rotation target under the
+// accounts lock after re-verifying identity, proof, and budget for official
+// API-key accounts.
+func (s *Store) ActivateRotationAccount(sample StoredAccount, now time.Time) (StoredAccount, error) {
+	return s.activateAccount(sample, now, true)
+}
+
+func (s *Store) activateAccount(sample StoredAccount, now time.Time, requireOfficialFreeCredit bool) (StoredAccount, error) {
 	unlock, err := s.lockAccounts()
 	if err != nil {
 		return StoredAccount{}, err
@@ -468,6 +523,11 @@ func (s *Store) ActivateAccount(sample StoredAccount, now time.Time) (StoredAcco
 	target := data.ByID(sample.ID)
 	if target.AuthMode == AuthModeChatGPT && TokenExpiresWithin(target.AuthData.AccessToken, now, 0) {
 		return StoredAccount{}, errors.New("Codex access token expired before activation")
+	}
+	if requireOfficialFreeCredit {
+		if err := s.CheckOfficialRotationEligibility(data, *target, now); err != nil {
+			return StoredAccount{}, err
+		}
 	}
 	// Commit the roster first so a failed save cannot switch only auth.json.
 	previousID, previousUse := data.ActiveAccountID, target.LastUsedAt

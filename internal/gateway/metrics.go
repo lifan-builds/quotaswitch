@@ -420,14 +420,16 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 // liteMeter parses terminal SSE data events across arbitrary transport chunks.
 // It never matches a substring of generated text or persists response data.
 type liteMeter struct {
-	onFailure func(*codexFailure)
-	eventName string
-	skipLine  bool
-	line      []byte
-	terminal  bool
-	completed bool
-	failed    bool
-	usage     *ChatCompletionUsage
+	onFailure   func(*codexFailure)
+	eventName   string
+	skipLine    bool
+	line        []byte
+	terminal    bool
+	completed   bool
+	failed      bool
+	sawOutput   bool
+	outputBytes int
+	usage       *ChatCompletionUsage
 }
 
 func (m *liteMeter) Write(p []byte) (int, error) {
@@ -463,6 +465,13 @@ func (m *liteMeter) Write(p []byte) (int, error) {
 				kind, _ := event["type"].(string)
 				if kind == "" {
 					kind = m.eventName
+				}
+				if addB, minB, out := responseEventOutputBytes(kind, event); out {
+					m.sawOutput = true
+					m.outputBytes += addB
+					if minB > m.outputBytes {
+						m.outputBytes = minB
+					}
 				}
 				switch {
 				case codexFailureEvent(event, kind):

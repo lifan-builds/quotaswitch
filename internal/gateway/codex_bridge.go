@@ -350,18 +350,19 @@ func (s *Server) tryCodexChatCompletions(
 				out := messagesResponse{w: w, model: candModel, stream: req.Stream}
 				return out.codex(resp.Body, onHeadroom)
 			}
-			var committed bool
+			var committed, sawOutput bool
+			var outputBytes int
 			var usage *ChatCompletionUsage
 			var streamErr error
 			if req.Stream {
-				committed, usage, streamErr = streamCodexToChatCompletions(w, resp.Body, respModel, onHeadroom)
+				committed, sawOutput, outputBytes, usage, streamErr = streamCodexToChatCompletionsOutcome(w, resp.Body, respModel, onHeadroom)
 				if streamErr != nil && committed && !requestCanceled(r.Context(), streamErr) && !errors.Is(streamErr, errDownstreamWrite) {
 					writeChatStreamError(w, streamErr)
 				}
 			} else {
-				committed, usage, streamErr = collectCodexToChatCompletion(w, resp.Body, respModel, onHeadroom)
+				committed, sawOutput, outputBytes, usage, streamErr = collectCodexToChatCompletionOutcome(w, resp.Body, respModel, onHeadroom)
 			}
-			return codexResponseOutcome{committed: committed, complete: streamErr == nil, usage: usage, err: streamErr}
+			return codexResponseOutcome{committed: committed, complete: streamErr == nil, sawOutput: sawOutput, outputBytes: outputBytes, usage: usage, err: streamErr}
 		},
 		relayChatRequest: func(incoming *http.Request, cand CodexCandidate, candModel string, sessionOv codexSessionOverrides) (*http.Response, int, error) {
 			var body []byte

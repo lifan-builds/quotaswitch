@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -746,6 +747,24 @@ func (c *UsageClient) fetchAPIKeyCreditSnapshot(ctx context.Context, store *Stor
 		}
 	}
 
+	// Reload live account and credit ledger after any network sync so org, key,
+	// or card-on-file mutations that happened during SyncOrgCosts are enforced.
+	if _, statErr := os.Stat(store.AccountsPath()); statErr == nil {
+		if liveData, lErr := store.Load(); lErr == nil {
+			live := liveData.ByID(account.ID)
+			if live == nil || !live.sameSeat(account) {
+				return snap
+			}
+			account = *live
+			if !account.IsRelay() && ConflictingOfficialAPIKeyIDs(liveData.Accounts, now)[account.ID] {
+				return snap
+			}
+		}
+	}
+	if freshLedger, lErr := store.LoadCreditLedger(); lErr == nil {
+		entry, ok = freshLedger.Lookup(account)
+	}
+
 	if !ok || entry.GrantUSD <= 0 {
 		if account.IsRelay() && !entry.Exhausted && (account.SubscriptionExpiresAt == nil || account.SubscriptionExpiresAt.After(now)) && account.AuthData.Key != nil && strings.TrimSpace(*account.AuthData.Key) != "" {
 			snap.HasCredits = true
@@ -785,6 +804,15 @@ func (c *UsageClient) SyncOrgCosts(ctx context.Context, store *Store, account St
 	used, err := FetchOpenAIOrgCosts(ctx, client, baseURL, *account.AuthData.AdminKey, startTime)
 	if err != nil {
 		return CreditEntry{}, err
+	}
+	if _, statErr := os.Stat(store.AccountsPath()); statErr == nil {
+		if liveData, lErr := store.Load(); lErr == nil {
+			live := liveData.MatchSeat(account)
+			if live == nil {
+				return CreditEntry{}, ErrIdentityMismatch
+			}
+			account = *live
+		}
 	}
 	return store.CalibrateCredit(account, CreditCalibration{
 		UsedUSD:      &used,

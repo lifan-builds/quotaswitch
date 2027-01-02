@@ -5,6 +5,9 @@ package codex
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -357,5 +360,53 @@ func TestRelayOfficialHostAndUsageHasCreditsGuard(t *testing.T) {
 	}
 	if snap.HasCredits {
 		t.Fatal("changed-key official account reported HasCredits=true")
+	}
+}
+
+func TestEmptyOrgCostsSyncPreservesConfirmedExhaustion(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "switcher"), filepath.Join(dir, "codex"))
+	key, admin, org := "sk-sync-key", "sk-admin-key", "org-sync-1"
+	exp := now.Add(14 * 24 * time.Hour)
+	acct := StoredAccount{
+		ID:                    "api-sync-exh",
+		Name:                  "api-sync-exh",
+		AuthMode:              AuthModeAPIKey,
+		SubscriptionExpiresAt: &exp,
+		AuthData:              AuthData{Type: AuthModeAPIKey, Key: &key, AdminKey: &admin, AccountID: &org},
+		CreatedAt:             now.Add(-time.Hour),
+	}
+	if err := store.Save(&AccountsStore{Accounts: []StoredAccount{acct}}); err != nil {
+		t.Fatal(err)
+	}
+	grant, yes := 40.0, true
+	if _, err := store.CalibrateCredit(acct, CreditCalibration{GrantUSD: &grant, NoCardVerified: &yes}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkCreditExhausted(acct, now); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[],"has_more":false}`)
+	}))
+	defer srv.Close()
+
+	client := NewUsageClient()
+	client.Now = func() time.Time { return now }
+	client.OpenAIBaseURL = srv.URL
+	snap, err := client.FetchUsage(context.Background(), store, acct, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := store.LoadCreditLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := ledger.Lookup(acct)
+	if !entry.Exhausted || snap.HasCredits {
+		t.Fatalf("empty org costs sync reopened confirmed exhaustion: exhausted=%t hasCredits=%t", entry.Exhausted, snap.HasCredits)
 	}
 }

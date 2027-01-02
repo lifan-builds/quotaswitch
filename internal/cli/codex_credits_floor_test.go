@@ -476,3 +476,104 @@ func TestOpsRotateEnforcesOfficialFreeCreditGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestOpsRotateSyncMutationsAndExhaustedActive(t *testing.T) {
+	for _, mode := range []string{"stable", "orgDuringSync", "cardDuringSync", "keyDuringSync", "exhaustedActive"} {
+		t.Run(mode, func(t *testing.T) {
+			env := newTestEnv(t, true)
+			store := codex.NewStore(filepath.Join(env.dir, "codex-switcher"), filepath.Join(env.dir, "codex-home"))
+			ws := "ws-sync-mut"
+			if _, _, err := store.UpsertTokens(codex.TokenData{
+				IDToken:      makeCodexIDToken(t, "oauth@example.invalid", "sub-sync", ws, "team"),
+				AccessToken:  "mock-access",
+				RefreshToken: "mock-refresh",
+				AccountID:    &ws,
+			}, "oauth", true, testNow); err != nil {
+				t.Fatal(err)
+			}
+			org, key, admin := "org-orig", "sk-orig", "sk-admin"
+			exp := testNow.Add(24 * time.Hour)
+			d, err := store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			acct := codex.StoredAccount{
+				ID:                    "official",
+				Name:                  "official",
+				AuthMode:              codex.AuthModeAPIKey,
+				SubscriptionExpiresAt: &exp,
+				AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &key, AccountID: &org, AdminKey: &admin},
+			}
+			d.Accounts = append(d.Accounts, acct)
+			if err := store.Save(d); err != nil {
+				t.Fatal(err)
+			}
+			grant, yes := 40.0, true
+			if _, err := store.CalibrateCredit(acct, codex.CreditCalibration{GrantUSD: &grant, NoCardVerified: &yes}, testNow); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "exhaustedActive" {
+				if _, err := store.ActivateAccount(acct, testNow); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.MarkCreditExhausted(acct, testNow); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/organization/costs" {
+					cur, err := store.Load()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					switch mode {
+					case "orgDuringSync":
+						rep := "org-replaced"
+						cur.ByID("official").AuthData.AccountID = &rep
+						_ = store.Save(cur)
+					case "keyDuringSync":
+						rep := "sk-replaced"
+						cur.ByID("official").AuthData.Key = &rep
+						_ = store.Save(cur)
+					case "cardDuringSync":
+						_, _ = store.CalibrateCredit(acct, codex.CreditCalibration{CardOnFile: &yes}, testNow)
+					}
+					_, _ = w.Write([]byte(`{"data":[],"has_more":false}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"plan_type":"team","rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000},"secondary_window":{"used_percent":20,"limit_window_seconds":604800}}}`))
+			}))
+			defer up.Close()
+
+			usage := codex.NewUsageClient()
+			usage.UsageURL = up.URL
+			usage.OpenAIBaseURL = up.URL
+			usage.ResetCreditsURL = up.URL + "/reset-credits"
+			usage.Now = func() time.Time { return testNow }
+			app, _, _ := env.app("")
+			app.CodexStore = store
+			app.CodexUsage = usage
+			app.CodexOps = &codex.ProcessOps{
+				Inspect:         func() codex.ProcessSummary { return codex.ProcessSummary{} },
+				CaptureRecovery: func(string, []int, time.Time) []codex.RecoveryTarget { return nil },
+				ResumeRecovery:  func(string, []codex.RecoveryTarget) []string { return nil },
+			}
+			code := app.Run([]string{"ops", "rotate", "--provider", "codex"})
+			live, err := store.ReadLiveAuth()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "stable" {
+				if code != 0 || live.OpenAIAPIKey == nil {
+					t.Fatalf("stable verified key not activated: code=%d liveAPI=%t", code, live.OpenAIAPIKey != nil)
+				}
+				return
+			}
+			if live.OpenAIAPIKey != nil && code == 0 {
+				t.Fatalf("%s: unverified or exhausted identity stayed active with exit 0", mode)
+			}
+		})
+	}
+}

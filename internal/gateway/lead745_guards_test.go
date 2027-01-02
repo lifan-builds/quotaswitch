@@ -1655,3 +1655,392 @@ func strconvItoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+// TestPostReview741CapBoundsAndLongContext verifies dense input estimation,
+// feasible output room on large prompts, opaque history (previous_response_id)
+// conservative reserves, long-context output pricing (>272k tokens), and both
+// enforcing and non-enforcing upstream mocks for the outbound max_output_tokens cap.
+func TestPostReview741CapBoundsAndLongContext(t *testing.T) {
+	setup := func(t *testing.T, floor float64) (*Server, codex.StoredAccount) {
+		t.Helper()
+		s := nativeCreditServer(t, 7, availableWeeklyQuota)
+		d, err := s.Pool.CodexStore.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := *d.ByID("first")
+		if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+			t.Fatal(err)
+		}
+		return s, a
+	}
+
+	for _, mode := range []string{"enforce", "ignore", "denser", "large", "continuation", "longTier"} {
+		t.Run(mode, func(t *testing.T) {
+			floor := 9.05
+			raw := `{"model":"gpt-6.3-astra","input":"hello"}`
+			inputTok := 10
+			switch mode {
+			case "denser":
+				raw = `{"model":"gpt-6.3-astra","input":"` + strings.Repeat(" a", 6000) + `"}`
+				inputTok = 6000
+			case "large":
+				floor = 3.00
+				raw = `{"model":"gpt-6.3-astra","input":"` + strings.Repeat(" a", 100000) + `"}`
+				inputTok = 100000
+			case "continuation":
+				raw = `{"model":"gpt-6.3-astra","input":"hello","previous_response_id":"resp_hist"}`
+				inputTok = 40000
+			case "longTier":
+				floor = 5.00
+				raw = `{"model":"gpt-6.3-astra","input":"hello","previous_response_id":"resp_long"}`
+				inputTok = 272001
+			}
+			s, a := setup(t, floor)
+			calls, wireCap, outTok, preEst := 0, 0, 0, 0
+			s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				payload, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var obj map[string]any
+				if err := json.Unmarshal(payload, &obj); err != nil {
+					t.Fatal(err)
+				}
+				if v, ok := obj["max_output_tokens"].(float64); ok {
+					wireCap = int(v)
+				}
+				delete(obj, "max_output_tokens")
+				pre, _ := json.Marshal(obj)
+				preEst = (len(pre) + 2) / 3
+				outTok = 16000
+				if mode != "ignore" && wireCap > 0 {
+					outTok = min(wireCap, outTok)
+				}
+				body := `data: {"type":"response.completed","response":{"usage":{"input_tokens":` + strconvItoa(inputTok) + `,"output_tokens":` + strconvItoa(outTok) + `}}}` + "\n\n"
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			send := func() *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+				req.Header.Set("Authorization", "Bearer "+s.APIKey)
+				req.Header.Set(HeaderAccount, a.Name)
+				rec := httptest.NewRecorder()
+				s.ServeHTTP(rec, req)
+				return rec
+			}
+			rec := send()
+			if mode == "continuation" || mode == "longTier" {
+				if calls != 0 || rec.Code != http.StatusTooManyRequests {
+					t.Fatalf("%s: status=%d calls=%d, want 429 and calls=0", mode, rec.Code, calls)
+				}
+				return
+			}
+			if calls != 1 || rec.Code != http.StatusOK {
+				t.Fatalf("%s: status=%d calls=%d, want 200 and calls=1", mode, rec.Code, calls)
+			}
+			ledger, err := s.Pool.CodexStore.LoadCreditLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _ := ledger.Lookup(a)
+			left := 9.55 - e.MeteredUSD
+			if mode == "enforce" || mode == "ignore" {
+				wantCap := (500000 - 8*preEst) / 40
+				if wireCap != wantCap {
+					t.Fatalf("%s: wireCap=%d, want %d", mode, wireCap, wantCap)
+				}
+				if rec2 := send(); rec2.Code != http.StatusTooManyRequests || calls != 1 {
+					t.Fatalf("%s: second turn status=%d calls=%d, want 429 and calls=1", mode, rec2.Code, calls)
+				}
+			}
+			if mode != "ignore" && left+1e-9 < floor {
+				t.Fatalf("%s: remaining=%.6f crossed floor=%.2f (cap=%d out=%d)", mode, left, floor, wireCap, outTok)
+			}
+		})
+	}
+
+	t.Run("direct_long_context_output_rate", func(t *testing.T) {
+		longBody := []byte(`{"model":"gpt-6.3-astra","input":"` + strings.Repeat(" a", 275000) + `"}`)
+		res := creditReserveForRequest("gpt-6.3-astra", TierPrimary, longBody)
+		if res < 4.60 {
+			t.Fatalf("long-context reserve=%.6f, want >= 4.60", res)
+		}
+		bounded, ok := boundAPIKeyOutputTokens(longBody, "gpt-6.3-astra", res)
+		if !ok {
+			t.Fatal("expected long-context request to fit within its own reserve")
+		}
+		var obj struct {
+			MaxOutputTokens int `json:"max_output_tokens"`
+		}
+		if err := json.Unmarshal(bounded, &obj); err != nil {
+			t.Fatal(err)
+		}
+		// At $60/M output with $0.25 output room, cap must be <= 4167 (never $40/M 6250).
+		if obj.MaxOutputTokens < 1 || obj.MaxOutputTokens > 4200 {
+			t.Fatalf("long-context cap=%d, want in [1, 4200] at $60/M output rate", obj.MaxOutputTokens)
+		}
+	})
+}
+
+// TestPostReview741ThrottleAndNumericReset verifies Retry-After enforcement on
+// pinned /v1/responses, non-exhaustion of TPM rate_limit_exceeded across
+// platform passthrough and WS handshake, and json.Number parsing of resets_in_seconds.
+func TestPostReview741ThrottleAndNumericReset(t *testing.T) {
+	s := nativeCreditServer(t, 7, availableWeeklyQuota)
+	d, err := s.Pool.CodexStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := *d.ByID("first")
+	tpmBody := `{"error":{"code":"rate_limit_exceeded","message":"Tokens per minute exceeded. See your usage limits."}}`
+
+	t.Run("ws_handshake_tpm_not_exhaustion", func(t *testing.T) {
+		f := readWSHandshakeError(&http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Content-Type": {"application/json"}, "Retry-After": {"38"}},
+			Body:       io.NopCloser(strings.NewReader(tpmBody)),
+		})
+		if isCodexTrueExhaustion(f) {
+			t.Fatalf("WS handshake TPM misclassified as exhaustion: %+v", f)
+		}
+	})
+
+	t.Run("json_number_resets_in_seconds", func(t *testing.T) {
+		_, _, _, failure := streamResponsesJSONOutcome(io.Discard, strings.NewReader(`{"status":"failed","error":{"code":"usage_limit_reached","resets_in_seconds":1500}}`))
+		wait, known := codexExplicitRetryWait(s.Pool.now(), failure)
+		if !known || wait != 1500*time.Second {
+			t.Fatalf("codexExplicitRetryWait = (%s, %v), want (1500s, true)", wait, known)
+		}
+	})
+
+	t.Run("platform_tpm_and_pinned_responses_cooldown", func(t *testing.T) {
+		calls := 0
+		s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": {"application/json"}, "Retry-After": {"38"}},
+				Body:       io.NopCloser(strings.NewReader(tpmBody)),
+			}, nil
+		})
+		reqPlat := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hi"}`))
+		reqPlat.Header.Set("Authorization", "Bearer "+s.APIKey)
+		reqPlat.Header.Set(HeaderAccount, a.Name)
+		recPlat := httptest.NewRecorder()
+		s.ServeHTTP(recPlat, reqPlat)
+		ledger, _ := s.Pool.CodexStore.LoadCreditLedger()
+		if e, _ := ledger.Lookup(a); e.Exhausted {
+			t.Fatal("platform TPM marked account permanently exhausted")
+		}
+		// Second pinned /v1/responses call during Retry-After 38s must not hit upstream.
+		reqResp := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"hi"}`))
+		reqResp.Header.Set("Authorization", "Bearer "+s.APIKey)
+		reqResp.Header.Set(HeaderAccount, a.Name)
+		recResp := httptest.NewRecorder()
+		s.ServeHTTP(recResp, reqResp)
+		if calls != 1 || recResp.Code != http.StatusTooManyRequests {
+			t.Fatalf("pinned responses during Retry-After: calls=%d status=%d, want calls=1 status=429", calls, recResp.Code)
+		}
+	})
+}
+
+// TestPostReview741MissingUsageQuarantineAllTransports ensures every transport
+// (failed SSE, completed SSE, Lite, chat stream/JSON, messages stream/JSON, failed JSON)
+// retains the reserve hold when output is delivered without upstream token usage.
+func TestPostReview741MissingUsageQuarantineAllTransports(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		raw  string
+		typ  string
+		body string
+		lite bool
+	}{
+		{
+			name: "completedSSE",
+			path: "/v1/responses",
+			raw:  `{"model":"gpt-6.3-astra","input":"hello"}`,
+			typ:  "text/event-stream",
+			body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+		},
+		{
+			name: "lite",
+			path: nativeCodexPath + "/responses",
+			raw:  `{"model":"gpt-6.3-astra","input":"hello"}`,
+			typ:  "application/octet-stream",
+			body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n",
+			lite: true,
+		},
+		{
+			name: "chat_stream",
+			path: "/v1/chat/completions",
+			raw:  `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			typ:  "text/event-stream",
+			body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n",
+		},
+		{
+			name: "chat_nonstream",
+			path: "/v1/chat/completions",
+			raw:  `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":false}`,
+			typ:  "text/event-stream",
+			body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+		},
+		{
+			name: "messages_stream",
+			path: "/v1/messages",
+			raw:  `{"model":"gpt-6.3-astra","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			typ:  "text/event-stream",
+			body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n",
+		},
+		{
+			name: "messages_nonstream",
+			path: "/v1/messages",
+			raw:  `{"model":"gpt-6.3-astra","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"stream":false}`,
+			typ:  "text/event-stream",
+			body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+		},
+		{
+			name: "failedJSON",
+			path: "/v1/responses",
+			raw:  `{"model":"gpt-6.3-astra","input":"hello"}`,
+			typ:  "application/json",
+			body: `{"status":"failed","error":{"code":"server_error"},"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := nativeCreditServer(t, 7, availableWeeklyQuota)
+			d, err := s.Pool.CodexStore.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := *d.ByID("first")
+			floor := 9.05
+			if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.lite {
+				s.Pool.UpdateCodexSeatHeadroom("acc-1", 0, true)
+				s.Pool.UpdateCodexSeatHeadroom("acc-2", 0, true)
+			}
+			s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {tc.typ}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.raw))
+			req.Header.Set("Authorization", "Bearer "+s.APIKey)
+			req.Header.Set(HeaderAccount, a.Name)
+			if tc.lite {
+				req.RemoteAddr = "127.0.0.1:12345"
+				req.Header.Set("Authorization", "Bearer test-token-1")
+				req.Header.Set("X-OpenAI-Internal-Codex-Responses-Lite", "1")
+			}
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req)
+			if !strings.Contains(rec.Body.String(), "hello") {
+				t.Fatalf("%s: expected delivered output, got %q", tc.name, rec.Body.String())
+			}
+			ledger, inflight, err := s.Pool.snapshotCreditState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _ := ledger.Lookup(a)
+			if e.MeteredUSD+inflight[a.ID] < 0.49999 {
+				t.Fatalf("%s: reserve released after output without usage (metered=%.6f held=%.6f)", tc.name, e.MeteredUSD, inflight[a.ID])
+			}
+		})
+	}
+}
+
+// TestPostReview741WSRejectionAndOAuthBurst verifies that a WS error carrying
+// event_id settles only the rejected turn (preserving active resp_A metering)
+// and that OAuth WebSocket creates enforce per-seat concurrency limits.
+func TestPostReview741WSRejectionAndOAuthBurst(t *testing.T) {
+	for _, mode := range []string{"rejectedSecond", "oauthBurst"} {
+		t.Run(mode, func(t *testing.T) {
+			s := nativeCreditServer(t, 7, availableWeeklyQuota)
+			d, err := s.Pool.CodexStore.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := *d.ByID("first")
+			floor := 8.55
+			if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+				t.Fatal(err)
+			}
+			count := 2
+			if mode == "rejectedSecond" {
+				s.Pool.UpdateCodexSeatHeadroom("acc-1", 0, true)
+				s.Pool.UpdateCodexSeatHeadroom("acc-2", 0, true)
+			} else {
+				count = 4
+			}
+			admitted := make(chan int, 1)
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := nativeCodexWSUpgrader.Upgrade(w, r, nil)
+				if err != nil {
+					admitted <- 0
+					return
+				}
+				defer ws.Close()
+				_ = ws.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
+				sent := 0
+				for i := 0; i < count; i++ {
+					if _, _, err := ws.ReadMessage(); err != nil {
+						break
+					}
+					sent++
+					if i == 0 {
+						_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_A"}}`))
+					}
+				}
+				admitted <- sent
+				if mode == "rejectedSecond" {
+					_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","error":{"code":"invalid_request_error","message":"Another response is active","event_id":"event_B"}}`))
+				}
+				_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_A","usage":{"input_tokens":10,"output_tokens":1000}}}`))
+			}))
+			defer up.Close()
+			s.CodexResponsesURL = up.URL
+			gw := httptest.NewServer(s)
+			defer gw.Close()
+			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http")+nativeCodexPath+"/responses", http.Header{"Authorization": {"Bearer test-token-1"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			for i := 0; i < count; i++ {
+				frame := `{"type":"response.create","event_id":"event_` + string(rune('A'+i)) + `","input":"hi"}`
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			completed := 0
+			for {
+				_, raw, err := conn.ReadMessage()
+				if err != nil {
+					break
+				}
+				if strings.Contains(string(raw), "response.completed") {
+					completed++
+				}
+			}
+			sent := <-admitted
+			if mode == "oauthBurst" {
+				if sent > s.Pool.codexSeatConcurrencyLimit() {
+					t.Fatalf("oauthBurst admitted %d concurrent creates, limit is %d", sent, s.Pool.codexSeatConcurrencyLimit())
+				}
+				return
+			}
+			ledger, err := s.Pool.CodexStore.LoadCreditLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry, _ := ledger.Lookup(a)
+			if completed != 1 || entry.Requests != 1 || entry.OutputTokens != 1000 {
+				t.Fatalf("rejectedSecond: completed=%d req=%d out=%d, want 1/1/1000", completed, entry.Requests, entry.OutputTokens)
+			}
+		})
+	}
+}

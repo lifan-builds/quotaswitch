@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
 
 type codexFailure struct {
@@ -184,14 +187,14 @@ func codexEventFailure(ev map[string]any, evType string) *codexFailure {
 	case strings.Contains(lower, "invalid_request"), strings.Contains(lower, "model_not_found"), strings.Contains(lower, "unsupported"):
 		status = http.StatusBadRequest
 	}
-	resetsAt, _ := details["resets_at"].(float64)
-	resetsIn, _ := details["resets_in_seconds"].(float64)
+	resetsAt, _ := floatFromAny(details["resets_at"])
+	resetsIn, _ := floatFromAny(details["resets_in_seconds"])
 	var retryAfter string
 	if ra, ok := details["retry_after"].(string); ok {
 		retryAfter = strings.TrimSpace(ra)
-	} else if raNum, ok := details["retry_after"].(float64); ok && raNum > 0 && resetsIn == 0 {
+	} else if raNum, ok := floatFromAny(details["retry_after"]); ok && raNum > 0 && resetsIn == 0 {
 		resetsIn = raNum
-	} else if raNum, ok := details["retry_after_seconds"].(float64); ok && raNum > 0 && resetsIn == 0 {
+	} else if raNum, ok := floatFromAny(details["retry_after_seconds"]); ok && raNum > 0 && resetsIn == 0 {
 		resetsIn = raNum
 	}
 	return &codexFailure{
@@ -205,6 +208,57 @@ func codexEventFailure(ev map[string]any, evType string) *codexFailure {
 		message:    message,
 		usage:      parseResponsesUsage(rawUsage),
 	}
+}
+
+func parseCodexHTTPFailure(status int, retryAfter string, bodyBytes []byte, prefix, apiKey string) *codexFailure {
+	msg := strings.TrimSpace(string(bodyBytes))
+	if msg == "" {
+		msg = fmt.Sprintf("HTTP %d", status)
+	}
+	msg = codex.RedactSecret(msg, apiKey)
+	failure := &codexFailure{
+		status:     status,
+		message:    fmt.Sprintf("%s %d: %s", prefix, status, msg),
+		retryAfter: retryAfter,
+	}
+	dec := json.NewDecoder(bytes.NewReader(bodyBytes))
+	dec.UseNumber()
+	var payload map[string]any
+	if dec.Decode(&payload) == nil && payload != nil {
+		if errObj, ok := payload["error"].(map[string]any); ok && errObj != nil {
+			code, _ := errObj["code"].(string)
+			errType, _ := errObj["type"].(string)
+			errMsg, _ := errObj["message"].(string)
+			failure.resetsAt, _ = floatFromAny(errObj["resets_at"])
+			failure.resetsIn, _ = floatFromAny(errObj["resets_in_seconds"])
+			if failure.resetsIn == 0 {
+				if raNum, ok := floatFromAny(errObj["retry_after_seconds"]); ok && raNum > 0 {
+					failure.resetsIn = raNum
+				} else if raNum, ok := floatFromAny(errObj["retry_after"]); ok && raNum > 0 {
+					failure.resetsIn = raNum
+				}
+			}
+			if failure.retryAfter == "" {
+				if raStr, ok := errObj["retry_after"].(string); ok {
+					failure.retryAfter = strings.TrimSpace(raStr)
+				}
+			}
+			if isBenignCodexWSLimitError(code, errMsg) || isBenignCodexWSLimitError(errType, "") {
+				failure.benign = true
+			} else if isCodexExplicitTransientCode(code) && !codexStreamQuotaCode(code) && !codexStreamQuotaCode(errType) {
+				failure.transient = true
+			} else if codexStreamQuotaCode(code) || codexStreamQuotaCode(errType) || codexStreamQuotaCode(errMsg) {
+				failure.exhausted = true
+			}
+		}
+	}
+	if !failure.benign && isBenignCodexWSLimitError("", msg) {
+		failure.benign = true
+	}
+	if !failure.benign && !failure.transient && !failure.exhausted && isQuotaHardExhausted(msg) {
+		failure.exhausted = true
+	}
+	return failure
 }
 
 func writeChatStreamError(w http.ResponseWriter, err error) {
@@ -348,10 +402,17 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 }
 
 func streamCodexToChatCompletions(w http.ResponseWriter, body io.Reader, model string, onHeadroom func(int)) (bool, *ChatCompletionUsage, error) {
+	committed, _, _, usage, err := streamCodexToChatCompletionsOutcome(w, body, model, onHeadroom)
+	return committed, usage, err
+}
+
+func streamCodexToChatCompletionsOutcome(w http.ResponseWriter, body io.Reader, model string, onHeadroom func(int)) (bool, bool, int, *ChatCompletionUsage, error) {
 	created := time.Now().Unix()
 	initialID := fmt.Sprintf("chatcmpl-qs-%d", time.Now().UnixNano())
 	sentRole := false
 	committed := false
+	sawOutput := false
+	outputBytes := 0
 
 	emitDelta := func(id string, delta ChatChunkDelta, finishReason *string, usage *ChatCompletionUsage) error {
 		if !sentRole && finishReason == nil && delta.Role == "" {
@@ -388,12 +449,22 @@ func streamCodexToChatCompletions(w http.ResponseWriter, body io.Reader, model s
 	finalID, finish, usage, err := consumeCodexSSE(body, initialID, codexSSECallbacks{
 		onHeadroom: onHeadroom,
 		onReasoning: func(id, d string) error {
+			if len(d) > 0 {
+				sawOutput = true
+				outputBytes += len(d)
+			}
 			return emitDelta(id, ChatChunkDelta{ReasoningContent: d}, nil, nil)
 		},
 		onText: func(id, d string) error {
+			if len(d) > 0 {
+				sawOutput = true
+				outputBytes += len(d)
+			}
 			return emitDelta(id, ChatChunkDelta{Content: d}, nil, nil)
 		},
 		onToolAdd: func(id string, idx int, callID, name string) error {
+			sawOutput = true
+			outputBytes += max(1, len(name))
 			return emitDelta(id, ChatChunkDelta{
 				ToolCalls: []ChatToolCall{{
 					Index:    &idx,
@@ -404,6 +475,10 @@ func streamCodexToChatCompletions(w http.ResponseWriter, body io.Reader, model s
 			}, nil, nil)
 		},
 		onToolArgs: func(id string, idx int, d string) error {
+			if len(d) > 0 {
+				sawOutput = true
+				outputBytes += len(d)
+			}
 			return emitDelta(id, ChatChunkDelta{
 				ToolCalls: []ChatToolCall{{
 					Index:    &idx,
@@ -413,32 +488,49 @@ func streamCodexToChatCompletions(w http.ResponseWriter, body io.Reader, model s
 		},
 	})
 	if err != nil {
-		return committed, usage, err
+		return committed, sawOutput, outputBytes, usage, err
 	}
 	if err := emitDelta(finalID, ChatChunkDelta{}, &finish, usage); err != nil {
-		return committed, usage, err
+		return committed, sawOutput, outputBytes, usage, err
 	}
-	return true, usage, writeSSEData(w, []byte("[DONE]"))
+	return true, sawOutput, outputBytes, usage, writeSSEData(w, []byte("[DONE]"))
 }
 
 func collectCodexToChatCompletion(w http.ResponseWriter, body io.Reader, model string, onHeadroom func(int)) (bool, *ChatCompletionUsage, error) {
+	committed, _, _, usage, err := collectCodexToChatCompletionOutcome(w, body, model, onHeadroom)
+	return committed, usage, err
+}
+
+func collectCodexToChatCompletionOutcome(w http.ResponseWriter, body io.Reader, model string, onHeadroom func(int)) (bool, bool, int, *ChatCompletionUsage, error) {
 	created := time.Now().Unix()
 	initialID := fmt.Sprintf("chatcmpl-qs-%d", time.Now().UnixNano())
 	var contentBuf strings.Builder
 	var reasoningBuf strings.Builder
 	var toolCalls []ChatToolCall
+	sawOutput := false
+	outputBytes := 0
 
 	respID, finishReason, usage, err := consumeCodexSSE(body, initialID, codexSSECallbacks{
 		onHeadroom: onHeadroom,
 		onReasoning: func(_, d string) error {
+			if len(d) > 0 {
+				sawOutput = true
+				outputBytes += len(d)
+			}
 			reasoningBuf.WriteString(d)
 			return nil
 		},
 		onText: func(_, d string) error {
+			if len(d) > 0 {
+				sawOutput = true
+				outputBytes += len(d)
+			}
 			contentBuf.WriteString(d)
 			return nil
 		},
 		onToolAdd: func(_ string, _ int, callID, name string) error {
+			sawOutput = true
+			outputBytes += max(1, len(name))
 			toolCalls = append(toolCalls, ChatToolCall{
 				ID:       callID,
 				Type:     "function",
@@ -447,6 +539,10 @@ func collectCodexToChatCompletion(w http.ResponseWriter, body io.Reader, model s
 			return nil
 		},
 		onToolArgs: func(_ string, idx int, d string) error {
+			if len(d) > 0 {
+				sawOutput = true
+				outputBytes += len(d)
+			}
 			if idx >= 0 && idx < len(toolCalls) {
 				toolCalls[idx].Function.Arguments += d
 			}
@@ -454,7 +550,7 @@ func collectCodexToChatCompletion(w http.ResponseWriter, body io.Reader, model s
 		},
 	})
 	if err != nil {
-		return false, usage, err
+		return false, sawOutput, outputBytes, usage, err
 	}
 
 	var contentPtr *string
@@ -483,9 +579,9 @@ func collectCodexToChatCompletion(w http.ResponseWriter, body io.Reader, model s
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(out); err != nil {
-		return true, usage, fmt.Errorf("%w: %w", errDownstreamWrite, err)
+		return true, sawOutput, outputBytes, usage, fmt.Errorf("%w: %w", errDownstreamWrite, err)
 	}
-	return true, usage, nil
+	return true, sawOutput, outputBytes, usage, nil
 }
 
 func parseResponsesUsage(raw any) *ChatCompletionUsage {
@@ -516,6 +612,24 @@ func parseResponsesUsage(raw any) *ChatCompletionUsage {
 		CompletionTokens: outTok,
 		TotalTokens:      totTok,
 		CachedTokens:     cachedTok,
+	}
+}
+
+func floatFromAny(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		if f, err := n.Float64(); err == nil {
+			return f, true
+		}
+		return 0, false
+	default:
+		return 0, false
 	}
 }
 

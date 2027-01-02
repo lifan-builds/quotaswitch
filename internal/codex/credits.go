@@ -667,10 +667,12 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 	}
 	if cal.Exhausted != nil {
 		entry.Exhausted = *cal.Exhausted
-	} else if cal.RemainingUSD != nil && *cal.RemainingUSD > 0.005 {
-		entry.Exhausted = false
-	} else if cal.UsedUSD != nil && entry.GrantUSD > 0 && *cal.UsedUSD+0.005 < entry.GrantUSD {
-		entry.Exhausted = false
+	} else if !cal.Synced {
+		if cal.RemainingUSD != nil && *cal.RemainingUSD > 0.005 {
+			entry.Exhausted = false
+		} else if cal.UsedUSD != nil && entry.GrantUSD > 0 && *cal.UsedUSD+0.005 < entry.GrantUSD {
+			entry.Exhausted = false
+		}
 	}
 	ts := now.UTC()
 	if cal.Synced {

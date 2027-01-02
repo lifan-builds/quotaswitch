@@ -17,15 +17,17 @@ import (
 // One response per upstream attempt. Delay message_start until there is
 // visible content so the pool can still retry an early stream failure.
 type messagesResponse struct {
-	w        http.ResponseWriter
-	model    string
-	stream   bool
-	started  bool
-	index    int
-	textOpen bool
-	text     strings.Builder
-	blocks   []map[string]any
-	calls    []ChatToolCall
+	w           http.ResponseWriter
+	model       string
+	stream      bool
+	started     bool
+	sawOutput   bool
+	outputBytes int
+	index       int
+	textOpen    bool
+	text        strings.Builder
+	blocks      []map[string]any
+	calls       []ChatToolCall
 }
 
 func (m *messagesResponse) event(name string, data map[string]any) error {
@@ -63,6 +65,10 @@ func (m *messagesResponse) blockEvent(kind, key string, value any) error {
 }
 
 func (m *messagesResponse) addText(_ string, text string) error {
+	if len(text) > 0 {
+		m.sawOutput = true
+		m.outputBytes += len(text)
+	}
 	if !m.stream {
 		m.text.WriteString(text)
 		return nil
@@ -185,7 +191,7 @@ func (m *messagesResponse) result(reason string, u *ChatCompletionUsage, err err
 	if err != nil && m.started && m.stream && !errors.Is(err, errDownstreamWrite) {
 		_ = m.event("error", messagesError(http.StatusBadGateway, err.Error()))
 	}
-	return codexResponseOutcome{committed: m.started, complete: err == nil, usage: u, err: err}
+	return codexResponseOutcome{committed: m.started, complete: err == nil, sawOutput: m.sawOutput, outputBytes: m.outputBytes, usage: u, err: err}
 }
 
 func (m *messagesResponse) agy(body io.Reader) codexResponseOutcome {
@@ -204,12 +210,29 @@ func (m *messagesResponse) agy(body io.Reader) codexResponseOutcome {
 
 func (m *messagesResponse) codex(body io.Reader, onHeadroom func(int)) codexResponseOutcome {
 	_, reason, u, err := consumeCodexSSE(body, "", codexSSECallbacks{
-		onHeadroom: onHeadroom, onText: m.addText, onReasoning: func(string, string) error { return nil },
+		onHeadroom: onHeadroom,
+		onText:     m.addText,
+		onReasoning: func(_ string, d string) error {
+			if len(d) > 0 {
+				m.sawOutput = true
+				m.outputBytes += len(d)
+			}
+			return nil
+		},
 		onToolAdd: func(_ string, _ int, id, name string) error {
+			m.sawOutput = true
+			m.outputBytes += max(1, len(name))
 			m.calls = append(m.calls, ChatToolCall{ID: id, Function: ChatFunctionCall{Name: name}})
 			return nil
 		},
-		onToolArgs: func(_ string, idx int, d string) error { m.calls[idx].Function.Arguments += d; return nil },
+		onToolArgs: func(_ string, idx int, d string) error {
+			if len(d) > 0 {
+				m.sawOutput = true
+				m.outputBytes += len(d)
+			}
+			m.calls[idx].Function.Arguments += d
+			return nil
+		},
 	})
 	return m.result(reason, u, err)
 }

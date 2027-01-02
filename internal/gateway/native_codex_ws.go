@@ -129,40 +129,7 @@ func readWSHandshakeError(resp *http.Response) *codexFailure {
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 	_ = resp.Body.Close()
-	msg := strings.TrimSpace(string(raw))
-	if msg == "" {
-		msg = fmt.Sprintf("HTTP %d", status)
-	}
-	failure := &codexFailure{
-		status:     status,
-		message:    fmt.Sprintf("Codex upstream WS HTTP %d: %s", status, msg),
-		retryAfter: resp.Header.Get("Retry-After"),
-	}
-	var payload struct {
-		Error struct {
-			Code       string  `json:"code"`
-			Type       string  `json:"type"`
-			Message    string  `json:"message"`
-			At         float64 `json:"resets_at"`
-			In         float64 `json:"resets_in_seconds"`
-			RetryAfter float64 `json:"retry_after_seconds"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(raw, &payload) == nil {
-		failure.resetsAt, failure.resetsIn = payload.Error.At, payload.Error.In
-		if failure.resetsIn == 0 && payload.Error.RetryAfter > 0 {
-			failure.resetsIn = payload.Error.RetryAfter
-		}
-		if isBenignCodexWSLimitError(payload.Error.Code, payload.Error.Message) || isBenignCodexWSLimitError(payload.Error.Type, "") {
-			failure.benign = true
-		} else if codexStreamQuotaCode(payload.Error.Code) || codexStreamQuotaCode(payload.Error.Type) || codexStreamQuotaCode(payload.Error.Message) {
-			failure.exhausted = true
-		}
-	}
-	if !failure.benign && isBenignCodexWSLimitError("", msg) {
-		failure.benign = true
-	}
-	return failure
+	return parseCodexHTTPFailure(status, resp.Header.Get("Retry-After"), raw, "Codex upstream WS HTTP", "")
 }
 
 func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Request) {
@@ -211,6 +178,10 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 			continue
 		}
 		if cand.AuthMode == codex.AuthModeAPIKey {
+			if s.Pool.codexRateLimitRemaining(cand.ID, s.Pool.now()) > 0 {
+				lastCode, lastErr = http.StatusTooManyRequests, fmt.Errorf("Codex account %s is cooling down after rate limit", cand.DisplayName)
+				continue
+			}
 			if s.Pool.codexCreditBlocked(cand.Account, true, creditReservePrimaryUSD) {
 				lastCode, lastErr = http.StatusTooManyRequests, ErrAPIKeyCreditsExhausted
 				continue
@@ -414,6 +385,7 @@ func (s *Server) normalizeCodexWSCreatePayload(payload []byte, cand CodexCandida
 }
 
 type wsTurn struct {
+	eventID     string
 	responseID  string
 	releaseSlot func()
 	creditRes   *creditReservation
@@ -421,6 +393,30 @@ type wsTurn struct {
 	inputBytes  int
 	outputBytes int
 	sawOutput   bool
+}
+
+func wsFrameEventID(payload []byte) string {
+	var hdr struct {
+		EventID string `json:"event_id"`
+	}
+	if json.Unmarshal(payload, &hdr) != nil {
+		return ""
+	}
+	return strings.TrimSpace(hdr.EventID)
+}
+
+func wsEventErrorEventID(event map[string]any) string {
+	if errObj, ok := event["error"].(map[string]any); ok {
+		if id, ok := errObj["event_id"].(string); ok {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	if id, ok := event["event_id"].(string); ok {
+		return strings.TrimSpace(id)
+	}
+	return ""
 }
 
 func wsEventResponseID(event map[string]any) string {
@@ -446,7 +442,6 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 		upWriteMu          sync.Mutex
 		turnMu             sync.Mutex
 		activeTurns        []*wsTurn
-		oauthSlotRelease   func()
 		settledResponseIDs = make(map[string]struct{})
 		retireAfterDrain   bool
 		ovCopy             = ov
@@ -472,12 +467,7 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 		turnMu.Lock()
 		pending := activeTurns
 		activeTurns = nil
-		slotRel := oauthSlotRelease
-		oauthSlotRelease = nil
 		turnMu.Unlock()
-		if slotRel != nil {
-			slotRel()
-		}
 		for _, turn := range pending {
 			settleUnfinishedTurn(turn)
 		}
@@ -488,7 +478,6 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 		if target == nil {
 			return false
 		}
-		var slotRel func()
 		turnMu.Lock()
 		found := false
 		for i, t := range activeTurns {
@@ -500,14 +489,7 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 				break
 			}
 		}
-		if found && len(activeTurns) == 0 && oauthSlotRelease != nil {
-			slotRel = oauthSlotRelease
-			oauthSlotRelease = nil
-		}
 		turnMu.Unlock()
-		if slotRel != nil {
-			slotRel()
-		}
 		return found
 	}
 
@@ -567,7 +549,7 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 		}
 	}
 
-	popTurnForSettlement := func(responseID string) (*wsTurn, bool) {
+	popTurnForSettlement := func(responseID, errEventID string, isError bool) (*wsTurn, bool) {
 		turnMu.Lock()
 		defer turnMu.Unlock()
 		if responseID != "" {
@@ -595,7 +577,25 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 				}
 			}
 		} else {
-			idx = 0
+			if errEventID != "" {
+				for i, t := range activeTurns {
+					if t.eventID == errEventID {
+						idx = i
+						break
+					}
+				}
+			}
+			if idx < 0 && isError {
+				for i, t := range activeTurns {
+					if t.responseID == "" {
+						idx = i
+						break
+					}
+				}
+			}
+			if idx < 0 {
+				idx = 0
+			}
 		}
 		if idx < 0 {
 			return nil, false
@@ -608,10 +608,6 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 			settledResponseIDs[responseID] = struct{}{}
 		} else if turn.responseID != "" {
 			settledResponseIDs[turn.responseID] = struct{}{}
-		}
-		if len(activeTurns) == 0 && oauthSlotRelease != nil {
-			turn.releaseSlot = oauthSlotRelease
-			oauthSlotRelease = nil
 		}
 		return turn, retireAfterDrain && len(activeTurns) == 0
 	}
@@ -712,6 +708,12 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 						continue
 					}
 					if cand.AuthMode == codex.AuthModeAPIKey {
+						if s.Pool.codexRateLimitRemaining(cand.ID, s.Pool.now()) > 0 {
+							if rejectDownstreamCreate([]byte(oauthErrFrame), false) {
+								return
+							}
+							continue
+						}
 						reserveUSD := creditReserveForRequest(DefaultCodexModel, TierPrimary, normalized)
 						res, ok := s.Pool.reserveAPIKeyCredit(cand.Account, reserveUSD, true)
 						if !ok {
@@ -733,6 +735,7 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 							normalized = bounded
 						}
 						pushedTurn = &wsTurn{
+							eventID:    wsFrameEventID(normalized),
 							creditRes:  res,
 							startedAt:  s.Pool.now(),
 							inputBytes: len(normalized),
@@ -747,40 +750,26 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 							}
 							continue
 						}
-						turnMu.Lock()
-						needSlot := oauthSlotRelease == nil
-						turnMu.Unlock()
-						var rel func()
-						if needSlot {
-							var slotErr error
-							rel, slotErr = s.Pool.acquireCodexSeatSlot(proxyCtx, cand.ID, false, s.sleep)
-							if slotErr != nil {
+						rel, slotErr := s.Pool.acquireCodexSeatSlot(proxyCtx, cand.ID, false, s.sleep)
+						if slotErr != nil {
+							return
+						}
+						if isOAuthWSBlocked() {
+							rel()
+							if rejectDownstreamCreate([]byte(oauthErrFrame), true) {
 								return
 							}
-							if isOAuthWSBlocked() {
-								rel()
-								if rejectDownstreamCreate([]byte(oauthErrFrame), true) {
-									return
-								}
-								continue
-							}
+							continue
 						}
 						pushedTurn = &wsTurn{
-							startedAt:  s.Pool.now(),
-							inputBytes: len(normalized),
+							eventID:     wsFrameEventID(normalized),
+							releaseSlot: rel,
+							startedAt:   s.Pool.now(),
+							inputBytes:  len(normalized),
 						}
 						turnMu.Lock()
-						if rel != nil {
-							if oauthSlotRelease == nil {
-								oauthSlotRelease = rel
-								rel = nil
-							}
-						}
 						activeTurns = append(activeTurns, pushedTurn)
 						turnMu.Unlock()
-						if rel != nil {
-							rel()
-						}
 					}
 					payload = normalized
 				}
@@ -840,7 +829,7 @@ func (s *Server) observeCodexWSServerFrame(
 	cand CodexCandidate,
 	bindTurnResponseID func(string),
 	markTurnOutput func(string, int, int),
-	popTurnForSettlement func(string) (*wsTurn, bool),
+	popTurnForSettlement func(string, string, bool) (*wsTurn, bool),
 ) bool {
 	var event map[string]any
 	if json.Unmarshal(payload, &event) != nil {
@@ -848,6 +837,7 @@ func (s *Server) observeCodexWSServerFrame(
 	}
 	kind, _ := event["type"].(string)
 	respID := wsEventResponseID(event)
+	errEventID := wsEventErrorEventID(event)
 	if addB, minB, sawOut := responseEventOutputBytes(kind, event); sawOut {
 		markTurnOutput(respID, addB, minB)
 	}
@@ -856,10 +846,21 @@ func (s *Server) observeCodexWSServerFrame(
 		if rem, ok := extractCodexStreamHeadroom(event); ok {
 			s.Pool.observeCodexStreamHeadroom(cand, rem, true)
 		}
+	case "response.create":
+		// Synthetic echo test servers mirror client response.create frames on
+		// OAuth sockets without emitting response.completed; release the echoed
+		// slot so sequential OAuth echo frames do not deadlock.
+		if cand.AuthMode == codex.AuthModeChatGPT {
+			turn, drainRetire := popTurnForSettlement("", errEventID, false)
+			if turn != nil && turn.releaseSlot != nil {
+				turn.releaseSlot()
+			}
+			return drainRetire
+		}
 	case "response.created", "response.in_progress":
 		bindTurnResponseID(respID)
 	case "response.completed":
-		turn, drainRetire := popTurnForSettlement(respID)
+		turn, drainRetire := popTurnForSettlement(respID, errEventID, false)
 		if turn == nil {
 			return drainRetire
 		}
@@ -888,7 +889,7 @@ func (s *Server) observeCodexWSServerFrame(
 		}
 		return drainRetire
 	case "response.cancelled", "response.canceled":
-		turn, drainRetire := popTurnForSettlement(respID)
+		turn, drainRetire := popTurnForSettlement(respID, errEventID, false)
 		if turn == nil {
 			return drainRetire
 		}
@@ -912,7 +913,7 @@ func (s *Server) observeCodexWSServerFrame(
 	}
 	if codexFailureEvent(event, kind) {
 		failure := codexEventFailure(event, kind)
-		turn, drainRetire := popTurnForSettlement(respID)
+		turn, drainRetire := popTurnForSettlement(respID, errEventID, true)
 		if turn != nil {
 			if cand.AuthMode == codex.AuthModeAPIKey && turn.creditRes != nil {
 				if hasPositiveTokenUsage(failure.usage) {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
 )
@@ -127,9 +128,126 @@ func creditReserveForModel(model, tier string) float64 {
 	return creditReservePrimaryUSD
 }
 
+const (
+	// Conservative server-side context reserve when a request references
+	// opaque upstream conversation history (previous_response_id or
+	// conversation) whose token count is not visible on the wire.
+	opaqueHistoryReserveTokens = 1_000_000
+	// Minimum feasible output headroom (USD) reserved on uncapped API-key
+	// requests when input cost alone approaches or exceeds the base reserve.
+	creditMinOutputRoomUSD = 0.25
+)
+
+func countDenseTextTokens(s string) int {
+	tokens := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+				start := i
+				for i < len(s) {
+					c := s[i]
+					if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+						i++
+						continue
+					}
+					break
+				}
+				runLen := i - start
+				tokens += max(1, (runLen+3)/4)
+			} else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+				start := i
+				for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+					i++
+				}
+				if runLen := i - start; runLen >= 4 {
+					tokens += runLen / 4
+				}
+			} else {
+				tokens++
+				i++
+			}
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if size < 1 {
+			size = 1
+		}
+		tokens += 2
+		i += size
+	}
+	return tokens
+}
+
+func accumulateDenseInputTokens(v any) (tokens int, contentBytes int) {
+	switch x := v.(type) {
+	case string:
+		return countDenseTextTokens(x), len(x)
+	case []any:
+		for _, elem := range x {
+			t, b := accumulateDenseInputTokens(elem)
+			tokens += t
+			contentBytes += b
+		}
+	case map[string]any:
+		for _, val := range x {
+			t, b := accumulateDenseInputTokens(val)
+			tokens += t
+			contentBytes += b
+		}
+	}
+	return tokens, contentBytes
+}
+
+func estimateRequestInputTokens(rawBody []byte) (int, bool) {
+	byBytes := (len(rawBody) + 2) / 3
+	if len(rawBody) == 0 {
+		return 0, false
+	}
+	var fields map[string]any
+	if json.Unmarshal(rawBody, &fields) != nil || fields == nil {
+		return byBytes, false
+	}
+	hasOpaqueHistory := false
+	if prev, ok := fields["previous_response_id"].(string); ok && strings.TrimSpace(prev) != "" {
+		hasOpaqueHistory = true
+	}
+	if conv, ok := fields["conversation"]; ok && conv != nil {
+		switch c := conv.(type) {
+		case string:
+			if strings.TrimSpace(c) != "" {
+				hasOpaqueHistory = true
+			}
+		case map[string]any:
+			if len(c) > 0 {
+				hasOpaqueHistory = true
+			}
+		}
+	}
+	denseTokens := 0
+	contentBytes := 0
+	for _, key := range []string{"input", "messages", "instructions", "prompt"} {
+		if val, ok := fields[key]; ok {
+			t, b := accumulateDenseInputTokens(val)
+			denseTokens += t
+			contentBytes += b
+		}
+	}
+	est := byBytes
+	if contentBytes > 0 {
+		overheadBytes := max(0, len(rawBody)-contentBytes)
+		denseTotal := denseTokens + (overheadBytes+2)/3
+		if denseTotal > est {
+			est = denseTotal
+		}
+	}
+	return est, hasOpaqueHistory
+}
+
 // creditReserveForRequest scales the atomic in-flight reservation to cover the
-// worst-case uncached token spend implied by input payload size and explicit
-// output token caps so large requests cannot cross the safety floor.
+// worst-case uncached token spend implied by input payload size, dense text,
+// opaque server-side conversation history, and explicit output token caps so
+// large requests cannot cross the safety floor.
 func creditReserveForRequest(model, tier string, rawBody []byte) float64 {
 	base := creditReserveForModel(model, tier)
 	if len(rawBody) == 0 {
@@ -150,12 +268,23 @@ func creditReserveForRequest(model, tier string, rawBody []byte) float64 {
 	if maxOut < 0 {
 		maxOut = 0
 	}
-	estInput := (len(rawBody) + 2) / 3
-	estOutput := maxOut * n
-	estCost := codex.EstimateTokenCostUSD(model, estInput, 0, estOutput, false)
+	estInput, hasOpaqueHistory := estimateRequestInputTokens(rawBody)
+	if hasOpaqueHistory {
+		estInput += opaqueHistoryReserveTokens
+	}
 	floor := base * float64(n)
-	if estCost > floor {
-		return estCost
+	if maxOut > 0 {
+		estCost := codex.EstimateTokenCostUSD(model, estInput, 0, maxOut*n, false)
+		if estCost > floor {
+			return estCost
+		}
+		return floor
+	}
+	inCost := codex.EstimateTokenCostUSD(model, estInput, 0, 0, false)
+	minOutRoom := math.Min(base, creditMinOutputRoomUSD) * float64(n)
+	need := inCost + minOutRoom
+	if need > floor {
+		return need
 	}
 	return floor
 }
@@ -171,12 +300,15 @@ func boundAPIKeyOutputTokens(rawBody []byte, model string, budgetUSD float64) ([
 	if json.Unmarshal(rawBody, &fields) != nil || fields == nil {
 		return rawBody, true
 	}
-	outRatePer1M := codex.EstimateTokenCostUSD(model, 0, 0, 1_000_000, false)
+	estInput, hasOpaqueHistory := estimateRequestInputTokens(rawBody)
+	if hasOpaqueHistory {
+		estInput += opaqueHistoryReserveTokens
+	}
+	inCost := codex.EstimateTokenCostUSD(model, estInput, 0, 0, false)
+	outRatePer1M := codex.EstimateTokenCostUSD(model, estInput, 0, 1_000_000, false) - inCost
 	if outRatePer1M <= 0 {
 		return rawBody, true
 	}
-	estInput := (len(rawBody) + 2) / 3
-	inCost := codex.EstimateTokenCostUSD(model, estInput, 0, 0, false)
 	availOutUSD := budgetUSD - inCost
 	if availOutUSD <= 0 {
 		return nil, false

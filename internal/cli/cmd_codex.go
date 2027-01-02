@@ -406,6 +406,14 @@ type codexSwitchResult struct {
 }
 
 func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount, relaunch, closeDesktop, noAutoContinue bool) (*codexSwitchResult, *ErrorDoc) {
+	return a.performCodexSwitchWithPolicy(store, sample, relaunch, closeDesktop, noAutoContinue, false)
+}
+
+func (a *App) performCodexSwitchForRotation(store *codex.Store, sample codex.StoredAccount, relaunch, closeDesktop, noAutoContinue bool) (*codexSwitchResult, *ErrorDoc) {
+	return a.performCodexSwitchWithPolicy(store, sample, relaunch, closeDesktop, noAutoContinue, true)
+}
+
+func (a *App) performCodexSwitchWithPolicy(store *codex.Store, sample codex.StoredAccount, relaunch, closeDesktop, noAutoContinue, requireOfficialFreeCredit bool) (*codexSwitchResult, *ErrorDoc) {
 	now := a.now()
 	ops := a.codexOps()
 	proc := ops.Inspect()
@@ -430,6 +438,11 @@ func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount,
 		return nil, &ErrorDoc{Code: "codex_store_error", Message: err.Error()}
 	}
 	target := data.ByID(sample.ID)
+	if requireOfficialFreeCredit {
+		if err := store.CheckOfficialRotationEligibility(data, *target, now); err != nil {
+			return nil, &ErrorDoc{Code: "quota_exhausted", Message: err.Error()}
+		}
+	}
 
 	// Validate/refresh target account tokens BEFORE closing running Codex processes
 	// so a rejected refresh token never strands an active Desktop/CLI session.
@@ -473,8 +486,14 @@ func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount,
 		if err := store.CheckSelection(current, sample); err != nil {
 			return err
 		}
-		if codex.TokenExpiresWithin(current.ByID(sample.ID).AuthData.AccessToken, a.now(), 0) {
+		curTarget := current.ByID(sample.ID)
+		if curTarget.AuthMode == codex.AuthModeChatGPT && codex.TokenExpiresWithin(curTarget.AuthData.AccessToken, a.now(), 0) {
 			return errors.New("Codex access token expired before shutdown")
+		}
+		if requireOfficialFreeCredit {
+			if err := store.CheckOfficialRotationEligibility(current, *curTarget, a.now()); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -505,7 +524,12 @@ func (a *App) performCodexSwitch(store *codex.Store, sample codex.StoredAccount,
 		}
 	}
 
-	activated, err := store.ActivateAccount(sample, a.now())
+	var activated codex.StoredAccount
+	if requireOfficialFreeCredit {
+		activated, err = store.ActivateRotationAccount(sample, a.now())
+	} else {
+		activated, err = store.ActivateAccount(sample, a.now())
+	}
 	if err != nil {
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) && pathErr.Path == store.LiveAuthPath() {
@@ -888,7 +912,7 @@ func (a *App) maintainPooledCodex(store *codex.Store, data *codex.AccountsStore,
 			}
 		}
 		if bestIdx >= 0 {
-			res, failure := a.performCodexSwitch(store, data.Accounts[bestIdx], relaunch, closeDesktop || relaunch, noAutoContinue)
+			res, failure := a.performCodexSwitchForRotation(store, data.Accounts[bestIdx], relaunch, closeDesktop || relaunch, noAutoContinue)
 			if failure != nil {
 				outcome.ExitCode = a.errorDoc(1, *failure)
 				return outcome
@@ -1004,12 +1028,9 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 					notExpired := activeAcct.SubscriptionExpiresAt == nil || activeAcct.SubscriptionExpiresAt.After(now)
 					freeAllowed := activeAcct.IsRelay()
 					if !freeAllowed {
-						conflicts := codex.ConflictingOfficialAPIKeyIDs(data.Accounts, now)
-						if !conflicts[activeAcct.ID] && activeAcct.SubscriptionExpiresAt != nil && activeAcct.SubscriptionExpiresAt.After(now) {
-							if ledger, lErr := store.LoadCreditLedger(); lErr == nil {
-								if entry, ok := ledger.Lookup(activeAcct); ok && !entry.Exhausted && entry.GrantUSD > 0 {
-									freeAllowed = entry.OfficialFreeCreditAllowed(activeAcct, now)
-								}
+						if freshData, dErr := store.Load(); dErr == nil {
+							if freshAcct := freshData.MatchSeat(activeAcct); freshAcct != nil {
+								freeAllowed = store.CheckOfficialRotationEligibility(freshData, *freshAcct, now) == nil
 							}
 						}
 					}
@@ -1061,7 +1082,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 				// while a running Desktop/CLI session is stuck in memory on an older
 				// exhausted account and hits usage_limit_exceeded.
 				if hasQuotaStopped && (relaunch || closeDesktop) && proc.Running() && snap.MinRemainingPercent() >= 2 {
-					res, failure := a.performCodexSwitch(store, activeAcct, relaunch, closeDesktop || relaunch, noAutoContinue)
+					res, failure := a.performCodexSwitchForRotation(store, activeAcct, relaunch, closeDesktop || relaunch, noAutoContinue)
 					if failure != nil {
 						return codexRotateOutcome{ExitCode: a.errorDoc(1, *failure)}
 					}
@@ -1238,7 +1259,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			case !codexResetQuotaAvailable(postSnap):
 				failure = &ErrorDoc{Code: "quota_exhausted", Message: "no other Codex account has verified quota yet after the reset", Hint: "Run `quotaswitch account usage --provider codex --all` to inspect reset times."}
 			default:
-				res, failure = a.performCodexSwitch(store, *item.seat, relaunch, closeDesktop || relaunch, noAutoContinue)
+				res, failure = a.performCodexSwitchForRotation(store, *item.seat, relaunch, closeDesktop || relaunch, noAutoContinue)
 			}
 			if failure != nil {
 				if a.JSON {
@@ -1306,7 +1327,15 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 			if uErr != nil || !snap.HasCredits || !snap.CandidateAvailable() {
 				continue
 			}
-			ranked = append(ranked, scoredCandidate{seat: cand, snap: snap})
+			freshData, dErr := store.Load()
+			if dErr != nil {
+				continue
+			}
+			freshCand := freshData.MatchSeat(*cand)
+			if freshCand == nil || store.CheckOfficialRotationEligibility(freshData, *freshCand, now) != nil {
+				continue
+			}
+			ranked = append(ranked, scoredCandidate{seat: freshCand, snap: snap})
 		}
 		sort.SliceStable(ranked, func(i, j int) bool {
 			ei, ej := ranked[i].seat.SubscriptionExpiresAt, ranked[j].seat.SubscriptionExpiresAt
@@ -1331,13 +1360,13 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 		failure  *ErrorDoc
 	)
 	for _, item := range ranked {
-		res, failure = a.performCodexSwitch(store, *item.seat, relaunch, closeDesktop || relaunch, noAutoContinue)
+		res, failure = a.performCodexSwitchForRotation(store, *item.seat, relaunch, closeDesktop || relaunch, noAutoContinue)
 		if failure == nil {
 			bestSnap = item.snap
 			break
 		}
 		// Only preflight failures can safely try another ranked seat.
-		if failure.Code != "account_not_found" && failure.Code != "token_refresh_failed" {
+		if failure.Code != "account_not_found" && failure.Code != "token_refresh_failed" && failure.Code != "quota_exhausted" {
 			break
 		}
 	}
