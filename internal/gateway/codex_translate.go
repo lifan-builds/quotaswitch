@@ -15,6 +15,7 @@ import (
 )
 
 type codexFailure struct {
+	exhausted          bool
 	status             int
 	retryable          bool
 	message            string
@@ -67,10 +68,7 @@ func nextCodexEvent(scanner *bufio.Scanner) (map[string]any, error) {
 			return nil, fmt.Errorf("invalid Codex stream event JSON: %w", err)
 		}
 		evType, _ := ev["type"].(string)
-		if evType == "error" || evType == "response.failed" || ev["error"] != nil {
-			return nil, codexEventFailure(ev, evType)
-		}
-		if evType == "response.incomplete" && incompleteReason(ev) != "max_output_tokens" {
+		if codexFailureEvent(ev, evType) && (evType != "response.incomplete" || incompleteReason(ev) != "max_output_tokens") {
 			return nil, codexEventFailure(ev, evType)
 		}
 		if evType == "" {
@@ -84,6 +82,25 @@ func nextCodexEvent(scanner *bufio.Scanner) (map[string]any, error) {
 	return nil, errors.New("Codex stream ended before response.completed")
 }
 
+func codexFailureEvent(event map[string]any, kind string) bool {
+	switch kind {
+	case "error", "response.failed", "response.incomplete":
+		return true
+	case "":
+		response, _ := event["response"].(map[string]any)
+		return event["error"] != nil || response["error"] != nil
+	}
+	return false
+}
+
+func codexStreamQuotaCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "usage_limit_exceeded", "usage_limit_reached", "usagelimitexceeded", "quota_exceeded", "quota_exhausted":
+		return true
+	}
+	return isQuotaHardExhausted(code)
+}
+
 func codexEventFailure(ev map[string]any, evType string) error {
 	details := ev
 	var rawUsage any
@@ -93,9 +110,16 @@ func codexEventFailure(ev map[string]any, evType string) error {
 	} else {
 		rawUsage = ev["usage"]
 	}
-	if nested, ok := details["error"].(map[string]any); ok {
+	// Follow only error envelopes. Output items, deltas and tool arguments
+	// can contain arbitrary copies of upstream errors.
+	for {
+		nested, ok := details["error"].(map[string]any)
+		if !ok {
+			break
+		}
 		details = nested
-	} else if incomplete, ok := details["incomplete_details"].(map[string]any); ok {
+	}
+	if incomplete, ok := details["incomplete_details"].(map[string]any); ok {
 		details = incomplete
 	}
 	code, _ := details["code"].(string)
@@ -103,9 +127,12 @@ func codexEventFailure(ev map[string]any, evType string) error {
 	if code == "" {
 		code, _ = details["reason"].(string)
 	}
-	if kind, _ := details["type"].(string); code == "" && isCodexQuotaLimitError(0, kind) {
+	if kind, _ := details["type"].(string); codexStreamQuotaCode(kind) || (code == "" && isCodexQuotaLimitError(0, kind)) {
 		code = kind
 	}
+	exhausted := codexStreamQuotaCode(code) || codexStreamQuotaCode(message) ||
+		strings.HasPrefix(strings.ToLower(message), "quota exceeded") ||
+		strings.HasPrefix(strings.ToLower(message), "usage limit reached")
 	if message == "" {
 		message = "Codex upstream " + evType
 	}
@@ -120,7 +147,7 @@ func codexEventFailure(ev map[string]any, evType string) error {
 	switch {
 	case historyError:
 		status = http.StatusBadRequest
-	case isQuotaHardExhausted(message), strings.Contains(lower, "quota"), strings.Contains(lower, "rate_limit"), strings.Contains(lower, "usage_limit"), strings.Contains(lower, "usage_unavailable"), strings.Contains(lower, "too_many_requests"):
+	case exhausted, strings.Contains(lowerMessage, "rate_limit"), strings.Contains(lower, "quota"), strings.Contains(lower, "usage_limit"), strings.Contains(lower, "usage_unavailable"), strings.Contains(lower, "too_many_requests"):
 		status = http.StatusTooManyRequests
 	case strings.Contains(lower, "overloaded"), strings.Contains(lower, "capacity"), strings.Contains(lowerMessage, "overloaded"), strings.Contains(lowerMessage, "at capacity"):
 		status = http.StatusServiceUnavailable
@@ -134,7 +161,8 @@ func codexEventFailure(ev map[string]any, evType string) error {
 	resetsAt, _ := details["resets_at"].(float64)
 	resetsIn, _ := details["resets_in_seconds"].(float64)
 	return &codexFailure{
-		resetsAt: resetsAt, resetsIn: resetsIn,
+		exhausted: exhausted,
+		resetsAt:  resetsAt, resetsIn: resetsIn,
 		status:    status,
 		retryable: !historyError && evType != "response.incomplete" && (shouldFailoverStatus(status, message) || isUnsupportedModelError(status, message)),
 		message:   message,

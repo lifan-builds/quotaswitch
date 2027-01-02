@@ -117,7 +117,7 @@ var commandSpecs = []CommandSpec{
 		},
 		Description: "Use account list or account usage with --provider codex to inspect seats.\n" +
 			"Use login codex to add a seat and switch codex to activate it.\n" +
-			"Reset redeems a rate-limit credit. Use --dry-run to preview or --clear to remove a local lock.",
+			"Reset redeems a rate-limit credit. Use --dry-run to preview or --clear to remove the local lock, gateway bench and cooldown.",
 		Examples: []string{
 			"quotaswitch account list --provider codex",
 			"quotaswitch codex add-relay keyruo --base-url https://keyruo.com/v1 --api-key-stdin --models gpt-6.3-astra",

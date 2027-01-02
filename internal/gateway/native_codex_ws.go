@@ -469,13 +469,17 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 			if err != nil {
 				return
 			}
-			if msgType == websocket.TextMessage {
-				s.observeCodexWSServerFrame(payload, cand, releaseActiveTurn)
-			}
+			retire := msgType == websocket.TextMessage && s.observeCodexWSServerFrame(payload, cand, releaseActiveTurn)
 			downWriteMu.Lock()
 			writeErr := downConn.WriteMessage(msgType, payload)
 			downWriteMu.Unlock()
 			if writeErr != nil {
+				return
+			}
+			if retire {
+				// This socket is bound to the denied seat. Deliver the error
+				// exactly once, then let the next turn select a new seat.
+				_ = downConn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 				return
 			}
 		}
@@ -484,25 +488,16 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 	wg.Wait()
 }
 
-func (s *Server) observeCodexWSServerFrame(payload []byte, cand CodexCandidate, releaseActiveTurn func() time.Time) {
-	var env struct {
-		Type       string          `json:"type"`
-		RateLimits json.RawMessage `json:"rate_limits"`
-		Error      json.RawMessage `json:"error"`
-		Response   json.RawMessage `json:"response"`
+func (s *Server) observeCodexWSServerFrame(payload []byte, cand CodexCandidate, releaseActiveTurn func() time.Time) bool {
+	var event map[string]any
+	if json.Unmarshal(payload, &event) != nil {
+		return false
 	}
-	if json.Unmarshal(payload, &env) != nil {
-		return
-	}
-	switch env.Type {
+	kind, _ := event["type"].(string)
+	switch kind {
 	case "codex.rate_limits":
-		if cand.AuthMode == codex.AuthModeChatGPT {
-			var ev map[string]any
-			if json.Unmarshal(payload, &ev) == nil {
-				if rem, ok := extractCodexStreamHeadroom(ev); ok {
-					s.Pool.observeCodexStreamHeadroom(cand, rem, true)
-				}
-			}
+		if rem, ok := extractCodexStreamHeadroom(event); ok {
+			s.Pool.observeCodexStreamHeadroom(cand, rem, true)
 		}
 	case "response.completed":
 		started := releaseActiveTurn()
@@ -514,18 +509,10 @@ func (s *Server) observeCodexWSServerFrame(payload []byte, cand CodexCandidate, 
 			s.Pool.recordCodexCanarySuccess(cand.ID)
 			s.Pool.markHealthy(BackendCodex, cand.ID, true)
 		}
-	case "response.incomplete":
-		releaseActiveTurn()
-	case "response.failed", "error":
-		started := releaseActiveTurn()
-		if cand.AuthMode == codex.AuthModeChatGPT {
-			msg := string(payload)
-			if isCodexCapacityOrRateLimitError(http.StatusTooManyRequests, msg) || isCodexQuotaLimitError(http.StatusTooManyRequests, msg) {
-				if started.IsZero() {
-					started = s.Pool.now()
-				}
-				s.coolCodexCandidateAt(cand, http.StatusTooManyRequests, errors.New(msg), started)
-			}
-		}
 	}
+	if codexFailureEvent(event, kind) {
+		releaseActiveTurn()
+		return s.observeCodexStreamFailure(cand, codexEventFailure(event, kind))
+	}
+	return false
 }

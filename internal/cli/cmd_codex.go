@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lifan-builds/quotaswitch/internal/codex"
+	"github.com/lifan-builds/quotaswitch/internal/gateway"
 	"github.com/lifan-builds/quotaswitch/internal/usage"
 )
 
@@ -1355,7 +1356,7 @@ func (a *App) rotateCodexWithOptions(relaunch, closeDesktop, force, noAutoContin
 
 func (a *App) cmdCodexReset(args []string) int {
 	fs := a.newFlagSet("codex")
-	clearLock := fs.Bool("clear", false, "clear the local weekly reset lock for this seat without calling OpenAI")
+	clearLock := fs.Bool("clear", false, "clear this seat’s weekly reset lock, gateway bench and cooldown without calling OpenAI")
 	creditFlag := fs.String("credit", "", "specific reset credit ID to redeem (default: soonest-expiring available credit)")
 	dryRun := fs.Bool("dry-run", false, "show which reset credit would be redeemed without consuming it")
 	noSync := fs.Bool("no-sync", false, "do not reconcile live ~/.codex/auth.json tokens")
@@ -1409,13 +1410,19 @@ func (a *App) cmdCodexReset(args []string) int {
 		if err != nil {
 			return a.failCode("reset_state_error", "", "could not clear weekly reset lock for %s: %v", target.DisplayName(), err)
 		}
+		benched, err := gateway.ClearCodexBench(store.SwitcherDir, target.ID)
+		if err != nil {
+			return a.failCode("reset_state_error", "", "could not clear gateway bench: %v", err)
+		}
 		if a.JSON {
 			return a.okJSON(map[string]any{
-				"provider": "codex",
-				"cleared":  cleared,
-				"account":  target,
+				"provider":      "codex",
+				"bench_cleared": benched,
+				"cleared":       cleared,
+				"account":       map[string]string{"id": target.ID, "name": target.Name},
 			})
 		}
+		fmt.Fprintf(a.Out, "Cleared gateway bench and cooldown for %s. Applies on the next selection.\n", target.DisplayName())
 		if cleared {
 			fmt.Fprintf(a.Out, "Cleared weekly reset lock for %s.\n", target.DisplayName())
 		} else {

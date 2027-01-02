@@ -60,6 +60,7 @@ type StoredAccount struct {
 	AuthData              AuthData   `json:"auth_data"`
 	CreatedAt             time.Time  `json:"created_at"`
 	LastUsedAt            *time.Time `json:"last_used_at"`
+	LastLoginAt           *time.Time `json:"last_login_at,omitempty"`
 	LastRefresh           *time.Time `json:"last_refresh,omitempty"`
 	AuthStatus            string     `json:"auth_status,omitempty"`
 	AuthStatusReason      string     `json:"auth_status_reason,omitempty"`
@@ -1581,6 +1582,7 @@ func (s *Store) upsertTokens(tokens TokenData, alias string, activate bool, now 
 	}
 
 	data.Accounts[idx].LastRefresh = &ts
+	data.Accounts[idx].LastLoginAt = &ts
 	applyAuthStatus(&data.Accounts[idx], AuthStatusValid, "signed in", "", ts, nil)
 	if err := s.saveAccounts(data); err != nil {
 		return nil, false, err

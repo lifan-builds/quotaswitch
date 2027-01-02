@@ -257,7 +257,7 @@ func (p *Pool) applyCodexSessionAffinity(candidates []CodexCandidate, info reque
 				p.isCodexTransientRateLimited(cand.ID, now) {
 				return candidates, bound
 			}
-			if e, known := p.codexHeadroom(cand.Account); known && e.remainingPct <= CodexSessionReservePct {
+			if e, known := p.codexHeadroom(cand.Account); known && e.codexTier() == 0 {
 				return candidates, bound
 			}
 			ordered := make([]CodexCandidate, 0, len(candidates))

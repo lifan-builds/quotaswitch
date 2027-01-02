@@ -304,8 +304,8 @@ func TestResponsesPassthroughStreamOutcome(t *testing.T) {
 		cooldown  bool
 	}{
 		{"usage after large event", largeDelta + `data: {"type":"response.completed","response":{"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":8},"output_tokens":3}}}` + "\n\ndata: [DONE]\n\n", true, false, false},
-		{"exhausted after large event", largeDelta + `data: {"type":"error","code":"credit_balance_exhausted"}` + "\n\n", false, true, false},
-		{"failed response quota", `data: {"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}` + "\n\n", false, true, false},
+		{"exhausted after large event", largeDelta + `data: {"type":"error","code":"credit_balance_exhausted"}` + "\n\n", false, true, true},
+		{"failed response quota", `data: {"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}` + "\n\n", false, true, true},
 		{"named rate limit event", "event: error\ndata: {\"code\":\"rate_limit_exceeded\"}\n\n", false, false, true},
 		{"rate limit message", `data: {"type":"error","message":"rate_limit_exceeded"}` + "\n\n", false, false, true},
 		{"other failure", `data: {"type":"response.failed","response":{"error":{"code":"server_error"}}}` + "\n\n", false, false, false},

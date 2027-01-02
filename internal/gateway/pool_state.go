@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,7 +26,14 @@ type persistedSessionAffinity struct {
 	ExpiresAt              time.Time `json:"expires_at"`
 }
 
+type codexBenchInfo struct {
+	At    time.Time `json:"at"`
+	Owner string    `json:"owner,omitempty"`
+}
+
 type persistedCodexPoolState struct {
+	BenchInfo       map[string]codexBenchInfo           `json:"bench_info,omitempty"`
+	Cleared         map[string]time.Time                `json:"cleared,omitempty"`
 	Version         int                                 `json:"version"`
 	UpdatedAt       time.Time                           `json:"updated_at"`
 	BenchedUntil    map[string]time.Time                `json:"benched_until,omitempty"`
@@ -72,6 +80,9 @@ func (p *Pool) LoadCodexPoolState() error {
 	if p.benchedUntil == nil {
 		p.benchedUntil = make(map[string]time.Time)
 	}
+	if p.benchInfo == nil {
+		p.benchInfo = make(map[string]codexBenchInfo)
+	}
 	if p.cooldownUntil == nil {
 		p.cooldownUntil = make(map[string]time.Time)
 	}
@@ -81,6 +92,7 @@ func (p *Pool) LoadCodexPoolState() error {
 	if p.sessionAffinity == nil {
 		p.sessionAffinity = make(map[string]sessionAffinityBinding)
 	}
+	p.applyCodexClearsLocked(state.Cleared)
 	for id, until := range state.BenchedUntil {
 		id = strings.TrimSpace(id)
 		if id == "" || until.IsZero() {
@@ -88,6 +100,14 @@ func (p *Pool) LoadCodexPoolState() error {
 		}
 		if until.After(p.benchedUntil[id]) {
 			p.benchedUntil[id] = until
+			info := state.BenchInfo[id]
+			if info.At.IsZero() {
+				info.At = state.UpdatedAt // Legacy benches have no per-seat timestamp.
+				if info.At.IsZero() {
+					info.At = p.now()
+				}
+			}
+			p.benchInfo[id] = info
 		}
 		key := p.cooldownKey(BackendCodex, id)
 		if until.After(p.cooldownUntil[key]) {
@@ -172,6 +192,95 @@ func (p *Pool) codexSeatInstallationID(seatID string) string {
 	return id
 }
 
+// ClearCodexBench updates the offline state and records a per-seat reset
+// timestamp. Every pool sharing this store applies each reset once.
+func ClearCodexBench(dir, id string) (bool, error) {
+	path := filepath.Join(dir, codexPoolStateFilename)
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	state := persistedCodexPoolState{Version: 1}
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return false, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if state.Cleared == nil {
+		state.Cleared = make(map[string]time.Time)
+	}
+	_, benched := state.BenchedUntil[id]
+	state.Cleared[id] = time.Now().UTC()
+	delete(state.BenchedUntil, id)
+	delete(state.BenchInfo, id)
+	return benched, writeCodexPoolState(path, state)
+}
+
+func (p *Pool) clearCodexBenchLocked(id string) {
+	key := p.cooldownKey(BackendCodex, id)
+	delete(p.benchedUntil, id)
+	delete(p.benchInfo, id)
+	delete(p.cooldownUntil, key)
+	delete(p.rateLimitUntil, key)
+	delete(p.seatHeadroom, key)
+	if pacer := p.seatPacers[id]; pacer != nil {
+		pacer.paceUntil = time.Time{}
+	}
+}
+
+func (p *Pool) applyCodexClearsLocked(cleared map[string]time.Time) {
+	for id, at := range cleared {
+		if at.After(p.benchClearedAt[id]) && at.After(p.benchInfo[id].At) {
+			p.clearCodexBenchLocked(id)
+		}
+	}
+	p.benchClearedAt = cleared
+}
+
+func (p *Pool) syncCodexClears() error {
+	path := p.CodexPoolStateFilePath()
+	if path == "" {
+		return nil
+	}
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+	return p.readCodexClears(path)
+}
+
+// Pool state is replaced atomically. Skip parsing session affinity on the
+// request path unless another process has replaced the file.
+func (p *Pool) readCodexClears(path string) error {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if prev := p.poolStateFile; prev != nil && os.SameFile(info, prev) && info.ModTime().Equal(prev.ModTime()) {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var state struct {
+		Cleared map[string]time.Time `json:"cleared"`
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.applyCodexClearsLocked(state.Cleared)
+	p.mu.Unlock()
+	p.poolStateFile = info
+	return nil
+}
+
 // persistCodexPoolState atomically persists active benchedUntil and
 // sessionAffinity state via temp file + fsync + rename (backup.WriteFileAtomic).
 // Callers MUST NOT hold p.mu when invoking this method.
@@ -182,6 +291,17 @@ func (p *Pool) persistCodexPoolState() error {
 	}
 	p.persistMu.Lock()
 	defer p.persistMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	unlock, err := filelock.Acquire(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := p.readCodexClears(path); err != nil {
+		return err
+	}
 
 	now := p.now()
 	state := persistedCodexPoolState{
@@ -190,6 +310,7 @@ func (p *Pool) persistCodexPoolState() error {
 	}
 
 	p.mu.Lock()
+	state.Cleared = maps.Clone(p.benchClearedAt)
 	for id, until := range p.benchedUntil {
 		if !until.After(now) {
 			delete(p.benchedUntil, id)
@@ -197,8 +318,10 @@ func (p *Pool) persistCodexPoolState() error {
 		}
 		if state.BenchedUntil == nil {
 			state.BenchedUntil = make(map[string]time.Time)
+			state.BenchInfo = make(map[string]codexBenchInfo)
 		}
 		state.BenchedUntil[id] = until.UTC()
+		state.BenchInfo[id] = p.benchInfo[id]
 	}
 	for seatID, installID := range p.seatInstallIDs {
 		if strings.TrimSpace(seatID) == "" || strings.TrimSpace(installID) == "" {
@@ -226,18 +349,17 @@ func (p *Pool) persistCodexPoolState() error {
 	}
 	p.mu.Unlock()
 
+	if err := writeCodexPoolState(path, state); err != nil {
+		return err
+	}
+	p.poolStateFile, err = os.Stat(path)
+	return err
+}
+
+func writeCodexPoolState(path string, state persistedCodexPoolState) error {
 	raw, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
 	}
-	raw = append(raw, '\n')
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	unlock, err := filelock.Acquire(path + ".lock")
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return backup.WriteFileAtomic(path, raw, 0o600)
+	return backup.WriteFileAtomic(path, append(raw, '\n'), 0o600)
 }

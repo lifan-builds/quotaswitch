@@ -434,9 +434,10 @@ func (s *Server) coolCodexCandidateWithAuth(cand CodexCandidate, status int, err
 			s.Pool.MarkCooldown(BackendCodex, cand.ID, 24*time.Hour)
 			return 0, false
 		}
-		if isQuotaHardExhausted(err.Error()) {
+		var failure *codexFailure
+		if isQuotaHardExhausted(err.Error()) || (errors.As(err, &failure) && failure.exhausted) {
 			s.Pool.MarkAPIKeyExhausted(cand.Account)
-			s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, err.Error()))
+			s.Pool.MarkCooldown(BackendCodex, cand.ID, 6*time.Hour)
 			return 0, false
 		}
 	}
@@ -448,7 +449,7 @@ func (s *Server) coolCodexCandidateWithAuth(cand CodexCandidate, status int, err
 			if explicitWait, ok := codexExplicitRetryWait(now, err); ok && explicitWait > benchDur {
 				benchDur = explicitWait
 			}
-			s.Pool.MarkCodexBenched(cand.ID, benchDur)
+			s.Pool.markCodexBenched(cand.ID, benchDur, benchOwner(cand.Account))
 			if isCodexQuotaLimitError(status, err.Error()) {
 				entry := seatHeadroomEntry{retryAt: now.Add(benchDur)}
 				if cand.Account.ID != "" {
@@ -604,8 +605,9 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			// Observe only delivered bytes, leaving forwarding and retries unchanged.
 			var meter liteMeter
 			var dst io.Writer = w
-			if count && native && r.Header.Get("X-OpenAI-Internal-Codex-Responses-Lite") != "" {
-				dst = io.MultiWriter(w, &meter)
+			if native && r.Header.Get("X-OpenAI-Internal-Codex-Responses-Lite") != "" {
+				meter.onFailure = func(err error) { s.observeCodexStreamFailure(cand, err) }
+				dst = io.MultiWriter(&meter, w)
 			}
 			complete, usage, explicit := streamResponsesJSONOutcome(dst, resp.Body)
 			if count && (explicit || meter.completed) {
@@ -742,6 +744,17 @@ func writeCodexResponsesHeaders(w http.ResponseWriter, resp *http.Response, cand
 	w.WriteHeader(resp.StatusCode)
 }
 
+// Once the client owns the stream we can only change the next selection.
+// Record the denial before writing the terminal event (the client may disconnect).
+func (s *Server) observeCodexStreamFailure(cand CodexCandidate, failure error) bool {
+	status, _ := codexStreamFailureStatus(failure)
+	if status == http.StatusTooManyRequests || isCodexCapacityOrRateLimitError(status, failure.Error()) {
+		s.coolCodexCandidate(cand, status, failure)
+		return true
+	}
+	return false
+}
+
 func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWriter, resp *http.Response, cand CodexCandidate, tier, model string, hasNext, count bool) (*ChatCompletionUsage, bool, bool, error) {
 	reader := bufio.NewReader(resp.Body)
 	var usage *ChatCompletionUsage
@@ -753,7 +766,6 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 		if requestCanceled(ctx, readErr) {
 			return usage, false, committed, context.Canceled
 		}
-		var failure error
 		var eventType string
 		content := bytes.TrimSpace(line)
 		field, value, _ := bytes.Cut(content, []byte(":"))
@@ -783,18 +795,19 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 				if rem, ok := extractCodexStreamHeadroom(event); ok {
 					s.Pool.observeCodexStreamHeadroom(cand, rem, tier != TierBackground)
 				}
-			case eventType == "error", eventType == "response.failed", eventType == "response.incomplete", event["error"] != nil:
+			case codexFailureEvent(event, eventType):
 				failed = true
 				if response, ok := event["response"].(map[string]any); ok {
 					usage = parseResponsesUsage(response["usage"])
 				} else if event["usage"] != nil {
 					usage = parseResponsesUsage(event["usage"])
 				}
-				failure = codexEventFailure(event, eventType)
+				failure := codexEventFailure(event, eventType)
 				_, retryable := codexStreamFailureStatus(failure)
 				if hasNext && !committed && retryable {
 					return usage, false, false, failure
 				}
+				s.observeCodexStreamFailure(cand, failure)
 			case eventType == "response.completed":
 				completed = true
 				response, _ := event["response"].(map[string]any)
@@ -838,16 +851,6 @@ func (s *Server) forwardResponsesStream(ctx context.Context, w http.ResponseWrit
 		}
 		if ctx.Err() != nil {
 			return usage, false, committed, ctx.Err()
-		}
-		if failure != nil {
-			status, _ := codexStreamFailureStatus(failure)
-			if cand.AuthMode == codex.AuthModeAPIKey && isQuotaHardExhausted(failure.Error()) {
-				s.Pool.MarkAPIKeyExhausted(cand.Account)
-			} else if isCodexQuotaLimitError(status, failure.Error()) {
-				s.coolCodexCandidate(cand, http.StatusTooManyRequests, failure)
-			} else if isCodexCapacityOrRateLimitError(status, failure.Error()) {
-				s.coolCodexCandidate(cand, nonZeroStatus(status, http.StatusServiceUnavailable), failure)
-			}
 		}
 		if readErr != nil {
 			return usage, readErr == io.EOF && completed && !failed, committed, nil
