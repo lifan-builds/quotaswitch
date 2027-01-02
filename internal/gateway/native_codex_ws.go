@@ -399,18 +399,40 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 		_ = upConn.Close()
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	type wsFrame struct {
+		msgType int
+		payload []byte
+	}
+	downFrames := make(chan wsFrame, 8)
 
-	// Downstream -> Upstream
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	// Dedicated downstream reader so TCP close/EOF immediately cancels proxyCtx
+	// even if the forwarder goroutine is waiting in acquireCodexSeatSlot.
 	go func() {
 		defer wg.Done()
+		defer close(downFrames)
 		defer closeBoth()
 		for {
 			msgType, payload, err := downConn.ReadMessage()
 			if err != nil {
 				return
 			}
+			select {
+			case downFrames <- wsFrame{msgType: msgType, payload: payload}:
+			case <-proxyCtx.Done():
+				return
+			}
+		}
+	}()
+
+	// Downstream -> Upstream
+	go func() {
+		defer wg.Done()
+		defer closeBoth()
+		for frame := range downFrames {
+			msgType, payload := frame.msgType, frame.payload
 			if msgType == websocket.TextMessage {
 				normalized, isCreate := s.normalizeCodexWSCreatePayload(payload, cand, &ovCopy)
 				if isCreate {

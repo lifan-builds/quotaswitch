@@ -368,12 +368,13 @@ func TestCodexSmoothBurstPacingAndSpikeRamp(t *testing.T) {
 		return nil
 	}
 
-	// Dispatch 14 sequential turns on the same seat without advancing clock manually:
+	// Dispatch sequential turns across base, 2x, and 4x burst-ramp thresholds:
 	// - Turn 1: 0 wait
-	// - Turns 2..6 (count 1..5 < 6): 500ms base wait
-	// - Turns 7..12 (count 6..11 >= 6): 1000ms (2x burst ramp)
-	// - Turns 13..14 (count >= 12): 2000ms (4x burst ramp)
-	for range 14 {
+	// - Turns 2..codexBurstSoftThreshold: 500ms base wait
+	// - Turns codexBurstSoftThreshold+1..2*codexBurstSoftThreshold: 1000ms (2x burst ramp)
+	// - Turns > 2*codexBurstSoftThreshold: 2000ms (4x burst ramp, capped at maxCodexSeatDispatchInterval)
+	totalTurns := codexBurstSoftThreshold*2 + 2
+	for range totalTurns {
 		rel, err := pool.acquireCodexSeatSlot(context.Background(), "seat-pace", false, sleepFn)
 		if err != nil {
 			t.Fatalf("acquire failed: %v", err)
@@ -381,17 +382,17 @@ func TestCodexSmoothBurstPacingAndSpikeRamp(t *testing.T) {
 		rel()
 	}
 
-	if len(sleeps) != 13 {
-		t.Fatalf("sleep count = %d, want 13; sleeps=%v", len(sleeps), sleeps)
+	if len(sleeps) != totalTurns-1 {
+		t.Fatalf("sleep count = %d, want %d; sleeps=%v", len(sleeps), totalTurns-1, sleeps)
 	}
 	if sleeps[0] != 500*time.Millisecond {
 		t.Fatalf("base pacing sleep[0] = %v, want 500ms", sleeps[0])
 	}
-	if sleeps[5] != 1000*time.Millisecond {
-		t.Fatalf("2x burst ramp sleep[5] = %v, want 1s", sleeps[5])
+	if sleeps[codexBurstSoftThreshold-1] != 1000*time.Millisecond {
+		t.Fatalf("2x burst ramp sleep[%d] = %v, want 1s", codexBurstSoftThreshold-1, sleeps[codexBurstSoftThreshold-1])
 	}
-	if sleeps[11] != 2000*time.Millisecond {
-		t.Fatalf("4x burst ramp sleep[11] = %v, want 2s", sleeps[11])
+	if sleeps[codexBurstSoftThreshold*2-1] != 2000*time.Millisecond {
+		t.Fatalf("4x burst ramp sleep[%d] = %v, want 2s", codexBurstSoftThreshold*2-1, sleeps[codexBurstSoftThreshold*2-1])
 	}
 
 	// Canceled context during pacing wait must abort immediately.
@@ -399,5 +400,73 @@ func TestCodexSmoothBurstPacingAndSpikeRamp(t *testing.T) {
 	cancel()
 	if _, err := pool.acquireCodexSeatSlot(ctx, "seat-pace", false, sleepFn); err == nil {
 		t.Fatal("expected canceled context to abort pacing wait")
+	}
+}
+
+func TestCodexSmoothBurstPacingPreservesFIFOUnderContention(t *testing.T) {
+	pool := NewPool(nil, nil, nil, nil)
+	pool.CodexSeatMinDispatchInterval = 25 * time.Millisecond
+	realSleep := func(ctx context.Context, d time.Duration) error {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+
+	// Fill both slots on seat-fifo.
+	r1, err := pool.acquireCodexSeatSlot(context.Background(), "seat-fifo", false, realSleep)
+	if err != nil {
+		t.Fatalf("slot 1: %v", err)
+	}
+	r2, err := pool.acquireCodexSeatSlot(context.Background(), "seat-fifo", false, realSleep)
+	if err != nil {
+		t.Fatalf("slot 2: %v", err)
+	}
+
+	// Queue 4 waiters in strict order while pacing is active.
+	order := make(chan int, 4)
+	var wg sync.WaitGroup
+	for i := range 4 {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rel, err := pool.acquireCodexSeatSlot(context.Background(), "seat-fifo", false, realSleep)
+			if err != nil {
+				t.Errorf("waiter %d: %v", idx, err)
+				return
+			}
+			order <- idx
+			rel()
+		}()
+		// Wait until this waiter is enqueued so order is deterministic.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			pool.mu.Lock()
+			n := len(pool.seatPacers["seat-fifo"].waiters)
+			pool.mu.Unlock()
+			if n >= idx+1 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
+	// Release only r1 so waiters serialize 1-by-1 through the remaining slot under active pacing.
+	r1()
+	wg.Wait()
+	r2()
+	close(order)
+
+	var got []int
+	for idx := range order {
+		got = append(got, idx)
+	}
+	if len(got) != 4 || got[0] != 0 || got[1] != 1 || got[2] != 2 || got[3] != 3 {
+		t.Fatalf("FIFO order violated under pacing contention: got=%v, want [0 1 2 3]", got)
 	}
 }
