@@ -5,6 +5,7 @@ package cli
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"strconv"
@@ -29,6 +30,8 @@ func (a *App) cmdCodexCredits(args []string) int {
 	aliasStr := fs.String("alias", "", "rename the API-key account alias")
 	resetMetered := fs.Bool("reset-metered", true, "reset incremental gateway metered_usd when calibrating --used/--remaining")
 	exhaustedStr := fs.String("exhausted", "", "explicitly mark account exhausted (true or false)")
+	noCardVerifiedStr := fs.String("no-card-verified", "", "explicitly record verified no-payment-method status for official OpenAI API accounts (true or false)")
+	cardOnFileStr := fs.String("card-on-file", "", "mark whether an official OpenAI API org has a payment card on file (true or false)")
 	adminKeyStdin := fs.Bool("admin-key-stdin", false, "read an optional sk-admin-... key from stdin (or empty stdin to clear)")
 	var headerFlags stringSliceFlag
 	var modelFlags stringSliceFlag
@@ -37,6 +40,12 @@ func (a *App) cmdCodexCredits(args []string) int {
 	if ok, code := a.parseFlags(fs, args); !ok {
 		return code
 	}
+	resetMeteredExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "reset-metered" {
+			resetMeteredExplicit = true
+		}
+	})
 	if fs.NArg() > 0 {
 		return a.usageFor("codex", "codex credits takes flags only (use --set <query> to calibrate)")
 	}
@@ -65,9 +74,12 @@ func (a *App) cmdCodexCredits(args []string) int {
 			*expiresStr,
 			*aliasStr,
 			*exhaustedStr,
+			*noCardVerifiedStr,
+			*cardOnFileStr,
 			headerFlags,
 			modelFlags,
 			*resetMetered,
+			resetMeteredExplicit,
 			*adminKeyStdin,
 			*syncNow,
 			now,
@@ -126,6 +138,10 @@ func (a *App) cmdCodexCredits(args []string) int {
 			src = "expired"
 		case st.Exhausted:
 			src = a.red("exhausted")
+		case !st.IsRelay && st.CardOnFile:
+			src = a.red("card-on-file")
+		case !st.IsRelay && !st.FreeCreditAllowed:
+			src = a.yellow("unverified")
 		case st.AtSafetyFloor:
 			src = a.yellow("safety-floor")
 		case st.IsRelay:
@@ -183,9 +199,9 @@ func (a *App) cmdCodexCredits(args []string) int {
 func (a *App) applyCodexCreditCalibration(
 	store *codex.Store,
 	data *codex.AccountsStore,
-	query, grantStr, usedStr, remStr, floorStr, baseURLStr, wireAPIStr, expiresStr, aliasStr, exhaustedStr string,
+	query, grantStr, usedStr, remStr, floorStr, baseURLStr, wireAPIStr, expiresStr, aliasStr, exhaustedStr, noCardVerifiedStr, cardOnFileStr string,
 	headerFlags, modelFlags []string,
-	resetMetered, adminKeyStdin, syncNow bool,
+	resetMetered, resetMeteredExplicit, adminKeyStdin, syncNow bool,
 	now time.Time,
 ) int {
 	target, err := codex.Resolve(data, query)
@@ -197,7 +213,6 @@ func (a *App) applyCodexCreditCalibration(
 	}
 
 	var cal codex.CreditCalibration
-	cal.ResetMetered = resetMetered
 
 	if strings.TrimSpace(grantStr) != "" {
 		v, pErr := parseUSDFlag(grantStr)
@@ -220,6 +235,7 @@ func (a *App) applyCodexCreditCalibration(
 		}
 		cal.RemainingUSD = &v
 	}
+	cal.ResetMetered = resetMetered && (cal.UsedUSD != nil || cal.RemainingUSD != nil || resetMeteredExplicit)
 	if strings.TrimSpace(floorStr) != "" {
 		v, pErr := parseUSDFlag(floorStr)
 		if pErr != nil || v < 0 {
@@ -233,6 +249,26 @@ func (a *App) applyCodexCreditCalibration(
 			return a.failCode("invalid_argument", "", "invalid --exhausted value %q (expected true or false)", exhaustedStr)
 		}
 		cal.Exhausted = &b
+	}
+	if strings.TrimSpace(cardOnFileStr) != "" {
+		if target.IsRelay() {
+			return a.failCode("invalid_argument", "", "--card-on-file applies only to official OpenAI API accounts")
+		}
+		b, pErr := strconv.ParseBool(strings.TrimSpace(cardOnFileStr))
+		if pErr != nil {
+			return a.failCode("invalid_argument", "", "invalid --card-on-file value %q (expected true or false)", cardOnFileStr)
+		}
+		cal.CardOnFile = &b
+	}
+	if strings.TrimSpace(noCardVerifiedStr) != "" {
+		if target.IsRelay() {
+			return a.failCode("invalid_argument", "", "--no-card-verified applies only to official OpenAI API accounts")
+		}
+		b, pErr := strconv.ParseBool(strings.TrimSpace(noCardVerifiedStr))
+		if pErr != nil {
+			return a.failCode("invalid_argument", "", "invalid --no-card-verified value %q (expected true or false)", noCardVerifiedStr)
+		}
+		cal.NoCardVerified = &b
 	}
 
 	var newBaseURL, newWireAPI string
@@ -370,21 +406,31 @@ func (a *App) applyCodexCreditCalibration(
 	}
 
 	rem := entry.RemainingUSD(now, target.SubscriptionExpiresAt)
+	freeAllowed := entry.OfficialFreeCreditAllowed(*target, now)
 	usable := entry.UsableUSDForAccount(*target, now)
+	if !target.IsRelay() && !freeAllowed {
+		usable = 0
+	}
 	floor := entry.EffectiveSafetyFloorUSD(*target)
 	if a.JSON {
 		payload := map[string]any{
-			"account":           target.DisplayName(),
-			"id":                target.ID,
-			"is_relay":          target.IsRelay(),
-			"grant_usd":         entry.GrantUSD,
-			"used_usd":          entry.UsedUSD(),
-			"remaining_usd":     rem,
-			"usable_usd":        usable,
-			"safety_floor_usd":  floor,
-			"remaining_percent": entry.RemainingPercent(now, target.SubscriptionExpiresAt),
-			"exhausted":         entry.Exhausted,
-			"has_admin_key":     target.AuthData.AdminKey != nil && strings.TrimSpace(*target.AuthData.AdminKey) != "",
+			"account":             target.DisplayName(),
+			"id":                  target.ID,
+			"is_relay":            target.IsRelay(),
+			"grant_usd":           entry.GrantUSD,
+			"used_usd":            entry.UsedUSD(),
+			"remaining_usd":       rem,
+			"usable_usd":          usable,
+			"safety_floor_usd":    floor,
+			"remaining_percent":   entry.RemainingPercent(now, target.SubscriptionExpiresAt),
+			"exhausted":           entry.Exhausted,
+			"card_on_file":        entry.CardOnFile,
+			"no_card_verified":    entry.NoCardVerified,
+			"free_credit_allowed": freeAllowed,
+			"has_admin_key":       target.AuthData.AdminKey != nil && strings.TrimSpace(*target.AuthData.AdminKey) != "",
+		}
+		if entry.NoCardVerifiedAt != nil {
+			payload["no_card_verified_at"] = entry.NoCardVerifiedAt.UTC().Format(time.RFC3339)
 		}
 		if target.IsRelay() {
 			payload["base_url"] = target.RelayBaseURL()

@@ -181,19 +181,31 @@ func (s *Server) handleOpenAIPlatformPassthrough(w http.ResponseWriter, r *http.
 				}
 				errMsg = codex.RedactSecret(errMsg, cand.APIKey)
 				lastStatus = resp.StatusCode
-				lastErr = fmt.Errorf("OpenAI Platform HTTP %d: %s", resp.StatusCode, errMsg)
+				failure := &codexFailure{
+					status:     resp.StatusCode,
+					message:    fmt.Sprintf("OpenAI Platform HTTP %d: %s", resp.StatusCode, errMsg),
+					retryAfter: resp.Header.Get("Retry-After"),
+					exhausted:  isQuotaHardExhausted(errMsg),
+				}
+				lastErr = failure
 				s.Pool.alertCodex(cand, lastStatus, lastErr)
 				s.logf("platform method=%s path=%q candidate=%d status=%d", r.Method, upPath, i+1, resp.StatusCode)
-				if isQuotaHardExhausted(errMsg) {
+				if isCodexTrueExhaustion(failure) {
 					s.Pool.MarkAPIKeyExhausted(cand.Account)
 				}
 				retry := shouldFailoverStatus(resp.StatusCode, errMsg)
 				if creatingJob {
 					retry = resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
 						resp.StatusCode == http.StatusTooManyRequests ||
-						(resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && isQuotaHardExhausted(errMsg))
+						(resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && isCodexTrueExhaustion(failure))
 				}
-				if acctFilter == "" && retry {
+				if isCodexTransientThrottle(resp.StatusCode, failure) {
+					d := s.Pool.transientThrottleCooldown(cand.ID, s.Pool.now(), failure)
+					s.Pool.MarkCooldown(BackendCodex, cand.ID, d)
+					if acctFilter == "" && retry {
+						return false
+					}
+				} else if acctFilter == "" && retry {
 					s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(resp.StatusCode, errMsg))
 					return false
 				}

@@ -47,7 +47,7 @@ func newDashEnv(t *testing.T) (*testEnv, *codex.Store) {
 	}
 	cal, _, calErr := env.app("")
 	cal.CodexStore = codexStore
-	if code := cal.Run([]string{"codex", "credits", "--set", "api-exp", "--grant", "20", "--used", "5"}); code != 0 {
+	if code := cal.Run([]string{"codex", "credits", "--set", "api-exp", "--grant", "20", "--used", "5", "--no-card-verified", "true"}); code != 0 {
 		t.Fatalf("calibrate failed: %s", calErr)
 	}
 	return env, codexStore
@@ -382,7 +382,8 @@ func TestDashBurnRateExpiryForecastAndLiveGatewayRouting(t *testing.T) {
 
 	// Calibrate $40 grant, $0 baseline, then meter $2 over 12h ($4.00/d -> at risk of leaving $30 unspent over 2.0d).
 	grant, zero := 40.0, 0.0
-	if _, err := codexStore.CalibrateCredit(acctPromo, codex.CreditCalibration{GrantUSD: &grant, UsedUSD: &zero, ResetMetered: true}, testNow.Add(-12*time.Hour)); err != nil {
+	noCard := true
+	if _, err := codexStore.CalibrateCredit(acctPromo, codex.CreditCalibration{GrantUSD: &grant, UsedUSD: &zero, NoCardVerified: &noCard, ResetMetered: true}, testNow.Add(-12*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := codexStore.RecordCreditCall(acctPromo, codex.CreditCallDelta{Model: "gpt-5.4-mini", CostUSD: 2.00, Requests: 10}, testNow.Add(-12*time.Hour)); err != nil {

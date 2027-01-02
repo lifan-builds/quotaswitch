@@ -37,10 +37,15 @@ func TestCodexAddRelayCreditsFloorAndRelayTestCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Official account defaults to $3.00 floor, allows explicit --floor 0 override, and rejects negative floors.
+	// Official account defaults to $3.00 floor, rejects --floor 0 without no-card verification, allows it when verified, and rejects negative floors.
+	appFloorUnverified, _, _ := env.app("")
+	appFloorUnverified.CodexStore = codexStore
+	if code := appFloorUnverified.Run([]string{"--json", "codex", "credits", "--set", "official-org", "--grant", "10", "--remaining", "2.50", "--floor", "0"}); code == 0 {
+		t.Fatal("expected unverified official --floor 0 to be rejected")
+	}
 	appFloorZero, outFloorZero, errFloorZero := env.app("")
 	appFloorZero.CodexStore = codexStore
-	if code := appFloorZero.Run([]string{"--json", "codex", "credits", "--set", "official-org", "--grant", "10", "--remaining", "2.50", "--floor", "0"}); code != 0 {
+	if code := appFloorZero.Run([]string{"--json", "codex", "credits", "--set", "official-org", "--grant", "10", "--remaining", "2.50", "--no-card-verified", "true", "--floor", "0"}); code != 0 {
 		t.Fatalf("official --floor 0 failed: code=%d err=%s", code, errFloorZero.String())
 	}
 	if !strings.Contains(outFloorZero.String(), `"safety_floor_usd": 0`) || !strings.Contains(outFloorZero.String(), `"usable_usd": 2.5`) {
@@ -224,12 +229,13 @@ func TestPrepareSessionAndDashStrictThreeTierOrdering(t *testing.T) {
 	// 3. When official API credits are above the $3.00 floor, official API MUST precede the relay!
 	grant20 := 20.0
 	zero := 0.0
+	noCard := true
 	data, _ := store.Load()
 	for _, acct := range data.Accounts {
 		if acct.Name == "promo_org" {
 			exp := testNow.Add(5 * 24 * time.Hour)
 			acct.SubscriptionExpiresAt = &exp
-			if _, err := store.CalibrateCredit(acct, codex.CreditCalibration{GrantUSD: &grant20, UsedUSD: &zero, ResetMetered: true}, testNow); err != nil {
+			if _, err := store.CalibrateCredit(acct, codex.CreditCalibration{GrantUSD: &grant20, UsedUSD: &zero, NoCardVerified: &noCard, ResetMetered: true}, testNow); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -116,13 +115,17 @@ func (s *Server) buildCodexWSUpstreamHeaders(r *http.Request, cand CodexCandidat
 	return hdr
 }
 
-func readWSHandshakeError(resp *http.Response) (int, string) {
+func readWSHandshakeError(resp *http.Response) *codexFailure {
 	if resp == nil {
-		return http.StatusBadGateway, "upstream websocket handshake failed"
+		return &codexFailure{status: http.StatusBadGateway, message: "upstream websocket handshake failed"}
 	}
 	status := resp.StatusCode
 	if resp.Body == nil {
-		return status, fmt.Sprintf("Codex upstream WS HTTP %d", status)
+		return &codexFailure{
+			status:     status,
+			message:    fmt.Sprintf("Codex upstream WS HTTP %d", status),
+			retryAfter: resp.Header.Get("Retry-After"),
+		}
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 	_ = resp.Body.Close()
@@ -130,13 +133,44 @@ func readWSHandshakeError(resp *http.Response) (int, string) {
 	if msg == "" {
 		msg = fmt.Sprintf("HTTP %d", status)
 	}
-	return status, fmt.Sprintf("Codex upstream WS HTTP %d: %s", status, msg)
+	failure := &codexFailure{
+		status:     status,
+		message:    fmt.Sprintf("Codex upstream WS HTTP %d: %s", status, msg),
+		retryAfter: resp.Header.Get("Retry-After"),
+	}
+	var payload struct {
+		Error struct {
+			Code       string  `json:"code"`
+			Type       string  `json:"type"`
+			Message    string  `json:"message"`
+			At         float64 `json:"resets_at"`
+			In         float64 `json:"resets_in_seconds"`
+			RetryAfter float64 `json:"retry_after_seconds"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &payload) == nil {
+		failure.resetsAt, failure.resetsIn = payload.Error.At, payload.Error.In
+		if failure.resetsIn == 0 && payload.Error.RetryAfter > 0 {
+			failure.resetsIn = payload.Error.RetryAfter
+		}
+		if isBenignCodexWSLimitError(payload.Error.Code, payload.Error.Message) || isBenignCodexWSLimitError(payload.Error.Type, "") {
+			failure.benign = true
+		} else if codexStreamQuotaCode(payload.Error.Code) || codexStreamQuotaCode(payload.Error.Type) || codexStreamQuotaCode(payload.Error.Message) {
+			failure.exhausted = true
+		}
+	}
+	if !failure.benign && isBenignCodexWSLimitError("", msg) {
+		failure.benign = true
+	}
+	return failure
 }
 
 func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Request) {
 	ctx := r.Context()
 	authPref := ""
-	if s.Pool.CodexOAuthDisabled() {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get(HeaderAuth)), "oauth") {
+		authPref = "oauth"
+	} else if s.Pool.CodexOAuthDisabled() {
 		authPref = "apikey"
 	}
 	candidates, err := s.Pool.CodexCandidatesForTier("", authPref, TierPrimary)
@@ -176,6 +210,12 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 			// Third-party relays are served over HTTP SSE fallback.
 			continue
 		}
+		if cand.AuthMode == codex.AuthModeAPIKey {
+			if s.Pool.codexCreditBlocked(cand.Account, true, creditReservePrimaryUSD) {
+				lastCode, lastErr = http.StatusTooManyRequests, ErrAPIKeyCreditsExhausted
+				continue
+			}
+		}
 		if cand.AuthMode == codex.AuthModeChatGPT {
 			if s.Pool.CodexOAuthDisabled() || s.Pool.isCodexBenched(cand.ID, s.Pool.now()) || s.Pool.codexQuotaBlocked(cand.Account, true) {
 				continue
@@ -212,7 +252,7 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 		upHeaders := s.buildCodexWSUpstreamHeaders(r, cand, sessionOv)
 		conn, resp, dialErr := dialer.DialContext(ctx, wsURL, upHeaders)
 		if dialErr != nil && resp != nil && resp.StatusCode == http.StatusUnauthorized && cand.AuthMode == codex.AuthModeChatGPT && !requestCanceled(ctx, dialErr) {
-			_, _ = readWSHandshakeError(resp)
+			_ = readWSHandshakeError(resp)
 			if refErr := s.Pool.EnsureCodexToken(ctx, &cand, true); refErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, true) {
 				attemptStart = s.Pool.now()
 				upHeaders = s.buildCodexWSUpstreamHeaders(r, cand, sessionOv)
@@ -223,23 +263,24 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 			if requestCanceled(ctx, dialErr) {
 				return
 			}
-			code, msg := readWSHandshakeError(resp)
+			failure := readWSHandshakeError(resp)
 			if resp == nil {
 				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Codex websocket connection failed")
 				return
 			}
+			code, msg := failure.status, failure.Error()
 			if code == http.StatusUpgradeRequired || code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
 				wsDenied = true
-				lastCode, lastErr = code, errors.New(msg)
+				lastCode, lastErr = code, failure
 				continue
 			}
 			if code == http.StatusTooManyRequests {
 				w.upstream429++
 			}
 			if shouldFailoverStatus(code, msg) {
-				s.coolCodexCandidateAt(cand, code, errors.New(msg), attemptStart)
+				s.coolCodexCandidateAt(cand, code, failure, attemptStart)
 			}
-			lastCode, lastErr = code, errors.New(msg)
+			lastCode, lastErr = code, failure
 			continue
 		}
 
@@ -373,27 +414,51 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 	defer cancel()
 
 	var (
-		downWriteMu sync.Mutex
-		upWriteMu   sync.Mutex
-		turnMu      sync.Mutex
-		releaseTurn func()
-		turnStart   time.Time
-		ovCopy      = ov
+		downWriteMu      sync.Mutex
+		upWriteMu        sync.Mutex
+		turnMu           sync.Mutex
+		releaseTurn      func()
+		activeCreditRes  *creditReservation
+		creditTurnActive bool
+		turnStart        time.Time
+		ovCopy           = ov
 	)
 
 	releaseActiveTurn := func() time.Time {
 		turnMu.Lock()
 		rel := releaseTurn
+		res := activeCreditRes
 		started := turnStart
 		releaseTurn = nil
+		activeCreditRes = nil
+		creditTurnActive = false
 		turnStart = time.Time{}
 		turnMu.Unlock()
 		if rel != nil {
 			rel()
 		}
+		if res != nil {
+			res.Release()
+		}
 		return started
 	}
 	defer releaseActiveTurn()
+
+	completeActiveCreditTurn := func(usage *ChatCompletionUsage) {
+		if cand.AuthMode != codex.AuthModeAPIKey {
+			return
+		}
+		turnMu.Lock()
+		active := creditTurnActive
+		res := activeCreditRes
+		creditTurnActive = false
+		activeCreditRes = nil
+		turnMu.Unlock()
+		if !active {
+			return
+		}
+		s.completeAPIKeyTokenUsage(res, cand.Account, DefaultCodexModel, usage)
+	}
 
 	closeBoth := func() {
 		cancel()
@@ -439,7 +504,23 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 				normalized, isCreate := s.normalizeCodexWSCreatePayload(payload, cand, &ovCopy)
 				if isCreate {
 					releaseActiveTurn()
-					if cand.AuthMode == codex.AuthModeChatGPT {
+					if cand.AuthMode == codex.AuthModeAPIKey {
+						reserveUSD := creditReserveForRequest(DefaultCodexModel, TierPrimary, normalized)
+						res, ok := s.Pool.reserveAPIKeyCredit(cand.Account, reserveUSD, true)
+						if !ok {
+							errFrame := []byte(`{"type":"error","error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"API key credit balance is exhausted or at its safety floor"}}`)
+							downWriteMu.Lock()
+							_ = downConn.WriteMessage(websocket.TextMessage, errFrame)
+							_ = downConn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+							downWriteMu.Unlock()
+							return
+						}
+						turnMu.Lock()
+						activeCreditRes = res
+						creditTurnActive = true
+						turnStart = s.Pool.now()
+						turnMu.Unlock()
+					} else if cand.AuthMode == codex.AuthModeChatGPT {
 						rel, slotErr := s.Pool.acquireCodexSeatSlot(proxyCtx, cand.ID, false, s.sleep)
 						if slotErr != nil {
 							return
@@ -470,17 +551,16 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 			if err != nil {
 				return
 			}
-			retire := msgType == websocket.TextMessage && s.observeCodexWSServerFrame(payload, cand, releaseActiveTurn)
+			retire := msgType == websocket.TextMessage && s.observeCodexWSServerFrame(payload, cand, releaseActiveTurn, completeActiveCreditTurn)
 			downWriteMu.Lock()
 			writeErr := downConn.WriteMessage(msgType, payload)
-			downWriteMu.Unlock()
-			if writeErr != nil {
-				return
-			}
-			if retire {
-				// This socket is bound to the denied seat. Deliver the error
-				// exactly once, then let the next turn select a new seat.
+			if writeErr == nil && retire {
+				// This socket is bound to the denied or closed seat. Deliver the
+				// terminal frame once, then let the next turn select cleanly.
 				_ = downConn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+			}
+			downWriteMu.Unlock()
+			if writeErr != nil || retire {
 				return
 			}
 		}
@@ -489,7 +569,12 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 	wg.Wait()
 }
 
-func (s *Server) observeCodexWSServerFrame(payload []byte, cand CodexCandidate, releaseActiveTurn func() time.Time) bool {
+func (s *Server) observeCodexWSServerFrame(
+	payload []byte,
+	cand CodexCandidate,
+	releaseActiveTurn func() time.Time,
+	completeActiveCreditTurn func(*ChatCompletionUsage),
+) bool {
 	var event map[string]any
 	if json.Unmarshal(payload, &event) != nil {
 		return false
@@ -501,6 +586,13 @@ func (s *Server) observeCodexWSServerFrame(payload []byte, cand CodexCandidate, 
 			s.Pool.observeCodexStreamHeadroom(cand, rem, true)
 		}
 	case "response.completed":
+		if cand.AuthMode == codex.AuthModeAPIKey {
+			var usage *ChatCompletionUsage
+			if response, ok := event["response"].(map[string]any); ok {
+				usage = parseResponsesUsage(response["usage"])
+			}
+			completeActiveCreditTurn(usage)
+		}
 		started := releaseActiveTurn()
 		if cand.AuthMode == codex.AuthModeChatGPT {
 			if started.IsZero() {
@@ -512,8 +604,13 @@ func (s *Server) observeCodexWSServerFrame(payload []byte, cand CodexCandidate, 
 		}
 	}
 	if codexFailureEvent(event, kind) {
+		failure := codexEventFailure(event, kind)
+		if cand.AuthMode == codex.AuthModeAPIKey && failure.usage != nil &&
+			(failure.usage.PromptTokens > 0 || failure.usage.CompletionTokens > 0 || failure.usage.TotalTokens > 0) {
+			completeActiveCreditTurn(failure.usage)
+		}
 		releaseActiveTurn()
-		return s.observeCodexStreamFailure(cand, codexEventFailure(event, kind))
+		return s.observeCodexStreamFailure(cand, failure)
 	}
 	return false
 }

@@ -745,7 +745,8 @@ func TestCreditsSummaryRawBurnAndExpiredBurnAndUnroundedRoutingAlignment(t *test
 	// Just above safety floor ($3.20 left -> $0.20 usable >= $0.15 background reserve):
 	// CodexCandidatesForTier(TierBackground) and RoutingSummary.Background must stay aligned.
 	uFloor := 6.80
-	if _, err := store.CalibrateCredit(acct1, codex.CreditCalibration{GrantUSD: &g10, UsedUSD: &uFloor, ResetMetered: false}, now); err != nil {
+	noCard := true
+	if _, err := store.CalibrateCredit(acct1, codex.CreditCalibration{GrantUSD: &g10, UsedUSD: &uFloor, ResetMetered: false, NoCardVerified: &noCard}, now); err != nil {
 		t.Fatal(err)
 	}
 	cands, err := pool.CodexCandidatesForTier("", "api_key", TierBackground)

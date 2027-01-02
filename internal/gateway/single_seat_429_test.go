@@ -21,24 +21,32 @@ import (
 
 func TestSingleWeeklySeatFirst429BenchesImmediatelyWithoutRetryLoop(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		retryAfter string
-		body       string
+		name        string
+		retryAfter  string
+		body        string
+		wantBenched bool
+		wantWait    time.Duration
 	}{
 		{
-			name:       "transient_rate_limit_no_retry_after",
-			retryAfter: "",
-			body:       `{"error":{"code":"rate_limit_exceeded","message":"Too many concurrent requests"}}`,
+			name:        "transient_rate_limit_no_retry_after",
+			retryAfter:  "",
+			body:        `{"error":{"code":"rate_limit_exceeded","message":"Too many concurrent requests"}}`,
+			wantBenched: false,
+			wantWait:    15 * time.Second,
 		},
 		{
-			name:       "transient_rate_limit_short_retry_after",
-			retryAfter: "30",
-			body:       `{"error":{"code":"too_many_requests","message":"Rate limit reached"}}`,
+			name:        "transient_rate_limit_short_retry_after",
+			retryAfter:  "30",
+			body:        `{"error":{"code":"too_many_requests","message":"Rate limit reached"}}`,
+			wantBenched: false,
+			wantWait:    30 * time.Second,
 		},
 		{
-			name:       "weekly_only_short_rpm_reset",
-			retryAfter: "",
-			body:       `{"error":{"type":"usage_limit_reached","resets_in_seconds":45,"message":"Burst limit reached"}}`,
+			name:        "weekly_only_short_rpm_reset",
+			retryAfter:  "",
+			body:        `{"error":{"type":"usage_limit_reached","resets_in_seconds":45,"message":"Burst limit reached"}}`,
+			wantBenched: true,
+			wantWait:    45 * time.Second,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -93,26 +101,36 @@ func TestSingleWeeklySeatFirst429BenchesImmediatelyWithoutRetryLoop(t *testing.T
 				t.Fatalf("upstream calls = %d, want 1 (zero retry loop on first 429)", calls)
 			}
 			until, benched := pool.CodexBenchedUntil(activeID)
-			if !benched || until.Sub(now) < 6*time.Hour {
-				t.Fatalf("bench = (%v, %t), want >= 6h from %v", until, benched, now)
+			if benched != tc.wantBenched {
+				t.Fatalf("benched = %t (until=%v), want %t", benched, until, tc.wantBenched)
 			}
-
-			// A follow-up request during the 6h bench must not hit upstream at all.
-			req2 := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
-			req2.RemoteAddr = "127.0.0.1:5000"
-			req2.Header.Set("Authorization", "Bearer tok-prolite")
-			rec2 := httptest.NewRecorder()
-			srv.ServeHTTP(rec2, req2)
-			if rec2.Code != http.StatusTooManyRequests || totalUpstream.Load() != 1 {
-				t.Fatalf("benched follow-up status=%d calls=%d, want 429 and 1 total call", rec2.Code, totalUpstream.Load())
-			}
-
-			routing, _, err := pool.RoutingSummary(srv.CodexHome, &srv.Stats)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if routing.OAuthCandidates != 0 {
-				t.Fatalf("while benched OAuthCandidates = %d, want 0", routing.OAuthCandidates)
+			if tc.wantBenched {
+				if until.Sub(now) != tc.wantWait {
+					t.Fatalf("bench duration = %v, want exact observed %v", until.Sub(now), tc.wantWait)
+				}
+				// A follow-up request during the observed bench must not hit upstream at all.
+				req2 := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`))
+				req2.RemoteAddr = "127.0.0.1:5000"
+				req2.Header.Set("Authorization", "Bearer tok-prolite")
+				rec2 := httptest.NewRecorder()
+				srv.ServeHTTP(rec2, req2)
+				if rec2.Code != http.StatusTooManyRequests || totalUpstream.Load() != 1 {
+					t.Fatalf("benched follow-up status=%d calls=%d, want 429 and 1 total call", rec2.Code, totalUpstream.Load())
+				}
+				routing, _, err := pool.RoutingSummary(srv.CodexHome, &srv.Stats)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if routing.OAuthCandidates != 0 {
+					t.Fatalf("while benched OAuthCandidates = %d, want 0", routing.OAuthCandidates)
+				}
+			} else {
+				if !pool.isCoolingDown(BackendCodex, activeID, now.Add(tc.wantWait-time.Second)) {
+					t.Fatalf("expected short cooldown active at +%v", tc.wantWait-time.Second)
+				}
+				if pool.isCoolingDown(BackendCodex, activeID, now.Add(tc.wantWait+time.Second)) {
+					t.Fatalf("expected short cooldown expired by +%v", tc.wantWait+time.Second)
+				}
 			}
 		})
 	}
@@ -214,9 +232,14 @@ func TestSingleSeatSSE429BenchesImmediatelyWithoutRetry(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("calls = %d, want 1 (zero retry loop on SSE 429)", calls.Load())
 	}
-	until, benched := pool.CodexBenchedUntil(activeID)
-	if !benched || until.Sub(now) < 6*time.Hour {
-		t.Fatalf("bench = (%v, %t), want >= 6h", until, benched)
+	if _, benched := pool.CodexBenchedUntil(activeID); benched {
+		t.Fatal("transient SSE rate_limit_exceeded unexpectedly benched seat")
+	}
+	if !pool.isCoolingDown(BackendCodex, activeID, now.Add(10*time.Second)) {
+		t.Fatal("expected short cooldown active on SSE transient 429")
+	}
+	if pool.isCoolingDown(BackendCodex, activeID, now.Add(20*time.Second)) {
+		t.Fatal("expected short cooldown expired after 15s backoff")
 	}
 }
 

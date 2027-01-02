@@ -6,7 +6,6 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -308,7 +307,8 @@ func TestHardPerSeatConcurrencyCapEnforcedEvenWithMultipleSeats(t *testing.T) {
 	}
 }
 
-// 3. Immediate >= 6h bench on first capacity / overloaded / 429 error with NO retry loop.
+// 3. Transient capacity/429 errors use short cooldown + failover (never 6h bench),
+// while explicit exhaustion benches strictly to observed reset (or bounded unknown-reset window).
 func TestImmediate6hBenchOnFirstCapacityOverloadedOr429(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -340,7 +340,7 @@ func TestImmediate6hBenchOnFirstCapacityOverloadedOr429(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
 			var seatACalls, seatBCalls atomic.Int32
-			srv, pool, _ := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+			srv, pool, store := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") == "Bearer tok-a" {
 					seatACalls.Add(1)
 					if tc.sseBody != "" {
@@ -371,41 +371,77 @@ func TestImmediate6hBenchOnFirstCapacityOverloadedOr429(t *testing.T) {
 			if seatACalls.Load() != 1 || seatBCalls.Load() != 1 {
 				t.Fatalf("calls = (seatA=%d, seatB=%d), want (1, 1) with zero retry loop on seatA", seatACalls.Load(), seatBCalls.Load())
 			}
-			until, benched := pool.CodexBenchedUntil("seat-a")
-			if !benched || until.Sub(now) < 6*time.Hour {
-				t.Fatalf("seat-a bench = (%v, %t), want >= 6h", until, benched)
+			if until, benched := pool.CodexBenchedUntil("seat-a"); benched {
+				t.Fatalf("transient %s must NOT bench seat-a, got bench until %v", tc.name, until)
 			}
-
-			// Even 5h59m later (and after a late MarkHealthy), seat-a remains excluded!
-			now = now.Add(5*time.Hour + 59*time.Minute)
-			pool.MarkHealthy(BackendCodex, "seat-a")
-			cands, err := pool.CodexCandidatesForTier("", "oauth", TierPrimary)
-			if err != nil {
-				t.Fatal(err)
+			if !pool.isCodexTransientRateLimited("seat-a", now.Add(10*time.Second)) {
+				t.Fatalf("transient %s should apply short cooldown at +10s", tc.name)
 			}
-			for _, c := range cands {
-				if c.ID == "seat-a" {
-					t.Fatal("benched seat-a re-entered candidates before 6h elapsed")
-				}
+			if pool.isCodexTransientRateLimited("seat-a", now.Add(65*time.Second)) {
+				t.Fatalf("transient %s short cooldown should expire within 65s", tc.name)
 			}
-
-			// At 6h01m, seat-a unbenches cleanly.
-			now = now.Add(2 * time.Minute)
-			cands, err = pool.CodexCandidatesForTier("", "oauth", TierPrimary)
-			if err != nil {
-				t.Fatal(err)
-			}
-			foundA := false
-			for _, c := range cands {
-				if c.ID == "seat-a" {
-					foundA = true
-				}
-			}
-			if !foundA {
-				t.Fatal("seat-a did not unbench after 6h")
+			if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusFull {
+				t.Fatalf("transient %s must not disable OAuth pool, got %q", tc.name, status)
 			}
 		})
 	}
+
+	t.Run("explicit_exhaustion_observed_reset_benches_without_inventing_6h", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+		srv, pool, _ := setupTwoSeatAntiClusteringServer(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "Bearer tok-a" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"code":"usage_limit_reached","message":"Usage limit reached","resets_in_seconds":7200}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, completedCodexTestStream)
+		})
+		pool.UpdateCodexSeatHeadroom("seat-a", 90, true)
+		pool.UpdateCodexSeatHeadroom("seat-b", 70, true)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(HeaderAuth, "oauth")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		until, benched := pool.CodexBenchedUntil("seat-a")
+		if !benched || until.Sub(now) != 2*time.Hour {
+			t.Fatalf("seat-a bench = (%v, %t), want exact 2h observed reset", until.Sub(now), benched)
+		}
+
+		// Stale MarkHealthy must not prematurely unbench before observed reset.
+		now = now.Add(time.Hour + 59*time.Minute)
+		pool.MarkHealthy(BackendCodex, "seat-a")
+		cands, err := pool.CodexCandidatesForTier("", "oauth", TierPrimary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cands {
+			if c.ID == "seat-a" {
+				t.Fatal("benched seat-a re-entered candidates before observed reset elapsed")
+			}
+		}
+
+		// At 2h01m, seat-a unbenches cleanly.
+		now = now.Add(2 * time.Minute)
+		cands, err = pool.CodexCandidatesForTier("", "oauth", TierPrimary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundA := false
+		for _, c := range cands {
+			if c.ID == "seat-a" {
+				foundA = true
+			}
+		}
+		if !foundA {
+			t.Fatal("seat-a did not unbench after observed reset")
+		}
+	})
 }
 
 // 4. Zero background polling & zero OpenAI Codex traffic when Codex OAuth pool is disabled.
@@ -802,7 +838,7 @@ func TestPoolStateAtomicPersistenceAndReloadAcrossRestart(t *testing.T) {
 		mu.Unlock()
 		if r.Header.Get("Authorization") == "Bearer tok-a" && failSeatA.Load() {
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}`)
+			_, _ = io.WriteString(w, `{"error":{"code":"usage_limit_reached","message":"Usage limit reached","resets_in_seconds":21600}}`)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -976,7 +1012,12 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 
 		// Two in-flight requests per seat may all fail before the bench takes effect.
 		for _, id := range []string{"seat-a", "seat-b", "seat-a", "seat-b"} {
-			srv.coolCodexCandidate(CodexCandidate{ID: id, AuthMode: codex.AuthModeChatGPT}, 429, errors.New("rate_limit_exceeded"))
+			srv.coolCodexCandidate(CodexCandidate{ID: id, AuthMode: codex.AuthModeChatGPT}, 429, &codexFailure{
+				status:    429,
+				exhausted: true,
+				resetsIn:  21600,
+				message:   "usage_limit_reached: Usage limit reached",
+			})
 		}
 		if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusFull {
 			t.Fatalf("two seats disabled the pool: %s", status)
@@ -996,13 +1037,35 @@ func TestGatewayCircuitBreakerTripsOAuthGateOn429StormAnd401BanWave(t *testing.T
 		}
 	})
 
+	t.Run("transient_429_storm_never_disables_pool", func(t *testing.T) {
+		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
+		srv, pool, store := setupThreeSeat(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}`)
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(HeaderAuth, "oauth")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusFull {
+			t.Fatalf("transient 429 storm disabled pool: %q, want full", status)
+		}
+		for _, id := range []string{"seat-a", "seat-b", "seat-c"} {
+			if until, benched := pool.CodexBenchedUntil(id); benched {
+				t.Fatalf("transient 429 must not bench %s (until %v)", id, until)
+			}
+		}
+	})
+
 	t.Run("429_storm_trips_gate_to_disabled", func(t *testing.T) {
 		now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
 		var calls atomic.Int32
 		srv, _, store := setupThreeSeat(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}`)
+			_, _ = io.WriteString(w, `{"error":{"code":"usage_limit_reached","message":"Usage limit reached"}}`)
 		})
 
 		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))

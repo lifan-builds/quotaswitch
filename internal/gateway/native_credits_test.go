@@ -1058,6 +1058,7 @@ func TestZeroFloorOfficialCreditsAndSubscriptionFirstAutoFallback(t *testing.T) 
 		t.Fatal(err)
 	}
 	zero := 0.0
+	noCard := true
 	for _, tc := range []struct {
 		acct       codex.StoredAccount
 		grant, rem float64
@@ -1071,6 +1072,7 @@ func TestZeroFloorOfficialCreditsAndSubscriptionFirstAutoFallback(t *testing.T) 
 			GrantUSD:       &g,
 			RemainingUSD:   &r,
 			SafetyFloorUSD: &zero,
+			NoCardVerified: &noCard,
 			ResetMetered:   true,
 		}, now); err != nil {
 			t.Fatal(err)

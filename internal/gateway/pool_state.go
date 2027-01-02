@@ -27,8 +27,10 @@ type persistedSessionAffinity struct {
 }
 
 type codexBenchInfo struct {
-	At    time.Time `json:"at"`
-	Owner string    `json:"owner,omitempty"`
+	At              time.Time `json:"at"`
+	Owner           string    `json:"owner,omitempty"`
+	ResetKnown      bool      `json:"reset_known,omitempty"`
+	ExpectedResetAt time.Time `json:"expected_reset_at,omitempty"`
 	// A changed login or workspace bypasses the sampler backoff.
 	probeOwner             string
 	probeChange, nextProbe time.Time

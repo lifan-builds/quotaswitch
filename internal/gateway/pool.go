@@ -28,7 +28,9 @@ const (
 	seatZeroHeadroomTTL              = 5 * time.Minute
 	defaultCodexMaxConcurrency       = 2
 	maxCodexMaxConcurrency           = 3
-	minCodexCapacityBench            = 6 * time.Hour
+	unknownResetBenchDuration        = 30 * time.Minute
+	unknownResetRecheckInterval      = 5 * time.Minute
+	maxTransientRetryAfter           = 5 * time.Minute
 	envCodexMaxConcurrency           = "QUOTASWITCH_CODEX_MAX_CONCURRENCY"
 	defaultCodexSeatDispatchInterval = 350 * time.Millisecond
 	maxCodexSeatDispatchInterval     = 2 * time.Second
@@ -339,21 +341,29 @@ func (p *Pool) codexSeatConcurrencyLimit() int {
 	return limit
 }
 
-// MarkCodexBenched hard-benches a Codex OAuth seat for at least 6h so no
-// further requests or retries hit that seat until the bench expires.
+// MarkCodexBenched benches a Codex OAuth seat for duration d (defaulting to
+// unknownResetBenchDuration when d <= 0) without inventing a 6-hour ban.
 func (p *Pool) MarkCodexBenched(id string, d time.Duration) {
-	p.markCodexBenched(id, d, "")
+	p.markCodexBenchedWithReset(id, d, "", d > 0, time.Time{})
 }
 
 func (p *Pool) markCodexBenched(id string, d time.Duration, owner string) {
+	p.markCodexBenchedWithReset(id, d, owner, d > 0, time.Time{})
+}
+
+func (p *Pool) markCodexBenchedWithReset(id string, d time.Duration, owner string, resetKnown bool, expectedResetAt time.Time) {
 	if p == nil || id == "" {
 		return
 	}
-	if d < minCodexCapacityBench {
-		d = minCodexCapacityBench
+	if d <= 0 {
+		d = unknownResetBenchDuration
+		resetKnown = false
 	}
 	now := p.now()
 	until := now.Add(d)
+	if resetKnown && expectedResetAt.IsZero() {
+		expectedResetAt = until
+	}
 	p.mu.Lock()
 	if p.benchedUntil == nil {
 		p.benchedUntil = make(map[string]time.Time)
@@ -361,7 +371,12 @@ func (p *Pool) markCodexBenched(id string, d time.Duration, owner string) {
 	if p.benchInfo == nil {
 		p.benchInfo = make(map[string]codexBenchInfo)
 	}
-	p.benchInfo[id] = codexBenchInfo{At: now.UTC(), Owner: owner}
+	p.benchInfo[id] = codexBenchInfo{
+		At:              now.UTC(),
+		Owner:           owner,
+		ResetKnown:      resetKnown,
+		ExpectedResetAt: expectedResetAt.UTC(),
+	}
 	if until.After(p.benchedUntil[id]) {
 		p.benchedUntil[id] = until
 	}
@@ -377,6 +392,75 @@ func (p *Pool) markCodexBenched(id string, d time.Duration, owner string) {
 	}
 	p.mu.Unlock()
 	_ = p.persistCodexPoolState()
+}
+
+// transientThrottleCooldown computes a short cooldown for transient 429/TPM/RPM
+// throttling: honors explicit Retry-After (seconds or HTTP-date) clamped to
+// maxTransientRetryAfter, otherwise uses progressive 15s -> 30s -> 60s backoff.
+func (p *Pool) transientThrottleCooldown(id string, now time.Time, err error) time.Duration {
+	if explicitWait, ok := codexExplicitRetryWait(now, err); ok && explicitWait > 0 {
+		if explicitWait > maxTransientRetryAfter {
+			return maxTransientRetryAfter
+		}
+		if explicitWait < time.Second {
+			return time.Second
+		}
+		return explicitWait
+	}
+	steps := [...]time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second}
+	if p == nil || id == "" {
+		return steps[0]
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.seatPacers == nil {
+		p.seatPacers = make(map[string]*codexSeatPacer)
+	}
+	pacer := p.seatPacers[id]
+	if pacer == nil {
+		pacer = &codexSeatPacer{}
+		p.seatPacers[id] = pacer
+	}
+	if pacer.lastRateLimitAt.IsZero() || now.Sub(pacer.lastRateLimitAt) > 5*time.Minute {
+		pacer.consecutive429 = 0
+	}
+	pacer.consecutive429++
+	pacer.lastRateLimitAt = now
+	idx := min(max(0, pacer.consecutive429-1), len(steps)-1)
+	return steps[idx]
+}
+
+// recordCodexShortCooldown applies a short transient rate-limit cooldown to a
+// Codex OAuth seat without benching it, zeroing its headroom, or disabling the pool.
+func (p *Pool) recordCodexShortCooldown(id string, now time.Time, err error) time.Duration {
+	if p == nil || id == "" {
+		return 0
+	}
+	d := p.transientThrottleCooldown(id, now, err)
+	until := now.Add(d)
+	p.mu.Lock()
+	if p.rateLimitUntil == nil {
+		p.rateLimitUntil = make(map[string]time.Time)
+	}
+	key := p.cooldownKey(BackendCodex, id)
+	if until.After(p.rateLimitUntil[key]) {
+		p.rateLimitUntil[key] = until
+	}
+	if p.seatPacers == nil {
+		p.seatPacers = make(map[string]*codexSeatPacer)
+	}
+	pacer := p.seatPacers[id]
+	if pacer == nil {
+		pacer = &codexSeatPacer{}
+		p.seatPacers[id] = pacer
+	}
+	pacer.consecutiveOK = 0
+	pacer.lastRateLimitAt = now
+	if until.After(pacer.paceUntil) {
+		pacer.paceUntil = until
+	}
+	p.mu.Unlock()
+	return d
 }
 
 func (p *Pool) CodexBenchedUntil(id string) (time.Time, bool) {
@@ -1610,7 +1694,7 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 				continue
 			}
 			entry, _ := ledger.Lookup(acct)
-			if entry.Exhausted || entry.GrantUSD <= 0 {
+			if entry.Exhausted || entry.GrantUSD <= 0 || !entry.OfficialFreeCreditAllowed(acct, now) {
 				exhaustedAPICount++
 				continue
 			}
@@ -1707,30 +1791,26 @@ func (p *Pool) codexCandidatesForRequest(accountFilter, normAuth, tier string, m
 	sortReadySeats(ready, apiFirst || strings.EqualFold(strings.TrimSpace(tier), TierBackground))
 
 	out := make([]CodexCandidate, 0, len(readyAPI)+len(readyRelay)+len(ready)+len(rateLimitedOAuth)+len(coolingAPI)+len(coolingRelay)+len(coolingOAuth))
-	appendOAuth := func() {
+	appendReadyOAuth := func() {
 		for _, rank := range ready {
 			out = append(out, buildCodexCandidate(data.Accounts[rank.index], rank.active))
 		}
-		if !apiFirst {
-			out = append(out, rateLimitedOAuth...)
-		}
 	}
 	if !apiFirst {
-		appendOAuth()
-	}
-	out = append(out, readyAPI...)
-
-	if apiFirst {
-		appendOAuth()
-		out = append(out, rateLimitedOAuth...)
+		appendReadyOAuth()
+		out = append(out, readyAPI...)
 		out = append(out, readyRelay...)
-		out = append(out, coolingAPI...)
+		out = append(out, rateLimitedOAuth...)
 		out = append(out, coolingOAuth...)
+		out = append(out, coolingAPI...)
 		out = append(out, coolingRelay...)
 	} else {
+		out = append(out, readyAPI...)
+		appendReadyOAuth()
 		out = append(out, readyRelay...)
-		out = append(out, coolingOAuth...)
 		out = append(out, coolingAPI...)
+		out = append(out, rateLimitedOAuth...)
+		out = append(out, coolingOAuth...)
 		out = append(out, coolingRelay...)
 	}
 	if len(out) == 0 {
@@ -2074,6 +2154,7 @@ func (p *Pool) hasMatchingCodexAPIKey(filter, authPref string) bool {
 	if err != nil {
 		return false
 	}
+	ledger, _, ledgerErr := p.snapshotCreditState()
 	now := p.now()
 	for _, acct := range data.Accounts {
 		if acct.AuthMode != codex.AuthModeAPIKey {
@@ -2084,6 +2165,15 @@ func (p *Pool) hasMatchingCodexAPIKey(filter, authPref string) bool {
 		}
 		if acct.SubscriptionExpiresAt != nil && !acct.SubscriptionExpiresAt.After(now) {
 			continue
+		}
+		if !acct.IsRelay() {
+			if ledgerErr != nil || acct.SubscriptionExpiresAt == nil {
+				continue
+			}
+			entry, _ := ledger.Lookup(acct)
+			if entry.Exhausted || entry.GrantUSD <= 0 || !entry.OfficialFreeCreditAllowed(acct, now) {
+				continue
+			}
 		}
 		if matchesAccountFilter(acct, filter) {
 			return true

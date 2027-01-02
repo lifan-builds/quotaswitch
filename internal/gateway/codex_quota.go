@@ -127,11 +127,16 @@ func benchOwner(acct codex.StoredAccount) string {
 	return acct.SeatDigest()
 }
 
-// A routine token refresh is not a new login. Probe only after a sign-in,
-// activation or workspace change, using the access token without refreshing.
-// A stale result must not lift a newer denial or a different seat's bench.
+// recheckCodexBench probes a benched seat when its login/workspace changed,
+// when its observed reset time has passed, or on a bounded recheck interval
+// when the reset time was unknown. Admin downgrade/ban_wave gates are never
+// bypassed, and stale samples never lift a newer denial.
 func (p *Pool) recheckCodexBench(ctx context.Context, client *codex.UsageClient, acct codex.StoredAccount) {
 	now := p.now()
+	gate, gateStatus := p.CodexOAuthGate()
+	if gateStatus == codex.OAuthPoolStatusDisabled && !gate.IsQuotaResetLock() {
+		return
+	}
 	owner := benchOwner(acct)
 	p.mu.Lock()
 	bench := p.benchInfo[acct.ID]
@@ -142,14 +147,26 @@ func (p *Pool) recheckCodexBench(ctx context.Context, client *codex.UsageClient,
 	if acct.LastUsedAt != nil && acct.LastUsedAt.After(changed) {
 		changed = *acct.LastUsedAt
 	}
-	unchanged := !changed.After(bench.At) && (bench.Owner == "" || bench.Owner == owner)
-	if unchanged || (bench.probeOwner == owner && bench.probeChange.Equal(changed) && now.Before(bench.nextProbe)) {
+	identityChanged := changed.After(bench.At) || (bench.Owner != "" && bench.Owner != owner)
+	resetDue := !bench.ExpectedResetAt.IsZero() && !now.Before(bench.ExpectedResetAt)
+	if !resetDue {
+		if e, ok := p.seatHeadroom[p.cooldownKey(BackendCodex, acct.ID)]; ok && !e.fiveHourResetAt.IsZero() && !now.Before(e.fiveHourResetAt) && e.fiveHourResetAt.After(bench.At) {
+			resetDue = true
+		}
+	}
+	unknownDue := !bench.ResetKnown && !bench.At.IsZero() && now.Sub(bench.At) >= unknownResetRecheckInterval
+	if !identityChanged && !resetDue && !unknownDue {
 		p.mu.Unlock()
 		return
 	}
-	bench.probeChange, bench.probeOwner, bench.nextProbe = changed, owner, now.Add(5*time.Minute)
-	p.benchInfo[acct.ID] = bench
-	p.mu.Unlock()
+	if !now.Before(bench.nextProbe) || (identityChanged && (bench.probeOwner != owner || !bench.probeChange.Equal(changed))) {
+		bench.probeChange, bench.probeOwner, bench.nextProbe = changed, owner, now.Add(unknownResetRecheckInterval)
+		p.benchInfo[acct.ID] = bench
+		p.mu.Unlock()
+	} else {
+		p.mu.Unlock()
+		return
+	}
 	q, err := client.FetchUsage(ctx, nil, acct, true)
 	if err != nil || ctx.Err() != nil || q.UpdatedAt.Before(changed) || !q.UpdatedAt.After(bench.At) ||
 		q.IncludedLimitReached || q.WeeklyResetPending || q.MinRemainingPercent() <= CodexSessionReservePct {

@@ -85,7 +85,8 @@ func TestThreeTierPoolOrderAndFloors(t *testing.T) {
 
 	grant10 := 10.0
 	used4 := 4.0
-	if _, err := store.CalibrateCredit(data.Accounts[1], codex.CreditCalibration{GrantUSD: &grant10, UsedUSD: &used4, ResetMetered: true}, now); err != nil {
+	noCard := true
+	if _, err := store.CalibrateCredit(data.Accounts[1], codex.CreditCalibration{GrantUSD: &grant10, UsedUSD: &used4, NoCardVerified: &noCard, ResetMetered: true}, now); err != nil {
 		t.Fatal(err)
 	}
 	// relay-zero has $0.25 left with default $0 floor -> usable!

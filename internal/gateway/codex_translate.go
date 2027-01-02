@@ -15,6 +15,7 @@ import (
 )
 
 type codexFailure struct {
+	benign             bool
 	exhausted          bool
 	status             int
 	retryable          bool
@@ -85,6 +86,20 @@ func codexFailureEvent(event map[string]any, kind string) bool {
 	return false
 }
 
+func isBenignCodexWSLimitError(code, msg string) bool {
+	for _, s := range []string{code, msg} {
+		lower := strings.ToLower(strings.TrimSpace(s))
+		if lower == "" {
+			continue
+		}
+		if strings.Contains(lower, "websocket_connection_limit_reached") ||
+			strings.Contains(lower, "websocket connection limit") {
+			return true
+		}
+	}
+	return false
+}
+
 func codexStreamQuotaCode(code string) bool {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "usage_limit_exceeded", "usage_limit_reached", "usagelimitexceeded", "quota_exceeded", "quota_exhausted":
@@ -119,18 +134,26 @@ func codexEventFailure(ev map[string]any, evType string) *codexFailure {
 	if code == "" {
 		code, _ = details["reason"].(string)
 	}
-	if kind, _ := details["type"].(string); codexStreamQuotaCode(kind) || (code == "" && isCodexQuotaLimitError(0, kind)) {
+	if kind, _ := details["type"].(string); codexStreamQuotaCode(kind) || isBenignCodexWSLimitError(kind, "") || (code == "" && isCodexQuotaLimitError(0, kind)) {
 		code = kind
 	}
-	exhausted := codexStreamQuotaCode(code) || codexStreamQuotaCode(message) ||
-		strings.HasPrefix(strings.ToLower(message), "quota exceeded") ||
-		strings.HasPrefix(strings.ToLower(message), "usage limit reached")
 	if message == "" {
 		message = "Codex upstream " + evType
 	}
 	if code != "" {
 		message = code + ": " + message
 	}
+	if isBenignCodexWSLimitError(code, message) {
+		return &codexFailure{
+			benign:  true,
+			status:  0,
+			message: message,
+			usage:   parseResponsesUsage(rawUsage),
+		}
+	}
+	exhausted := codexStreamQuotaCode(code) || codexStreamQuotaCode(message) ||
+		strings.HasPrefix(strings.ToLower(message), "quota exceeded") ||
+		strings.HasPrefix(strings.ToLower(message), "usage limit reached")
 	status := http.StatusBadGateway
 	lower := strings.ToLower(code)
 	lowerMessage := strings.ToLower(message)
@@ -152,13 +175,23 @@ func codexEventFailure(ev map[string]any, evType string) *codexFailure {
 	}
 	resetsAt, _ := details["resets_at"].(float64)
 	resetsIn, _ := details["resets_in_seconds"].(float64)
+	var retryAfter string
+	if ra, ok := details["retry_after"].(string); ok {
+		retryAfter = strings.TrimSpace(ra)
+	} else if raNum, ok := details["retry_after"].(float64); ok && raNum > 0 && resetsIn == 0 {
+		resetsIn = raNum
+	} else if raNum, ok := details["retry_after_seconds"].(float64); ok && raNum > 0 && resetsIn == 0 {
+		resetsIn = raNum
+	}
 	return &codexFailure{
-		exhausted: exhausted,
-		resetsAt:  resetsAt, resetsIn: resetsIn,
-		status:    status,
-		retryable: !historyError && evType != "response.incomplete" && (shouldFailoverStatus(status, message) || isUnsupportedModelError(status, message)),
-		message:   message,
-		usage:     parseResponsesUsage(rawUsage),
+		exhausted:  exhausted,
+		retryAfter: retryAfter,
+		resetsAt:   resetsAt,
+		resetsIn:   resetsIn,
+		status:     status,
+		retryable:  !historyError && evType != "response.incomplete" && (shouldFailoverStatus(status, message) || isUnsupportedModelError(status, message)),
+		message:    message,
+		usage:      parseResponsesUsage(rawUsage),
 	}
 }
 

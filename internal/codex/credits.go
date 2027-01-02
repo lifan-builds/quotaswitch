@@ -30,6 +30,9 @@ const (
 	// API-key credit org so metering drift and concurrent in-flight calls never
 	// cross past free grants into paid out-of-pocket overage.
 	CreditSafetyFloorUSD = 3.00
+	// CreditNoCardProofTTL is the maximum age of an explicit verified-no-card
+	// attestation before an official OpenAI API org fails closed.
+	CreditNoCardProofTTL = 7 * 24 * time.Hour
 )
 
 var creditLedgerMu sync.Mutex
@@ -80,6 +83,9 @@ type CreditEntry struct {
 	Images               int64      `json:"images,omitempty"`
 	AudioChars           int64      `json:"audio_chars,omitempty"`
 	Exhausted            bool       `json:"exhausted,omitempty"`
+	CardOnFile           bool       `json:"card_on_file,omitempty"`
+	NoCardVerified       bool       `json:"no_card_verified,omitempty"`
+	NoCardVerifiedAt     *time.Time `json:"no_card_verified_at,omitempty"`
 	LastModel            string     `json:"last_model,omitempty"`
 	LastSyncedAt         *time.Time `json:"last_synced_at,omitempty"`
 	UpdatedAt            time.Time  `json:"updated_at"`
@@ -104,7 +110,26 @@ type CreditCalibration struct {
 	RemainingUSD   *float64
 	ResetMetered   bool
 	Exhausted      *bool
+	CardOnFile     *bool
+	NoCardVerified *bool
 	Synced         bool
+}
+
+// OfficialFreeCreditAllowed reports whether an API-key account may spend
+// automated gateway traffic. Third-party relays are explicitly distinguished;
+// official OpenAI API orgs fail closed unless CardOnFile is false and a fresh
+// NoCardVerified proof within CreditNoCardProofTTL is recorded.
+func (e CreditEntry) OfficialFreeCreditAllowed(acct StoredAccount, now time.Time) bool {
+	if acct.IsRelay() {
+		return true
+	}
+	if e.CardOnFile || !e.NoCardVerified || e.NoCardVerifiedAt == nil {
+		return false
+	}
+	if e.NoCardVerifiedAt.After(now.Add(time.Minute)) {
+		return false
+	}
+	return now.Sub(*e.NoCardVerifiedAt) <= CreditNoCardProofTTL
 }
 
 func (e CreditEntry) UsedUSD() float64 {
@@ -145,10 +170,18 @@ func (e CreditEntry) SafetyFloorUSD() float64 {
 
 // EffectiveSafetyFloorUSD returns the configured stop floor when set,
 // defaulting to CreditSafetyFloorUSD ($3.00) on official OpenAI API accounts
-// and $0.00 on relays.
+// and $0.00 on relays. Paid-card or unverified official accounts cannot drop
+// below CreditSafetyFloorForGrant.
 func (e CreditEntry) EffectiveSafetyFloorUSD(acct StoredAccount) float64 {
 	if e.GrantUSD <= 0 {
 		return 0
+	}
+	if !acct.IsRelay() && (e.CardOnFile || !e.NoCardVerified || e.NoCardVerifiedAt == nil) {
+		minFloor := CreditSafetyFloorForGrant(e.GrantUSD)
+		if e.CustomSafetyFloorUSD != nil && *e.CustomSafetyFloorUSD > minFloor {
+			return math.Min(e.GrantUSD, *e.CustomSafetyFloorUSD)
+		}
+		return minFloor
 	}
 	if e.CustomSafetyFloorUSD != nil {
 		return math.Min(e.GrantUSD, math.Max(0, *e.CustomSafetyFloorUSD))
@@ -490,12 +523,50 @@ func (s *Store) CalibrateCredit(acct StoredAccount, cal CreditCalibration, now t
 	if cal.GrantUSD != nil {
 		entry.GrantUSD = math.Max(0, *cal.GrantUSD)
 	}
+	if cal.CardOnFile != nil {
+		if acct.IsRelay() {
+			return CreditEntry{}, errors.New("card_on_file applies only to official OpenAI API accounts")
+		}
+		entry.CardOnFile = *cal.CardOnFile
+		if entry.CardOnFile {
+			entry.NoCardVerified = false
+			entry.NoCardVerifiedAt = nil
+		}
+	}
+	if cal.NoCardVerified != nil {
+		if acct.IsRelay() {
+			return CreditEntry{}, errors.New("no_card_verified applies only to official OpenAI API accounts")
+		}
+		if *cal.NoCardVerified {
+			if entry.CardOnFile {
+				return CreditEntry{}, errors.New("cannot verify no-card billing while card_on_file is true")
+			}
+			vts := now.UTC()
+			entry.NoCardVerified = true
+			entry.NoCardVerifiedAt = &vts
+		} else {
+			entry.NoCardVerified = false
+			entry.NoCardVerifiedAt = nil
+		}
+	}
 	if cal.SafetyFloorUSD != nil {
 		if *cal.SafetyFloorUSD < 0 {
 			return CreditEntry{}, errors.New("safety floor must be >= 0")
 		}
+		if !acct.IsRelay() && !entry.OfficialFreeCreditAllowed(acct, now) {
+			minFloor := CreditSafetyFloorForGrant(entry.GrantUSD)
+			if *cal.SafetyFloorUSD == 0 || (minFloor > 0 && *cal.SafetyFloorUSD < minFloor) {
+				return CreditEntry{}, errors.New("cannot set safety floor below default on paid-card or unverified official OpenAI API account")
+			}
+		}
 		v := *cal.SafetyFloorUSD
 		entry.CustomSafetyFloorUSD = &v
+	}
+	if !acct.IsRelay() && entry.CustomSafetyFloorUSD != nil && !entry.OfficialFreeCreditAllowed(acct, now) {
+		minFloor := CreditSafetyFloorForGrant(entry.GrantUSD)
+		if *entry.CustomSafetyFloorUSD == 0 || (minFloor > 0 && *entry.CustomSafetyFloorUSD < minFloor) {
+			entry.CustomSafetyFloorUSD = nil
+		}
 	}
 	if cal.ResetMetered {
 		entry.MeteredUSD = 0

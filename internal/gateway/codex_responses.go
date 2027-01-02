@@ -424,26 +424,6 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 	return false, lastStatus, lastErr
 }
 
-func (s *Server) isTransientCodexRateLimit(cand CodexCandidate, status int, err error) (time.Duration, bool) {
-	if cand.AuthMode == codex.AuthModeAPIKey || status != http.StatusTooManyRequests || err == nil {
-		return 0, false
-	}
-	now := s.Pool.now()
-	explicitWait, hasExplicit := codexExplicitRetryWait(now, err)
-	if !isCodexHardQuotaError(err) {
-		return explicitWait, true
-	}
-	// A weekly-only seat (e.g. self_serve_business_prolite) with known positive
-	// weekly headroom returning a <=60s reset is hitting a short-window RPM/burst
-	// limit, not exhausting its weekly quota.
-	if hasExplicit && explicitWait > 0 && explicitWait <= maxExplicitTransientWait {
-		if e, known := s.Pool.codexHeadroom(cand.Account); known && e.remainingPct > CodexSessionReservePct && e.hasFiveHour != nil && !*e.hasFiveHour {
-			return explicitWait, true
-		}
-	}
-	return 0, false
-}
-
 func (s *Server) coolCodexCandidate(cand CodexCandidate, status int, err error) (time.Duration, bool) {
 	return s.coolCodexCandidateAt(cand, status, err, s.Pool.now())
 }
@@ -453,6 +433,10 @@ func (s *Server) coolCodexCandidateAt(cand CodexCandidate, status int, err error
 }
 
 func (s *Server) coolCodexCandidateWithAuth(cand CodexCandidate, status int, err error, attemptStartedAt time.Time, recordAuthCircuit bool) (time.Duration, bool) {
+	if err != nil && isCodexBenignError(err) {
+		return 0, false
+	}
+	now := s.Pool.now()
 	if cand.AuthMode == codex.AuthModeAPIKey {
 		if status == http.StatusForbidden && cand.Account.IsRelay() {
 			// Relay permission failures are account-level and remain forbidden
@@ -461,49 +445,64 @@ func (s *Server) coolCodexCandidateWithAuth(cand CodexCandidate, status int, err
 			s.Pool.MarkCooldown(BackendCodex, cand.ID, 24*time.Hour)
 			return 0, false
 		}
-		var failure *codexFailure
-		if isQuotaHardExhausted(err.Error()) || (errors.As(err, &failure) && failure.exhausted) {
+		if isCodexTrueExhaustion(err) {
 			s.Pool.MarkAPIKeyExhausted(cand.Account)
 			s.Pool.MarkCooldown(BackendCodex, cand.ID, 6*time.Hour)
 			return 0, false
 		}
-	}
-	if cand.AuthMode != codex.AuthModeAPIKey {
-		benched := isCodexCapacityOrRateLimitError(status, err.Error())
-		if benched {
-			now := s.Pool.now()
-			benchDur := minCodexCapacityBench
-			if explicitWait, ok := codexExplicitRetryWait(now, err); ok && explicitWait > benchDur {
-				benchDur = explicitWait
-			}
-			s.Pool.markCodexBenched(cand.ID, benchDur, benchOwner(cand.Account))
-			if isCodexQuotaLimitError(status, err.Error()) {
-				entry := seatHeadroomEntry{retryAt: now.Add(benchDur)}
-				if cand.Account.ID != "" {
-					entry.owner = cand.Account.SeatDigest()
-				}
-				s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, entry)
-			}
-		}
-		if status == http.StatusTooManyRequests {
-			var explicitReset time.Time
-			if wait, ok := codexExplicitRetryWait(s.Pool.now(), err); ok && wait > 0 {
-				explicitReset = s.Pool.now().Add(wait)
-			}
-			if tripped, reason := s.Pool.recordCodexOAuthCircuitEventWithReset(codex.OAuthCircuitEvent429, cand.ID, status, err.Error(), explicitReset); tripped {
-				s.logf("codex_oauth_circuit_breaker tripped=true reason=%q", reason)
-			}
-		} else if recordAuthCircuit && status == http.StatusUnauthorized {
-			if tripped, reason := s.Pool.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent401, cand.ID, status, err.Error()); tripped {
-				s.logf("codex_oauth_circuit_breaker tripped=true reason=%q", reason)
-			}
-		}
-		if benched {
-			// Never retry on the benched seat.
+		if isCodexTransientThrottle(status, err) {
+			d := s.Pool.transientThrottleCooldown(cand.ID, now, err)
+			s.Pool.MarkCooldown(BackendCodex, cand.ID, d)
 			return 0, false
 		}
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, errMsg))
+		return 0, false
 	}
-	s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, err.Error()))
+	if isCodexTrueExhaustion(err) {
+		explicitWait, hasExplicit := codexExplicitRetryWait(now, err)
+		benchDur := unknownResetBenchDuration
+		var expectedReset time.Time
+		if hasExplicit && explicitWait > 0 {
+			benchDur = explicitWait
+			expectedReset = now.Add(explicitWait)
+		}
+		s.Pool.markCodexBenchedWithReset(cand.ID, benchDur, benchOwner(cand.Account), hasExplicit && explicitWait > 0, expectedReset)
+		entry := seatHeadroomEntry{retryAt: now.Add(benchDur)}
+		if cand.Account.ID != "" {
+			entry.owner = cand.Account.SeatDigest()
+		}
+		s.Pool.updateSeatHeadroom(BackendCodex, cand.ID, entry)
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		if tripped, reason := s.Pool.recordCodexOAuthCircuitEventWithReset(codex.OAuthCircuitEvent429, cand.ID, status, errMsg, expectedReset); tripped {
+			s.logf("codex_oauth_circuit_breaker tripped=true reason=%q", reason)
+		}
+		return 0, false
+	}
+	if isCodexTransientThrottle(status, err) {
+		s.Pool.recordCodexShortCooldown(cand.ID, now, err)
+		return 0, false
+	}
+	if recordAuthCircuit && status == http.StatusUnauthorized {
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		if tripped, reason := s.Pool.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent401, cand.ID, status, errMsg); tripped {
+			s.logf("codex_oauth_circuit_breaker tripped=true reason=%q", reason)
+		}
+	}
+	errMsg := ""
+	if err != nil {
+		errMsg = err.Error()
+	}
+	s.Pool.MarkCooldown(BackendCodex, cand.ID, cooldownForError(status, errMsg))
 	return 0, false
 }
 
@@ -638,6 +637,12 @@ func (s *Server) handleCodexResponsesPassthrough(w http.ResponseWriter, r *http.
 			}
 			complete, usage, explicit := streamResponsesJSONOutcome(dst, resp.Body)
 			meter.Flush()
+			if usage == nil && meter.usage != nil {
+				usage = meter.usage
+			}
+			if meter.failed {
+				complete = false
+			}
 			if count && (explicit || meter.completed) {
 				capture.oauthResponse = true
 			}
@@ -775,9 +780,14 @@ func writeCodexResponsesHeaders(w http.ResponseWriter, resp *http.Response, cand
 // Once the client owns the stream we can only change the next selection.
 // Record the denial before writing the terminal event (the client may disconnect).
 func (s *Server) observeCodexStreamFailure(cand CodexCandidate, failure *codexFailure) bool {
-	status := failure.status
-	if status == http.StatusTooManyRequests || isCodexCapacityOrRateLimitError(status, failure.Error()) {
-		s.coolCodexCandidate(cand, status, failure)
+	if failure == nil {
+		return false
+	}
+	if failure.benign {
+		return true
+	}
+	if isCodexTrueExhaustion(failure) || isCodexTransientThrottle(failure.status, failure) {
+		s.coolCodexCandidate(cand, failure.status, failure)
 		return true
 	}
 	return false
@@ -1090,21 +1100,72 @@ func (s *Server) doCodexResponsesRequestWithSession(incoming *http.Request, cand
 		}
 		msg = codex.RedactSecret(msg, cand.APIKey)
 		failure := &codexFailure{status: resp.StatusCode, message: fmt.Sprintf("Codex upstream HTTP %d: %s", resp.StatusCode, msg), retryAfter: resp.Header.Get("Retry-After")}
-		if resp.StatusCode == http.StatusTooManyRequests {
-			var payload struct {
-				Error struct {
-					At float64 `json:"resets_at"`
-					In float64 `json:"resets_in_seconds"`
-				} `json:"error"`
+		var payload struct {
+			Error struct {
+				Code       string  `json:"code"`
+				Type       string  `json:"type"`
+				Message    string  `json:"message"`
+				At         float64 `json:"resets_at"`
+				In         float64 `json:"resets_in_seconds"`
+				RetryAfter float64 `json:"retry_after_seconds"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(bodyBytes, &payload) == nil {
+			failure.resetsAt, failure.resetsIn = payload.Error.At, payload.Error.In
+			if failure.resetsIn == 0 && payload.Error.RetryAfter > 0 {
+				failure.resetsIn = payload.Error.RetryAfter
 			}
-			if json.Unmarshal(bodyBytes, &payload) == nil {
-				failure.resetsAt, failure.resetsIn = payload.Error.At, payload.Error.In
+			if isBenignCodexWSLimitError(payload.Error.Code, payload.Error.Message) || isBenignCodexWSLimitError(payload.Error.Type, "") {
+				failure.benign = true
+			} else if codexStreamQuotaCode(payload.Error.Code) || codexStreamQuotaCode(payload.Error.Type) || codexStreamQuotaCode(payload.Error.Message) {
+				failure.exhausted = true
 			}
+		}
+		if !failure.benign && isBenignCodexWSLimitError("", msg) {
+			failure.benign = true
 		}
 		s.Pool.alertCodex(cand, resp.StatusCode, failure)
 		return nil, resp.StatusCode, failure
 	}
 	return resp, resp.StatusCode, nil
+}
+
+func isCodexBenignError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var failure *codexFailure
+	if errors.As(err, &failure) && failure.benign {
+		return true
+	}
+	return isBenignCodexWSLimitError("", err.Error())
+}
+
+func isCodexTrueExhaustion(err error) bool {
+	if err == nil || isCodexBenignError(err) {
+		return false
+	}
+	if errors.Is(err, errNoIncludedQuota) {
+		return true
+	}
+	var failure *codexFailure
+	if errors.As(err, &failure) && failure.exhausted {
+		return true
+	}
+	return isCodexHardQuotaError(err)
+}
+
+func isCodexTransientThrottle(status int, err error) bool {
+	if isCodexBenignError(err) || isCodexTrueExhaustion(err) {
+		return false
+	}
+	if status == http.StatusTooManyRequests || status == 529 {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	return isCodexCapacityOrRateLimitError(status, err.Error())
 }
 
 func isCodexHardQuotaError(err error) bool {
@@ -1118,11 +1179,13 @@ func isCodexHardQuotaError(err error) bool {
 	for _, tok := range []string{
 		"usage_limit",
 		"usage limit",
+		"usagelimitexceeded",
 		"out of credits",
 		"out of quota",
 		"quota unavailable",
 		"quota_exhausted",
 		"quota_exceeded",
+		"no included subscription quota",
 	} {
 		if strings.Contains(msg, tok) {
 			return true

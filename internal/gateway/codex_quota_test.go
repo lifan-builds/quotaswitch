@@ -107,7 +107,7 @@ func TestNativeQuotaRetryAfter(t *testing.T) {
 			now := time.Now().UTC().Truncate(time.Second)
 			retry := now.Add(7 * time.Hour)
 			if kind == "invalid" {
-				retry = now.Add(minCodexCapacityBench)
+				retry = now.Add(unknownResetBenchDuration)
 			}
 			retrySecs := int(retry.Sub(now) / time.Second)
 			var checks, attempts, healthy atomic.Int32
@@ -140,10 +140,11 @@ func TestNativeQuotaRetryAfter(t *testing.T) {
 						case "invalid":
 							w.Header().Set("Retry-After", "99999999999999999")
 							w.WriteHeader(429)
-							io.WriteString(w, `{"error":{"resets_at":1}}`)
+							io.WriteString(w, `{"error":{"type":"usage_limit_reached","resets_at":1}}`)
 							return
 						}
 						w.WriteHeader(429)
+						io.WriteString(w, `{"error":{"type":"usage_limit_reached"}}`)
 						return
 					}
 				} else {

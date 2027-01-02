@@ -153,7 +153,21 @@ func (s *Server) serveNativeCodexModels(w *statusCaptureWriter, r *http.Request,
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				s.Pool.recordCodexCanarySuccess(cand.ID)
 			} else if resp.StatusCode == http.StatusTooManyRequests {
-				s.Pool.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent429, cand.ID, resp.StatusCode, "native /models 429")
+				var peek []byte
+				if resp.Body != nil {
+					peek, _ = io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+					resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), resp.Body))
+				}
+				failure := &codexFailure{
+					status:     resp.StatusCode,
+					message:    strings.TrimSpace(string(peek)),
+					retryAfter: resp.Header.Get("Retry-After"),
+				}
+				if isCodexTrueExhaustion(failure) {
+					s.Pool.recordCodexOAuthCircuitEvent(codex.OAuthCircuitEvent429, cand.ID, resp.StatusCode, "native /models 429")
+				} else {
+					s.Pool.recordCodexShortCooldown(cand.ID, s.Pool.now(), failure)
+				}
 			} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 				s.Pool.alertCodex(cand, resp.StatusCode, nil)
 				if resp.StatusCode == http.StatusUnauthorized {

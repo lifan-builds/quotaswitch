@@ -402,7 +402,7 @@ func TestGateway429StormUsesFiveHourResetAndReportsActiveLoad(t *testing.T) {
 
 	// Trigger 429 storm across all 3 seats (each seat benched per seat as in codex_responses.go).
 	for i, seat := range []string{"seat-a", "seat-b", "seat-c"} {
-		pool.MarkCodexBenched(seat, minCodexCapacityBench)
+		pool.MarkCodexBenched(seat, 6*time.Hour)
 		tripped, _ := pool.recordCodexOAuthCircuitEventWithReset(codex.OAuthCircuitEvent429, seat, 429, "usage_limit_reached", time.Time{})
 		if tripped != (i == 2) {
 			t.Fatalf("seat %s tripped=%t, want %t", seat, tripped, i == 2)

@@ -427,6 +427,7 @@ type liteMeter struct {
 	terminal  bool
 	completed bool
 	failed    bool
+	usage     *ChatCompletionUsage
 }
 
 func (m *liteMeter) Write(p []byte) (int, error) {
@@ -466,12 +467,19 @@ func (m *liteMeter) Write(p []byte) (int, error) {
 				switch {
 				case codexFailureEvent(event, kind):
 					m.failed = true
+					failure := codexEventFailure(event, kind)
+					if failure.usage != nil {
+						m.usage = failure.usage
+					}
 					if m.onFailure != nil {
-						m.onFailure(codexEventFailure(event, kind))
+						m.onFailure(failure)
 					}
 				case kind == "response.completed":
 					response, _ := event["response"].(map[string]any)
 					status, _ := response["status"].(string)
+					if u := parseResponsesUsage(response["usage"]); u != nil {
+						m.usage = u
+					}
 					m.terminal = status == "" || status == "completed"
 				}
 			}

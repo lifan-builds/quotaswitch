@@ -58,7 +58,8 @@ func setupCodexPoolFixture(t *testing.T, env *testEnv, oauthPct int, promoUSD fl
 			t.Fatal(err)
 		}
 		zero := 0.0
-		if _, err := codexStore.CalibrateCredit(promoAcct, codex.CreditCalibration{GrantUSD: &promoUSD, UsedUSD: &zero}, testNow); err != nil {
+		noCard := true
+		if _, err := codexStore.CalibrateCredit(promoAcct, codex.CreditCalibration{GrantUSD: &promoUSD, UsedUSD: &zero, NoCardVerified: &noCard}, testNow); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -251,7 +252,8 @@ func TestCodexCreditUnavailable(t *testing.T) {
 			t.Fatal(err)
 		}
 		laterGrant, zero := 50.0, 0.0
-		if _, err := store.CalibrateCredit(laterAcct, codex.CreditCalibration{GrantUSD: &laterGrant, UsedUSD: &zero, ResetMetered: true}, testNow); err != nil {
+		noCard := true
+		if _, err := store.CalibrateCredit(laterAcct, codex.CreditCalibration{GrantUSD: &laterGrant, UsedUSD: &zero, NoCardVerified: &noCard, ResetMetered: true}, testNow); err != nil {
 			t.Fatal(err)
 		}
 		app, out, stderr := env.app("")

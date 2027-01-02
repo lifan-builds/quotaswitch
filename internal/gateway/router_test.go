@@ -527,7 +527,8 @@ func TestFirstRoutingSummaryAfterLiveAPIKeyImport(t *testing.T) {
 	for _, path := range []string{"/v1/routing", "/healthz"} {
 		t.Run(path, func(t *testing.T) {
 			store := codex.NewStore(t.TempDir(), t.TempDir())
-			if err := os.WriteFile(store.CreditLedgerPath(), []byte(`{"version":1,"accounts":{"API Key account":{"grant_usd":25}}}`), 0600); err != nil {
+			verifiedAt := time.Now().UTC().Format(time.RFC3339)
+			if err := os.WriteFile(store.CreditLedgerPath(), []byte(`{"version":1,"accounts":{"API Key account":{"grant_usd":25,"no_card_verified":true,"no_card_verified_at":"`+verifiedAt+`"}}}`), 0600); err != nil {
 				t.Fatal(err)
 			}
 			key := "fixture"
@@ -756,11 +757,13 @@ func TestPoolCodexPrefersFiveHourLimitedSeatsOverWeeklyOnly(t *testing.T) {
 }
 
 func CreditCalibrationHelper(grant, used float64, exhausted *bool) codex.CreditCalibration {
+	noCard := true
 	return codex.CreditCalibration{
-		GrantUSD:     &grant,
-		UsedUSD:      &used,
-		ResetMetered: true,
-		Exhausted:    exhausted,
+		GrantUSD:       &grant,
+		UsedUSD:        &used,
+		ResetMetered:   true,
+		Exhausted:      exhausted,
+		NoCardVerified: &noCard,
 	}
 }
 

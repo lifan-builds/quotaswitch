@@ -1,0 +1,1105 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds and contributors. QuotaSwitch; Section 7 attribution terms in ATTRIBUTION.md.
+
+package gateway
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/lifan-builds/quotaswitch/internal/codex"
+)
+
+// TestLead745NoCardGuardAllDirectRoutes verifies fail-closed enforcement across every
+// direct official OpenAI API route (HTTP /v1/responses, /native/codex/responses, WS,
+// /v1/chat/completions, /v1/embeddings, pinned account/auth, and /v1/routing) when an
+// official org has missing proof, stale proof (>7d), or card_on_file=true, while
+// preserving explicit third-party relay routing and verified-free official orgs.
+func TestLead745NoCardGuardAllDirectRoutes(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name           string
+		cardOnFile     bool
+		noCardVerified bool
+		proofAge       time.Duration
+		wantAllowed    bool
+	}{
+		{name: "missing_proof_fails_closed", wantAllowed: false},
+		{name: "stale_proof_fails_closed", noCardVerified: true, proofAge: codex.CreditNoCardProofTTL + time.Minute, wantAllowed: false},
+		{name: "card_on_file_fails_closed", cardOnFile: true, wantAllowed: false},
+		{name: "fresh_verified_no_card_allowed", noCardVerified: true, proofAge: time.Hour, wantAllowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var officialCalls atomic.Int32
+			var relayCalls atomic.Int32
+			wsUpgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+			officialUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				officialCalls.Add(1)
+				if websocket.IsWebSocketUpgrade(r) {
+					conn, err := wsUpgrader.Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer conn.Close()
+					_, _, _ = conn.ReadMessage()
+					_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"ws-ok","usage":{"input_tokens":10,"output_tokens":5}}}`))
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/embeddings") {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"object":"list","data":[{"embedding":[0.1]}],"usage":{"prompt_tokens":5,"total_tokens":5}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, completedCodexTestStream)
+			}))
+			defer officialUp.Close()
+
+			relayUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				relayCalls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, completedCodexTestStream)
+			}))
+			defer relayUp.Close()
+
+			tmp := t.TempDir()
+			store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+			apiKey := "sk-official-guard"
+			relayKey := "sk-relay-guard"
+			exp := now.Add(10 * 24 * time.Hour)
+			official := codex.StoredAccount{
+				ID:                    "official-org",
+				Name:                  "official-org",
+				AuthMode:              codex.AuthModeAPIKey,
+				AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &apiKey},
+				SubscriptionExpiresAt: &exp,
+				CreatedAt:             now.Add(-24 * time.Hour),
+			}
+			relay := codex.StoredAccount{
+				ID:       "relay-org",
+				Name:     "relay-org",
+				AuthMode: codex.AuthModeAPIKey,
+				AuthData: codex.AuthData{Type: codex.AuthModeAPIKey, Key: &relayKey, BaseURL: relayUp.URL + "/v1", WireAPI: codex.WireAPIResponses, Models: []string{DefaultCodexModel}},
+			}
+			if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{official, relay}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.WriteLiveAuth(official, now); err != nil {
+				t.Fatal(err)
+			}
+
+			grant, used := 40.0, 0.0
+			cal := codex.CreditCalibration{GrantUSD: &grant, UsedUSD: &used}
+			if tc.cardOnFile {
+				v := true
+				cal.CardOnFile = &v
+			}
+			if tc.noCardVerified {
+				v := true
+				cal.NoCardVerified = &v
+			}
+			if _, err := store.CalibrateCredit(official, cal, now.Add(-tc.proofAge)); err != nil {
+				t.Fatal(err)
+			}
+
+			pool := NewPool(store, nil, nil, nil)
+			pool.Now = func() time.Time { return now }
+			srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+			srv.OpenAIBaseURL = officialUp.URL
+			srv.CodexResponsesURL = officialUp.URL + "/v1/responses"
+			gw := httptest.NewServer(srv)
+			defer gw.Close()
+
+			// 1. /v1/routing summary
+			rt, _, err := pool.RoutingSummary(srv.CodexHome, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantAllowed && rt.CodexCredit == nil {
+				t.Fatalf("expected CodexCredit present when verified no-card")
+			}
+			if !tc.wantAllowed && rt.CodexCredit != nil {
+				t.Fatalf("unverified/card official org leaked into RoutingSummary: %+v", rt.CodexCredit)
+			}
+
+			// 2. Direct HTTP routes (including pinned HeaderAccount, api_key, credits_first, native HTTP, chat, embeddings)
+			routes := []struct {
+				path    string
+				headers map[string]string
+				body    string
+			}{
+				{"/v1/responses", map[string]string{HeaderAuth: "api_key"}, `{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`},
+				{"/v1/responses", map[string]string{HeaderAuth: "credits_first", HeaderAccount: "official-org"}, `{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`},
+				{nativeCodexPath + "/responses", map[string]string{"Authorization": "Bearer " + apiKey}, `{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`},
+				{"/v1/chat/completions", map[string]string{HeaderAccount: "official-org"}, `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}`},
+				{"/v1/embeddings", map[string]string{HeaderAccount: "official-org"}, `{"model":"text-embedding-3-small","input":"hi"}`},
+			}
+			for _, rtCase := range routes {
+				req := httptest.NewRequest(http.MethodPost, rtCase.path, strings.NewReader(rtCase.body))
+				req.RemoteAddr = "127.0.0.1:5000"
+				req.Header.Set("Authorization", "Bearer gw-secret")
+				for k, v := range rtCase.headers {
+					req.Header.Set(k, v)
+				}
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				if tc.wantAllowed {
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s failed for verified org: %d %s", rtCase.path, rec.Code, rec.Body.String())
+					}
+				} else {
+					if rec.Code == http.StatusOK && rec.Header().Get(HeaderAccount) == "official-org" {
+						t.Fatalf("%s routed to blocked official-org!", rtCase.path)
+					}
+				}
+			}
+
+			// 3. Direct native WebSocket route
+			wsURL := "ws" + strings.TrimPrefix(gw.URL, "http") + nativeCodexPath + "/responses"
+			wsHdr := http.Header{"Authorization": []string{"Bearer " + apiKey}}
+			conn, resp, wsErr := websocket.DefaultDialer.Dial(wsURL, wsHdr)
+			if tc.wantAllowed {
+				if wsErr != nil {
+					t.Fatalf("WS dial failed for verified org: %v (resp=%v)", wsErr, resp)
+				}
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra"}`))
+				_, _, _ = conn.ReadMessage()
+				_ = conn.Close()
+			} else {
+				if wsErr == nil {
+					_ = conn.Close()
+					t.Fatalf("WS dial unexpectedly succeeded for blocked official-org")
+				}
+			}
+
+			if !tc.wantAllowed && officialCalls.Load() != 0 {
+				t.Fatalf("blocked official-org received %d upstream calls, want 0", officialCalls.Load())
+			}
+
+			// 4. Third-party relay remains explicitly allowed when pinned!
+			relayReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
+			relayReq.Header.Set("Authorization", "Bearer gw-secret")
+			relayReq.Header.Set(HeaderAccount, "relay-org")
+			relayRec := httptest.NewRecorder()
+			srv.ServeHTTP(relayRec, relayReq)
+			if relayRec.Code != http.StatusOK || relayCalls.Load() == 0 {
+				t.Fatalf("relay-org should remain explicitly allowed: status=%d relayCalls=%d body=%s", relayRec.Code, relayCalls.Load(), relayRec.Body.String())
+			}
+		})
+	}
+}
+
+// TestLead745WSAPIKeyMeteringReservationAndLiveFloorStop proves:
+// 1. Exact-once WS API-key token & cost metering on response.completed (no double count on close).
+// 2. Live mid-tunnel floor enforcement (raising floor to grant blocks Turn 2 BEFORE upstream forward & closes tunnel).
+// 3. Per-turn concurrent reservation prevents overspending across simultaneous WS connections and releases cleanly on disconnect.
+// 4. Partial usage on response.failed meters once and WS credit_balance_exhausted marks API org exhausted.
+func TestLead745WSAPIKeyMeteringReservationAndLiveFloorStop(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	wsUpgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+	t.Run("exact_once_metering_and_live_mid_tunnel_floor_stop", func(t *testing.T) {
+		var upstreamCreates atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := wsUpgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				_, payload, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				if strings.Contains(string(payload), "response.create") {
+					upstreamCreates.Add(1)
+					_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp-ws-1","usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":200},"output_tokens":500}}}`))
+				}
+			}
+		}))
+		defer up.Close()
+
+		tmp := t.TempDir()
+		store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+		apiKey := "sk-ws-meter"
+		exp := now.Add(10 * 24 * time.Hour)
+		acct := codex.StoredAccount{
+			ID:                    "api-ws-1",
+			Name:                  "api-ws-1",
+			AuthMode:              codex.AuthModeAPIKey,
+			AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &apiKey},
+			SubscriptionExpiresAt: &exp,
+			CreatedAt:             now.Add(-24 * time.Hour),
+		}
+		if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{acct}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteLiveAuth(acct, now); err != nil {
+			t.Fatal(err)
+		}
+		grant, used, floor := 10.0, 0.0, 5.0
+		noCard := true
+		if _, err := store.CalibrateCredit(acct, codex.CreditCalibration{
+			GrantUSD: &grant, UsedUSD: &used, SafetyFloorUSD: &floor, NoCardVerified: &noCard,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+
+		pool := NewPool(store, nil, nil, nil)
+		pool.Now = nowFn
+		srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+		srv.OpenAIBaseURL = up.URL
+		srv.CodexResponsesURL = up.URL + "/v1/responses"
+		gw := httptest.NewServer(srv)
+		defer gw.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(gw.URL, "http") + nativeCodexPath + "/responses"
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": []string{"Bearer " + apiKey}})
+		if err != nil {
+			t.Fatalf("WS dial failed: %v", err)
+		}
+		defer conn.Close()
+
+		// Turn 1 succeeds and meters exactly once.
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"turn 1"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_, msg, err := conn.ReadMessage()
+		if err != nil || !strings.Contains(string(msg), "response.completed") {
+			t.Fatalf("turn 1 read = (%q, %v)", string(msg), err)
+		}
+		if upstreamCreates.Load() != 1 {
+			t.Fatalf("upstream creates after turn 1 = %d, want 1", upstreamCreates.Load())
+		}
+
+		ledger, err := store.LoadCreditLedger()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, _ := ledger.Lookup(acct)
+		if entry.Requests != 1 || entry.InputTokens != 1000 || entry.CachedTokens != 200 || entry.OutputTokens != 500 || entry.MeteredUSD <= 0 {
+			t.Fatalf("turn 1 WS metering mismatch: %+v", entry)
+		}
+		pool.creditMu.Lock()
+		inFlight := pool.inFlightCredit[acct.ID]
+		pool.creditMu.Unlock()
+		if inFlight != 0 {
+			t.Fatalf("inFlightCredit after turn 1 completion = %v, want 0", inFlight)
+		}
+
+		// Operator floors the account to $10 ($0 usable) while the WS tunnel is STILL OPEN!
+		floor10 := 10.0
+		if _, err := store.CalibrateCredit(acct, codex.CreditCalibration{SafetyFloorUSD: &floor10, ResetMetered: false}, now.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Turn 2 on the SAME open WS tunnel MUST be blocked BEFORE upstream forward and close tunnel immediately.
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"turn 2 blocked"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_, errFrame, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("expected error frame before close, got read err %v", err)
+		}
+		if !strings.Contains(string(errFrame), "credit_balance_exhausted") {
+			t.Fatalf("expected credit_balance_exhausted frame, got %s", string(errFrame))
+		}
+		if _, _, closeErr := conn.ReadMessage(); closeErr == nil {
+			t.Fatal("expected WS tunnel to close immediately after floor block")
+		}
+		if upstreamCreates.Load() != 1 {
+			t.Fatalf("Turn 2 bypassed live floor enforcement! upstream creates = %d, want 1", upstreamCreates.Load())
+		}
+
+		// Closing socket MUST NOT double-count Turn 1.
+		ledger2, err := store.LoadCreditLedger()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry2, _ := ledger2.Lookup(acct)
+		if entry2.Requests != 1 || entry2.MeteredUSD != entry.MeteredUSD {
+			t.Fatalf("double-counted WS turn on close: before=%+v after=%+v", entry, entry2)
+		}
+	})
+
+	t.Run("concurrent_reservation_blocks_second_ws_and_releases_on_disconnect", func(t *testing.T) {
+		turn1Arrived := make(chan struct{}, 1)
+		releaseTurn1 := make(chan struct{})
+		var upstreamCreates atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := wsUpgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				_, payload, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				if strings.Contains(string(payload), "response.create") {
+					upstreamCreates.Add(1)
+					select {
+					case turn1Arrived <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releaseTurn1:
+					case <-time.After(2 * time.Second):
+					}
+					return
+				}
+			}
+		}))
+		defer up.Close()
+
+		tmp := t.TempDir()
+		store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+		apiKey := "sk-ws-conc"
+		exp := now.Add(10 * 24 * time.Hour)
+		acct := codex.StoredAccount{
+			ID:                    "api-ws-conc",
+			Name:                  "api-ws-conc",
+			AuthMode:              codex.AuthModeAPIKey,
+			AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &apiKey},
+			SubscriptionExpiresAt: &exp,
+			CreatedAt:             now.Add(-24 * time.Hour),
+		}
+		if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{acct}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteLiveAuth(acct, now); err != nil {
+			t.Fatal(err)
+		}
+		// $0.50 usable: enough for ONE $0.35 primary reservation, NOT two concurrent ones!
+		grant, used, floor := 10.0, 0.0, 9.50
+		noCard := true
+		if _, err := store.CalibrateCredit(acct, codex.CreditCalibration{
+			GrantUSD: &grant, UsedUSD: &used, SafetyFloorUSD: &floor, NoCardVerified: &noCard,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+
+		pool := NewPool(store, nil, nil, nil)
+		pool.Now = nowFn
+		srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+		srv.OpenAIBaseURL = up.URL
+		srv.CodexResponsesURL = up.URL + "/v1/responses"
+		gw := httptest.NewServer(srv)
+		defer gw.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(gw.URL, "http") + nativeCodexPath + "/responses"
+		wsHdr := http.Header{"Authorization": []string{"Bearer " + apiKey}}
+		conn1, _, err := websocket.DefaultDialer.Dial(wsURL, wsHdr)
+		if err != nil {
+			t.Fatalf("conn1 dial: %v", err)
+		}
+		conn2, _, err := websocket.DefaultDialer.Dial(wsURL, wsHdr)
+		if err != nil {
+			t.Fatalf("conn2 dial: %v", err)
+		}
+		defer conn2.Close()
+
+		// Conn 1 begins Turn 1 and holds the $0.35 reservation in flight.
+		if err := conn1.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"c1"}`)); err != nil {
+			t.Fatal(err)
+		}
+		<-turn1Arrived
+
+		// Conn 2 tries to start Turn 2 concurrently -> MUST be blocked BEFORE upstream forward!
+		if err := conn2.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"c2"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_, errFrame, err := conn2.ReadMessage()
+		if err != nil || !strings.Contains(string(errFrame), "credit_balance_exhausted") {
+			t.Fatalf("conn2 expected credit_balance_exhausted frame, got (%q, %v)", string(errFrame), err)
+		}
+		if upstreamCreates.Load() != 1 {
+			t.Fatalf("concurrent WS bypassed reservation! upstreamCreates=%d, want 1", upstreamCreates.Load())
+		}
+
+		// Abruptly disconnect Conn 1 -> reservation MUST release cleanly to 0!
+		_ = conn1.Close()
+		close(releaseTurn1)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			pool.creditMu.Lock()
+			inFlight := pool.inFlightCredit[acct.ID]
+			pool.creditMu.Unlock()
+			if inFlight == 0 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		pool.creditMu.Lock()
+		leaked := pool.inFlightCredit[acct.ID]
+		pool.creditMu.Unlock()
+		t.Fatalf("inFlightCredit leaked after WS disconnect: %v", leaked)
+	})
+
+	t.Run("ws_partial_usage_on_failure_and_exhaustion_marks_org", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := wsUpgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _, err = conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.failed","response":{"error":{"code":"credit_balance_exhausted","message":"Credit balance exhausted"},"usage":{"input_tokens":400,"output_tokens":100}}}`))
+		}))
+		defer up.Close()
+
+		tmp := t.TempDir()
+		store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+		apiKey := "sk-ws-fail-usage"
+		exp := now.Add(10 * 24 * time.Hour)
+		acct := codex.StoredAccount{
+			ID:                    "api-ws-fail",
+			Name:                  "api-ws-fail",
+			AuthMode:              codex.AuthModeAPIKey,
+			AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &apiKey},
+			SubscriptionExpiresAt: &exp,
+			CreatedAt:             now.Add(-24 * time.Hour),
+		}
+		if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{acct}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteLiveAuth(acct, now); err != nil {
+			t.Fatal(err)
+		}
+		grant, used, floor := 10.0, 0.0, 5.0
+		noCard := true
+		if _, err := store.CalibrateCredit(acct, codex.CreditCalibration{
+			GrantUSD: &grant, UsedUSD: &used, SafetyFloorUSD: &floor, NoCardVerified: &noCard,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+
+		pool := NewPool(store, nil, nil, nil)
+		pool.Now = nowFn
+		srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+		srv.OpenAIBaseURL = up.URL
+		srv.CodexResponsesURL = up.URL + "/v1/responses"
+		gw := httptest.NewServer(srv)
+		defer gw.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(gw.URL, "http") + nativeCodexPath + "/responses"
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": []string{"Bearer " + apiKey}})
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _ = conn.ReadMessage()
+		_, _, _ = conn.ReadMessage() // wait for close
+
+		ledger, err := store.LoadCreditLedger()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, _ := ledger.Lookup(acct)
+		if !entry.Exhausted {
+			t.Fatalf("expected credit_balance_exhausted WS frame to mark org exhausted: %+v", entry)
+		}
+		if entry.Requests != 1 || entry.InputTokens != 400 || entry.OutputTokens != 100 {
+			t.Fatalf("expected partial failure usage metered once: %+v", entry)
+		}
+	})
+
+	t.Run("live_mid_tunnel_proof_expiry_stops_turn_2", func(t *testing.T) {
+		var upstreamCreates atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := wsUpgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				_, payload, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				if strings.Contains(string(payload), "response.create") {
+					upstreamCreates.Add(1)
+					_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp-exp-1","usage":{"input_tokens":50,"output_tokens":20}}}`))
+				}
+			}
+		}))
+		defer up.Close()
+
+		localNow := now
+		var localClockMu sync.Mutex
+		tmp := t.TempDir()
+		store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+		apiKey := "sk-ws-proof-exp"
+		exp := localNow.Add(30 * 24 * time.Hour)
+		acct := codex.StoredAccount{
+			ID:                    "api-ws-exp",
+			Name:                  "api-ws-exp",
+			AuthMode:              codex.AuthModeAPIKey,
+			AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &apiKey},
+			SubscriptionExpiresAt: &exp,
+			CreatedAt:             localNow.Add(-24 * time.Hour),
+		}
+		if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{acct}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteLiveAuth(acct, localNow); err != nil {
+			t.Fatal(err)
+		}
+		grant, used := 40.0, 0.0
+		noCard := true
+		if _, err := store.CalibrateCredit(acct, codex.CreditCalibration{
+			GrantUSD: &grant, UsedUSD: &used, NoCardVerified: &noCard,
+		}, localNow); err != nil {
+			t.Fatal(err)
+		}
+
+		pool := NewPool(store, nil, nil, nil)
+		pool.Now = func() time.Time {
+			localClockMu.Lock()
+			defer localClockMu.Unlock()
+			return localNow
+		}
+		srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+		srv.OpenAIBaseURL = up.URL
+		srv.CodexResponsesURL = up.URL + "/v1/responses"
+		gw := httptest.NewServer(srv)
+		defer gw.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(gw.URL, "http") + nativeCodexPath + "/responses"
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": []string{"Bearer " + apiKey}})
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_, msg, err := conn.ReadMessage()
+		if err != nil || !strings.Contains(string(msg), "response.completed") {
+			t.Fatalf("turn 1 = (%q, %v)", string(msg), err)
+		}
+
+		// Advance clock past 7-day proof TTL while tunnel is still open!
+		localClockMu.Lock()
+		localNow = localNow.Add(codex.CreditNoCardProofTTL + time.Minute)
+		localClockMu.Unlock()
+
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_, errFrame, err := conn.ReadMessage()
+		if err != nil || !strings.Contains(string(errFrame), "credit_balance_exhausted") {
+			t.Fatalf("expected stale-proof block on turn 2, got (%q, %v)", string(errFrame), err)
+		}
+		if upstreamCreates.Load() != 1 {
+			t.Fatalf("stale proof bypassed live tunnel stop! upstreamCreates=%d, want 1", upstreamCreates.Load())
+		}
+	})
+}
+
+// TestLead745LiteTerminalUsageMetering verifies native Responses Lite (SSE body without
+// text/event-stream Content-Type) meters API-key usage on response.completed and honors
+// transient vs true exhaustion error classification.
+func TestLead745LiteTerminalUsageMetering(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	var mode atomic.Int32 // 0=completed, 1=transient rate_limit_exceeded, 2=credit_balance_exhausted
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Deliberately omit Content-Type: text/event-stream (Lite mode).
+		w.Header().Set("Content-Type", "application/octet-stream")
+		switch mode.Load() {
+		case 0:
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"lite-1\",\"usage\":{\"input_tokens\":800,\"output_tokens\":200}}}\n\n")
+		case 1:
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"TPM limit reached\",\"retry_after_seconds\":25}}}\n\n")
+		case 2:
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"credit_balance_exhausted\",\"message\":\"No credits left\"}}}\n\n")
+		}
+	}))
+	defer up.Close()
+
+	tmp := t.TempDir()
+	store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+	apiKey := "sk-lite-api"
+	exp := now.Add(10 * 24 * time.Hour)
+	acct := codex.StoredAccount{
+		ID:                    "api-lite",
+		Name:                  "api-lite",
+		AuthMode:              codex.AuthModeAPIKey,
+		AuthData:              codex.AuthData{Type: codex.AuthModeAPIKey, Key: &apiKey},
+		SubscriptionExpiresAt: &exp,
+		CreatedAt:             now.Add(-24 * time.Hour),
+	}
+	if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{acct}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteLiveAuth(acct, now); err != nil {
+		t.Fatal(err)
+	}
+	grant, used := 40.0, 0.0
+	noCard := true
+	if _, err := store.CalibrateCredit(acct, codex.CreditCalibration{GrantUSD: &grant, UsedUSD: &used, NoCardVerified: &noCard}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := NewPool(store, nil, nil, nil)
+	pool.Now = func() time.Time { return now }
+	srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+	srv.OpenAIBaseURL = up.URL
+	srv.CodexResponsesURL = up.URL + "/v1/responses"
+
+	sendLite := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, nativeCodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"hi"}`))
+		req.RemoteAddr = "127.0.0.1:5000"
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("X-OpenAI-Internal-Codex-Responses-Lite", "1")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Lite response.completed meters API-key usage.
+	mode.Store(0)
+	if rec := sendLite(); rec.Code != http.StatusOK {
+		t.Fatalf("lite completed failed: %d %s", rec.Code, rec.Body.String())
+	}
+	ledger, _ := store.LoadCreditLedger()
+	entry, _ := ledger.Lookup(acct)
+	if entry.Requests != 1 || entry.InputTokens != 800 || entry.OutputTokens != 200 || entry.MeteredUSD <= 0 {
+		t.Fatalf("lite terminal usage not metered: %+v", entry)
+	}
+
+	// 2. Lite transient rate_limit_exceeded applies short cooldown (25s) and NEVER exhausts API org.
+	mode.Store(1)
+	_ = sendLite()
+	ledger, _ = store.LoadCreditLedger()
+	entry, _ = ledger.Lookup(acct)
+	if entry.Exhausted {
+		t.Fatalf("transient Lite rate_limit_exceeded exhausted API org: %+v", entry)
+	}
+	if !pool.isCoolingDown(BackendCodex, acct.ID, now.Add(20*time.Second)) {
+		t.Fatal("expected 25s Retry-After cooldown at +20s")
+	}
+	if pool.isCoolingDown(BackendCodex, acct.ID, now.Add(30*time.Second)) {
+		t.Fatal("expected 25s Retry-After cooldown expired by +30s")
+	}
+
+	// 3. Lite credit_balance_exhausted marks API org exhausted.
+	now = now.Add(35 * time.Second)
+	mode.Store(2)
+	_ = sendLite()
+	ledger, _ = store.LoadCreditLedger()
+	entry, _ = ledger.Lookup(acct)
+	if !entry.Exhausted {
+		t.Fatalf("expected Lite credit_balance_exhausted to mark API org exhausted: %+v", entry)
+	}
+}
+
+// TestLead745ErrorClassificationMatrixHTTPWSSSELite covers the Lead 745 e16355 directive:
+//   - Transient rate_limit_exceeded / TPM / RPM / generic 429: short cooldown only (Retry-After
+//     seconds & HTTP-date or progressive 15-60s), rotates healthy peer, never long-benches,
+//     disables pool, or exhausts API org.
+//   - Benign WS 60m websocket_connection_limit_reached & normal close: zero penalty, immediate
+//     reconnect on same healthy seat without replaying committed output.
+//   - True exhaustion (usage_limit_reached/exceeded, insufficient_quota, credit_balance_exhausted):
+//     distinguished from throttling even with HTTP 429; OAuth bench capped to observed resets_at,
+//     unknown reset uses bounded 30m bench + 5m recheck auto-recovery; admin gates never relaxed.
+func TestLead745ErrorClassificationMatrixHTTPWSSSELite(t *testing.T) {
+	t.Run("transient_retry_after_seconds_date_and_progressive_15_to_60s", func(t *testing.T) {
+		now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+		tmp := t.TempDir()
+		store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+		wsA := "ws-ra-a"
+		apiKey := "sk-ra-api"
+		exp := now.Add(10 * 24 * time.Hour)
+		oauthAcct := codex.StoredAccount{ID: "seat-a", Name: "seat-a", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-a", RefreshToken: "ref-a", AccountID: &wsA}}
+		apiAcct := codex.StoredAccount{ID: "api-a", Name: "api-a", AuthMode: codex.AuthModeAPIKey, AuthData: codex.AuthData{Type: codex.AuthModeAPIKey, Key: &apiKey}, SubscriptionExpiresAt: &exp, CreatedAt: now.Add(-time.Hour)}
+		if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{oauthAcct, apiAcct}}); err != nil {
+			t.Fatal(err)
+		}
+		grant, used := 40.0, 0.0
+		noCard := true
+		if _, err := store.CalibrateCredit(apiAcct, codex.CreditCalibration{GrantUSD: &grant, UsedUSD: &used, NoCardVerified: &noCard}, now); err != nil {
+			t.Fatal(err)
+		}
+
+		pool := NewPool(store, nil, nil, nil)
+		pool.Now = func() time.Time { return now }
+		srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+
+		// 1. Numeric Retry-After: 42s
+		srv.coolCodexCandidate(CodexCandidate{ID: "seat-a", AuthMode: codex.AuthModeChatGPT, Account: oauthAcct}, 429, &codexFailure{
+			status: 429, retryAfter: "42", message: "HTTP 429: rate_limit_exceeded",
+		})
+		if _, benched := pool.CodexBenchedUntil("seat-a"); benched {
+			t.Fatal("transient Retry-After 42s must not bench OAuth seat")
+		}
+		if !pool.isCodexTransientRateLimited("seat-a", now.Add(40*time.Second)) || pool.isCodexTransientRateLimited("seat-a", now.Add(43*time.Second)) {
+			t.Fatal("did not honor numeric Retry-After=42s")
+		}
+
+		// 2. HTTP-date Retry-After: +90s on verified-free API org -> never exhausts org!
+		httpDate := now.Add(90 * time.Second).UTC().Format(http.TimeFormat)
+		srv.coolCodexCandidate(CodexCandidate{ID: "api-a", AuthMode: codex.AuthModeAPIKey, Account: apiAcct}, 429, &codexFailure{
+			status: 429, retryAfter: httpDate, message: "HTTP 429: TPM limit exceeded",
+		})
+		ledger, _ := store.LoadCreditLedger()
+		if entry, _ := ledger.Lookup(apiAcct); entry.Exhausted {
+			t.Fatal("transient TPM 429 must never mark verified-free API org exhausted")
+		}
+		if !pool.isCoolingDown(BackendCodex, "api-a", now.Add(85*time.Second)) || pool.isCoolingDown(BackendCodex, "api-a", now.Add(95*time.Second)) {
+			t.Fatal("did not honor HTTP-date Retry-After=+90s on API org")
+		}
+
+		// 3. Progressive 15s -> 30s -> 60s when Retry-After is absent (generic 429).
+		now = now.Add(5 * time.Minute)
+		for i, want := range []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second, 60 * time.Second} {
+			srv.coolCodexCandidate(CodexCandidate{ID: "seat-a", AuthMode: codex.AuthModeChatGPT, Account: oauthAcct}, 429, &codexFailure{
+				status: 429, message: "HTTP 429",
+			})
+			if !pool.isCodexTransientRateLimited("seat-a", now.Add(want-time.Second)) {
+				t.Fatalf("burst %d: expected cooldown active at %v", i+1, want-time.Second)
+			}
+			if pool.isCodexTransientRateLimited("seat-a", now.Add(want+time.Second)) {
+				t.Fatalf("burst %d: expected cooldown expired at %v", i+1, want+time.Second)
+			}
+			now = now.Add(want + 2*time.Second)
+		}
+		if _, status := store.OAuthGate(now); status != codex.OAuthPoolStatusFull {
+			t.Fatalf("progressive generic 429 disabled OAuth pool: %q", status)
+		}
+	})
+
+	t.Run("benign_ws_60m_limit_zero_penalty_and_no_replay_after_committed_output", func(t *testing.T) {
+		now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+		wsUpgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		var connCount atomic.Int32
+		var turnsReceived atomic.Int32
+
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := wsUpgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			c := connCount.Add(1)
+			_, _, err = conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			turnsReceived.Add(1)
+			if c == 1 {
+				// Emit committed output delta, then 60m benign WS connection limit close.
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.output_text.delta","delta":"partial-output"}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","error":{"code":"websocket_connection_limit_reached","message":"Sessions are limited to 60 minutes. Please reconnect."}}`))
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"reconnect-ok"}}`))
+		}))
+		defer up.Close()
+
+		tmp := t.TempDir()
+		store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+		wsA := "ws-benign-a"
+		activeID := "seat-a"
+		acct := codex.StoredAccount{ID: "seat-a", Name: "seat-a", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-a", RefreshToken: "ref-a", AccountID: &wsA}}
+		if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: []codex.StoredAccount{acct}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteLiveAuth(acct, now); err != nil {
+			t.Fatal(err)
+		}
+
+		pool := NewPool(store, nil, nil, nil)
+		pool.Now = func() time.Time { return now }
+		srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+		srv.CodexResponsesURL = up.URL + "/responses"
+		gw := httptest.NewServer(srv)
+		defer gw.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(gw.URL, "http") + nativeCodexPath + "/responses"
+		wsHdr := http.Header{"Authorization": []string{"Bearer tok-a"}}
+		conn1, _, err := websocket.DefaultDialer.Dial(wsURL, wsHdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn1.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"turn 1"}`))
+		_, f1, _ := conn1.ReadMessage()
+		_, f2, _ := conn1.ReadMessage()
+		_, _, closeErr := conn1.ReadMessage()
+		_ = conn1.Close()
+
+		if !strings.Contains(string(f1), "partial-output") || !strings.Contains(string(f2), "websocket_connection_limit_reached") || closeErr == nil {
+			t.Fatalf("unexpected WS frames: f1=%q f2=%q closeErr=%v", string(f1), string(f2), closeErr)
+		}
+		// Zero penalty: not benched, not rate-limited, not cooled down, pool stays full, NO replay!
+		if until, benched := pool.CodexBenchedUntil("seat-a"); benched {
+			t.Fatalf("60m WS limit falsely benched seat-a until %v", until)
+		}
+		if pool.isCodexTransientRateLimited("seat-a", now) || pool.isCoolingDown(BackendCodex, "seat-a", now) {
+			t.Fatal("60m WS limit applied unexpected cooldown")
+		}
+		if turnsReceived.Load() != 1 {
+			t.Fatalf("gateway replayed committed turn on 60m close! turnsReceived=%d, want 1", turnsReceived.Load())
+		}
+
+		// Immediate reconnect on the SAME healthy seat succeeds immediately.
+		conn2, _, err := websocket.DefaultDialer.Dial(wsURL, wsHdr)
+		if err != nil {
+			t.Fatalf("immediate reconnect failed: %v", err)
+		}
+		defer conn2.Close()
+		_ = conn2.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"turn 2"}`))
+		_, okFrame, err := conn2.ReadMessage()
+		if err != nil || !strings.Contains(string(okFrame), "reconnect-ok") {
+			t.Fatalf("reconnect turn failed: (%q, %v)", string(okFrame), err)
+		}
+	})
+
+	t.Run("unknown_reset_bounded_recheck_auto_recovers_and_admin_gate_never_relaxed", func(t *testing.T) {
+		now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+		var usageCalls atomic.Int32
+		usageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			usageCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			// Fresh /wham/usage confirms reset occurred (remaining 92%).
+			_, _ = io.WriteString(w, `{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":8,"limit_window_seconds":18000,"reset_at":1798910000},"secondary_window":{"used_percent":20,"limit_window_seconds":604800,"reset_at":1799400000}}}`)
+		}))
+		defer usageSrv.Close()
+
+		tmp := t.TempDir()
+		store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+		wsA := "ws-unk-a"
+		acct := codex.StoredAccount{ID: "seat-a", Name: "seat-a", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-a", RefreshToken: "ref-a", AccountID: &wsA}}
+		if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{acct}}); err != nil {
+			t.Fatal(err)
+		}
+
+		pool := NewPool(store, nil, nil, nil)
+		pool.Now = func() time.Time { return now }
+		srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+		usageClient := codex.NewUsageClient()
+		usageClient.UsageURL = usageSrv.URL + "/wham/usage"
+		usageClient.Now = func() time.Time { return now }
+
+		// Explicit usage_limit_exceeded with NO resets_at -> bounded 30m bench (NOT 6h!).
+		srv.coolCodexCandidate(CodexCandidate{ID: "seat-a", AuthMode: codex.AuthModeChatGPT, Account: acct}, 429, &codexFailure{
+			status: 429, exhausted: true, message: "HTTP 429: usage_limit_exceeded",
+		})
+		until, benched := pool.CodexBenchedUntil("seat-a")
+		if !benched || until.Sub(now) != unknownResetBenchDuration {
+			t.Fatalf("unknown reset bench = (%v, %t), want bounded %v (never 6h)", until.Sub(now), benched, unknownResetBenchDuration)
+		}
+
+		// After 5m recheck interval, sampler probes fresh /wham/usage and auto-recovers!
+		now = now.Add(unknownResetRecheckInterval + time.Second)
+		pool.recheckCodexBench(t.Context(), usageClient, acct)
+		if _, stillBenched := pool.CodexBenchedUntil("seat-a"); stillBenched {
+			t.Fatal("seat-a remained benched after verified /wham/usage recovery")
+		}
+
+		// Admin gate (downgrade / ban_wave) MUST NEVER be relaxed or probed!
+		srv.coolCodexCandidate(CodexCandidate{ID: "seat-a", AuthMode: codex.AuthModeChatGPT, Account: acct}, 429, &codexFailure{
+			status: 429, exhausted: true, message: "HTTP 429: usage_limit_exceeded",
+		})
+		adminGate := &codex.OAuthPoolGate{}
+		adminGate.Disable(now, now.Add(72*time.Hour), "ban_wave_admin_hold", "admin")
+		if err := store.SaveOAuthPoolGate(adminGate); err != nil {
+			t.Fatal(err)
+		}
+		beforeCalls := usageCalls.Load()
+		now = now.Add(unknownResetRecheckInterval + time.Second)
+		pool.recheckCodexBench(t.Context(), usageClient, acct)
+		if _, stillBenched := pool.CodexBenchedUntil("seat-a"); !stillBenched {
+			t.Fatal("admin-disabled gate must NEVER auto-unbench")
+		}
+		if usageCalls.Load() != beforeCalls {
+			t.Fatalf("recheckCodexBench probed upstream while admin gate disabled! calls=%d->%d", beforeCalls, usageCalls.Load())
+		}
+	})
+
+	t.Run("ws_handshake_transient_429_rotates_without_benching_and_explicit_exhaustion_benches_to_reset", func(t *testing.T) {
+		now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+		wsUpgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		var mode atomic.Int32 // 0=seat-a transient 429 with Retry-After:30, 1=seat-a explicit usage_limit_reached resets_in=1500
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "Bearer tok-a" {
+				if mode.Load() == 0 {
+					w.Header().Set("Retry-After", "30")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, `{"error":{"code":"rate_limit_exceeded","message":"RPM limit exceeded"}}`)
+					return
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"code":"usage_limit_reached","message":"Usage limit reached","resets_in_seconds":1500}}`)
+				return
+			}
+			conn, err := wsUpgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _, _ = conn.ReadMessage()
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"ws-b-ok"}}`))
+		}))
+		defer up.Close()
+
+		tmp := t.TempDir()
+		store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+		wsA, wsB := "ws-hs-a", "ws-hs-b"
+		activeID := "seat-a"
+		accounts := []codex.StoredAccount{
+			{ID: "seat-a", Name: "seat-a", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-a", RefreshToken: "ref-a", AccountID: &wsA}},
+			{ID: "seat-b", Name: "seat-b", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-b", RefreshToken: "ref-b", AccountID: &wsB}},
+		}
+		if err := store.Save(&codex.AccountsStore{ActiveAccountID: &activeID, Accounts: accounts}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteLiveAuth(accounts[0], now); err != nil {
+			t.Fatal(err)
+		}
+
+		pool := NewPool(store, nil, nil, nil)
+		pool.Now = func() time.Time { return now }
+		pool.UpdateCodexSeatHeadroom("seat-a", 90, true)
+		pool.UpdateCodexSeatHeadroom("seat-b", 70, true)
+		srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+		srv.CodexResponsesURL = up.URL + "/responses"
+		gw := httptest.NewServer(srv)
+		defer gw.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(gw.URL, "http") + nativeCodexPath + "/responses"
+		wsHdr := http.Header{"Authorization": []string{"Bearer tok-a"}}
+
+		// 1. Transient WS handshake 429 rotates to seat-b with 30s short cooldown and NO bench.
+		mode.Store(0)
+		conn1, resp1, err := websocket.DefaultDialer.Dial(wsURL, wsHdr)
+		if err != nil {
+			t.Fatalf("ws failover dial failed: %v", err)
+		}
+		if resp1.Header.Get("X-Quotaswitch-Account-ID") != "seat-b" {
+			t.Fatalf("expected failover to seat-b, got %q", resp1.Header.Get("X-Quotaswitch-Account-ID"))
+		}
+		_ = conn1.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra"}`))
+		_, _, _ = conn1.ReadMessage()
+		_ = conn1.Close()
+
+		if until, benched := pool.CodexBenchedUntil("seat-a"); benched {
+			t.Fatalf("WS handshake transient 429 falsely benched seat-a until %v", until)
+		}
+		if !pool.isCodexTransientRateLimited("seat-a", now.Add(25*time.Second)) || pool.isCodexTransientRateLimited("seat-a", now.Add(35*time.Second)) {
+			t.Fatal("WS handshake transient 429 did not honor Retry-After: 30")
+		}
+
+		// 2. Explicit WS handshake usage_limit_reached benches seat-a strictly to observed 1500s (25m), NOT 6h.
+		now = now.Add(40 * time.Second)
+		pool.mu.Lock()
+		pool.preferredCodex = "seat-a"
+		pool.mu.Unlock()
+		mode.Store(1)
+		conn2, resp2, err := websocket.DefaultDialer.Dial(wsURL, wsHdr)
+		if err != nil {
+			t.Fatalf("ws exhaustion failover dial failed: %v", err)
+		}
+		if resp2.Header.Get("X-Quotaswitch-Account-ID") != "seat-b" {
+			t.Fatalf("expected exhaustion failover to seat-b, got %q", resp2.Header.Get("X-Quotaswitch-Account-ID"))
+		}
+		_ = conn2.Close()
+
+		until, benched := pool.CodexBenchedUntil("seat-a")
+		if !benched || until.Sub(now) != 25*time.Minute {
+			t.Fatalf("WS handshake explicit exhaustion bench = (%v, %t), want exact 25m", until.Sub(now), benched)
+		}
+	})
+}
+
+// TestLead745WeeklyOnlySeatMissingFiveHourClassification verifies a weekly-only seat
+// (missing five_hour window, e.g. prolite/business) stays tier 1 behind known-5h tier 2
+// seats, drops to tier 0 on weekly-drop pressure, never infers unlimited 5h quota on
+// explicit exhaustion, and takes zero penalty on benign 60m WS limit closes.
+func TestLead745WeeklyOnlySeatMissingFiveHourClassification(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	store := codex.NewStore(filepath.Join(tmp, "switcher"), filepath.Join(tmp, "codex"))
+	ws1, ws2 := "ws-known-5h", "ws-weekly-only"
+	known5h := codex.StoredAccount{ID: "seat-5h", Name: "seat-5h", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-5h", RefreshToken: "ref-5h", AccountID: &ws1}}
+	weeklyOnly := codex.StoredAccount{ID: "seat-weekly", Name: "seat-weekly", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "tok-wk", RefreshToken: "ref-wk", AccountID: &ws2}}
+	if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{weeklyOnly, known5h}}); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := NewPool(store, nil, nil, nil)
+	pool.Now = func() time.Time { return now }
+	srv := NewServer(pool, filepath.Join(tmp, "codex"), "gw-secret")
+
+	// Weekly-only seat has 85% weekly (missing 5h window), known-5h seat has 70%.
+	// Known-5h seat (tier 2) MUST rank ahead of weekly-only seat (tier 1).
+	pool.UpdateCodexSeatHeadroom("seat-5h", 70, true)
+	pool.UpdateCodexSeatHeadroom("seat-weekly", 85, false)
+
+	cands, err := pool.CodexCandidatesForTier("", "oauth", TierPrimary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cands) != 2 || cands[0].ID != "seat-5h" || cands[1].ID != "seat-weekly" {
+		t.Fatalf("ranking = %v, want [seat-5h, seat-weekly]", []string{cands[0].ID, cands[1].ID})
+	}
+
+	// Explicit usage_limit_reached on weekly-only seat MUST bench (never infer unlimited 5h quota from missing field!).
+	srv.coolCodexCandidate(CodexCandidate{ID: "seat-weekly", AuthMode: codex.AuthModeChatGPT, Account: weeklyOnly}, 429, &codexFailure{
+		status: 429, exhausted: true, resetsIn: 1800, message: "HTTP 429: usage_limit_reached",
+	})
+	until, benched := pool.CodexBenchedUntil("seat-weekly")
+	if !benched || until.Sub(now) != 30*time.Minute {
+		t.Fatalf("weekly-only explicit exhaustion bench = (%v, %t), want 30m", until.Sub(now), benched)
+	}
+
+	// After unbenching, weekly-drop pressure (>=10% drop) demotes weekly-only seat to tier 0,
+	// and benign 60m WS connection limit close inflicts ZERO penalty.
+	now = now.Add(31 * time.Minute)
+	if _, still := pool.CodexBenchedUntil("seat-weekly"); still {
+		t.Fatal("seat-weekly should have unbenched after 30m")
+	}
+	pool.UpdateCodexSeatHeadroom("seat-weekly", 85, false)
+	now = now.Add(time.Minute)
+	pool.UpdateCodexSeatHeadroom("seat-weekly", 74, false)
+	e, ok := pool.seatHeadroomEntry(BackendCodex, "seat-weekly")
+	if !ok || e.codexTier() != 0 {
+		t.Fatalf("weekly-only seat under >=10%% weekly drop = (ok=%t tier=%d), want (true, 0)", ok, e.codexTier())
+	}
+	srv.observeCodexStreamFailure(CodexCandidate{ID: "seat-weekly", AuthMode: codex.AuthModeChatGPT, Account: weeklyOnly}, &codexFailure{
+		benign: true, message: "websocket_connection_limit_reached: Sessions are limited to 60 minutes",
+	})
+	if _, still := pool.CodexBenchedUntil("seat-weekly"); still {
+		t.Fatal("benign 60m WS close falsely benched weekly-only seat")
+	}
+	if pool.isCodexTransientRateLimited("seat-weekly", now) || pool.isCoolingDown(BackendCodex, "seat-weekly", now) {
+		t.Fatal("benign 60m WS close applied cooldown to weekly-only seat")
+	}
+}

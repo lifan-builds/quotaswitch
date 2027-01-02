@@ -105,10 +105,11 @@ func TestGatewayLiveCreditMeteringAndExhaustionFailover(t *testing.T) {
 	}
 	gEarly, gLater := 40.0, 120.0
 	uZero := 0.0
-	if _, err := codexStore.CalibrateCredit(acctEarly, codex.CreditCalibration{GrantUSD: &gEarly, UsedUSD: &uZero, ResetMetered: true}, now); err != nil {
+	noCard := true
+	if _, err := codexStore.CalibrateCredit(acctEarly, codex.CreditCalibration{GrantUSD: &gEarly, UsedUSD: &uZero, NoCardVerified: &noCard, ResetMetered: true}, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := codexStore.CalibrateCredit(acctLater, codex.CreditCalibration{GrantUSD: &gLater, UsedUSD: &uZero, ResetMetered: true}, now); err != nil {
+	if _, err := codexStore.CalibrateCredit(acctLater, codex.CreditCalibration{GrantUSD: &gLater, UsedUSD: &uZero, NoCardVerified: &noCard, ResetMetered: true}, now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -336,7 +337,7 @@ func TestResponsesPassthroughStreamOutcome(t *testing.T) {
 			defer upstream.Close()
 			pool := NewPool(store, nil, nil, nil)
 			pool.Now = func() time.Time { return now }
-			pool.MarkCooldown(BackendCodex, acct.ID, 30*time.Second)
+			pool.MarkCooldown(BackendCodex, acct.ID, 5*time.Second)
 			srv := NewServer(pool, filepath.Join(dir, "codex"), "")
 			srv.CodexResponsesURL = upstream.URL
 
@@ -352,8 +353,13 @@ func TestResponsesPassthroughStreamOutcome(t *testing.T) {
 			if got := !pool.isCoolingDown(BackendCodex, acct.ID, now); got != tc.completed {
 				t.Errorf("marked healthy (cooldown cleared) = %t, want %t", got, tc.completed)
 			}
-			if got := pool.isCoolingDown(BackendCodex, acct.ID, now.Add(2*time.Minute)); got != tc.cooldown {
-				t.Errorf("rate-limit cooldown extended = %t, want %t", got, tc.cooldown)
+			// Transient rate_limit_exceeded extends to short cooldown (15s), not long ban;
+			// true exhaustion extends to 6h.
+			if got := pool.isCoolingDown(BackendCodex, acct.ID, now.Add(10*time.Second)); got != tc.cooldown {
+				t.Errorf("rate-limit short cooldown extended = %t, want %t", got, tc.cooldown)
+			}
+			if got := pool.isCoolingDown(BackendCodex, acct.ID, now.Add(2*time.Minute)); got != tc.exhausted {
+				t.Errorf("long cooldown at +2m = %t, want %t (exhausted=%t)", got, tc.exhausted, tc.exhausted)
 			}
 			ledger, err := store.LoadCreditLedger()
 			if err != nil {

@@ -147,6 +147,10 @@ type AccountCreditStatus struct {
 	Images                int64      `json:"images,omitempty"`
 	AudioChars            int64      `json:"audio_chars,omitempty"`
 	Exhausted             bool       `json:"exhausted"`
+	CardOnFile            bool       `json:"card_on_file,omitempty"`
+	NoCardVerified        bool       `json:"no_card_verified,omitempty"`
+	NoCardVerifiedAt      *time.Time `json:"no_card_verified_at,omitempty"`
+	FreeCreditAllowed     bool       `json:"free_credit_allowed,omitempty"`
 	Expired               bool       `json:"expired"`
 	CoolingDown           bool       `json:"cooling_down"`
 	HasAdminKey           bool       `json:"has_admin_key"`
@@ -178,6 +182,9 @@ func (s AccountCreditStatus) spendable(minReserveUSD float64) bool {
 	}
 	if s.IsRelay {
 		return s.rawUsableUSD > 0
+	}
+	if !s.FreeCreditAllowed {
+		return false
 	}
 	return s.ExpiresAt != nil && s.rawUsableUSD > 0 && s.rawUsableUSD+1e-9 >= minReserveUSD
 }
@@ -269,7 +276,7 @@ func (p *Pool) creditBudgetBlockedLocked(acct codex.StoredAccount, native bool, 
 		return true, codex.CreditEntry{}
 	}
 	entry, _ := ledger.Lookup(acct)
-	if entry.Exhausted || (!acct.IsRelay() && acct.SubscriptionExpiresAt == nil) {
+	if entry.Exhausted || (!acct.IsRelay() && (acct.SubscriptionExpiresAt == nil || !entry.OfficialFreeCreditAllowed(acct, now))) {
 		return true, entry
 	}
 	if entry.GrantUSD <= 0 {
@@ -426,9 +433,10 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 			officialFloorCount++
 		}
 		reserved := inFlight[acct.ID]
+		freeAllowed := entry.OfficialFreeCreditAllowed(acct, now)
 		usableNoInFlight := entry.UsableUSDForAccount(acct, now)
 		rawUsable := usableNoInFlight - reserved
-		if rawUsable < 0 || (!acct.IsRelay() && (acct.SubscriptionExpiresAt == nil || acct.AuthData.Key == nil || strings.TrimSpace(*acct.AuthData.Key) == "")) {
+		if rawUsable < 0 || (!acct.IsRelay() && (!freeAllowed || acct.SubscriptionExpiresAt == nil || acct.AuthData.Key == nil || strings.TrimSpace(*acct.AuthData.Key) == "")) {
 			rawUsable = 0
 		}
 		atFloor := !expired && !entry.Exhausted && entry.GrantUSD > 0 && rem > 0 && usableNoInFlight <= 0
@@ -480,6 +488,10 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 			Images:            entry.Images,
 			AudioChars:        entry.AudioChars,
 			Exhausted:         entry.Exhausted,
+			CardOnFile:        entry.CardOnFile,
+			NoCardVerified:    entry.NoCardVerified,
+			NoCardVerifiedAt:  entry.NoCardVerifiedAt,
+			FreeCreditAllowed: freeAllowed,
 			Expired:           expired,
 			CoolingDown:       cooling,
 			HasAdminKey:       hasAdmin,
@@ -503,6 +515,18 @@ func (p *Pool) creditForecast(accounts []codex.StoredAccount, ledger *codex.Cred
 				st.DaysUntilExpiry = &d
 			}
 			st.ForecastStatus = "exhausted"
+		case !acct.IsRelay() && entry.CardOnFile:
+			if acct.SubscriptionExpiresAt != nil {
+				d := roundTenths(math.Max(0, acct.SubscriptionExpiresAt.Sub(now).Hours()/24.0))
+				st.DaysUntilExpiry = &d
+			}
+			st.ForecastStatus = "card_on_file"
+		case !acct.IsRelay() && !freeAllowed:
+			if acct.SubscriptionExpiresAt != nil {
+				d := roundTenths(math.Max(0, acct.SubscriptionExpiresAt.Sub(now).Hours()/24.0))
+				st.DaysUntilExpiry = &d
+			}
+			st.ForecastStatus = "unverified_billing"
 		case atFloor:
 			if acct.SubscriptionExpiresAt != nil {
 				d := roundTenths(math.Max(0, acct.SubscriptionExpiresAt.Sub(now).Hours()/24.0))
