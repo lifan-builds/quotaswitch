@@ -126,6 +126,11 @@ type Pool struct {
 	// CircuitBreaker tracks Codex OAuth 429 storms and 401 ban waves and trips
 	// codex_oauth_gate.json back to disabled automatically.
 	CircuitBreaker *codex.OAuthCircuitBreaker
+	// DisableCodexLiveAuthAutoSync disables automatic 2-way synchronization of
+	// ~/.codex/auth.json (can also be disabled via QUOTASWITCH_CODEX_LIVE_SYNC=0).
+	DisableCodexLiveAuthAutoSync bool
+	// Logf receives non-secret pool lifecycle metadata (never tokens or prompts).
+	Logf func(string, ...any)
 
 	mu                sync.Mutex
 	persistMu         sync.Mutex
@@ -1404,6 +1409,9 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 	gate, gateStatus := p.CodexOAuthGate()
 	quotaReset := gateStatus == codex.OAuthPoolStatusDisabled && gate.IsQuotaResetLock()
 	if (gateStatus != codex.OAuthPoolStatusDisabled || quotaReset) && p.CodexStore != nil && codexUsage != nil {
+		if p.codexLiveAuthAutoSyncEnabled() {
+			p.SyncCodexLiveAuthFromDisk(now)
+		}
 		data := new(codex.AccountsStore)
 		if _, err := p.CodexStore.SyncActiveFromLiveAuth(data, now); err == nil {
 			seats := map[string]string{}
@@ -1432,6 +1440,9 @@ func (p *Pool) SyncSeatHeadroom(ctx context.Context, codexUsage *codex.UsageClie
 				p.sampleCodex(ctx, codexUsage, acct, active && codexRunning)
 			}
 			p.setAlertSeats(BackendCodex, seats)
+			if p.codexLiveAuthAutoSyncEnabled() {
+				_, _ = p.MaybeAutoRotateCodexLiveAuth(p.now())
+			}
 		}
 	}
 	if p.health.dir != "" {

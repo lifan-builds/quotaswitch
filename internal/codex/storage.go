@@ -511,7 +511,11 @@ func (s *Store) WriteLiveAuth(account StoredAccount, now time.Time) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	return backup.WriteFileAtomic(s.LiveAuthPath(), encoded, 0o600)
+	if err := backup.WriteFileAtomic(s.LiveAuthPath(), encoded, 0o600); err != nil {
+		return err
+	}
+	s.recordOwnLiveAuthWrite(encoded, now)
+	return nil
 }
 
 // LoadSynced rejects malformed input before waiting on the refresh lock.

@@ -82,6 +82,7 @@ func (a *App) newGatewayServer(apiKey string) *gateway.Server {
 	srv.Logf = func(format string, args ...any) {
 		fmt.Fprintf(a.Err, "%s %s\n", a.now().Format(time.RFC3339), fmt.Sprintf(format, args...))
 	}
+	pool.Logf = srv.Logf
 	if a.CodexAutoRelogin != nil {
 		pool.AutoRelogin = a.CodexAutoRelogin
 	} else if a.CodexStore != nil {
