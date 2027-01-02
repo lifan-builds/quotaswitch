@@ -334,11 +334,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 						if cfg.meterAPIModel {
 							meterModel = candModel
 						}
-						if hasItemizedTokenUsage(outcome.usage, outcome.sawOutput) {
-							s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
-						} else if outcome.sawOutput || (outcome.usage != nil && outcome.usage.TotalTokens > 0) {
-							s.completeUnreconciledAPIKeyUsage(creditRes, cand.Account, meterModel, len(seatBody), outcome.outputBytes)
-						}
+						s.settleAPIKeyTurn(creditRes, cand.Account, meterModel, outcome.usage, outcome.sawOutput, len(seatBody), outcome.outputBytes, false)
 					}
 					if requestCanceled(ctx, outcome.err) || errors.Is(outcome.err, errDownstreamWrite) {
 						return true, true, 0, outcome.err
@@ -429,11 +425,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					if cfg.meterAPIModel {
 						meterModel = candModel
 					}
-					if (outcome.sawOutput || (outcome.usage != nil && outcome.usage.TotalTokens > 0)) && !hasItemizedTokenUsage(outcome.usage, outcome.sawOutput) {
-						s.completeUnreconciledAPIKeyUsage(creditRes, cand.Account, meterModel, len(seatBody), outcome.outputBytes)
-					} else {
-						s.completeAPIKeyTokenUsage(creditRes, cand.Account, meterModel, outcome.usage)
-					}
+					s.settleAPIKeyTurn(creditRes, cand.Account, meterModel, outcome.usage, outcome.sawOutput, len(seatBody), outcome.outputBytes, true)
 				}
 				return true, true, http.StatusOK, nil
 			}
@@ -544,54 +536,199 @@ func (s *Server) canRetryTransientCodexSeat(cand CodexCandidate, retries int, to
 	return false
 }
 
-// hasItemizedTokenUsage reports whether upstream usage includes itemized token
-// counts sufficient to truthfully price the request. When output was delivered,
-// positive output/completion tokens are required so total_tokens-only or
-// input-only payloads cannot release a reservation at zero output cost.
-func hasItemizedTokenUsage(u *ChatCompletionUsage, sawOutput bool) bool {
-	if u == nil {
-		return false
-	}
-	if sawOutput {
-		return u.CompletionTokens > 0
-	}
-	return u.PromptTokens > 0 || u.CompletionTokens > 0
+type resolvedAPIKeyUsage struct {
+	inputTokens  int
+	cachedTokens int
+	outputTokens int
+	reconciled   bool
+	hasActivity  bool
 }
 
-func (s *Server) completeAPIKeyTokenUsage(res *creditReservation, acct codex.StoredAccount, model string, usage *ChatCompletionUsage) {
-	var inTok, cachedTok, outTok int
-	if usage != nil {
-		inTok = usage.PromptTokens
-		cachedTok = usage.CachedTokens
-		outTok = usage.CompletionTokens
+// resolveAPIKeyUsage resolves reported upstream usage with field presence so
+// explicit zeros are preserved, missing components are derived only from
+// consistent trustworthy totals (and priced with the full token tier), and any
+// unpriced remainder retains a hold without double counting.
+func resolveAPIKeyUsage(usage *ChatCompletionUsage, sawOutput bool, inputBytes, outputBytes int) resolvedAPIKeyUsage {
+	estIn := 0
+	if inputBytes > 0 {
+		estIn = max(1, (inputBytes+3)/4)
 	}
-	delta := codex.CreditCallDelta{
-		Model:        model,
-		CostUSD:      codex.EstimateTokenCostUSD(model, inTok, cachedTok, outTok, false),
-		Requests:     1,
-		InputTokens:  int64(inTok),
-		CachedTokens: int64(cachedTok),
-		OutputTokens: int64(outTok),
+	estOut := 0
+	if sawOutput {
+		estOut = max(1, (outputBytes+3)/4)
 	}
-	if res != nil {
-		res.Complete(delta)
+	if usage == nil {
+		if sawOutput {
+			return resolvedAPIKeyUsage{
+				inputTokens:  estIn,
+				outputTokens: estOut,
+				reconciled:   false,
+				hasActivity:  true,
+			}
+		}
+		return resolvedAPIKeyUsage{}
+	}
+
+	hasIn := usage.HasPromptTokens
+	hasOut := usage.HasCompletionTokens
+	hasTot := usage.HasTotalTokens
+	if !hasIn && !hasOut && !hasTot {
+		// Support direct Go struct literals constructed without parser flags.
+		hasIn = usage.PromptTokens > 0
+		hasOut = usage.CompletionTokens > 0
+		hasTot = usage.TotalTokens > 0
+	}
+	if !hasIn && !hasOut && !hasTot {
+		if sawOutput {
+			return resolvedAPIKeyUsage{
+				inputTokens:  estIn,
+				outputTokens: estOut,
+				reconciled:   false,
+				hasActivity:  true,
+			}
+		}
+		return resolvedAPIKeyUsage{}
+	}
+
+	inTok := max(0, usage.PromptTokens)
+	outTok := max(0, usage.CompletionTokens)
+	totTok := max(0, usage.TotalTokens)
+	cachedTok := max(0, usage.CachedTokens)
+
+	switch {
+	case hasIn && hasOut:
+		missingOut := sawOutput && outTok == 0
+		unaccountedTotal := hasTot && totTok > inTok+outTok
+		inconsistentCached := cachedTok > inTok
+		if !missingOut && !unaccountedTotal && !inconsistentCached {
+			return resolvedAPIKeyUsage{
+				inputTokens:  inTok,
+				cachedTokens: cachedTok,
+				outputTokens: outTok,
+				reconciled:   true,
+				hasActivity:  inTok > 0 || outTok > 0 || sawOutput,
+			}
+		}
+		finalIn := max(inTok, cachedTok)
+		finalOut := outTok
+		if missingOut {
+			finalOut = estOut
+			if hasTot && totTok > finalIn && totTok-finalIn > finalOut {
+				finalOut = totTok - finalIn
+			}
+		}
+		return resolvedAPIKeyUsage{
+			inputTokens:  finalIn,
+			cachedTokens: cachedTok,
+			outputTokens: finalOut,
+			reconciled:   false,
+			hasActivity:  true,
+		}
+
+	case hasIn && !hasOut:
+		if hasTot && totTok >= inTok && cachedTok <= inTok {
+			derivedOut := totTok - inTok
+			if !(sawOutput && derivedOut == 0) {
+				return resolvedAPIKeyUsage{
+					inputTokens:  inTok,
+					cachedTokens: cachedTok,
+					outputTokens: derivedOut,
+					reconciled:   true,
+					hasActivity:  inTok > 0 || derivedOut > 0 || sawOutput,
+				}
+			}
+		}
+		return resolvedAPIKeyUsage{
+			inputTokens:  max(inTok, cachedTok),
+			cachedTokens: cachedTok,
+			outputTokens: estOut,
+			reconciled:   false,
+			hasActivity:  true,
+		}
+
+	case !hasIn && hasOut:
+		if hasTot && totTok >= outTok && !(sawOutput && outTok == 0) {
+			derivedIn := totTok - outTok
+			if cachedTok <= derivedIn && !(derivedIn == 0 && inputBytes > 0) {
+				return resolvedAPIKeyUsage{
+					inputTokens:  derivedIn,
+					cachedTokens: cachedTok,
+					outputTokens: outTok,
+					reconciled:   true,
+					hasActivity:  derivedIn > 0 || outTok > 0 || sawOutput,
+				}
+			}
+		}
+		finalOut := outTok
+		if sawOutput && finalOut == 0 {
+			finalOut = estOut
+		}
+		return resolvedAPIKeyUsage{
+			inputTokens:  max(cachedTok, estIn),
+			cachedTokens: cachedTok,
+			outputTokens: finalOut,
+			reconciled:   false,
+			hasActivity:  true,
+		}
+
+	default:
+		if totTok == 0 && !sawOutput && inputBytes == 0 && cachedTok == 0 {
+			return resolvedAPIKeyUsage{reconciled: true}
+		}
+		finalOut := estOut
+		finalIn := max(cachedTok, estIn)
+		if rem := totTok - finalOut; rem > finalIn {
+			finalIn = rem
+		}
+		return resolvedAPIKeyUsage{
+			inputTokens:  finalIn,
+			cachedTokens: cachedTok,
+			outputTokens: finalOut,
+			reconciled:   false,
+			hasActivity:  true,
+		}
+	}
+}
+
+func (s *Server) settleAPIKeyTurn(
+	res *creditReservation,
+	acct codex.StoredAccount,
+	model string,
+	usage *ChatCompletionUsage,
+	sawOutput bool,
+	inputBytes int,
+	outputBytes int,
+	recordZeroOnEmpty bool,
+) {
+	resolved := resolveAPIKeyUsage(usage, sawOutput, inputBytes, outputBytes)
+	if !resolved.hasActivity {
+		if recordZeroOnEmpty {
+			s.recordAPIKeyCreditDelta(res, acct, codex.CreditCallDelta{Model: model, Requests: 1}, true)
+			return
+		}
+		if res != nil {
+			res.Release()
+		}
 		return
 	}
-	s.Pool.RecordAPIKeyUsage(acct, delta)
-}
-
-func (s *Server) completeUnreconciledAPIKeyUsage(res *creditReservation, acct codex.StoredAccount, model string, inputBytes, outputBytes int) {
-	inTok := max(1, (inputBytes+3)/4)
-	outTok := max(1, (outputBytes+3)/4)
 	delta := codex.CreditCallDelta{
 		Model:        model,
-		CostUSD:      codex.EstimateTokenCostUSD(model, inTok, 0, outTok, false),
+		CostUSD:      codex.EstimateTokenCostUSD(model, resolved.inputTokens, resolved.cachedTokens, resolved.outputTokens, false),
 		Requests:     1,
-		InputTokens:  int64(inTok),
-		OutputTokens: int64(outTok),
+		InputTokens:  int64(resolved.inputTokens),
+		CachedTokens: int64(resolved.cachedTokens),
+		OutputTokens: int64(resolved.outputTokens),
 	}
+	s.recordAPIKeyCreditDelta(res, acct, delta, resolved.reconciled)
+}
+
+func (s *Server) recordAPIKeyCreditDelta(res *creditReservation, acct codex.StoredAccount, delta codex.CreditCallDelta, reconciled bool) {
 	if res != nil {
-		res.CompleteUnreconciled(delta)
+		if reconciled {
+			res.Complete(delta)
+		} else {
+			res.CompleteUnreconciled(delta)
+		}
 		return
 	}
 	s.Pool.RecordAPIKeyUsage(acct, delta)

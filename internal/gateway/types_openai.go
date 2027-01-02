@@ -103,10 +103,13 @@ type ChatResponseMessage struct {
 }
 
 type ChatCompletionUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-	CachedTokens     int `json:"-"`
+	PromptTokens        int  `json:"prompt_tokens"`
+	CompletionTokens    int  `json:"completion_tokens"`
+	TotalTokens         int  `json:"total_tokens"`
+	CachedTokens        int  `json:"-"`
+	HasPromptTokens     bool `json:"-"`
+	HasCompletionTokens bool `json:"-"`
+	HasTotalTokens      bool `json:"-"`
 }
 
 type codexResponsesRequest struct {

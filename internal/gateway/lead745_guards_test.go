@@ -6,6 +6,7 @@ package gateway
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2260,4 +2261,415 @@ func TestFinalReview741WSUnmatchedEventEchoAndPartialUsage(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestDeltaReview741PartialUsageHTTPAndWS(t *testing.T) {
+	t.Run("resolveMatrix", func(t *testing.T) {
+		parse := func(raw string) *ChatCompletionUsage {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(raw), &m); err != nil {
+				t.Fatal(err)
+			}
+			return parseResponsesUsage(m)
+		}
+		cases := []struct {
+			name       string
+			usageJSON  string
+			sawOutput  bool
+			inputBytes int
+			outBytes   int
+			wantIn     int
+			wantOut    int
+			wantRec    bool
+			wantCost   float64 // >0 checks exact cost on gpt-6.3-astra
+		}{
+			{
+				name:      "explicitZeroInput",
+				usageJSON: `{"input_tokens":0,"output_tokens":100,"total_tokens":100}`,
+				sawOutput: true, inputBytes: 100, outBytes: 20,
+				wantIn: 0, wantOut: 100, wantRec: true, wantCost: 0.004,
+			},
+			{
+				name:      "explicitZeroOutputNoDelivery",
+				usageJSON: `{"input_tokens":30000,"output_tokens":0}`,
+				sawOutput: false, inputBytes: 60000, outBytes: 0,
+				wantIn: 30000, wantOut: 0, wantRec: true, wantCost: 0.240,
+			},
+			{
+				name:      "explicitZeroOutputWithDeliveryUnreconciled",
+				usageJSON: `{"input_tokens":30000,"output_tokens":0}`,
+				sawOutput: true, inputBytes: 60000, outBytes: 200,
+				wantIn: 30000, wantOut: 50, wantRec: false,
+			},
+			{
+				name:      "outputWithTotalDerived",
+				usageJSON: `{"output_tokens":100,"total_tokens":30100}`,
+				sawOutput: true, inputBytes: 60000, outBytes: 200,
+				wantIn: 30000, wantOut: 100, wantRec: true, wantCost: 0.244,
+			},
+			{
+				name:      "outputWithTotalLongContextTier",
+				usageJSON: `{"output_tokens":100,"total_tokens":280100}`,
+				sawOutput: true, inputBytes: 600000, outBytes: 200,
+				wantIn: 280000, wantOut: 100, wantRec: true, wantCost: 4.486,
+			},
+			{
+				name:      "inputWithTotalDerived",
+				usageJSON: `{"input_tokens":30000,"total_tokens":30100}`,
+				sawOutput: true, inputBytes: 60000, outBytes: 200,
+				wantIn: 30000, wantOut: 100, wantRec: true, wantCost: 0.244,
+			},
+			{
+				name:      "inputWithTotalLongContextTier",
+				usageJSON: `{"input_tokens":280000,"total_tokens":280100}`,
+				sawOutput: true, inputBytes: 600000, outBytes: 200,
+				wantIn: 280000, wantOut: 100, wantRec: true, wantCost: 4.486,
+			},
+			{
+				name:      "outputWithEqualTotalUntrustworthyWhenInputPresent",
+				usageJSON: `{"output_tokens":100,"total_tokens":100}`,
+				sawOutput: true, inputBytes: 60000, outBytes: 200,
+				wantIn: 15000, wantOut: 100, wantRec: false,
+			},
+			{
+				name:      "inputWithEqualTotalUntrustworthyWhenOutputDelivered",
+				usageJSON: `{"input_tokens":30000,"total_tokens":30000}`,
+				sawOutput: true, inputBytes: 60000, outBytes: 200,
+				wantIn: 30000, wantOut: 50, wantRec: false,
+			},
+			{
+				name:      "outputOnlyQuarantined",
+				usageJSON: `{"output_tokens":100}`,
+				sawOutput: true, inputBytes: 60000, outBytes: 200,
+				wantIn: 15000, wantOut: 100, wantRec: false,
+			},
+			{
+				name:      "inputOnlyPreservesInputAndQuarantines",
+				usageJSON: `{"input_tokens":30000}`,
+				sawOutput: true, inputBytes: 60000, outBytes: 200,
+				wantIn: 30000, wantOut: 50, wantRec: false,
+			},
+			{
+				name:      "unaccountedTotalQuarantined",
+				usageJSON: `{"input_tokens":100,"output_tokens":50,"total_tokens":30150}`,
+				sawOutput: true, inputBytes: 200, outBytes: 100,
+				wantIn: 100, wantOut: 50, wantRec: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := resolveAPIKeyUsage(parse(tc.usageJSON), tc.sawOutput, tc.inputBytes, tc.outBytes)
+				if got.inputTokens != tc.wantIn || got.outputTokens != tc.wantOut || got.reconciled != tc.wantRec {
+					t.Fatalf("got=(in=%d out=%d rec=%v), want=(in=%d out=%d rec=%v)",
+						got.inputTokens, got.outputTokens, got.reconciled, tc.wantIn, tc.wantOut, tc.wantRec)
+				}
+				if tc.wantCost > 0 {
+					cost := codex.EstimateTokenCostUSD("gpt-6.3-astra", got.inputTokens, got.cachedTokens, got.outputTokens, false)
+					if math.Abs(cost-tc.wantCost) > 1e-9 {
+						t.Fatalf("cost=%.6f, want %.6f", cost, tc.wantCost)
+					}
+				}
+			})
+		}
+	})
+
+	usagePayloadForMode := func(mode string) string {
+		switch mode {
+		case "itemized":
+			return `{"input_tokens":30000,"output_tokens":100,"total_tokens":30100}`
+		case "outputWithTotal":
+			return `{"output_tokens":100,"total_tokens":30100}`
+		case "outputOnly":
+			return `{"output_tokens":100}`
+		case "inputWithTotal":
+			return `{"input_tokens":30000,"total_tokens":30100}`
+		case "inconsistentOutputTotal":
+			return `{"output_tokens":100,"total_tokens":100}`
+		case "inconsistentInputTotal":
+			return `{"input_tokens":30000,"total_tokens":30000}`
+		default:
+			panic("unknown mode: " + mode)
+		}
+	}
+
+	t.Run("httpTwoRequestAdmission", func(t *testing.T) {
+		for _, mode := range []string{"itemized", "outputWithTotal", "outputOnly", "inputWithTotal", "inconsistentOutputTotal", "inconsistentInputTotal"} {
+			t.Run(mode, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				d, err := s.Pool.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := *d.ByID("first")
+				floor := 9.00
+				if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+					t.Fatal(err)
+				}
+				denseInput := `{"model":"gpt-6.3-astra","input":"` + strings.Repeat(" a", 30000) + `"}`
+				s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+					var m map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+						t.Fatal(err)
+					}
+					if int(m["max_output_tokens"].(float64)) < 100 {
+						t.Fatalf("unexpectedly small wire cap: %v", m["max_output_tokens"])
+					}
+					body := "data: " + `{"type":"response.output_text.delta","delta":"` + strings.Repeat(" a", 100) + `"}` +
+						"\n\ndata: " + `{"type":"response.completed","response":{"usage":` + usagePayloadForMode(mode) + `}}` + "\n\n"
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})
+				req1 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(denseInput))
+				req1.Header.Set("Authorization", "Bearer "+s.APIKey)
+				req1.Header.Set(HeaderAccount, a.Name)
+				rec1 := httptest.NewRecorder()
+				s.ServeHTTP(rec1, req1)
+				if rec1.Code != http.StatusOK {
+					t.Fatalf("first request status=%d, want 200", rec1.Code)
+				}
+				ledger, held, err := s.Pool.snapshotCreditState()
+				if err != nil {
+					t.Fatal(err)
+				}
+				e, _ := ledger.Lookup(a)
+				switch mode {
+				case "itemized", "outputWithTotal", "inputWithTotal":
+					if math.Abs(e.MeteredUSD-0.244) > 1e-6 || held[a.ID] != 0 || e.InputTokens != 30000 || e.OutputTokens != 100 {
+						t.Fatalf("%s mismatch: metered=%.6f held=%.6f in=%d out=%d", mode, e.MeteredUSD, held[a.ID], e.InputTokens, e.OutputTokens)
+					}
+				case "outputOnly", "inconsistentOutputTotal":
+					if e.OutputTokens != 100 || math.Abs((e.MeteredUSD+held[a.ID])-0.50) > 1e-6 {
+						t.Fatalf("%s mismatch: metered=%.6f held=%.6f in=%d out=%d", mode, e.MeteredUSD, held[a.ID], e.InputTokens, e.OutputTokens)
+					}
+				case "inconsistentInputTotal":
+					if e.InputTokens != 30000 || math.Abs((e.MeteredUSD+held[a.ID])-0.50) > 1e-6 {
+						t.Fatalf("%s mismatch: metered=%.6f held=%.6f in=%d out=%d", mode, e.MeteredUSD, held[a.ID], e.InputTokens, e.OutputTokens)
+					}
+				}
+
+				followCalls := 0
+				s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+					followCalls++
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":100}}}\n\n"))}, nil
+				})
+				req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"hello"}`))
+				req2.Header.Set("Authorization", "Bearer "+s.APIKey)
+				req2.Header.Set(HeaderAccount, a.Name)
+				rec2 := httptest.NewRecorder()
+				s.ServeHTTP(rec2, req2)
+				if rec2.Code != http.StatusTooManyRequests || followCalls != 0 {
+					t.Fatalf("%s admitted second request despite floor headroom: status=%d calls=%d", mode, rec2.Code, followCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("wsTwoRequestAdmission", func(t *testing.T) {
+		for _, mode := range []string{"itemized", "outputWithTotal", "outputOnly", "inputWithTotal"} {
+			t.Run(mode, func(t *testing.T) {
+				s := nativeCreditServer(t, 7, availableWeeklyQuota)
+				s.Pool.CodexSeatMinDispatchInterval = -1
+				s.Pool.UpdateCodexSeatHeadroom("acc-1", 0, true)
+				s.Pool.UpdateCodexSeatHeadroom("acc-2", 0, true)
+				d, err := s.Pool.CodexStore.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := *d.ByID("first")
+				floor := 9.00
+				if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+					t.Fatal(err)
+				}
+				var upCreates atomic.Int32
+				upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer func() { _ = ws.Close() }()
+					for {
+						_, msg, err := ws.ReadMessage()
+						if err != nil {
+							return
+						}
+						var ev map[string]any
+						if json.Unmarshal(msg, &ev) != nil || ev["type"] != "response.create" {
+							continue
+						}
+						n := upCreates.Add(1)
+						if n == 1 {
+							_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_ws_1"}}`))
+							_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.output_text.delta","response_id":"resp_ws_1","delta":"`+strings.Repeat(" a", 100)+`"}`))
+							_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_ws_1","usage":`+usagePayloadForMode(mode)+`}}`))
+						}
+					}
+				}))
+				defer upSrv.Close()
+				s.CodexResponsesURL = upSrv.URL
+				gw := httptest.NewServer(s)
+				defer gw.Close()
+				wsURL := "ws" + strings.TrimPrefix(gw.URL, "http") + nativeCodexPath + "/responses"
+				c, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer test-token-1"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = c.Close() }()
+				_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				create1 := `{"type":"response.create","event_id":"ev_1","model":"gpt-6.3-astra","input":"` + strings.Repeat(" a", 30000) + `"}`
+				if err := c.WriteMessage(websocket.TextMessage, []byte(create1)); err != nil {
+					t.Fatal(err)
+				}
+				for {
+					_, raw, err := c.ReadMessage()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if strings.Contains(string(raw), "response.completed") {
+						break
+					}
+				}
+				// Second create on same open WS tunnel must be denied without reaching upstream.
+				if err := c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"ev_2","model":"gpt-6.3-astra","input":"hello"}`)); err != nil {
+					t.Fatal(err)
+				}
+				_, errRaw, err := c.ReadMessage()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(errRaw), "credit_balance_exhausted") {
+					t.Fatalf("%s expected credit_balance_exhausted on second WS create, got %s", mode, string(errRaw))
+				}
+				if upCreates.Load() != 1 {
+					t.Fatalf("%s upstream saw %d creates, want 1", mode, upCreates.Load())
+				}
+				ledger, held, err := s.Pool.snapshotCreditState()
+				if err != nil {
+					t.Fatal(err)
+				}
+				e, _ := ledger.Lookup(a)
+				switch mode {
+				case "itemized", "outputWithTotal", "inputWithTotal":
+					if math.Abs(e.MeteredUSD-0.244) > 1e-6 || held[a.ID] != 0 || e.InputTokens != 30000 || e.OutputTokens != 100 {
+						t.Fatalf("ws %s mismatch: metered=%.6f held=%.6f in=%d out=%d", mode, e.MeteredUSD, held[a.ID], e.InputTokens, e.OutputTokens)
+					}
+				case "outputOnly":
+					if e.OutputTokens != 100 || math.Abs((e.MeteredUSD+held[a.ID])-0.50) > 1e-6 {
+						t.Fatalf("ws %s mismatch: metered=%.6f held=%.6f in=%d out=%d", mode, e.MeteredUSD, held[a.ID], e.InputTokens, e.OutputTokens)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestDeltaReview741MultiItemTerminalAndMixedFallback(t *testing.T) {
+	firstTool := `{"type":"function_call","id":"fc_1","call_id":"call_1","name":"toolOne","arguments":"{}"}`
+	secondTool := `{"type":"function_call","id":"fc_2","call_id":"call_2","name":"toolTwo","arguments":"{}"}`
+	firstMsgAnon := `{"type":"message","content":[{"type":"output_text","text":"msgOne"}]}`
+	secondMsgAnon := `{"type":"message","content":[{"type":"output_text","text":"msgTwo"}]}`
+	firstMsgID := `{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"msgOne"}]}`
+	secondMsgID := `{"type":"message","id":"msg_2","content":[{"type":"output_text","text":"msgTwo"}]}`
+
+	cases := []struct {
+		name     string
+		path     string
+		reqBody  string
+		sseBody  string
+		wantOne  string
+		wantTwo  string
+		wantBoth bool
+	}{
+		{
+			name:     "twoTerminalToolsChatStream",
+			path:     "/v1/chat/completions",
+			reqBody:  `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			sseBody:  `data: {"type":"response.completed","response":{"output":[` + firstTool + `,` + secondTool + `],"usage":{"input_tokens":10,"output_tokens":20}}}` + "\n\n",
+			wantOne:  "toolOne",
+			wantTwo:  "toolTwo",
+			wantBoth: true,
+		},
+		{
+			name:     "twoTerminalMessagesChatStream",
+			path:     "/v1/chat/completions",
+			reqBody:  `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			sseBody:  `data: {"type":"response.completed","response":{"output":[` + firstMsgAnon + `,` + secondMsgAnon + `],"usage":{"input_tokens":10,"output_tokens":20}}}` + "\n\n",
+			wantOne:  "msgOne",
+			wantTwo:  "msgTwo",
+			wantBoth: true,
+		},
+		{
+			name:    "streamedThenTerminalToolsNoDuplicate",
+			path:    "/v1/chat/completions",
+			reqBody: `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			sseBody: `data: {"type":"response.output_item.added","item":` + firstTool + `}` + "\n\n" +
+				`data: {"type":"response.output_item.added","item":` + secondTool + `}` + "\n\n" +
+				`data: {"type":"response.completed","response":{"output":[` + firstTool + `,` + secondTool + `],"usage":{"input_tokens":10,"output_tokens":20}}}` + "\n\n",
+			wantOne:  "toolOne",
+			wantTwo:  "toolTwo",
+			wantBoth: true,
+		},
+		{
+			name:    "mixedStreamedAndTerminalTool",
+			path:    "/v1/chat/completions",
+			reqBody: `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			sseBody: `data: {"type":"response.output_item.added","item":` + firstTool + `}` + "\n\n" +
+				`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{}"}` + "\n\n" +
+				`data: {"type":"response.completed","response":{"output":[` + firstTool + `,` + secondTool + `],"usage":{"input_tokens":10,"output_tokens":20}}}` + "\n\n",
+			wantOne:  "toolOne",
+			wantTwo:  "toolTwo",
+			wantBoth: true,
+		},
+		{
+			name:    "mixedStreamedAndTerminalMessageByID",
+			path:    "/v1/chat/completions",
+			reqBody: `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			sseBody: `data: {"type":"response.output_text.delta","item_id":"msg_1","delta":"msgOne"}` + "\n\n" +
+				`data: {"type":"response.completed","response":{"output":[` + firstMsgID + `,` + secondMsgID + `],"usage":{"input_tokens":10,"output_tokens":20}}}` + "\n\n",
+			wantOne:  "msgOne",
+			wantTwo:  "msgTwo",
+			wantBoth: true,
+		},
+		{
+			name:    "mixedStreamedTextAndTerminalToolMessagesAPI",
+			path:    "/v1/messages",
+			reqBody: `{"model":"gpt-6.3-astra","max_tokens":100,"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			sseBody: `data: {"type":"response.output_text.delta","delta":"msgOne"}` + "\n\n" +
+				`data: {"type":"response.completed","response":{"output":[` + firstMsgAnon + `,` + firstTool + `],"usage":{"input_tokens":10,"output_tokens":20}}}` + "\n\n",
+			wantOne:  "msgOne",
+			wantTwo:  "toolOne",
+			wantBoth: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := nativeCreditServer(t, 7, availableWeeklyQuota)
+			d, err := s.Pool.CodexStore.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := *d.ByID("first")
+			floor := 9.00
+			if _, err := s.Pool.CodexStore.CalibrateCredit(a, codex.CreditCalibration{SafetyFloorUSD: &floor}, s.Pool.now()); err != nil {
+				t.Fatal(err)
+			}
+			s.HTTPClient.Transport = codexEndpointTransport(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(tc.sseBody))}, nil
+			})
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.reqBody))
+			req.Header.Set("Authorization", "Bearer "+s.APIKey)
+			req.Header.Set(HeaderAccount, a.Name)
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			got := rec.Body.String()
+			if strings.Count(got, tc.wantOne) != 1 {
+				t.Fatalf("count(%q)=%d, want 1 in %s", tc.wantOne, strings.Count(got, tc.wantOne), got)
+			}
+			if tc.wantBoth && strings.Count(got, tc.wantTwo) != 1 {
+				t.Fatalf("count(%q)=%d, want 1 in %s", tc.wantTwo, strings.Count(got, tc.wantTwo), got)
+			}
+		})
+	}
 }

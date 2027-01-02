@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -278,10 +279,56 @@ type codexSSECallbacks struct {
 
 func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (respID, finishReason string, usage *ChatCompletionUsage, err error) {
 	respID = initialID
-	sawText := false
+	sawAnyTextDelta := false
+	sawAnonymousTextDelta := false
+	sawAnonymousDoneMessage := false
+	textEmittedByItemID := make(map[string]bool)
 	nextToolIdx := 0
 	toolIdxByItemID := make(map[string]int)
+	toolIdxByCallID := make(map[string]int)
 	argsEmittedByIdx := make(map[int]bool)
+
+	emitMessageContent := func(item map[string]any) (bool, error) {
+		emitted := false
+		contentArr, ok := item["content"].([]any)
+		if !ok {
+			return false, nil
+		}
+		for _, rawPart := range contentArr {
+			if pMap, ok := rawPart.(map[string]any); ok {
+				if txt, ok := pMap["text"].(string); ok && txt != "" {
+					emitted = true
+					if err := cb.onText(respID, txt); err != nil {
+						return emitted, err
+					}
+				}
+			}
+		}
+		return emitted, nil
+	}
+
+	lookupToolIdx := func(itemID, callID string) (int, bool) {
+		if itemID != "" {
+			if idx, ok := toolIdxByItemID[itemID]; ok {
+				return idx, true
+			}
+		}
+		if callID != "" {
+			if idx, ok := toolIdxByCallID[callID]; ok {
+				return idx, true
+			}
+		}
+		return 0, false
+	}
+
+	recordToolIdx := func(itemID, callID string, idx int) {
+		if itemID != "" {
+			toolIdxByItemID[itemID] = idx
+		}
+		if callID != "" {
+			toolIdxByCallID[callID] = idx
+		}
+	}
 
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -316,7 +363,12 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 			}
 		case "response.output_text.delta":
 			if d, ok := ev["delta"].(string); ok && d != "" {
-				sawText = true
+				sawAnyTextDelta = true
+				if itemID, _ := ev["item_id"].(string); itemID != "" {
+					textEmittedByItemID[itemID] = true
+				} else {
+					sawAnonymousTextDelta = true
+				}
 				if err := cb.onText(respID, d); err != nil {
 					return respID, "", nil, err
 				}
@@ -335,9 +387,7 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 				name, _ := item["name"].(string)
 				idx := nextToolIdx
 				nextToolIdx++
-				if itemID != "" {
-					toolIdxByItemID[itemID] = idx
-				}
+				recordToolIdx(itemID, callID, idx)
 				if err := cb.onToolAdd(respID, idx, normalizeCallID(callID), name); err != nil {
 					return respID, "", nil, err
 				}
@@ -364,24 +414,52 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 			itemType, _ := item["type"].(string)
 			if itemType == "function_call" {
 				itemID, _ := item["id"].(string)
+				callID, _ := item["call_id"].(string)
+				if callID == "" {
+					callID = itemID
+				}
 				args, _ := item["arguments"].(string)
-				if idx, ok := toolIdxByItemID[itemID]; ok && args != "" && !argsEmittedByIdx[idx] {
-					argsEmittedByIdx[idx] = true
-					if err := cb.onToolArgs(respID, idx, args); err != nil {
+				if idx, ok := lookupToolIdx(itemID, callID); ok {
+					if args != "" && !argsEmittedByIdx[idx] {
+						argsEmittedByIdx[idx] = true
+						if err := cb.onToolArgs(respID, idx, args); err != nil {
+							return respID, "", nil, err
+						}
+					}
+				} else {
+					name, _ := item["name"].(string)
+					idx := nextToolIdx
+					nextToolIdx++
+					recordToolIdx(itemID, callID, idx)
+					if err := cb.onToolAdd(respID, idx, normalizeCallID(callID), name); err != nil {
 						return respID, "", nil, err
 					}
-				}
-			} else if itemType == "message" && !sawText {
-				if contentArr, ok := item["content"].([]any); ok {
-					for _, rawPart := range contentArr {
-						if pMap, ok := rawPart.(map[string]any); ok {
-							if txt, ok := pMap["text"].(string); ok && txt != "" {
-								sawText = true
-								if err := cb.onText(respID, txt); err != nil {
-									return respID, "", nil, err
-								}
-							}
+					if args != "" {
+						argsEmittedByIdx[idx] = true
+						if err := cb.onToolArgs(respID, idx, args); err != nil {
+							return respID, "", nil, err
 						}
+					}
+				}
+			} else if itemType == "message" {
+				itemID, _ := item["id"].(string)
+				if itemID != "" {
+					if !textEmittedByItemID[itemID] && !sawAnonymousTextDelta {
+						emitted, err := emitMessageContent(item)
+						if err != nil {
+							return respID, "", nil, err
+						}
+						if emitted {
+							textEmittedByItemID[itemID] = true
+						}
+					}
+				} else if !sawAnyTextDelta {
+					emitted, err := emitMessageContent(item)
+					if err != nil {
+						return respID, "", nil, err
+					}
+					if emitted {
+						sawAnonymousDoneMessage = true
 					}
 				}
 			}
@@ -392,6 +470,8 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 			} else if nextToolIdx > 0 {
 				finish = "tool_calls"
 			}
+			hadPreTerminalAnonymousText := sawAnyTextDelta || sawAnonymousDoneMessage
+			hadPreTerminalTools := nextToolIdx > 0
 			var u *ChatCompletionUsage
 			if respObj, ok := ev["response"].(map[string]any); ok {
 				if outputArr, ok := respObj["output"].([]any); ok {
@@ -401,32 +481,54 @@ func consumeCodexSSE(body io.Reader, initialID string, cb codexSSECallbacks) (re
 							continue
 						}
 						itemType, _ := item["type"].(string)
-						if itemType == "message" && !sawText {
-							if contentArr, ok := item["content"].([]any); ok {
-								for _, rawPart := range contentArr {
-									if pMap, ok := rawPart.(map[string]any); ok {
-										if txt, ok := pMap["text"].(string); ok && txt != "" {
-											sawText = true
-											if err := cb.onText(respID, txt); err != nil {
-												return respID, "", nil, err
-											}
-										}
-									}
+						switch itemType {
+						case "message":
+							itemID, _ := item["id"].(string)
+							if itemID != "" {
+								if textEmittedByItemID[itemID] || sawAnonymousTextDelta {
+									continue
+								}
+								emitted, err := emitMessageContent(item)
+								if err != nil {
+									return respID, "", nil, err
+								}
+								if emitted {
+									textEmittedByItemID[itemID] = true
+								}
+							} else if !hadPreTerminalAnonymousText {
+								if _, err := emitMessageContent(item); err != nil {
+									return respID, "", nil, err
 								}
 							}
-						} else if itemType == "function_call" && nextToolIdx == 0 {
+						case "function_call":
+							itemID, _ := item["id"].(string)
 							callID, _ := item["call_id"].(string)
-							if callID == "" {
-								callID, _ = item["id"].(string)
+							effectiveCallID := callID
+							if effectiveCallID == "" {
+								effectiveCallID = itemID
+							}
+							args, _ := item["arguments"].(string)
+							if idx, ok := lookupToolIdx(itemID, effectiveCallID); ok {
+								if args != "" && !argsEmittedByIdx[idx] {
+									argsEmittedByIdx[idx] = true
+									if err := cb.onToolArgs(respID, idx, args); err != nil {
+										return respID, "", nil, err
+									}
+								}
+								continue
+							}
+							if itemID == "" && callID == "" && hadPreTerminalTools {
+								continue
 							}
 							name, _ := item["name"].(string)
-							args, _ := item["arguments"].(string)
 							idx := nextToolIdx
 							nextToolIdx++
-							if err := cb.onToolAdd(respID, idx, normalizeCallID(callID), name); err != nil {
+							recordToolIdx(itemID, effectiveCallID, idx)
+							if err := cb.onToolAdd(respID, idx, normalizeCallID(effectiveCallID), name); err != nil {
 								return respID, "", nil, err
 							}
 							if args != "" {
+								argsEmittedByIdx[idx] = true
 								if err := cb.onToolArgs(respID, idx, args); err != nil {
 									return respID, "", nil, err
 								}
@@ -632,29 +734,63 @@ func parseResponsesUsage(raw any) *ChatCompletionUsage {
 	if !ok {
 		return nil
 	}
-	inTok := intFromAny(uMap["input_tokens"])
-	if inTok == 0 {
-		inTok = intFromAny(uMap["prompt_tokens"])
-	}
-	outTok := intFromAny(uMap["output_tokens"])
-	if outTok == 0 {
-		outTok = intFromAny(uMap["completion_tokens"])
-	}
-	totTok := intFromAny(uMap["total_tokens"])
-	if totTok == 0 {
+	inTok, hasIn := parseNonNegativeIntField(uMap, "input_tokens", "prompt_tokens")
+	outTok, hasOut := parseNonNegativeIntField(uMap, "output_tokens", "completion_tokens")
+	totTok, hasTot := parseNonNegativeIntField(uMap, "total_tokens")
+	if !hasTot {
 		totTok = inTok + outTok
 	}
 	var cachedTok int
 	if details, ok := uMap["input_tokens_details"].(map[string]any); ok {
-		cachedTok = intFromAny(details["cached_tokens"])
+		cachedTok, _ = parseNonNegativeIntField(details, "cached_tokens")
 	} else if details, ok := uMap["prompt_tokens_details"].(map[string]any); ok {
-		cachedTok = intFromAny(details["cached_tokens"])
+		cachedTok, _ = parseNonNegativeIntField(details, "cached_tokens")
 	}
 	return &ChatCompletionUsage{
-		PromptTokens:     inTok,
-		CompletionTokens: outTok,
-		TotalTokens:      totTok,
-		CachedTokens:     cachedTok,
+		PromptTokens:        inTok,
+		CompletionTokens:    outTok,
+		TotalTokens:         totTok,
+		CachedTokens:        cachedTok,
+		HasPromptTokens:     hasIn,
+		HasCompletionTokens: hasOut,
+		HasTotalTokens:      hasTot,
+	}
+}
+
+func parseNonNegativeIntField(m map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		raw, exists := m[k]
+		if !exists || raw == nil {
+			continue
+		}
+		if v, ok := intFromAnyOK(raw); ok && v >= 0 {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func intFromAnyOK(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) {
+			return 0, false
+		}
+		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return int(i), true
+		}
+		if f, err := n.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f) {
+			return int(f), true
+		}
+		return 0, false
+	default:
+		return 0, false
 	}
 }
 

@@ -455,11 +455,7 @@ func (s *Server) proxyCodexWebSocket(ctx context.Context, downConn, upConn *webs
 			turn.releaseSlot()
 		}
 		if cand.AuthMode == codex.AuthModeAPIKey && turn.creditRes != nil {
-			if turn.sawOutput {
-				s.completeUnreconciledAPIKeyUsage(turn.creditRes, cand.Account, DefaultCodexModel, turn.inputBytes, turn.outputBytes)
-			} else {
-				turn.creditRes.Release()
-			}
+			s.settleAPIKeyTurn(turn.creditRes, cand.Account, DefaultCodexModel, nil, turn.sawOutput, turn.inputBytes, turn.outputBytes, false)
 		}
 	}
 
@@ -863,11 +859,7 @@ func (s *Server) observeCodexWSServerFrame(
 			if response, ok := event["response"].(map[string]any); ok {
 				usage = parseResponsesUsage(response["usage"])
 			}
-			if (turn.sawOutput || (usage != nil && usage.TotalTokens > 0)) && !hasItemizedTokenUsage(usage, turn.sawOutput) {
-				s.completeUnreconciledAPIKeyUsage(turn.creditRes, cand.Account, DefaultCodexModel, turn.inputBytes, turn.outputBytes)
-			} else {
-				s.completeAPIKeyTokenUsage(turn.creditRes, cand.Account, DefaultCodexModel, usage)
-			}
+			s.settleAPIKeyTurn(turn.creditRes, cand.Account, DefaultCodexModel, usage, turn.sawOutput, turn.inputBytes, turn.outputBytes, true)
 		}
 		if turn.releaseSlot != nil {
 			turn.releaseSlot()
@@ -892,13 +884,7 @@ func (s *Server) observeCodexWSServerFrame(
 			if response, ok := event["response"].(map[string]any); ok {
 				usage = parseResponsesUsage(response["usage"])
 			}
-			if hasItemizedTokenUsage(usage, turn.sawOutput) {
-				s.completeAPIKeyTokenUsage(turn.creditRes, cand.Account, DefaultCodexModel, usage)
-			} else if turn.sawOutput || (usage != nil && usage.TotalTokens > 0) {
-				s.completeUnreconciledAPIKeyUsage(turn.creditRes, cand.Account, DefaultCodexModel, turn.inputBytes, turn.outputBytes)
-			} else {
-				turn.creditRes.Release()
-			}
+			s.settleAPIKeyTurn(turn.creditRes, cand.Account, DefaultCodexModel, usage, turn.sawOutput, turn.inputBytes, turn.outputBytes, false)
 		}
 		if turn.releaseSlot != nil {
 			turn.releaseSlot()
@@ -910,13 +896,7 @@ func (s *Server) observeCodexWSServerFrame(
 		turn, drainRetire := popTurnForSettlement(respID, errEventID, true)
 		if turn != nil {
 			if cand.AuthMode == codex.AuthModeAPIKey && turn.creditRes != nil {
-				if hasItemizedTokenUsage(failure.usage, turn.sawOutput) {
-					s.completeAPIKeyTokenUsage(turn.creditRes, cand.Account, DefaultCodexModel, failure.usage)
-				} else if turn.sawOutput || (failure.usage != nil && failure.usage.TotalTokens > 0) {
-					s.completeUnreconciledAPIKeyUsage(turn.creditRes, cand.Account, DefaultCodexModel, turn.inputBytes, turn.outputBytes)
-				} else {
-					turn.creditRes.Release()
-				}
+				s.settleAPIKeyTurn(turn.creditRes, cand.Account, DefaultCodexModel, failure.usage, turn.sawOutput, turn.inputBytes, turn.outputBytes, false)
 			}
 			if turn.releaseSlot != nil {
 				turn.releaseSlot()
