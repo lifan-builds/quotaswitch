@@ -108,6 +108,7 @@ var commandSpecs = []CommandSpec{
 		Usage: []string{
 			"quotaswitch codex credits [--sync] [--set <query> --grant <usd> --used <usd> --remaining <usd> --floor <usd> --expires <date> --alias <name> --admin-key-stdin]",
 			"quotaswitch codex summary [--no-usage]",
+			"quotaswitch codex diagnose [--probe] [<query>]",
 			"quotaswitch codex exec [--allow <path>] [-m <model>] [-C <dir>] [--json] [--timeout <duration>] <goal>",
 			"quotaswitch codex reset [<query>] [--credit <id>] [--dry-run]",
 			"quotaswitch codex reset --clear [<query>]",
@@ -116,6 +117,7 @@ var commandSpecs = []CommandSpec{
 			"quotaswitch codex relay-test <alias> [--model <id>] [--timeout <duration>] [--json]",
 		},
 		Description: "Use account list or account usage with --provider codex to inspect seats.\n" +
+			"Diagnose shows recorded OAuth evidence offline. Add --probe <query> for one usage check without refresh or removal.\n" +
 			"Use login codex to add a seat and switch codex to activate it.\n" +
 			"Reset redeems a rate-limit credit. Use --dry-run to preview or --clear to remove the local lock, gateway bench and cooldown.",
 		Examples: []string{

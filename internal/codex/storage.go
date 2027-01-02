@@ -304,11 +304,11 @@ func (s *Store) Save(data *AccountsStore) error {
 		return err
 	}
 	defer unlock()
+	current, err := s.Load()
+	if err != nil {
+		return err
+	}
 	if data.revision != ([sha256.Size]byte{}) {
-		current, err := s.Load()
-		if err != nil {
-			return err
-		}
 		if current.revision != data.revision {
 			return errors.New("Codex accounts changed since loading")
 		}
@@ -323,6 +323,9 @@ func (s *Store) Save(data *AccountsStore) error {
 				account.LastRefresh = &refreshed
 			}
 		}
+	}
+	if err := s.logRemovals(current, data); err != nil {
+		return fmt.Errorf("record Codex removal evidence: %w", err)
 	}
 	return s.saveAccounts(data)
 }
@@ -1341,6 +1344,12 @@ func (s *Store) RefreshAccount(ctx context.Context, opts RefreshAccountOptions) 
 	}
 
 	if refreshErr != nil {
+		var rejection *RefreshError
+		if errors.As(refreshErr, &rejection) && rejection.Evidence != nil {
+			if err := s.RecordAuthEvent(AuthEvent{AccountID: acct.ID, Source: "refresh", At: now, AuthEvidence: *rejection.Evidence}); err != nil {
+				return StoredAccount{}, ErrAuthEvidence
+			}
+		}
 		return StoredAccount{}, persistError(refreshErr, nil)
 	}
 

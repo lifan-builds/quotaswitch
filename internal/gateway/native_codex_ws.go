@@ -4,9 +4,12 @@
 package gateway
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -62,21 +65,91 @@ func (s *Server) codexWebSocketEndpoint(cand CodexCandidate, rawQuery string) (s
 	return u.String(), nil
 }
 
-func (s *Server) codexWSDialer(subprotocols []string) *websocket.Dialer {
+const wsAuthBodyLimit = codexErrorBodyLimit
+
+// Gorilla keeps only 1024 bytes of a rejected upgrade, then calls Close.
+// During DialContext the caller owns the socket so it can finish reading the
+// same response, including bytes already buffered by Gorilla. After a 101
+// Gorilla owns the socket and frames pass straight through.
+type wsHandshakeConn struct {
+	net.Conn
+	prefix   []byte
+	upgraded bool
+}
+
+func (c *wsHandshakeConn) Read(p []byte) (int, error) {
+	if c.upgraded {
+		return c.Conn.Read(p)
+	}
+	if len(c.prefix) == wsAuthBodyLimit {
+		return 0, errors.New("Codex WebSocket handshake headers too large")
+	}
+	n, err := c.Conn.Read(p[:min(len(p), wsAuthBodyLimit-len(c.prefix))])
+	c.prefix = append(c.prefix, p[:n]...)
+	return n, err
+}
+
+func (c *wsHandshakeConn) Close() error {
+	if !c.upgraded {
+		return nil
+	}
+	return c.Conn.Close()
+}
+
+// Decode framing from the start, including chunk boundaries. Close the
+// underlying socket directly after logging instead of draining an unbounded
+// HTTP error body. The original handshake deadline still applies.
+func (c *wsHandshakeConn) authBody() io.ReadCloser {
+	wire := io.MultiReader(bytes.NewReader(c.prefix), c.Conn)
+	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(wire, 2*wsAuthBodyLimit+1)), nil)
+	var body io.Reader = http.NoBody
+	if err == nil {
+		body = resp.Body
+	}
+	return struct {
+		io.Reader
+		io.Closer
+	}{body, c.Conn}
+}
+
+func (s *Server) dialCodexWebSocket(ctx context.Context, endpoint string, headers http.Header, subprotocols []string) (*websocket.Conn, *http.Response, error) {
 	var baseTLS *tls.Config
 	if s.HTTPClient != nil {
 		if tr, ok := s.HTTPClient.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
 			baseTLS = tr.TLSClientConfig.Clone()
 		}
 	}
-	return &websocket.Dialer{
+	var wire *wsHandshakeConn
+	wrap := func(conn net.Conn, err error) (net.Conn, error) {
+		if err != nil {
+			return nil, err
+		}
+		wire = &wsHandshakeConn{Conn: conn}
+		return wire, nil
+	}
+	dialer := websocket.Dialer{
 		HandshakeTimeout:  30 * time.Second,
 		EnableCompression: true,
 		Subprotocols:      subprotocols,
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return wrap((&net.Dialer{}).DialContext(ctx, network, addr))
+		},
 		NetDialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return codex.DialCodexTLS(ctx, network, addr, []string{"http/1.1"}, baseTLS)
+			return wrap(codex.DialCodexTLS(ctx, network, addr, []string{"http/1.1"}, baseTLS))
 		},
 	}
+	conn, resp, err := dialer.DialContext(ctx, endpoint, headers)
+	if err == nil {
+		wire.prefix = nil
+		wire.upgraded = true
+	} else if wire != nil {
+		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			resp.Body = wire.authBody()
+		} else {
+			_ = wire.Conn.Close()
+		}
+	}
+	return conn, resp, err
 }
 
 func (s *Server) buildCodexWSUpstreamHeaders(r *http.Request, cand CodexCandidate, ov codexSessionOverrides) http.Header {
@@ -115,23 +188,6 @@ func (s *Server) buildCodexWSUpstreamHeaders(r *http.Request, cand CodexCandidat
 	return hdr
 }
 
-func readWSHandshakeError(resp *http.Response) *codexFailure {
-	if resp == nil {
-		return &codexFailure{status: http.StatusBadGateway, message: "upstream websocket handshake failed"}
-	}
-	status := resp.StatusCode
-	if resp.Body == nil {
-		return &codexFailure{
-			status:     status,
-			message:    fmt.Sprintf("Codex upstream WS HTTP %d", status),
-			retryAfter: resp.Header.Get("Retry-After"),
-		}
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
-	_ = resp.Body.Close()
-	return parseCodexHTTPFailure(status, resp.Header.Get("Retry-After"), raw, "Codex upstream WS HTTP", "")
-}
-
 func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Request) {
 	ctx := r.Context()
 	authPref := ""
@@ -156,7 +212,7 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 	candidates = s.Pool.reorderCodexCandidatesForAvailability(candidates, boundSession)
 	attemptedSeats := make(map[string]bool, len(candidates))
 	_, hasAPIKey, hasRelay := candidateModes(candidates)
-	dialer := s.codexWSDialer(websocket.Subprotocols(r))
+	subprotocols := websocket.Subprotocols(r)
 
 	var (
 		upConn   *websocket.Conn
@@ -168,6 +224,7 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 		wsDenied bool
 	)
 
+seats:
 	for i := range candidates {
 		if ctx.Err() != nil {
 			return
@@ -196,7 +253,7 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 				continue
 			}
 			if err := s.Pool.EnsureCodexToken(ctx, &cand, false); err != nil {
-				if requestCanceled(ctx, err) {
+				if requestCanceled(ctx, err) || writeCodexEvidenceError(w, err) {
 					return
 				}
 				s.Pool.MarkCooldown(BackendCodex, cand.ID, defaultCooldown)
@@ -205,7 +262,7 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 			}
 			if s.CodexUsage != nil {
 				if status, qErr := s.verifyNativeCodexQuota(ctx, cand, hasAPIKey || hasRelay); qErr != nil {
-					if requestCanceled(ctx, qErr) {
+					if requestCanceled(ctx, qErr) || writeCodexEvidenceError(w, qErr) {
 						return
 					}
 					w.quotaSkips++
@@ -223,47 +280,55 @@ func (s *Server) serveNativeCodexWebSocket(w *statusCaptureWriter, r *http.Reque
 		sessionOv, _ := s.Pool.prepareCodexSeatSession(cand, sessionInfo, boundSession, attemptedSeats, nil, "")
 		attemptedSeats[cand.ID] = true
 
-		attemptStart := s.Pool.now()
-		upHeaders := s.buildCodexWSUpstreamHeaders(r, cand, sessionOv)
-		conn, resp, dialErr := dialer.DialContext(ctx, wsURL, upHeaders)
-		if dialErr != nil && resp != nil && resp.StatusCode == http.StatusUnauthorized && cand.AuthMode == codex.AuthModeChatGPT && !requestCanceled(ctx, dialErr) {
-			_ = readWSHandshakeError(resp)
-			if refErr := s.Pool.EnsureCodexToken(ctx, &cand, true); refErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, true) {
-				attemptStart = s.Pool.now()
-				upHeaders = s.buildCodexWSUpstreamHeaders(r, cand, sessionOv)
-				conn, resp, dialErr = dialer.DialContext(ctx, wsURL, upHeaders)
+		for attempt := range 2 {
+			attemptStart := s.Pool.now()
+			upHeaders := s.buildCodexWSUpstreamHeaders(r, cand, sessionOv)
+			conn, resp, dialErr := s.dialCodexWebSocket(ctx, wsURL, upHeaders, subprotocols)
+			if dialErr == nil {
+				upConn, upResp, selected, selOv = conn, resp, cand, sessionOv
+				break seats
 			}
-		}
-		if dialErr != nil {
-			if requestCanceled(ctx, dialErr) {
+
+			// Consume each failed handshake once, before refreshing or cooling the seat.
+			if resp == nil {
+				if !requestCanceled(ctx, dialErr) {
+					writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Codex websocket connection failed")
+				}
 				return
 			}
-			failure := readWSHandshakeError(resp)
-			if resp == nil {
+			failure, err := s.Pool.readCodexFailure(cand, resp, "websocket")
+			if requestCanceled(ctx, dialErr) || requestCanceled(ctx, err) || writeCodexEvidenceError(w, err) {
+				return
+			}
+			if err != nil {
 				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "Codex websocket connection failed")
 				return
 			}
-			code, msg := failure.status, failure.Error()
+			code := failure.status
+			recordAuthCircuit := true
+			if attempt == 0 && code == http.StatusUnauthorized && cand.AuthMode == codex.AuthModeChatGPT && !failure.deactivated {
+				refErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
+				if requestCanceled(ctx, refErr) || writeCodexEvidenceError(w, refErr) {
+					return
+				}
+				recordAuthCircuit = !refreshRecordedAuthFailure(refErr)
+				if refErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, true) {
+					continue
+				}
+			}
+			lastCode, lastErr = code, failure
 			if code == http.StatusUpgradeRequired || code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
 				wsDenied = true
-				lastCode, lastErr = code, failure
-				continue
+				break
 			}
 			if code == http.StatusTooManyRequests {
 				w.upstream429++
 			}
-			if shouldFailoverStatus(code, msg) {
-				s.coolCodexCandidateAt(cand, code, failure, attemptStart)
+			if shouldFailoverStatus(code, failure.message) {
+				s.coolCodexCandidateWithAuth(cand, code, failure, attemptStart, recordAuthCircuit)
 			}
-			lastCode, lastErr = code, failure
-			continue
+			break
 		}
-
-		upConn = conn
-		upResp = resp
-		selected = cand
-		selOv = sessionOv
-		break
 	}
 
 	if upConn == nil {

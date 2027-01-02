@@ -54,6 +54,9 @@ func (a *App) cmdCodex(args []string) int {
 	case "exec":
 		a.Command = "codex.exec"
 		return a.cmdCodexExec(rest)
+	case "diagnose":
+		a.Command = "codex.diagnose"
+		return a.cmdCodexDiagnose(rest)
 	case "summary":
 		a.Command = "codex.summary"
 		return a.cmdCodexSummary(rest)
@@ -376,6 +379,14 @@ func (a *App) cmdCodexLogin(args []string) int {
 	defer cancel()
 	tokens, err := session.Wait(ctx)
 	if err != nil {
+		var rejection *codex.RefreshError
+		if errors.As(err, &rejection) && rejection.Evidence != nil {
+			event := codex.AuthEvent{Source: "login", At: a.now().UTC(), AuthEvidence: *rejection.Evidence}
+			if saveErr := store.RecordAuthEvent(event); saveErr != nil {
+				return a.failCode("codex_store_error", "", "could not record sign-in evidence: %v", saveErr)
+			}
+			return a.failCode("oauth_error", "", "Codex OAuth sign-in failed (%s) request_id=%s error_code=%s", event.Diagnosis(), event.RequestID, event.Code)
+		}
 		return a.failCode("oauth_error", "", "Codex OAuth sign-in failed: %v", err)
 	}
 	acct, added, err := store.UpsertTokens(tokens, *alias, !*noActivate, a.now())

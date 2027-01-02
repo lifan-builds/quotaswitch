@@ -6,11 +6,15 @@ package gateway
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -358,5 +362,168 @@ func TestAuthAlertLowHeadroomDoesNotBumpUnchangedExhausted(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := readAlert(t, codexPath); got.Pool != BackendCodex || !got.Timestamp.Equal(now) {
 		t.Fatalf("restart bumped timestamp for unchanged exhausted codex alert: want=%s got=%+v", now, got)
+	}
+}
+
+func TestCodexResponsesEvidence(t *testing.T) {
+	store := codex.NewStore(t.TempDir(), t.TempDir())
+	acct := codex.StoredAccount{ID: "seat", Name: "seat", AuthMode: codex.AuthModeChatGPT, AuthData: codex.AuthData{AccessToken: "test-access", RefreshToken: "test-refresh"}}
+	if err := store.Save(&codex.AccountsStore{Accounts: []codex.StoredAccount{acct}}); err != nil {
+		t.Fatal(err)
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/responses" {
+			t.Errorf("unexpected request after deactivation: %s", r.URL.Path)
+		}
+		w.Header().Set("X-Request-ID", "req-401")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":"account_deactivated","message":"private payload"}}`))
+	}))
+	defer up.Close()
+	pool := NewPool(store, nil, nil, nil)
+	pool.CodexOAuth.Issuer = up.URL
+	s := NewServer(pool, t.TempDir(), "test")
+	s.CodexResponsesURL = up.URL + "/responses"
+	rec := codexErrorTestRequest(s, false)
+	if rec.Code < 400 || strings.Contains(rec.Body.String(), "private") {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	events, err := store.LatestAuthEvents()
+	if e := events[acct.ID]; err != nil || e.Source != "responses" || e.RequestID != "req-401" || e.Diagnosis() != "account_deactivated" {
+		t.Fatal(err, e)
+	}
+}
+
+func TestCodexResponsesEvidenceWriteFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		failAt int32
+	}{{"initial", 1}, {"retry", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := nativeCreditServer(t, 21, availableWeeklyQuota)
+			p := s.Pool
+			data, err := p.CodexStore.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data.Accounts[0].AuthData.RefreshToken = "test-refresh"
+			if err := p.CodexStore.Save(data); err != nil {
+				t.Fatal(err)
+			}
+			p.CodexRunning = func() bool { return false }
+			p.CircuitBreaker = codex.NewOAuthCircuitBreaker(codex.OAuthCircuitBreakerConfig{Threshold401: 1})
+			p.UpdateCodexSeatHeadroom("acc-1", 95, true)
+			p.UpdateCodexSeatHeadroom("acc-2", 80, true)
+			seats, err := p.codexCandidates("", nativePoolAuth, TierPrimary)
+			if err != nil || len(seats) < 3 || seats[0].ID != "acc-1" || seats[1].ID != "acc-2" || seats[2].AuthMode != codex.AuthModeAPIKey {
+				t.Fatal("expected two OAuth seats and eligible credit fallback", err)
+			}
+			store := p.CodexStore
+			before, err := store.LoadCreditLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(store.SwitcherDir, "auth_events.jsonl")
+			var calls, refreshes, paid atomic.Int32
+			var atFailure atomic.Pointer[codex.AccountsStore]
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/oauth/token" {
+					refreshes.Add(1)
+					io.WriteString(w, `{"access_token":"test-token-renewed","refresh_token":"test-new-refresh"}`)
+					return
+				}
+				n := calls.Add(1)
+				if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer fixture-") {
+					paid.Add(1)
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, completedCodexTestStream)
+					return
+				}
+				if n == tc.failAt {
+					state, err := store.Load()
+					if err != nil {
+						t.Error(err)
+					}
+					atFailure.Store(state)
+					if n == 2 {
+						if r.Header.Get("Authorization") != "Bearer test-token-renewed" {
+							t.Error("expected refreshed seat")
+						}
+						if err := os.Rename(path, path+".first"); err != nil {
+							t.Error(err)
+						}
+					}
+					if err := os.Mkdir(path, 0700); err != nil {
+						t.Error(err)
+					}
+				}
+				w.WriteHeader(401)
+				io.WriteString(w, `{"error":"invalid_token","message":"private"}`)
+			}))
+			defer up.Close()
+			s.CodexResponsesURL, p.CodexOAuth.Issuer = up.URL+"/responses", up.URL
+			rec := nativeResetTestRequest(s)
+			body := rec.Body.String()
+			if rec.Code != 500 || !strings.Contains(body, "auth_evidence_error") || strings.Contains(body, "private") || strings.Contains(body, "auth_events") || strings.Contains(body, store.SwitcherDir) {
+				t.Errorf("expected sanitized auth_evidence_error, got HTTP %d", rec.Code)
+			}
+			if calls.Load() != tc.failAt || refreshes.Load() != tc.failAt-1 || paid.Load() != 0 {
+				t.Errorf("calls=%d refreshes=%d paid=%d", calls.Load(), refreshes.Load(), paid.Load())
+			}
+			after, err := store.LoadCreditLedger()
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Error("credit ledger changed", err)
+			}
+			state, err := store.Load()
+			if err != nil || !reflect.DeepEqual(atFailure.Load(), state) {
+				t.Error("account store changed after evidence write failed", err)
+			}
+			if p.CodexOAuthDisabled() || p.isCoolingDown(BackendCodex, "acc-1", p.now()) || p.isCoolingDown(BackendCodex, "acc-2", p.now()) {
+				t.Error("local logging error affected seat health")
+			}
+		})
+	}
+}
+
+func TestCodexResponsesEvidenceBounds(t *testing.T) {
+	const doc = `{"request_id":"body-A","error_code":"account_deactivated","message":"private"}`
+	exact := doc + strings.Repeat(" ", 64<<10-len(doc))
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{{"complete", 401, exact}, {"oversize", 401, exact + " "}, {"short", 403, doc}} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-ID", "header-A")
+				if tc.name == "short" {
+					w.Header().Set("Content-Length", fmt.Sprint(len(tc.body)+1))
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer up.Close()
+			store := codex.NewStore(t.TempDir(), t.TempDir())
+			s := NewServer(NewPool(store, nil, nil, nil), store.CodexHome, "")
+			s.CodexResponsesURL = up.URL
+			cand := CodexCandidate{ID: "seat", AuthMode: codex.AuthModeChatGPT, AccessToken: "test-access"}
+			_, status, err := s.doCodexResponsesRequest(httptest.NewRequest("POST", "/", nil), cand, nil)
+			failure, ok := err.(*codexFailure)
+			if tc.name == "short" {
+				if status != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("expected local read failure, got status %d, %v", status, err)
+				}
+			} else if !ok || status != tc.status || failure.deactivated != (tc.name == "complete") || strings.Contains(err.Error(), "private") {
+				t.Errorf("unexpected failure at HTTP %d", status)
+			}
+			want := codex.AuthEvidence{Status: tc.status, RequestID: "header-A"}
+			if tc.name == "complete" {
+				want.BodyRequestID, want.Code = "body-A", codex.AccountDeactivated
+			}
+			events, err := store.LatestAuthEvents()
+			if got := events[cand.ID].AuthEvidence; err != nil || got != want {
+				t.Errorf("got %+v, want %+v (%v)", got, want, err)
+			}
+		})
 	}
 }

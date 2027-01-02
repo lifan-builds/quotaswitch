@@ -175,6 +175,17 @@ func AuthStatusForErrorAt(err error, now time.Time) (status, reason string, retr
 	if errors.Is(err, ErrMissingTokens) || errors.Is(err, usage.ErrMissingAuth) {
 		return AuthStatusInvalid, "relogin required: missing OAuth tokens", nil
 	}
+	var failure *usageFailure
+	if errors.As(err, &failure) {
+		e := failure.evidence
+		if e.Code == AccountDeactivated {
+			return AuthStatusInvalid, e.Code, nil
+		}
+		if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden {
+			t := now.Add(defaultTransientBackoff)
+			return AuthStatusTransient, fmt.Sprintf("provider HTTP %d", e.Status), &t
+		}
+	}
 	var httpErr *usage.HTTPError
 	if errors.As(err, &httpErr) {
 		if httpErr.Status == http.StatusTooManyRequests {

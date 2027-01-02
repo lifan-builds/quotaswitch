@@ -1797,11 +1797,14 @@ func TestPostReview741ThrottleAndNumericReset(t *testing.T) {
 	tpmBody := `{"error":{"code":"rate_limit_exceeded","message":"Tokens per minute exceeded. See your usage limits."}}`
 
 	t.Run("ws_handshake_tpm_not_exhaustion", func(t *testing.T) {
-		f := readWSHandshakeError(&http.Response{
+		f, err := s.Pool.readCodexFailure(CodexCandidate{AuthMode: codex.AuthModeAPIKey}, &http.Response{
 			StatusCode: http.StatusTooManyRequests,
 			Header:     http.Header{"Content-Type": {"application/json"}, "Retry-After": {"38"}},
 			Body:       io.NopCloser(strings.NewReader(tpmBody)),
-		})
+		}, "websocket")
+		if err != nil || !f.transient || f.retryAfter != "38" {
+			t.Fatalf("WS handshake TPM classification: %+v, %v", f, err)
+		}
 		if isCodexTrueExhaustion(f) {
 			t.Fatalf("WS handshake TPM misclassified as exhaustion: %+v", f)
 		}

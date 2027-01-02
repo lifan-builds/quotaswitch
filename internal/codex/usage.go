@@ -346,7 +346,7 @@ func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account *Sto
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			snap, status, err = c.requestUsage(ctx, *account, now)
+			snap, status, err = c.requestUsage(ctx, store, *account, now)
 		}()
 		go func() {
 			defer wg.Done()
@@ -356,22 +356,27 @@ func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account *Sto
 		}()
 		wg.Wait()
 	} else {
-		snap, status, err = c.requestUsage(ctx, *account, now)
+		snap, status, err = c.requestUsage(ctx, store, *account, now)
 	}
 
-	if status == http.StatusUnauthorized && !activeRunning && !refreshedThisCall && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
+	var failure *usageFailure
+	deactivated := errors.As(err, &failure) && failure.evidence.Code == AccountDeactivated
+	if status == http.StatusUnauthorized && !deactivated && !activeRunning && !refreshedThisCall && strings.TrimSpace(account.AuthData.RefreshToken) != "" {
 		refreshed, rErr := c.refreshAndPersist(ctx, store, *account, true)
 		if rErr != nil {
 			return QuotaSnapshot{}, rErr
 		}
 		*account = *refreshed
 		refreshedThisCall = true
-		snap, status, err = c.requestUsage(ctx, *account, now)
+		snap, status, err = c.requestUsage(ctx, store, *account, now)
 		if err == nil && includeResets && c.resetCreditsEndpoint() != "" {
 			if rc, _, rcErr := c.requestResetCredits(ctx, *account); rcErr == nil {
 				resets = rc
 			}
 		}
+	}
+	if errors.Is(err, ErrAuthEvidence) {
+		return QuotaSnapshot{}, err
 	}
 	if err == nil {
 		if resets != nil {
@@ -397,6 +402,12 @@ func (c *UsageClient) fetchUsage(ctx context.Context, store *Store, account *Sto
 			}
 		}
 		switch {
+		case errors.As(err, &failure) && failure.evidence.Code == AccountDeactivated:
+			_ = store.UpdateAuthStatus(account.ID, AuthStatusInvalid, AccountDeactivated, now, nil)
+		case (status == http.StatusForbidden || status == http.StatusUnauthorized) && !hasRefresh:
+			// No way to renew this token. Keep invalid-poll backoff independent
+			// of the account diagnosis, which remains unconfirmed.
+			_ = store.UpdateAuthStatus(account.ID, AuthStatusInvalid, "relogin required: missing refresh token", now, nil)
 		case status == http.StatusUnauthorized && refreshedThisCall:
 			_ = store.UpdateAuthStatus(account.ID, AuthStatusInvalid, "relogin required: provider returned 401 after refresh", now, nil)
 		case status == http.StatusUnauthorized && activeRunning:
@@ -836,7 +847,7 @@ func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, accou
 		PreviousRefresh:  account.AuthData.RefreshToken,
 	})
 	if err != nil {
-		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrIdentityMismatch) {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrIdentityMismatch) || errors.Is(err, ErrAuthEvidence) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %w", usage.ErrRefresh, err)
@@ -844,7 +855,22 @@ func (c *UsageClient) refreshAndPersist(ctx context.Context, store *Store, accou
 	return &refreshed, nil
 }
 
-func (c *UsageClient) requestUsage(ctx context.Context, account StoredAccount, now time.Time) (result QuotaSnapshot, status int, err error) {
+// VerifyUsage checks a just-rotated token without changing auth status until
+// RefreshAccount commits it. Record errors before the sampler isolates a seat.
+func (c *UsageClient) VerifyUsage(ctx context.Context, store *Store, account StoredAccount) (QuotaSnapshot, error) {
+	snap, _, err := c.requestUsage(ctx, store, account, c.now())
+	return snap, err
+}
+
+type usageFailure struct {
+	evidence AuthEvidence
+	cause    error
+}
+
+func (e *usageFailure) Error() string { return e.cause.Error() }
+func (e *usageFailure) Unwrap() error { return e.cause }
+
+func (c *UsageClient) requestUsage(ctx context.Context, store *Store, account StoredAccount, now time.Time) (result QuotaSnapshot, status int, err error) {
 	endpoint := c.UsageURL
 	if endpoint == "" {
 		endpoint = DefaultUsageURL
@@ -867,20 +893,26 @@ func (c *UsageClient) requestUsage(ctx context.Context, account StoredAccount, n
 		}
 		return QuotaSnapshot{}, 0, usage.ErrNetwork
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	_ = resp.Body.Close()
+	body, err := readProviderResponse(resp)
+	if err != nil {
+		return QuotaSnapshot{}, 0, err
+	}
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return QuotaSnapshot{}, resp.StatusCode, usage.ErrAuth
-	}
-	if resp.StatusCode == http.StatusForbidden {
-		return QuotaSnapshot{}, resp.StatusCode, usage.ErrForbidden
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return QuotaSnapshot{}, resp.StatusCode, &usage.HTTPError{
-			Status:     resp.StatusCode,
-			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), now),
+		e := ParseAuthEvidence(resp, body, account.AuthData.AccessToken, account.AuthData.RefreshToken, account.AuthData.IDToken)
+		var cause error = &usage.HTTPError{Status: e.Status, RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), now)}
+		switch e.Status {
+		case http.StatusUnauthorized:
+			cause = usage.ErrAuth
+		case http.StatusForbidden:
+			cause = usage.ErrForbidden
 		}
+		if store != nil && (e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden || e.Code == AccountDeactivated) {
+			if err := store.RecordAuthEvent(AuthEvent{AccountID: account.ID, Source: "usage", At: now.UTC(), AuthEvidence: e}); err != nil {
+				return QuotaSnapshot{}, 0, ErrAuthEvidence
+			}
+		}
+		return QuotaSnapshot{}, e.Status, &usageFailure{evidence: e, cause: cause}
 	}
 
 	snap, err := parseWhamUsage(body, account.PlanString(), now)

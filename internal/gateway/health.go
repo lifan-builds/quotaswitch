@@ -264,6 +264,9 @@ func (p *Pool) triggerCodexAutoRelogin(acct codex.StoredAccount, err error, sour
 }
 
 func (p *Pool) observeCodexSeat(acct codex.StoredAccount, err error, retry bool, source string) {
+	if errors.Is(err, codex.ErrAuthEvidence) {
+		return
+	}
 	alias := registry.SafeAlias(acct.Name, acct.ID)
 	p.observeSeat(alias, BackendCodex, err, retry)
 	if err == nil {
@@ -338,7 +341,7 @@ func (p *Pool) sampleCodex(ctx context.Context, c *codex.UsageClient, acct codex
 			AccountID: acct.ID, ExpectedSeat: &acct, OAuth: c.OAuth, Now: p.now(), Force: true, RetryRejected: true,
 			PreviousAccess: acct.AuthData.AccessToken, PreviousRefresh: acct.AuthData.RefreshToken, ActiveCodexInUse: p.CodexRunning,
 			Verify: func(vctx context.Context, candidate codex.StoredAccount) error {
-				snap, vErr := c.FetchUsage(vctx, nil, candidate, true)
+				snap, vErr := c.VerifyUsage(vctx, p.CodexStore, candidate)
 				if vErr != nil {
 					if errors.Is(vErr, usage.ErrAuth) {
 						return &codex.RefreshError{

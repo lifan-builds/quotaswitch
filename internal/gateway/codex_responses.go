@@ -180,6 +180,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				if requestCanceled(ctx, err) {
 					return true, true, 0, ctx.Err()
 				}
+				if writeCodexEvidenceError(w, err) {
+					return true, true, http.StatusInternalServerError, codex.ErrAuthEvidence
+				}
 				if cfg.logAttempt {
 					s.logf("attempt model=%q candidate=%d status=token_unavailable", cfg.oauthModel, i+1)
 				}
@@ -191,6 +194,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 				if status, err := s.verifyNativeCodexQuota(ctx, cand, len(cfg.bodies.platform) > 0 || len(cfg.bodies.relay) > 0); err != nil {
 					if requestCanceled(ctx, err) {
 						return true, true, 0, ctx.Err()
+					}
+					if writeCodexEvidenceError(w, err) {
+						return true, true, http.StatusInternalServerError, codex.ErrAuthEvidence
 					}
 					if capture != nil {
 						capture.quotaSkips++
@@ -261,16 +267,19 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					lastStatus, lastErr = status, errors.New("OAuth seat refresh failed")
 					return false, false, 0, nil
 				}
-				refreshRecordedAuthFailure := false
-				if status == http.StatusUnauthorized && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
+				recordAuthCircuit := true
+				failure, _ := doErr.(*codexFailure)
+				if status == http.StatusUnauthorized && (failure == nil || !failure.deactivated) && cand.AuthMode != codex.AuthModeAPIKey && !requestCanceled(ctx, doErr) {
 					refreshErr := s.Pool.EnsureCodexToken(ctx, &cand, true)
 					if requestCanceled(ctx, refreshErr) {
 						releaseSlot()
 						return true, true, 0, ctx.Err()
 					}
-					if refreshErr != nil && (codex.IsPermanentAuthError(refreshErr) || errors.Is(refreshErr, codex.ErrRefreshRejected) || healthClass(refreshErr) == "refresh_failed") {
-						refreshRecordedAuthFailure = true
+					if writeCodexEvidenceError(w, refreshErr) {
+						releaseSlot()
+						return true, true, http.StatusInternalServerError, codex.ErrAuthEvidence
 					}
+					recordAuthCircuit = !refreshRecordedAuthFailure(refreshErr)
 					if refreshErr == nil && !s.Pool.codexQuotaBlocked(cand.Account, cfg.native) {
 						attemptStart = s.Pool.now()
 						resp, status, doErr = s.doCodexResponsesRequestWithSession(r, cand, seatBody, sessionOv)
@@ -280,6 +289,9 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					releaseSlot()
 					if requestCanceled(ctx, doErr) {
 						return true, true, 0, ctx.Err()
+					}
+					if writeCodexEvidenceError(w, doErr) {
+						return true, true, http.StatusInternalServerError, doErr
 					}
 					if status == 0 {
 						// No upstream status: never bill another seat for local I/O.
@@ -291,7 +303,11 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					}
 					if !cfg.native && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexHardQuotaError(doErr) {
 						resetAttempted = true
-						if s.tryRedeemCodexReset(ctx, &cand) {
+						redeemed, err := s.tryRedeemCodexReset(ctx, &cand)
+						if writeCodexEvidenceError(w, err) {
+							return true, true, http.StatusInternalServerError, codex.ErrAuthEvidence
+						}
+						if redeemed {
 							continue
 						}
 					}
@@ -300,7 +316,7 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 						return false, false, 0, nil
 					}
 					if shouldFailoverStatus(status, doErr.Error()) {
-						retryWait, transient := s.coolCodexCandidateWithAuth(cand, status, doErr, attemptStart, !refreshRecordedAuthFailure)
+						retryWait, transient := s.coolCodexCandidateWithAuth(cand, status, doErr, attemptStart, recordAuthCircuit)
 						if transient && !hasOtherReadyOAuth(i) && s.canRetryTransientCodexSeat(cand, transientRetries, transientWait, retryWait) {
 							transientRetries++
 							transientWait += retryWait
@@ -373,7 +389,11 @@ func (s *Server) runCodexCandidateLoop(w http.ResponseWriter, r *http.Request, c
 					}
 					if !cfg.native && !outcome.committed && !resetAttempted && cand.AuthMode != codex.AuthModeAPIKey && isCodexHardQuotaError(outcome.err) {
 						resetAttempted = true
-						if s.tryRedeemCodexReset(ctx, &cand) {
+						redeemed, err := s.tryRedeemCodexReset(ctx, &cand)
+						if writeCodexEvidenceError(w, err) {
+							return true, true, http.StatusInternalServerError, codex.ErrAuthEvidence
+						}
+						if redeemed {
 							continue
 						}
 					}
@@ -457,6 +477,11 @@ func (s *Server) coolCodexCandidate(cand CodexCandidate, status int, err error) 
 
 func (s *Server) coolCodexCandidateAt(cand CodexCandidate, status int, err error, attemptStartedAt time.Time) (time.Duration, bool) {
 	return s.coolCodexCandidateWithAuth(cand, status, err, attemptStartedAt, true)
+}
+
+// EnsureCodexToken observes a forced refresh rejection before it returns.
+func refreshRecordedAuthFailure(err error) bool {
+	return err != nil && (codex.IsPermanentAuthError(err) || healthClass(err) == "refresh_failed")
 }
 
 func (s *Server) coolCodexCandidateWithAuth(cand CodexCandidate, status int, err error, attemptStartedAt time.Time, recordAuthCircuit bool) (time.Duration, bool) {
@@ -1386,6 +1411,55 @@ func applyRelayHeaders(req *http.Request, incoming *http.Request, cand CodexCand
 	}
 }
 
+func writeCodexEvidenceError(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, codex.ErrAuthEvidence) {
+		return false
+	}
+	writeOpenAIError(w, http.StatusInternalServerError, "auth_evidence_error", codex.ErrAuthEvidence.Error())
+	return true
+}
+
+const codexErrorBodyLimit = 64 << 10
+
+// Keep HTTP and WS quota classification identical. Only safe provider identifiers
+// may leave the gateway in an OAuth error, even on an incomplete body.
+func (p *Pool) readCodexFailure(cand CodexCandidate, resp *http.Response, source string) (*codexFailure, error) {
+	prefix, limit := "Codex upstream HTTP", int64(codexErrorBodyLimit)
+	if source == "websocket" {
+		prefix, limit = "Codex upstream WS HTTP", 16<<10
+	}
+	authFailure := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+	var body []byte
+	var readErr error
+	if resp.Body != nil {
+		defer resp.Body.Close()
+		if authFailure && cand.AuthMode == codex.AuthModeChatGPT {
+			body, readErr = codex.ReadAuthEvidenceBody(resp, codexErrorBodyLimit)
+		} else {
+			body, readErr = io.ReadAll(io.LimitReader(resp.Body, limit))
+		}
+	}
+	if errors.Is(readErr, context.Canceled) {
+		return nil, readErr
+	}
+	failure := parseCodexHTTPFailure(resp.StatusCode, resp.Header.Get("Retry-After"), body, prefix, cand.APIKey)
+	if authFailure && cand.AuthMode == codex.AuthModeChatGPT {
+		e := codex.ParseAuthEvidence(resp, body, cand.AccessToken, cand.Account.AuthData.RefreshToken, cand.Account.AuthData.IDToken)
+		if p.CodexStore != nil {
+			event := codex.AuthEvent{AccountID: cand.ID, At: p.now().UTC(), Source: source, AuthEvidence: e}
+			if err := p.CodexStore.RecordAuthEvent(event); err != nil {
+				return nil, codex.ErrAuthEvidence
+			}
+		}
+		failure.deactivated = e.Code == codex.AccountDeactivated
+		failure.message = fmt.Sprintf("%s %d: request_id=%s error_code=%s", prefix, e.Status, e.RequestID, e.Code)
+	} else if authFailure && source == "websocket" {
+		failure.message = fmt.Sprintf("%s %d", prefix, resp.StatusCode)
+	}
+	// Preserve safe header IDs on short reads, then stop before trying another seat.
+	return failure, readErr
+}
+
 func (s *Server) doCodexResponsesRequest(incoming *http.Request, cand CodexCandidate, rawBody []byte) (*http.Response, int, error) {
 	return s.doCodexResponsesRequestWithSession(incoming, cand, rawBody, codexSessionOverrides{})
 }
@@ -1451,12 +1525,13 @@ func (s *Server) doCodexResponsesRequestWithSession(incoming *http.Request, cand
 		return nil, 0, codex.RedactError(err, cand.APIKey)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, 0, readErr
+		failure, err := s.Pool.readCodexFailure(cand, resp, "responses")
+		if errors.Is(err, codex.ErrAuthEvidence) {
+			return nil, http.StatusInternalServerError, err
 		}
-		failure := parseCodexHTTPFailure(resp.StatusCode, resp.Header.Get("Retry-After"), bodyBytes, "Codex upstream HTTP", cand.APIKey)
+		if err != nil {
+			return nil, 0, err
+		}
 		s.Pool.alertCodex(cand, resp.StatusCode, failure)
 		return nil, resp.StatusCode, failure
 	}
@@ -1582,19 +1657,19 @@ func isCodexCapacityOrRateLimitError(status int, errMsg string) bool {
 	return false
 }
 
-func (s *Server) tryRedeemCodexReset(ctx context.Context, cand *CodexCandidate) bool {
+func (s *Server) tryRedeemCodexReset(ctx context.Context, cand *CodexCandidate) (bool, error) {
 	if s == nil || s.CodexUsage == nil || cand == nil || cand.AuthMode == codex.AuthModeAPIKey || (s.Pool != nil && s.Pool.CodexOAuthDisabled()) {
-		return false
+		return false, nil
 	}
 	if ctx.Err() != nil {
-		return false
+		return false, ctx.Err()
 	}
 	_, res, err := s.CodexUsage.FetchUsageWithAutoReset(ctx, s.Pool.CodexStore, cand.Account, true)
 	if err != nil || !res.Redeemed() {
-		return false
+		return false, err
 	}
 	s.logf("reset_credit_redeemed seat=%s outcome=%q", registry.SafeAlias(cand.Account.Name, cand.ID), res.Outcome)
-	return true
+	return true, nil
 }
 
 func clearQuotaswitchRouteHeaders(w http.ResponseWriter) {

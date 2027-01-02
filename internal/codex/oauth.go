@@ -36,6 +36,7 @@ var ErrRefreshRejected = errors.New("Codex token refresh rejected")
 var ErrRefreshUnavailable = errors.New("Codex token refresh unavailable")
 
 type RefreshError struct {
+	Evidence    *AuthEvidence
 	Code        string
 	Description string
 	Status      int
@@ -65,7 +66,7 @@ func (e *RefreshError) Permanent() bool {
 
 func isPermanentOAuthCode(code string) bool {
 	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "invalid_grant",
+	case AccountDeactivated, "invalid_grant",
 		"refresh_token_reused",
 		"refresh_token_expired",
 		"refresh_token_invalidated",
@@ -81,49 +82,13 @@ func isPermanentOAuthCode(code string) bool {
 	}
 }
 
-// parseOAuthErrorPayload parses both standard OAuth2 error bodies
-// ({"error":"invalid_grant","error_description":"..."}) and OpenAI nested
-// error bodies ({"error":{"code":"refresh_token_reused","message":"..."}}).
-func parseOAuthErrorPayload(body []byte) (code, description string) {
-	var raw struct {
-		Error       json.RawMessage `json:"error"`
-		Description string          `json:"error_description"`
-		Code        string          `json:"code"`
-		Message     string          `json:"message"`
+func oauthFailure(resp *http.Response, body []byte, secrets ...string) *RefreshError {
+	e := ParseAuthEvidence(resp, body, secrets...)
+	cause := ErrRefreshRejected
+	if e.Status >= 500 || e.Status == http.StatusTooManyRequests || e.Status == http.StatusRequestTimeout {
+		cause = ErrRefreshUnavailable
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return "", ""
-	}
-	description = strings.TrimSpace(raw.Description)
-	if description == "" {
-		description = strings.TrimSpace(raw.Message)
-	}
-	code = strings.TrimSpace(raw.Code)
-	if len(raw.Error) > 0 {
-		var errStr string
-		if err := json.Unmarshal(raw.Error, &errStr); err == nil {
-			if code == "" {
-				code = strings.TrimSpace(errStr)
-			}
-		} else {
-			var nested struct {
-				Code    string `json:"code"`
-				Type    string `json:"type"`
-				Message string `json:"message"`
-			}
-			if err := json.Unmarshal(raw.Error, &nested); err == nil {
-				if strings.TrimSpace(nested.Code) != "" {
-					code = strings.TrimSpace(nested.Code)
-				} else if code == "" && strings.TrimSpace(nested.Type) != "" {
-					code = strings.TrimSpace(nested.Type)
-				}
-				if description == "" {
-					description = strings.TrimSpace(nested.Message)
-				}
-			}
-		}
-	}
-	return code, description
+	return &RefreshError{Code: e.Code, Status: e.Status, Evidence: &e, RetryAfter: refreshRetryAfter(resp, time.Now()), Cause: cause}
 }
 
 func refreshRetryAfter(resp *http.Response, now time.Time) time.Duration {
@@ -259,26 +224,13 @@ func RefreshTokens(ctx context.Context, cfg OAuthConfig, refreshToken string) (T
 	if err != nil {
 		return TokenData{}, err
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	_ = resp.Body.Close()
-
-	code, desc := parseOAuthErrorPayload(body)
-	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-		return TokenData{}, &RefreshError{
-			Code:        code,
-			Description: desc,
-			Status:      resp.StatusCode,
-			RetryAfter:  refreshRetryAfter(resp, time.Now()),
-			Cause:       ErrRefreshUnavailable,
-		}
+	body, err := readProviderResponse(resp)
+	if err != nil {
+		return TokenData{}, err
 	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return TokenData{}, &RefreshError{
-			Code:        code,
-			Description: desc,
-			Status:      resp.StatusCode,
-			Cause:       ErrRefreshRejected,
-		}
+		return TokenData{}, oauthFailure(resp, body, refreshToken)
 	}
 
 	var payload struct {
@@ -380,12 +332,13 @@ func StartPKCELogin(cfg OAuthConfig) (*PKCESession, error) {
 			return
 		}
 		if errParam := strings.TrimSpace(r.URL.Query().Get("error")); errParam != "" {
-			http.Error(w, "OAuth authorization failed: "+errParam, http.StatusBadRequest)
+			http.Error(w, "OAuth authorization failed", http.StatusBadRequest)
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
 			}
+			e := AuthEvidence{Code: identifier(errParam, state), RequestID: identifier(r.URL.Query().Get("request_id"), state)}
 			select {
-			case resCh <- callbackResult{err: fmt.Errorf("OAuth error: %s", errParam)}:
+			case resCh <- callbackResult{err: &RefreshError{Code: e.Code, Cause: ErrRefreshRejected, Evidence: &e}}:
 			default:
 			}
 			return
@@ -468,9 +421,11 @@ func exchangeAuthorizationCode(ctx context.Context, client *http.Client, issuer,
 			cancel()
 			return TokenData{}, err
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
+		body, err := readProviderResponse(resp)
 		cancel()
+		if err != nil {
+			return TokenData{}, err
+		}
 
 		if resp.StatusCode == http.StatusTooManyRequests && attempt == 0 {
 			wait := refreshRetryAfter(resp, time.Now())
@@ -491,18 +446,7 @@ func exchangeAuthorizationCode(ctx context.Context, client *http.Client, issuer,
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			errCode, errDesc := parseOAuthErrorPayload(body)
-			cause := ErrRefreshRejected
-			if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-				cause = ErrRefreshUnavailable
-			}
-			return TokenData{}, &RefreshError{
-				Code:        errCode,
-				Description: errDesc,
-				Status:      resp.StatusCode,
-				RetryAfter:  refreshRetryAfter(resp, time.Now()),
-				Cause:       cause,
-			}
+			return TokenData{}, oauthFailure(resp, body, code, verifier)
 		}
 
 		var payload struct {

@@ -40,6 +40,16 @@ jobs:
         run: |
           npm i -g npm@latest
           npm publish --access public
+      # v0.5.7 looks up windows-* by exact name. Keep aliases out of npm.
+      - name: Add Windows compatibility assets for GitHub
+        working-directory: npm/vendor
+        run: |
+          for arch in x64 arm64; do
+            legacy="quotaswitch-windows-$arch.exe"
+            cp "quotaswitch-win32-$arch.exe" "$legacy"
+            sha256sum "$legacy" >> checksums.txt
+          done
+          sha256sum --check checksums.txt
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

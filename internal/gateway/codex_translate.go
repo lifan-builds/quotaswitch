@@ -22,6 +22,7 @@ type codexFailure struct {
 	benign             bool
 	exhausted          bool
 	transient          bool
+	deactivated        bool
 	status             int
 	retryable          bool
 	message            string
